@@ -257,7 +257,7 @@ fn block_matches_location(block_meta: &BlockMeta, target: &str) -> bool {
 #[async_backtrace::framed]
 async fn inspect_segment_batch(
     config: &RefreshPlanConfig<'_>,
-    batch: &[(usize, Location)],
+    snapshot_segments: &[Location],
     mut loaded_segments: Vec<PrunedRefreshSegment>,
     block_filter: Option<&str>,
     remaining_limit: Option<usize>,
@@ -473,9 +473,12 @@ async fn inspect_segment_batch(
         }
     }
     if block_filter.is_none() {
-        for (seg_pos, seg) in segments.iter().enumerate() {
-            if seg.fully_inspected && seg.blocks.is_empty() {
-                newly_verified_segments.push(batch[seg_pos].1.0.clone());
+        for seg in &segments {
+            if seg.fully_inspected
+                && seg.blocks.is_empty()
+                && let Some(loc) = snapshot_segments.get(seg.segment_idx)
+            {
+                newly_verified_segments.push(loc.0.clone());
             }
         }
     }
@@ -784,7 +787,7 @@ pub async fn plan_unified_refresh(
         .await?;
         let segments = inspect_segment_batch(
             &config,
-            batch,
+            &snapshot.segments,
             loaded_segments,
             block_filter,
             remaining_limit,

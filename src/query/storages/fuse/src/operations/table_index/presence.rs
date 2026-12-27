@@ -79,6 +79,10 @@ impl IndexPresence {
         self.operator = operator;
         self.ctx = ctx;
         self.max_list_entries = self.max_list_entries.max(max_list_entries);
+        // Directory listings can miss index objects written by the round that just committed;
+        // retain only positive `stat`-verified immutable objects across rounds.
+        self.listed.clear();
+        self.seen.clear();
     }
 
     pub(crate) fn threshold(&self) -> usize {
@@ -144,7 +148,9 @@ impl IndexPresence {
                             continue;
                         }
                         Some(size) if size > 0 => {
-                            if size != check.expected_size {
+                            if size == check.expected_size {
+                                self.verified.insert(trimmed.to_string(), size);
+                            } else {
                                 missing.push((*slot, *spec_idx));
                             }
                             continue;
@@ -365,5 +371,79 @@ mod tests {
             listable_prefix(&blk, Some(FUSE_TBL_INVERTED_INDEX_PREFIX_V2)),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_rebind_clears_stale_prefix_list_while_keeping_stat_verified_objects() -> Result<()>
+    {
+        let operator = Operator::new(Memory::default())?.finish();
+        let ts = TableMetaTimestamps::new(None, Duration::zero());
+        let owner = TableMetaLocationGenerator::new("1/99".to_string());
+
+        let (p_stat, p1, p2, p3, p_round1_new) = (
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+        );
+        operator.write(&p_stat, vec![1, 2, 3]).await?;
+        operator.write(&p1, vec![4, 5]).await?;
+        operator.write(&p2, vec![6, 7]).await?;
+        operator.write(&p3, vec![8, 9]).await?;
+
+        let mut presence = IndexPresence::new(operator.clone(), None, 100);
+        presence.threshold = 2;
+        // Non-eager check below threshold verifies `p_stat` via `stat` and records it in `verified`.
+        assert!(
+            presence
+                .find_missing(&[(0, 0, inv_check(p_stat.clone(), 3))], 4, false)
+                .await?
+                .is_empty()
+        );
+        assert_eq!(presence.verified.len(), 1);
+
+        // Eager batch triggers directory LIST before `p_round1_new` exists.
+        assert!(
+            presence
+                .find_missing(
+                    &[
+                        (0, 0, inv_check(p1.clone(), 2)),
+                        (1, 0, inv_check(p2.clone(), 2)),
+                    ],
+                    4,
+                    true,
+                )
+                .await?
+                .is_empty()
+        );
+        assert_eq!(presence.listed_count(), 1);
+        assert_eq!(presence.verified.len(), 3);
+
+        // Round 1 commits `p_round1_new` under the same `_i_i_v2/v1/` directory. Delete `p_stat`
+        // from storage to prove `rebind` retains `verified` without re-STATing `p_stat`, while
+        // clearing stale `listed` so `[p3, p_round1_new]` triggers a fresh LIST and finds `p_round1_new`.
+        operator.delete(&p_stat).await?;
+        operator.write(&p_round1_new, vec![8, 9, 10, 11]).await?;
+        presence.rebind(operator.clone(), None, 100);
+        assert_eq!(presence.listed_count(), 0);
+        assert_eq!(presence.verified.len(), 3);
+        assert!(
+            presence
+                .find_missing(
+                    &[
+                        (0, 0, inv_check(p_stat, 3)),
+                        (1, 0, inv_check(p1, 2)),
+                        (2, 0, inv_check(p3, 2)),
+                        (3, 0, inv_check(p_round1_new, 4)),
+                    ],
+                    4,
+                    true,
+                )
+                .await?
+                .is_empty()
+        );
+        assert_eq!(presence.listed_count(), 1);
+        Ok(())
     }
 }

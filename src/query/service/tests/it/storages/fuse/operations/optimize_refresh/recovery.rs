@@ -524,5 +524,60 @@ async fn test_refresh_plan_carry_skips_verified_prefix_and_invalidates_on_ddl() 
     .unwrap();
     assert_eq!(after_ddl.parts.len(), 3);
     assert_eq!(carry.verified_segment_count(), 0);
+
+    // Pruning shifts `loaded_segments` relative to `batch`: with `[A pruned, X dirty, C clean]`,
+    // verified-segment tracking must record C's own segment location rather than X's batch slot.
+    for sql in [
+        "CREATE TABLE t_prune_carry (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 1 BLOCK_PER_SEGMENT = 1",
+        "INSERT INTO t_prune_carry VALUES (1, 'seg_pruned')",
+        "INSERT INTO t_prune_carry VALUES (2, 'seg_dirty')",
+        "INSERT INTO t_prune_carry VALUES (3, 'seg_clean')",
+        "CREATE ASYNC INVERTED INDEX idx_pc ON t_prune_carry(body)",
+        "OPTIMIZE TABLE t_prune_carry REFRESH WHERE id = 3",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let (pc_ctx, pc_fuse) = fuse_table(&fixture, &db, "t_prune_carry").await?;
+    let pc_table: Arc<dyn Table> = pc_ctx.get_table("default", &db, "t_prune_carry").await?;
+    let mut dirty_loc = None;
+    let mut clean_loc = None;
+    for loc in snapshot_segments(&pc_fuse).await? {
+        let blk = segment_blocks(&pc_fuse, &loc).await?.remove(0);
+        if blk
+            .inverted_index_metas
+            .as_ref()
+            .is_some_and(|m| !m.is_empty())
+        {
+            clean_loc = Some(loc.0);
+        } else if blk
+            .col_stats
+            .values()
+            .any(|s| s.min.to_string() == "2" && s.max.to_string() == "2")
+        {
+            dirty_loc = Some(loc.0);
+        }
+    }
+    let (dirty_loc, clean_loc) = (dirty_loc.unwrap(), clean_loc.unwrap());
+    let push_down = PushDownInfo {
+        filters: Some(parse_to_filters(pc_ctx.clone(), pc_table, "id >= 2")?),
+        ..Default::default()
+    };
+    let mut prune_carry = RefreshPlanCarry::default();
+    let pruned_plan = plan_unified_refresh(
+        pc_ctx,
+        &pc_fuse,
+        &RefreshComponentFilter::All,
+        RefreshPlanOptions {
+            push_down: Some(push_down),
+            carry: Some(&mut prune_carry),
+            ..Default::default()
+        },
+    )
+    .await?
+    .plan
+    .unwrap();
+    assert_eq!(pruned_plan.parts.len(), 1);
+    assert!(prune_carry.is_verified_segment(&clean_loc));
+    assert!(!prune_carry.is_verified_segment(&dirty_loc));
     Ok(())
 }

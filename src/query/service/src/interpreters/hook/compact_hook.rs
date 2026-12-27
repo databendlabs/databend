@@ -152,28 +152,6 @@ async fn compact_table(
     compaction_limits: CompactionLimits,
     lock_opt: LockTableOption,
 ) -> Result<()> {
-    let _table_lock = if lock_opt == LockTableOption::NoLock {
-        None
-    } else {
-        match ctx
-            .clone()
-            .acquire_table_lock_by_id(
-                &compact_target.catalog,
-                compact_target.table_id,
-                &LockTableOption::LockNoRetry,
-            )
-            .await
-        {
-            Ok(guard) => guard,
-            Err(err) => {
-                info!(
-                    "Skip compact hook on {}.{} because table lock is busy: {}",
-                    compact_target.database, compact_target.table, err
-                );
-                return Ok(());
-            }
-        }
-    };
     let settings = ctx.get_settings();
 
     // evict the table from cache
@@ -185,7 +163,26 @@ async fn compact_table(
     ctx.clear_table_meta_timestamps_cache();
 
     let compact_start = Instant::now();
+    let mut skipped_busy_lock = false;
     let compact_result: Result<()> = async {
+        // Scope the table lock to the compact stage so the subsequent recluster stage's own
+        // commit-time table lock (`acquire_commit_lock`) never queues behind this revision.
+        let _table_lock = match ctx
+            .clone()
+            .acquire_table_lock_by_id(&compact_target.catalog, compact_target.table_id, &lock_opt)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(err) if lock_opt == LockTableOption::LockNoRetry => {
+                info!(
+                    "Skip compact hook on {}.{} because table lock is busy: {}",
+                    compact_target.database, compact_target.table, err
+                );
+                skipped_busy_lock = true;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let compact_block = OptimizeCompactBlockPlan {
             catalog: compact_target.catalog.clone(),
             database: compact_target.database.clone(),
@@ -204,6 +201,9 @@ async fn compact_table(
         Ok(())
     }
     .await;
+    if skipped_busy_lock {
+        return Ok(());
+    }
     info!(
         event = "compact_hook.stage_finished",
         stage = "compact",

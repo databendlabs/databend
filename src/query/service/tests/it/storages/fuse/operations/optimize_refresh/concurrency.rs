@@ -930,9 +930,9 @@ async fn test_refresh_commits_in_bounded_rounds() -> anyhow::Result<()> {
 async fn test_auto_compact_hook_yields_to_table_lock_preserving_dml() -> anyhow::Result<()> {
     let (fixture, db) = setup_fixture().await?;
     for sql in [
-        "CREATE TABLE t_hook (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 10",
-        "INSERT INTO t_hook VALUES (1, 'v0')",
-        "INSERT INTO t_hook VALUES (2, 'v0')",
+        "CREATE TABLE t_hook (id INT NOT NULL, body STRING NOT NULL) CLUSTER BY (id) ROW_PER_BLOCK = 10",
+        "INSERT INTO t_hook VALUES (1, 'v0'), (3, 'v0')",
+        "INSERT INTO t_hook VALUES (2, 'v0'), (4, 'v0')",
     ] {
         fixture.execute_command(sql).await?;
     }
@@ -959,7 +959,7 @@ async fn test_auto_compact_hook_yields_to_table_lock_preserving_dml() -> anyhow:
             .get_settings()
             .set_setting(k.to_string(), v.to_string())?;
     }
-    exec_on(&writer_session, "INSERT INTO t_hook VALUES (3, 'v0')").await?;
+    exec_on(&writer_session, "INSERT INTO t_hook VALUES (5, 'v0')").await?;
 
     let blocks_during_lock = query_u64_row_on(
         &fixture.default_session(),
@@ -979,13 +979,30 @@ async fn test_auto_compact_hook_yields_to_table_lock_preserving_dml() -> anyhow:
         .await?,
         vec![1]
     );
+
+    // Once Session B releases `LockKey::Table`, a subsequent INSERT runs both the compact and
+    // recluster stages of `compact_hook` without self-deadlocking on `_table_lock`.
+    let hook_start = std::time::Instant::now();
+    exec_on(&writer_session, "INSERT INTO t_hook VALUES (0, 'v0')").await?;
+    assert!(
+        hook_start.elapsed() < std::time::Duration::from_secs(10),
+        "compact_hook on CLUSTER BY table stalled: {:?}",
+        hook_start.elapsed()
+    );
+    let blocks_after_hook = query_u64_row_on(
+        &fixture.default_session(),
+        &format!("SELECT count() FROM fuse_block('{db}', 't_hook')"),
+        1,
+    )
+    .await?[0];
+    assert_eq!(blocks_after_hook, 1);
     assert_eq!(
         query_i64s_on(
             &fixture.default_session(),
             "SELECT id FROM t_hook ORDER BY id",
         )
         .await?,
-        vec![1, 2, 3]
+        vec![0, 1, 2, 3, 4, 5]
     );
     Ok(())
 }
