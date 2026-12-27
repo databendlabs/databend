@@ -2625,7 +2625,7 @@ impl AccessChecker for PrivilegeAccess {
                             pinned_target.set(after);
                         }
                         if let Some(expr) = &plan.selection
-                            && !is_materialized_view_engine(tbl_after.engine())
+                            && !(matches!(component, RefreshComponentFilter::All) && is_materialized_view_engine(tbl_after.engine()))
                             && FuseTable::try_from_table(tbl_after.as_ref()).is_ok()
                             && !crate::interpreters::refresh::is_pure_location_refresh_selection(&self.ctx, tbl_after.as_ref(), &plan.location_selection, &plan.selection)?
                         {

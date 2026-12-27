@@ -319,69 +319,65 @@ async fn test_batch_refresh_database_enforces_cross_db_mv_source_select() -> any
         let s = |i| c(i).into_string().unwrap().to_string();
         Ok::<_, anyhow::Error>((s(1), s(7), c(9).into_string().ok().map(str::to_string)))
     };
-
     let s = f.default_session();
     let mut admin = s.get_current_user()?;
     admin.grants.grant_role("account_admin".into());
-    let as_admin = |a: UserInfo| {
+    let as_user = |u: UserInfo, role: &'static str| {
         let s = s.clone();
         async move {
-            s.set_authed_user(a, None).await?;
-            s.set_current_role_checked("account_admin").await?;
+            s.set_current_role_checked("public").await?;
+            s.set_secondary_roles_checked(Some(vec![])).await?;
+            s.set_authed_user(u, None).await?;
+            s.set_current_role_checked(role).await?;
             Ok::<_, anyhow::Error>(())
         }
     };
-    as_admin(admin.clone()).await?;
-
+    as_user(admin.clone(), "account_admin").await?;
     let ddl = "CREATE DATABASE mv_rbac_src; CREATE DATABASE mv_rbac_dst; CREATE TABLE mv_rbac_src.source(id INT) CHANGE_TRACKING = true; INSERT INTO mv_rbac_src.source VALUES (1); CREATE MATERIALIZED VIEW mv_rbac_dst.mv AS SELECT id FROM mv_rbac_src.source; INSERT INTO mv_rbac_src.source VALUES (2)";
     for sql in ddl.split(';') {
         f.execute_command(sql).await?;
     }
     assert_eq!(snaps().await?, 0);
 
+    use UserPrivilegeType as P;
     let ctx = f.new_query_ctx().await?;
     let (t, cat) = (ctx.get_tenant(), ctx.get_default_catalog()?);
-    let d_src = cat.get_database(&t, "mv_rbac_src").await?;
-    let d_dst = cat.get_database(&t, "mv_rbac_dst").await?;
-    let (src_db, dst_db) = (
-        d_src.get_db_info().database_id.db_id,
-        d_dst.get_db_info().database_id.db_id,
-    );
+    let d0 = cat.get_database(&t, "mv_rbac_src").await?;
+    let d1 = cat.get_database(&t, "mv_rbac_dst").await?;
+    let src_db = d0.get_db_info().database_id.db_id;
+    let dst_db = d1.get_db_info().database_id.db_id;
     let src_tbl = cat.get_table(&t, "mv_rbac_src", "source").await?.get_id();
     let mv_id = cat.get_table(&t, "mv_rbac_dst", "mv").await?.get_id();
-
-    let mut u = UserInfo::new("mv_dst_alter", "%", AuthInfo::None);
-    let p_uas =
-        (UserPrivilegeType::Usage | UserPrivilegeType::Alter | UserPrivilegeType::Select).into();
-    let p_sa = (UserPrivilegeType::Select | UserPrivilegeType::Alter).into();
     let g_db = |d| GrantObject::DatabaseById("default".into(), d);
     let g_tb = |d, i| GrantObject::TableById("default".into(), d, i);
-    u.grants.grant_privileges(&g_db(dst_db), p_uas);
-    u.grants.grant_privileges(&g_tb(dst_db, mv_id), p_sa);
-    s.set_current_role_checked("public").await?;
-    s.set_secondary_roles_checked(Some(vec![])).await?;
-    s.set_authed_user(u.clone(), None).await?;
+    let gr = |u: &mut UserInfo, o, p: P| u.grants.grant_privileges(&o, p.into());
 
-    let err_mv = f
-        .execute_command("REFRESH mv_rbac_dst.mv")
-        .await
-        .unwrap_err();
-    assert_eq!(err_mv.code(), ErrorCode::PERMISSION_DENIED);
+    let mut u_sup = UserInfo::new("mv_vc_super_no_sel", "%", AuthInfo::None);
+    gr(&mut u_sup, GrantObject::Global, P::Super);
+    gr(&mut u_sup, g_db(dst_db), P::Usage);
+    as_user(u_sup, "public").await?;
+    let vc_q = "REFRESH VIRTUAL COLUMN FOR mv_rbac_dst.mv WHERE id = 1 OVERWRITE";
+    let deny = ErrorCode::PERMISSION_DENIED;
+    assert_eq!(f.execute_command(vc_q).await.unwrap_err().code(), deny);
+
+    let mut u = UserInfo::new("mv_dst_alter", "%", AuthInfo::None);
+    u.grants
+        .grant_privileges(&g_db(dst_db), (P::Usage | P::Alter | P::Select).into());
+    u.grants
+        .grant_privileges(&g_tb(dst_db, mv_id), (P::Select | P::Alter).into());
+    as_user(u.clone(), "public").await?;
+    let mv_q = "REFRESH mv_rbac_dst.mv";
+    assert_eq!(f.execute_command(mv_q).await.unwrap_err().code(), deny);
     let (obj, st, msg) = ref_db().await?;
     assert!((&*obj, &*st) == ("mv", "FAILED") && msg.unwrap().contains("Permission denied"));
 
-    as_admin(admin.clone()).await?;
+    as_user(admin.clone(), "account_admin").await?;
     assert_eq!(snaps().await?, 0);
-
-    u.grants
-        .grant_privileges(&g_db(src_db), UserPrivilegeType::Usage.into());
-    u.grants
-        .grant_privileges(&g_tb(src_db, src_tbl), UserPrivilegeType::Select.into());
-    s.set_current_role_checked("public").await?;
-    s.set_authed_user(u, None).await?;
-
+    gr(&mut u, g_db(src_db), P::Usage);
+    gr(&mut u, g_tb(src_db, src_tbl), P::Select);
+    as_user(u, "public").await?;
     assert_eq!(ref_db().await?, ("mv".into(), "REFRESHED".into(), None));
-    as_admin(admin).await?;
+    as_user(admin, "account_admin").await?;
     assert_eq!(snaps().await?, 1);
     Ok(())
 }

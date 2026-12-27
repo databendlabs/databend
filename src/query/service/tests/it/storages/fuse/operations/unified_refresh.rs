@@ -230,13 +230,15 @@ async fn run_unified_refresh_suite() -> Res {
 
     let occ_tbl = cat.get_table(&ten, "db_occ", "t_noop").await?;
     let leg = snap("db_occ", "t_noop").await?;
-    let options = HashMap::from([
-        (OPT_KEY_SNAPSHOT_LOCATION.into(), None),
-        (OPT_KEY_LEGACY_SNAPSHOT_LOC.into(), leg),
-    ]);
+    let k_leg = OPT_KEY_LEGACY_SNAPSHOT_LOC.into();
+    let options = HashMap::from([(OPT_KEY_SNAPSHOT_LOCATION.into(), None), (k_leg, leg)]);
+    let (table_id, seq) = (
+        occ_tbl.get_id(),
+        MatchSeq::Exact(occ_tbl.get_table_info().ident.seq),
+    );
     let req = UpsertTableOptionReq {
-        table_id: occ_tbl.get_id(),
-        seq: MatchSeq::Exact(occ_tbl.get_table_info().ident.seq),
+        table_id,
+        seq,
         options,
     };
     cat.upsert_table_option(&ten, "db_occ", req).await?;
@@ -273,9 +275,9 @@ async fn run_unified_refresh_suite() -> Res {
     assert_eq!((lim_p.parts.len(), lim_p.exhausted_snapshot), (1, false));
     let s = "U64:1 => REFRESH INVERTED INDEX idx_lim ON t_lim LIMIT 1 ;; U64:1 => REFRESH INVERTED INDEX idx_lim ON t_lim";
     sh(s).await?;
-    let (lim_ctx2, lim_fuse2) = fuse_of(&f, &db, "t_lim").await?;
+    let (c2, (_, lim_f2)) = (f.new_query_ctx().await?, fuse_of(&f, &db, "t_lim").await?);
     assert!(
-        plan1(lim_ctx2, &lim_fuse2, Some("idx_lim"), None, None)
+        plan1(c2, &lim_f2, Some("idx_lim"), None, None)
             .await?
             .is_none()
     );
@@ -298,15 +300,10 @@ async fn run_unified_refresh_suite() -> Res {
     raw.extend([bb, sb].concat());
     lo_op.write(&lo_loc.0, raw).await?;
     FuseCaches::instance().segments.evict(&lo_loc.0);
-    fn sp_st(b: &BlockMeta) -> SpatialStatistics {
-        b.spatial_stats
-            .as_ref()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap()
-            .clone()
-    }
+    let sp_st = |b: &BlockMeta| {
+        let m = b.spatial_stats.as_ref().unwrap();
+        m.values().next().unwrap().clone()
+    };
     let leg_st = sp_st(&seg0(&lo_fuse).await?.1[0]);
     assert!(leg_st == SpatialStatistics::default() && !leg_st.is_unindexable());
     sh("ROW:t_lo|index|1|REFRESHED => REFRESH t_lo").await?;
@@ -378,8 +375,8 @@ async fn run_unified_refresh_suite() -> Res {
     let vc_tid = cat.get_table(&ten, "vc_rbac_db", "t_vc").await?.get_id();
     let db_g = GrantObject::DatabaseById("default".into(), vc_db_id);
     let tbl_g = GrantObject::TableById("default".into(), vc_db_id, vc_tid);
-    let p_ua = (UserPrivilegeType::Usage | UserPrivilegeType::Alter).into();
-    let p_sa = (UserPrivilegeType::Select | UserPrivilegeType::Alter).into();
+    use UserPrivilegeType as P;
+    let (p_ua, p_sa) = ((P::Usage | P::Alter).into(), (P::Select | P::Alter).into());
     let u_r = mk_user("r", &[(&db_g, p_ua), (&tbl_g, p_sa)]);
     as_role(&session, u_r, "public").await?;
     let s = "DENY => REFRESH VIRTUAL COLUMN FOR vc_rbac_db.t_vc ;; ROW:t_vc|index|1|REFRESHED => REFRESH DATABASE vc_rbac_db ;; EMPTY => REFRESH DATABASE vc_rbac_db";
@@ -426,19 +423,15 @@ async fn run_unified_refresh_suite() -> Res {
     let pw_db_g = GrantObject::Database("default".into(), db.clone());
     let pw_tbl_g = GrantObject::Table("default".into(), db.clone(), "t_pw".into());
     let ct_tbl_g = GrantObject::Table("default".into(), db.clone(), "t_ctup".into());
-    let (p_u, p_a) = (
-        UserPrivilegeType::Usage.into(),
-        UserPrivilegeType::Alter.into(),
-    );
-    let mut u = mk_user("alter_only", &[(&pw_db_g, p_u), (&pw_tbl_g, p_a)]);
+    let gr = [(&pw_db_g, P::Usage.into()), (&pw_tbl_g, P::Alter.into())];
+    let mut u = mk_user("alter_only", &gr);
     set_meta_user(&us, u.clone()).await?;
     let q3 = format!(
         "DENY => REFRESH TABLE $D.t_pw WHERE secret = 'topsecret' ;; ROW:t_pw|-|0|CLEAN => REFRESH TABLE $D.t_pw WHERE block_location = '{real_blk}' LIMIT 0 ;; BAD => REFRESH TABLE $D.t_pw WHERE block_location = 'no/such.parquet' ;; ROW:t_pw|-|0|CLEAN => REFRESH TABLE $D.t_pw LIMIT 0"
     );
     ux(&q3).await?;
 
-    u.grants
-        .grant_privileges(&pw_tbl_g, UserPrivilegeType::Select.into());
+    u.grants.grant_privileges(&pw_tbl_g, P::Select.into());
     u.grants.grant_privileges(&ct_tbl_g, p_sa);
     let ni32 = TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32)));
     let cf = |n, e| TableField::new(n, ni32.clone()).with_computed_expr(Some(e));

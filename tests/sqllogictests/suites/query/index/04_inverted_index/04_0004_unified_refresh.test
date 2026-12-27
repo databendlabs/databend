@@ -121,3 +121,6 @@ DROP DATABASE test_unified_refresh_oss_a;
 
 statement ok
 DROP DATABASE test_unified_refresh_oss_b;
+
+statement ok
+UNSET (enable_compact_after_write, vector_index_build_threshold);

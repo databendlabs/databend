@@ -191,3 +191,6 @@ USE default;
 
 statement ok
 DROP DATABASE test_unified_refresh_ee;
+
+statement ok
+UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold);
