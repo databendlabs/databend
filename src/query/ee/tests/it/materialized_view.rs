@@ -17,7 +17,10 @@ use std::collections::HashMap;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::DataBlock;
 use databend_common_meta_api::TableApi;
+use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
+use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON;
 use databend_common_meta_app::schema::RenameTableReq;
@@ -30,6 +33,7 @@ use databend_meta_client::types::MatchSeq;
 use databend_meta_runtime::DatabendRuntime;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::TestFixture;
+use databend_query::test_kits::set_meta_user;
 use databend_storages_common_table_meta::table::MATERIALIZED_VIEW_SOURCE_SCHEMA_CHANGED_REASON;
 use futures_util::TryStreamExt;
 
@@ -295,5 +299,92 @@ async fn test_materialized_view_count_of_source() -> anyhow::Result<()> {
         .execute_command("DROP MATERIALIZED VIEW mv_count.mv")
         .await?;
     assert_eq!(source_mv_count(&fixture, source_id).await?, Some(0));
+    Ok(())
+}
+
+/// A batch refresh takes the privileges on the source of a materialized view, as every other
+/// maintenance of the view does, and never refreshes its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Result<()> {
+    use UserPrivilegeType as Privilege;
+
+    let meta = LocalMetaService::new_testing::<DatabendRuntime>("mv-optimize-tables").await?;
+    let mut setup = EESetup::new();
+    setup.config_mut().meta.endpoints = meta.get_cached_endpoints().await?;
+    let fixture = TestFixture::setup_with_custom(setup).await?;
+    // Objects belong to the role that creates them, and every user has the default one.
+    let session = fixture.default_session();
+    let mut admin = session.get_current_user()?;
+    admin.grants.grant_role("account_admin".into());
+    session.set_authed_user(admin, None).await?;
+    session.set_current_role_checked("account_admin").await?;
+    for sql in [
+        "SET enable_compact_after_write = 0",
+        "CREATE DATABASE mv_src",
+        "CREATE DATABASE mv_dst",
+        "CREATE TABLE mv_src.source (id INT, v VARIANT) CHANGE_TRACKING = TRUE",
+        "INSERT INTO mv_src.source VALUES (1, '{\"k\": 1}')",
+        "CREATE MATERIALIZED VIEW mv_dst.mv AS SELECT id, v FROM mv_src.source",
+        "REFRESH MATERIALIZED VIEW mv_dst.mv",
+        "ALTER MATERIALIZED VIEW mv_dst.mv SET OPTIONS (enable_virtual_column = true)",
+        "INSERT INTO mv_src.source VALUES (2, '{\"k\": 2}')",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let optimize = || async {
+        let sql = "OPTIMIZE TABLES FROM mv_dst REFRESH";
+        let blocks: Vec<_> = fixture.execute_query(sql).await?.try_collect().await?;
+        let text = |column: usize| {
+            blocks[0]
+                .get_by_offset(column)
+                .index(0)
+                .unwrap()
+                .into_string()
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok::<_, anyhow::Error>((text(1), text(3), text(11)))
+    };
+
+    let ctx = fixture.new_query_ctx().await?;
+    let (tenant, catalog) = (ctx.get_tenant(), ctx.get_default_catalog()?);
+    let database = |name: &str| GrantObject::Database("default".into(), name.to_string());
+    session.set_current_role_checked("public").await?;
+    session.set_secondary_roles_checked(Some(vec![])).await?;
+    let mut user = UserInfo::new("maintainer", "%", AuthInfo::None);
+    user.grants.grant_privileges(
+        &database("mv_dst"),
+        (Privilege::Usage | Privilege::Super | Privilege::Select).into(),
+    );
+    set_meta_user(&session, user.clone()).await?;
+    let (table, status, error) = optimize().await?;
+    assert_eq!((table.as_str(), status.as_str()), ("mv", "FAILED"));
+    assert!(error.contains("Permission denied"), "{error}");
+    for sql in [
+        "OPTIMIZE TABLE mv_dst.mv REFRESH",
+        "OPTIMIZE TABLE mv_dst.mv REFRESH VIRTUAL COLUMN",
+        "OPTIMIZE TABLE mv_dst.mv COMPACT",
+        "OPTIMIZE TABLE mv_dst.mv COMPACT SEGMENT",
+    ] {
+        let err = fixture.execute_command(sql).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
+    }
+
+    user.grants.grant_privileges(
+        &database("mv_src"),
+        (Privilege::Usage | Privilege::Select).into(),
+    );
+    set_meta_user(&session, user).await?;
+    let (table, status, _) = optimize().await?;
+    assert_eq!((table.as_str(), status.as_str()), ("mv", "DONE"));
+    for sql in [
+        "OPTIMIZE TABLE mv_dst.mv COMPACT",
+        "OPTIMIZE TABLE mv_dst.mv COMPACT SEGMENT",
+        "OPTIMIZE TABLE mv_dst.mv REFRESH VIRTUAL COLUMN OVERWRITE",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let view = catalog.get_table(&tenant, "mv_dst", "mv").await?;
+    assert_eq!(view.get_table_info().meta.statistics.number_of_rows, 1);
     Ok(())
 }

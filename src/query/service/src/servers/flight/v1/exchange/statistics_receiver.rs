@@ -163,15 +163,18 @@ impl StatisticsReceiver {
         round_overflowed: &AtomicBool,
         shutdown_tx: &Sender<bool>,
     ) {
-        if cause.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+        let round_scoped = (ctx.is_round_scoped_remote_errors()
+            && (!cause.is_abort() || cause.is_abort_propagation()))
+            || cause.message().contains(RECLUSTER_LINEAGE_FALLBACK)
             || cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
             || cause
                 .message()
-                .contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)
-        {
-            round_overflowed.store(true, Ordering::Release);
-            let _ = shutdown_tx.send(true);
-            ctx.finish_round_executor(cause.clone());
+                .contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH);
+        if round_scoped {
+            if !round_overflowed.swap(true, Ordering::AcqRel) {
+                let _ = shutdown_tx.send(true);
+                ctx.finish_round_executor(cause.clone());
+            }
         } else if !round_overflowed.load(Ordering::Acquire) {
             ctx.get_current_session().force_kill_query(cause.clone());
         }
@@ -264,5 +267,40 @@ impl StatisticsReceiver {
 
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_base::base::WatchNotify;
+
+    use super::*;
+    use crate::sessions::TableContextQueryState;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_round_scoped_remote_errors_do_not_poison_batch_context() -> anyhow::Result<()> {
+        let ctx = TestFixture::setup().await?.new_query_ctx().await?;
+        let _g = ctx.enter_round_scoped_remote_errors();
+        let send_err = |err: ErrorCode| {
+            let ctx = ctx.clone();
+            async move {
+                let (tx, rx) = async_channel::bounded(1);
+                let ex = FlightExchange::create_receiver(Arc::new(WatchNotify::new()), rx);
+                let map = HashMap::from([("w".into(), ex)]);
+                let mut sr = StatisticsReceiver::spawn_receiver(&ctx, map)?;
+                tx.send(Ok(DataPacket::ErrorCode(err).try_into()?)).await?;
+                Ok::<_, anyhow::Error>(sr.wait_shutdown().unwrap_err())
+            }
+        };
+        let e1 = send_err(ErrorCode::StorageOther("missing block")).await?;
+        assert!(e1.message().contains("missing block") && ctx.check_aborting().is_ok());
+        ctx.clear_pending_round_error();
+        let e2 = send_err(ErrorCode::AbortedQuery("peer closed")).await?;
+        assert!(e2.is_abort_propagation() && ctx.check_aborting().is_ok());
+        ctx.clear_pending_round_error();
+        let e3 = send_err(ErrorCode::QueryKilled("killed")).await?;
+        assert!(e3.code() == ErrorCode::QUERY_KILLED && ctx.check_aborting().is_err());
+        Ok(())
     }
 }

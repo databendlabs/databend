@@ -29,6 +29,7 @@ mod internal_column;
 mod mutation;
 mod navigate;
 mod optimize;
+mod optimize_refresh;
 mod partial_update;
 mod prewhere;
 mod pruning_differential;

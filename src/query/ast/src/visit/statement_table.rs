@@ -559,28 +559,6 @@ impl WalkMut for RefreshTableIndexStmt {
     }
 }
 
-impl Walk for OptimizeTableStmt {
-    fn walk<V: Visitor + ?Sized>(
-        &self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!((&self.catalog, &self.database, &self.table).walk(visitor));
-        try_walk!(self.action.walk(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl WalkMut for OptimizeTableStmt {
-    fn walk_mut<V: VisitorMut + ?Sized>(
-        &mut self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!((&mut self.catalog, &mut self.database, &mut self.table).walk_mut(visitor));
-        try_walk!(self.action.walk_mut(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
 impl Walk for RefreshVirtualColumnStmt {
     fn walk<V: Visitor + ?Sized>(
         &self,

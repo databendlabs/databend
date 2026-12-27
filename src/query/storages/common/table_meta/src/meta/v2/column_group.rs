@@ -99,6 +99,17 @@ impl BlockMeta {
             .collect()
     }
 
+    /// The bloom index files this block reads: that of a legacy block, and those of the group
+    /// files of a split block.
+    pub fn bloom_index_locations(&self) -> impl Iterator<Item = &Location> {
+        self.bloom_filter_index_location.iter().chain(
+            self.column_groups
+                .iter()
+                .filter_map(|group| group.bloom.as_ref())
+                .map(|bloom| &bloom.location),
+        )
+    }
+
     /// The chunk of a leaf column, with the file of the block that stores it.
     pub fn column_chunk(&self, column_id: &ColumnId) -> Option<ColumnChunkRef<'_>> {
         if !self.is_split() {
@@ -509,9 +520,28 @@ mod tests {
 
     #[test]
     fn append_follows_design_example() -> Result<()> {
+        let bloom_files = |block: &BlockMeta| {
+            block
+                .bloom_index_locations()
+                .map(|location| location.0.clone())
+                .collect::<Vec<_>>()
+        };
         let mut block = legacy_block();
         assert!(!block.is_split());
         block.check_column_groups()?;
+        assert_eq!(bloom_files(&block), vec!["d0_bloom.parquet"]);
+
+        let mut with_bloom = group("d1", &[A]);
+        with_bloom.bloom = Some(ColumnGroupBloomMeta {
+            location: ("d1_bloom.parquet".to_string(), 4),
+            file_size: 3,
+        });
+        let mut split = block.clone();
+        split.append_column_group(with_bloom)?;
+        assert_eq!(bloom_files(&split), vec![
+            "d0_bloom.parquet",
+            "d1_bloom.parquet"
+        ]);
 
         block.append_column_group(group("d1", &[A]))?;
         assert_eq!(served(&block), vec![

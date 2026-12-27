@@ -51,10 +51,11 @@ use super::InsertMultiTableInterpreter;
 use super::InterpreterFactory;
 use crate::interpreters::Interpreter;
 use crate::interpreters::QueryFinishHooks;
-use crate::interpreters::ReclusterTableInterpreter;
 use crate::interpreters::common::result_cache_key;
 use crate::interpreters::interpreter_mutation::MutationInterpreter;
 use crate::interpreters::interpreter_mutation::build_mutation_info;
+use crate::interpreters::optimize::MaintenanceExplain;
+use crate::interpreters::optimize::explain_maintenance_plan;
 use crate::physical_plans::FormatContext;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::PhysicalPlan;
@@ -188,23 +189,14 @@ impl Interpreter for ExplainInterpreter {
                             .await?;
                         self.explain_physical_plan(&plan, metadata, &None).await?
                     }
-                    Plan::ReclusterTable(plan) => {
-                        let interpreter = ReclusterTableInterpreter::try_create(
-                            self.ctx.clone(),
-                            (**plan).clone(),
-                            false,
-                        )?;
-                        match interpreter.explain_physical_plan().await? {
-                            Some((physical_plan, metadata)) => {
-                                self.explain_physical_plan(&physical_plan, &metadata, &None)
-                                    .await?
-                            }
-                            None => vec![DataBlock::new_from_columns(vec![StringType::from_data(
-                                vec!["ReclusterNoOp"],
-                            )])],
+                    other => match explain_maintenance_plan(&self.ctx, other).await? {
+                        Some(MaintenanceExplain::Physical(physical_plan, metadata)) => {
+                            self.explain_physical_plan(&physical_plan, &metadata, &None)
+                                .await?
                         }
-                    }
-                    _ => self.explain_plan(&self.plan)?,
+                        Some(MaintenanceExplain::Tree(tree)) => Self::format_tree_to_blocks(&tree)?,
+                        None => self.explain_plan(&self.plan)?,
+                    },
                 },
 
                 ExplainKind::Join => match &self.plan {
@@ -340,20 +332,23 @@ impl Interpreter for ExplainInterpreter {
                         self.explain_physical_fragments(physical_plan, plan.meta_data.clone())
                             .await?
                     }
-                    Plan::ReclusterTable(plan) => {
-                        let interpreter = ReclusterTableInterpreter::try_create(
-                            self.ctx.clone(),
-                            (**plan).clone(),
-                            false,
-                        )?;
-                        match interpreter.explain_physical_plan().await? {
-                            Some((physical_plan, metadata)) => {
+                    other
+                        if matches!(
+                            other,
+                            Plan::ReclusterTable(_)
+                                | Plan::OptimizeCompactBlock(_)
+                                | Plan::Refresh(_)
+                        ) =>
+                    {
+                        match explain_maintenance_plan(&self.ctx, other).await? {
+                            Some(MaintenanceExplain::Physical(physical_plan, metadata)) => {
                                 self.explain_physical_fragments(physical_plan, metadata)
                                     .await?
                             }
-                            None => vec![DataBlock::new_from_columns(vec![StringType::from_data(
-                                vec!["ReclusterNoOp"],
-                            )])],
+                            Some(MaintenanceExplain::Tree(tree)) => {
+                                Self::format_tree_to_blocks(&tree)?
+                            }
+                            None => unreachable!(),
                         }
                     }
                     _ => {
@@ -465,6 +460,17 @@ impl ExplainInterpreter {
         let line_split_result: Vec<&str> = result.lines().collect();
         let formatted_plan = StringType::from_data(line_split_result);
         Ok(vec![DataBlock::new_from_columns(vec![formatted_plan])])
+    }
+
+    fn lines_to_blocks(text: &str) -> Vec<DataBlock> {
+        let lines: Vec<&str> = text.lines().collect();
+        vec![DataBlock::new_from_columns(vec![StringType::from_data(
+            lines,
+        )])]
+    }
+
+    fn format_tree_to_blocks(tree: &FormatTreeNode<String>) -> Result<Vec<DataBlock>> {
+        Ok(Self::lines_to_blocks(&tree.format_pretty()?))
     }
 
     fn format_pipeline(build_res: &PipelineBuildResult) -> Vec<DataBlock> {

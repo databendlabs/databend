@@ -370,11 +370,12 @@ from fuse_snapshot('i15760', 't_refresh_multi') limit 1;
 ----
 1 1 3
 
-# Append, Compact and the one batch refresh add three snapshots to the first two.
+# Append and Compact add two snapshots to the first two: Compact builds the ASYNC indexes of
+# its output, so that the refresh after it finds nothing to do.
 query I
 select count() from fuse_snapshot('i15760', 't_refresh_multi');
 ----
-5
+4
 
 query I
 select count() from t_refresh_multi where match(content, 'alpha');

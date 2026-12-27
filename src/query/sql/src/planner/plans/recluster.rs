@@ -14,7 +14,9 @@
 
 use databend_common_ast::ast::Expr;
 
+use crate::plans::MaintenanceAuthPin;
 use crate::plans::MaintenanceTarget;
+use crate::plans::PinnedTableTarget;
 
 #[derive(Debug, Clone)]
 pub struct ReclusterPlan {
@@ -22,9 +24,7 @@ pub struct ReclusterPlan {
     pub database: String,
     pub table: String,
     pub target: MaintenanceTarget,
-    /// Pin automatic maintenance, including retries and history vacuum, to this table ID.
-    pub expected_table_id: Option<u64>,
-
+    pub pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
     pub limit: Option<usize>,
     pub selection: Option<Expr>,
     pub is_final: bool,

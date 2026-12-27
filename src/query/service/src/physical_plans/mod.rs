@@ -81,6 +81,7 @@ pub use physical_broadcast::*;
 pub use physical_cache_scan::CacheScan;
 pub use physical_commit_sink::*;
 pub use physical_compact_source::CompactSource;
+pub(crate) use physical_compact_source::build_compact_block_plan;
 pub use physical_constant_table_scan::ConstantTableScan;
 #[cfg(feature = "storage-stage")]
 pub use physical_copy_into_location::CopyIntoLocation;
@@ -109,8 +110,6 @@ pub use physical_recluster::Recluster;
 pub use physical_recluster::ReclusterRangeSink;
 pub use physical_recluster::ReclusterRangeSource;
 pub use physical_recluster::ReclusterTaskLayout;
-pub use physical_refresh_source::RefreshCommitSpec;
-pub use physical_refresh_source::RefreshKind;
 pub use physical_refresh_source::RefreshSource;
 pub use physical_refresh_source::build_refresh_physical_plan;
 pub use physical_replace_async_source::ReplaceAsyncSourcer;
