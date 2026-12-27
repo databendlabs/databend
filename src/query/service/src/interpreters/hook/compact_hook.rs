@@ -152,6 +152,28 @@ async fn compact_table(
     compaction_limits: CompactionLimits,
     lock_opt: LockTableOption,
 ) -> Result<()> {
+    let _table_lock = if lock_opt == LockTableOption::NoLock {
+        None
+    } else {
+        match ctx
+            .clone()
+            .acquire_table_lock_by_id(
+                &compact_target.catalog,
+                compact_target.table_id,
+                &LockTableOption::LockNoRetry,
+            )
+            .await
+        {
+            Ok(guard) => guard,
+            Err(err) => {
+                info!(
+                    "Skip compact hook on {}.{} because table lock is busy: {}",
+                    compact_target.database, compact_target.table, err
+                );
+                return Ok(());
+            }
+        }
+    };
     let settings = ctx.get_settings();
 
     // evict the table from cache

@@ -22,6 +22,7 @@ use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_storages_fuse::operations::PlanOutcome;
 use log::warn;
 
+use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::segment_claim::MAX_CONFLICT_RETRIES;
 use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
 use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
@@ -73,11 +74,14 @@ pub(super) trait CompactionDriver: Send {
 }
 
 /// Runs bounded compaction rounds coordinated by segment claims with bounded claim-contention
-/// and commit-conflict retries. Returns whether at least one round committed.
-pub(super) async fn run_compaction_rounds<D: CompactionDriver>(mut driver: D) -> Result<bool> {
+/// and commit-conflict retries, distinguishing committed work, clean state, and busy contention.
+pub(super) async fn run_compaction_rounds<D: CompactionDriver>(
+    mut driver: D,
+) -> Result<MaintenanceStatus> {
     let mut conflict_retries = 0usize;
     let mut executed_rounds = 0usize;
     let mut committed_rounds = 0usize;
+    let mut exhausted_claim_retries = false;
 
     loop {
         driver
@@ -103,7 +107,11 @@ pub(super) async fn run_compaction_rounds<D: CompactionDriver>(mut driver: D) ->
             let outcome = match driver.plan_round(&table, claims, &claimed_segments).await? {
                 RoundPlanResult::Planned(outcome) => outcome,
                 RoundPlanResult::Finished(did_work) => {
-                    return Ok(did_work || committed_rounds > 0);
+                    return Ok(if did_work || committed_rounds > 0 {
+                        MaintenanceStatus::Done
+                    } else {
+                        MaintenanceStatus::Clean
+                    });
                 }
             };
             let Some(plan) = outcome.plan else {
@@ -115,6 +123,9 @@ pub(super) async fn run_compaction_rounds<D: CompactionDriver>(mut driver: D) ->
                     sleep_claim_backoff().await;
                     continue;
                 }
+                if outcome.skipped_claimed {
+                    exhausted_claim_retries = true;
+                }
                 break None;
             };
 
@@ -125,6 +136,7 @@ pub(super) async fn run_compaction_rounds<D: CompactionDriver>(mut driver: D) ->
                 SegmentClaimAttempt::Acquired(guard) => guard,
                 SegmentClaimAttempt::Contended => {
                     if driver.single_pass() || claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
+                        exhausted_claim_retries = true;
                         break None;
                     }
                     claim_retries += 1;
@@ -182,5 +194,11 @@ pub(super) async fn run_compaction_rounds<D: CompactionDriver>(mut driver: D) ->
         }
     }
 
-    Ok(committed_rounds > 0)
+    Ok(if committed_rounds > 0 {
+        MaintenanceStatus::Done
+    } else if exhausted_claim_retries {
+        MaintenanceStatus::SkippedBusy
+    } else {
+        MaintenanceStatus::Clean
+    })
 }

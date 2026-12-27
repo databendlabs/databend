@@ -511,18 +511,25 @@ OPTIMIZE TABLES FROM no_such_database REFRESH
 ## 6. Correctness & safety edge cases: result schema, empty/NULL data, DML deletes,
 ## transaction auto-commit, and time-travel snapshot isolation.
 
-# Multi-stage OPTIMIZE TABLE converges blocks and indexes, and repeated runs stay clean.
+# Multi-stage OPTIMIZE TABLE runs COMPACT (2 small blocks merged), RECLUSTER (2 overlapping full
+# blocks sorted), and REFRESH (1 disjoint untouched full block indexed), then stays clean.
 statement ok
-CREATE TABLE t_report (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 2
+CREATE TABLE t_report (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000
 
 statement ok
-INSERT INTO t_report VALUES (1, 'one'), (3, 'three')
+INSERT INTO t_report SELECT number, concat('w', to_string(number)) FROM numbers(1000)
 
 statement ok
-INSERT INTO t_report VALUES (2, 'two')
+INSERT INTO t_report SELECT number, concat('w', to_string(number)) FROM numbers(1000)
 
 statement ok
-INSERT INTO t_report VALUES (4, 'four')
+INSERT INTO t_report SELECT number + 3000, concat('w', to_string(number)) FROM numbers(100)
+
+statement ok
+INSERT INTO t_report SELECT number + 4000, concat('w', to_string(number)) FROM numbers(100)
+
+statement ok
+INSERT INTO t_report SELECT number + 9000, concat('w', to_string(number)) FROM numbers(1000)
 
 statement ok
 CREATE ASYNC INVERTED INDEX inv_rep ON t_report(body)
@@ -530,13 +537,23 @@ CREATE ASYNC INVERTED INDEX inv_rep ON t_report(body)
 statement ok
 OPTIMIZE TABLE t_report
 
-query II
-SELECT count(), count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table', 't_report')
+query III
+SELECT count(), count_if(inverted_index_size > 0), sum(row_count) FROM fuse_block('test_optimize_table', 't_report')
 ----
-1 1
+3 3 3200
+
+query I
+SELECT count() FROM fuse_snapshot('test_optimize_table', 't_report')
+----
+8
 
 statement ok
 OPTIMIZE TABLE t_report
+
+query I
+SELECT count() FROM fuse_snapshot('test_optimize_table', 't_report')
+----
+8
 
 # Empty table and ENABLE_VIRTUAL_COLUMN = TRUE without VARIANT columns stay clean.
 statement ok

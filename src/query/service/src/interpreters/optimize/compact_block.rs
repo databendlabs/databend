@@ -32,6 +32,7 @@ use super::compaction::CompactionDriver;
 use super::compaction::RoundPlanResult;
 use super::compaction::run_compaction_rounds;
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::table_maintenance::execute_pipeline;
 use crate::interpreters::common::table_maintenance::load_maintenance_table;
@@ -113,9 +114,9 @@ impl OptimizeCompactBlockInterpreter {
         Ok(Some((physical_plan, metadata)))
     }
 
-    /// Runs lock-free bounded compaction rounds and returns whether at least one round committed.
+    /// Runs lock-free bounded compaction rounds and returns the resulting stage status.
     #[async_backtrace::framed]
-    pub(crate) fn run_compact(&self) -> BoxFuture<'_, Result<bool>> {
+    pub(crate) fn run_compact(&self) -> BoxFuture<'_, Result<MaintenanceStatus>> {
         Box::pin(async move {
             let driver = CompactBlockDriver {
                 interpreter: self,

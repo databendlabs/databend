@@ -38,12 +38,14 @@ use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
 use databend_common_storages_fuse::operations::RefreshCleanLedger;
 use databend_common_storages_fuse::operations::RefreshCommitOutcome;
 use databend_common_storages_fuse::operations::RefreshCommitReceipt;
+use databend_common_storages_fuse::operations::RefreshPlanCarry;
 use databend_common_storages_fuse::operations::RefreshPlanOptions;
 use databend_common_storages_fuse::operations::compute_refresh_digest;
 use databend_common_storages_fuse::operations::plan_unified_refresh;
 use databend_storages_common_table_meta::meta::Location;
 
 use super::filter::resolve_refresh_filter;
+use crate::interpreters::access::check_refresh_select_access;
 use crate::interpreters::access::check_refresh_virtual_column_access;
 use crate::interpreters::common::MaintenanceMeter;
 use crate::interpreters::common::MaintenanceReport;
@@ -243,6 +245,15 @@ async fn prepare_refresh_round(
     let table = target.load(ctx).await?;
     let (location, push_down) =
         resolve_refresh_filter(ctx, &table, &request.location_selection, &request.selection)?;
+    if push_down.is_some() && request.location_selection.is_some() {
+        check_refresh_select_access(
+            ctx.clone(),
+            &target.catalog,
+            &target.database,
+            &target.table,
+        )
+        .await?;
+    }
     let fuse_table = FuseTable::try_from_table(table.as_ref())?;
     if request.recheck_virtual_column_access
         && request.component == RefreshComponentFilter::All
@@ -292,6 +303,7 @@ pub(super) async fn explain_table_refresh(
             block_limit: round.round_block_limit,
             max_segments: round.round_seg_limit,
             claimed_segments: None,
+            carry: None,
         },
     )
     .await?
@@ -372,6 +384,7 @@ async fn refresh_table_rounds(
     let mut exhausted_claim_retries = false;
     let mut started = false;
     let mut successor_segment_locs: Option<Vec<Location>> = None;
+    let mut plan_carry = RefreshPlanCarry::default();
 
     loop {
         if conflict_retries > MAX_CONFLICT_RETRIES {
@@ -418,6 +431,7 @@ async fn refresh_table_rounds(
                 block_limit: round.round_block_limit,
                 max_segments: round.round_seg_limit,
                 claimed_segments: Some(&claimed_segments),
+                carry: Some(&mut plan_carry),
             },
         )
         .await?;
@@ -465,6 +479,21 @@ async fn refresh_table_rounds(
 
         let exhausted = plan.exhausted_snapshot;
         let deferred = plan.deferred_size_dependent;
+        let can_preverify = plan.expected_stored_columns.is_empty()
+            && !matches!(round.location, Some(RefreshSelection::BlockLocation(_)));
+        let completed_seg_locs: Vec<(usize, String)> = if can_preverify {
+            plan.fully_planned_segments
+                .iter()
+                .filter_map(|&idx| {
+                    plan.snapshot
+                        .segments
+                        .get(idx)
+                        .map(|loc| (idx, loc.0.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let segments = plan.seg_stats.clone();
         let had_claim = claim_guard.is_some();
         let exec_res = execute(ctx, target, fuse_table, plan, claim_guard).await;
@@ -488,6 +517,13 @@ async fn refresh_table_rounds(
                 superseded,
                 replaced_segments,
             } => {
+                for (seg_idx, old_path) in &completed_seg_locs {
+                    if !superseded.contains(seg_idx)
+                        && let Some(next) = replaced_segments.get(old_path)
+                    {
+                        plan_carry.mark_verified_segment(next.0.clone());
+                    }
+                }
                 if let Some(locs) = &mut successor_segment_locs {
                     for loc in locs.iter_mut() {
                         if let Some(next) = replaced_segments.get(&loc.0) {

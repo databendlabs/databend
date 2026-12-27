@@ -51,6 +51,24 @@ pub(crate) async fn check_refresh_mv_source_access(
         .await
 }
 
+pub(crate) async fn check_refresh_select_access(
+    ctx: Arc<QueryContext>,
+    catalog: &str,
+    database: &str,
+    table: &str,
+) -> Result<()> {
+    PrivilegeAccess::new(ctx)
+        .validate_table_access(
+            catalog,
+            database,
+            table,
+            UserPrivilegeType::Select,
+            false,
+            false,
+        )
+        .await
+}
+
 pub(crate) async fn check_refresh_virtual_column_access(
     ctx: Arc<QueryContext>,
     catalog: &str,

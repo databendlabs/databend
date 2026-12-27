@@ -15,6 +15,9 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use databend_common_base::base::ProgressValues;
@@ -44,6 +47,7 @@ use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
 
+use super::ledger::compute_refresh_digest;
 use super::part::ComponentBlockCounts;
 use super::part::SegmentRefreshStats;
 use super::part::UnifiedRefreshPartInfo;
@@ -77,6 +81,7 @@ pub struct PlannedUnifiedRefresh {
     pub pre_resolved_mutations: Vec<MutationLogEntry>,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub seg_stats: HashMap<usize, SegmentRefreshStats>,
+    pub fully_planned_segments: HashSet<usize>,
     pub exhausted_snapshot: bool,
     pub deferred_size_dependent: bool,
     pub distributable: bool,
@@ -103,6 +108,54 @@ impl PlannedUnifiedRefresh {
     }
 }
 
+/// Carries location-keyed verified segment state and object-existence checks across bounded
+/// rounds of a multi-round `REFRESH`, invalidating automatically when definitions or schema change.
+#[derive(Default)]
+pub struct RefreshPlanCarry {
+    plan_digest: Option<u64>,
+    verified_segments: HashSet<String>,
+    presence: Option<table_index::IndexPresence>,
+}
+
+impl RefreshPlanCarry {
+    pub fn mark_verified_segment(&mut self, location: String) {
+        self.verified_segments.insert(location);
+    }
+
+    pub fn is_verified_segment(&self, location: &str) -> bool {
+        self.verified_segments.contains(location)
+    }
+
+    pub fn verified_segment_count(&self) -> usize {
+        self.verified_segments.len()
+    }
+}
+
+fn compute_plan_carry_digest(
+    table: &FuseTable,
+    component: &RefreshComponentFilter,
+    vector_threshold: usize,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    compute_refresh_digest(table, vector_threshold).hash(&mut hasher);
+    format!("{component:?}").hash(&mut hasher);
+    (
+        table.change_tracking_enabled(),
+        table.storage_format_as_parquet(),
+        table.is_column_oriented(),
+    )
+        .hash(&mut hasher);
+    for field in table.schema().fields() {
+        (
+            field.column_id(),
+            field.name(),
+            field.data_type().to_string(),
+        )
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Optional scoping, bounds, and concurrency filters for planning a unified refresh round.
 #[derive(Default)]
 pub struct RefreshPlanOptions<'a> {
@@ -112,6 +165,7 @@ pub struct RefreshPlanOptions<'a> {
     pub block_limit: Option<u64>,
     pub max_segments: Option<usize>,
     pub claimed_segments: Option<&'a HashSet<String>>,
+    pub carry: Option<&'a mut RefreshPlanCarry>,
 }
 
 const VC_DISABLED_MSG: &str =
@@ -129,6 +183,7 @@ struct SegmentCandidates {
     virtual_segment_schema: Option<VirtualSegmentSchema>,
     all_blocks: Arc<Vec<Arc<BlockMeta>>>,
     blocks: Vec<CandidateBlock>,
+    fully_inspected: bool,
 }
 
 struct RefreshPlanConfig<'a> {
@@ -202,10 +257,12 @@ fn block_matches_location(block_meta: &BlockMeta, target: &str) -> bool {
 #[async_backtrace::framed]
 async fn inspect_segment_batch(
     config: &RefreshPlanConfig<'_>,
+    batch: &[(usize, Location)],
     mut loaded_segments: Vec<PrunedRefreshSegment>,
     block_filter: Option<&str>,
     remaining_limit: Option<usize>,
     presence: &mut table_index::IndexPresence,
+    newly_verified_segments: &mut Vec<String>,
     matched_block_filter: &mut bool,
     exhausted_snapshot: &mut bool,
 ) -> Result<Vec<SegmentCandidates>> {
@@ -214,6 +271,7 @@ async fn inspect_segment_batch(
     let mut probe_jobs = Vec::new();
     let mut guaranteed = 0usize;
     let mut stop_segment = None;
+    let mut partial_stop_segment = None;
 
     'scan: for (seg_pos, seg) in loaded_segments.iter().enumerate() {
         // Pure `REFRESH VIRTUAL COLUMN WHERE block_location = ...` selects the entire
@@ -325,7 +383,11 @@ async fn inspect_segment_batch(
             if !config.vc_segment_mode && is_guaranteed {
                 guaranteed += 1;
                 if remaining_limit.is_some_and(|rem| guaranteed >= rem) {
-                    let has_more = block_pos + 1 < seg.surviving_blocks.len()
+                    let more_in_seg = block_pos + 1 < seg.surviving_blocks.len();
+                    if more_in_seg {
+                        partial_stop_segment = Some(seg_pos);
+                    }
+                    let has_more = more_in_seg
                         || loaded_segments[seg_pos + 1..]
                             .iter()
                             .any(|s| !s.surviving_blocks.is_empty());
@@ -369,11 +431,13 @@ async fn inspect_segment_batch(
     let table_name = config.table.name();
     let mut segments: Vec<_> = loaded_segments
         .into_iter()
-        .map(|seg| SegmentCandidates {
+        .enumerate()
+        .map(|(seg_pos, seg)| SegmentCandidates {
             segment_idx: seg.segment_idx,
             virtual_segment_schema: seg.virtual_segment_schema,
             all_blocks: seg.all_blocks,
             blocks: Vec::new(),
+            fully_inspected: partial_stop_segment != Some(seg_pos),
         })
         .collect();
     for (seg_pos, mut cand) in candidates {
@@ -406,6 +470,13 @@ async fn inspect_segment_batch(
             || cand.strict_error.is_some()
         {
             segments[seg_pos].blocks.push(cand);
+        }
+    }
+    if block_filter.is_none() {
+        for (seg_pos, seg) in segments.iter().enumerate() {
+            if seg.fully_inspected && seg.blocks.is_empty() {
+                newly_verified_segments.push(batch[seg_pos].1.0.clone());
+            }
         }
     }
     segments.retain(|seg| !seg.blocks.is_empty());
@@ -455,6 +526,7 @@ pub async fn plan_unified_refresh(
         block_limit: user_block_limit,
         max_segments,
         claimed_segments,
+        mut carry,
     } = options;
     let empty_claims = HashSet::new();
     let claimed_segments = claimed_segments.unwrap_or(&empty_claims);
@@ -522,6 +594,18 @@ pub async fn plan_unified_refresh(
             });
     }
 
+    let vector_build_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
+    if let Some(c) = carry.as_deref_mut() {
+        let digest = compute_plan_carry_digest(table, component, vector_build_threshold);
+        if c.plan_digest != Some(digest) {
+            c.plan_digest = Some(digest);
+            c.verified_segments.clear();
+        } else {
+            let live: HashSet<&str> = snapshot.segments.iter().map(|(p, _)| p.as_str()).collect();
+            c.verified_segments.retain(|p| live.contains(p.as_str()));
+        }
+    }
+
     let (segment_filter, block_filter) = match &location_selection {
         Some(RefreshSelection::SegmentLocation(loc)) => (Some(loc.as_str()), None),
         Some(RefreshSelection::BlockLocation(loc)) => (None, Some(loc.as_str())),
@@ -544,6 +628,13 @@ pub async fn plan_unified_refresh(
                 skipped_claimed = true;
                 continue;
             }
+            if block_filter.is_none()
+                && carry
+                    .as_deref()
+                    .is_some_and(|c| c.is_verified_segment(&loc.0))
+            {
+                continue;
+            }
             candidate_segments.push((segment_idx, loc.clone()));
         }
     }
@@ -558,7 +649,9 @@ pub async fn plan_unified_refresh(
     }
     if candidate_segments.is_empty() {
         return match (&location_selection, skipped_claimed) {
-            (Some(sel), false) => Err(selection_not_found_error(component, sel)),
+            (Some(sel @ RefreshSelection::BlockLocation(_)), false) => {
+                Err(selection_not_found_error(component, sel))
+            }
             _ => Ok(PlanOutcome::empty(skipped_claimed)),
         };
     }
@@ -567,11 +660,14 @@ pub async fn plan_unified_refresh(
     let user_limit =
         user_block_limit.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let expected_blocks = user_limit.min(snapshot.summary.block_count as usize).max(1);
-    let mut presence = table_index::IndexPresence::new(
-        table.get_operator(),
-        Some(ctx.clone()),
-        expected_blocks.saturating_mul(8).clamp(4_096, 1_000_000),
-    );
+    let list_cap = expected_blocks.saturating_mul(8).clamp(4_096, 1_000_000);
+    let mut presence = match carry.as_deref_mut().and_then(|c| c.presence.take()) {
+        Some(mut cached) => {
+            cached.rebind(table.get_operator(), Some(ctx.clone()), list_cap);
+            cached
+        }
+        None => table_index::IndexPresence::new(table.get_operator(), Some(ctx.clone()), list_cap),
+    };
     let has_pruner = push_down.is_some();
     let vc_segment_mode =
         matches!(component, RefreshComponentFilter::VirtualColumns { .. }) && !has_pruner;
@@ -627,7 +723,7 @@ pub async fn plan_unified_refresh(
             operator: table.get_operator(),
             cache_policy: ctx_policy,
             thresholds: table.get_block_thresholds(),
-            vector_build_threshold: ctx.get_settings().get_vector_index_build_threshold()? as usize,
+            vector_build_threshold,
         },
         change_tracking: table.change_tracking_enabled(),
         policy,
@@ -649,6 +745,8 @@ pub async fn plan_unified_refresh(
     let mut pre_resolved_mutations = Vec::new();
     let mut segment_layouts = HashMap::new();
     let mut seg_stats = HashMap::<usize, SegmentRefreshStats>::new();
+    let mut fully_planned_segments = HashSet::new();
+    let mut newly_verified_segments = Vec::new();
     let mut touched_stored = HashSet::new();
     let mut touched_indexes = BTreeSet::new();
     let mut bypassed_progress = ProgressValues::default();
@@ -686,10 +784,12 @@ pub async fn plan_unified_refresh(
         .await?;
         let segments = inspect_segment_batch(
             &config,
+            batch,
             loaded_segments,
             block_filter,
             remaining_limit,
             &mut presence,
+            &mut newly_verified_segments,
             &mut matched_block_filter,
             &mut exhausted_snapshot,
         )
@@ -747,6 +847,8 @@ pub async fn plan_unified_refresh(
                 vc_selected_blocks += seg.blocks.len();
             }
 
+            let mut seg_complete = seg.fully_inspected;
+            let mut stopped_on_block_limit = false;
             let mut cand_iter = seg.blocks.into_iter();
             while let Some(CandidateBlock {
                 mut part,
@@ -805,11 +907,22 @@ pub async fn plan_unified_refresh(
                 parts.push(part);
 
                 if !vc_segment_mode && parts.len() >= user_limit {
-                    exhausted_snapshot &= !(cand_iter.next().is_some()
+                    let more_in_seg = cand_iter.next().is_some();
+                    if more_in_seg {
+                        seg_complete = false;
+                    }
+                    exhausted_snapshot &= !(more_in_seg
                         || seg_iter.next().is_some()
                         || (batch_idx + 1) * batch_size < candidate_segments.len());
-                    break 'segment_batches;
+                    stopped_on_block_limit = true;
+                    break;
                 }
+            }
+            if seg_complete && seg_stats.contains_key(&segment_idx) {
+                fully_planned_segments.insert(segment_idx);
+            }
+            if stopped_on_block_limit {
+                break 'segment_batches;
             }
 
             if vc_segment_mode {
@@ -829,6 +942,11 @@ pub async fn plan_unified_refresh(
         if vc_segment_mode && matched_block_filter {
             break 'segment_batches;
         }
+    }
+
+    if let Some(c) = carry {
+        c.presence = Some(presence);
+        c.verified_segments.extend(newly_verified_segments);
     }
 
     if let Some(target) = block_filter
@@ -898,6 +1016,7 @@ pub async fn plan_unified_refresh(
             pre_resolved_mutations,
             table_meta_timestamps,
             seg_stats,
+            fully_planned_segments,
             exhausted_snapshot: exhausted_snapshot && !skipped_claimed,
             deferred_size_dependent,
             distributable,

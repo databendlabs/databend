@@ -46,6 +46,8 @@ pub(crate) struct IndexPresence {
     /// Cached `prefix -> Some({ path -> size })` (`0` means LIST omitted size and falls back to
     /// `stat`), or `None` when the prefix exceeded `max_list_entries` and stays on targeted `stat`.
     listed: HashMap<String, Option<HashMap<String, u64>>>,
+    /// Immutable index objects already verified via `stat` during earlier rounds (`path -> size`).
+    verified: HashMap<String, u64>,
     seen: HashMap<String, usize>,
     threshold: usize,
     max_list_entries: usize,
@@ -61,10 +63,22 @@ impl IndexPresence {
             operator,
             ctx,
             listed: HashMap::new(),
+            verified: HashMap::new(),
             seen: HashMap::new(),
             threshold: PREFIX_LIST_THRESHOLD,
             max_list_entries,
         }
+    }
+
+    pub(crate) fn rebind(
+        &mut self,
+        operator: Operator,
+        ctx: Option<Arc<dyn TableContext>>,
+        max_list_entries: usize,
+    ) {
+        self.operator = operator;
+        self.ctx = ctx;
+        self.max_list_entries = self.max_list_entries.max(max_list_entries);
     }
 
     pub(crate) fn threshold(&self) -> usize {
@@ -84,7 +98,9 @@ impl IndexPresence {
     ) -> Result<Vec<(usize, u16)>> {
         let mut pending: HashMap<&str, usize> = HashMap::new();
         for (_, _, check) in checks {
-            if let Some(prefix) = listable_prefix(&check.path, check.list_dir_marker)
+            let trimmed = check.path.trim_start_matches('/');
+            if !self.verified.contains_key(trimmed)
+                && let Some(prefix) = listable_prefix(&check.path, check.list_dir_marker)
                 && !self.listed.contains_key(prefix)
             {
                 *pending.entry(prefix).or_insert(0) += 1;
@@ -113,23 +129,28 @@ impl IndexPresence {
         let mut missing = Vec::new();
         let mut stat_jobs = Vec::new();
         for (slot, spec_idx, check) in checks {
+            let trimmed = check.path.trim_start_matches('/');
+            if let Some(&verified_size) = self.verified.get(trimmed) {
+                if verified_size != check.expected_size {
+                    missing.push((*slot, *spec_idx));
+                }
+                continue;
+            }
             if let Some(prefix) = listable_prefix(&check.path, check.list_dir_marker) {
                 match self.listed.get(prefix) {
-                    Some(Some(entries)) => {
-                        match entries.get(check.path.trim_start_matches('/')).copied() {
-                            None => {
-                                missing.push((*slot, *spec_idx));
-                                continue;
-                            }
-                            Some(size) if size > 0 => {
-                                if size != check.expected_size {
-                                    missing.push((*slot, *spec_idx));
-                                }
-                                continue;
-                            }
-                            Some(_) => {}
+                    Some(Some(entries)) => match entries.get(trimmed).copied() {
+                        None => {
+                            missing.push((*slot, *spec_idx));
+                            continue;
                         }
-                    }
+                        Some(size) if size > 0 => {
+                            if size != check.expected_size {
+                                missing.push((*slot, *spec_idx));
+                            }
+                            continue;
+                        }
+                        Some(_) => {}
+                    },
                     Some(None) => {}
                     None => {
                         *self.seen.entry(prefix.to_string()).or_insert(0) += 1;
@@ -146,14 +167,17 @@ impl IndexPresence {
                     let operator = operator.clone();
                     async move {
                         let present = index_file_present(&operator, &path, expected_size).await?;
-                        Ok::<_, ErrorCode>((slot, spec_idx, present))
+                        Ok::<_, ErrorCode>((slot, spec_idx, path, expected_size, present))
                     }
                 })
                 .buffered(concurrency)
                 .try_collect::<Vec<_>>()
                 .await?;
-            for (slot, spec_idx, present) in results {
-                if !present {
+            for (slot, spec_idx, path, expected_size, present) in results {
+                if present {
+                    self.verified
+                        .insert(path.trim_start_matches('/').to_string(), expected_size);
+                } else {
                     missing.push((slot, spec_idx));
                 }
             }

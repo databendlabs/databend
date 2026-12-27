@@ -66,6 +66,7 @@ use log::warn;
 use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterClusteringHistory;
+use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::MaintenanceTtl;
 use crate::interpreters::common::check_maintenance_target;
 use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
@@ -191,9 +192,11 @@ impl Interpreter for ReclusterTableInterpreter {
 }
 
 impl ReclusterTableInterpreter {
-    /// Runs recluster rounds and returns whether at least one round committed.
+    /// Runs recluster rounds and returns the resulting stage status.
     #[async_backtrace::framed]
-    pub(crate) fn run_recluster(&self) -> futures::future::BoxFuture<'_, Result<bool>> {
+    pub(crate) fn run_recluster(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<MaintenanceStatus>> {
         Box::pin(async move {
             let ctx = self.ctx.clone();
             let recluster_timeout_secs = ctx.get_settings().get_recluster_timeout_secs()?;
@@ -354,7 +357,13 @@ impl ReclusterTableInterpreter {
             }
 
             result?;
-            Ok(committed_rounds > 0)
+            Ok(if committed_rounds > 0 {
+                MaintenanceStatus::Done
+            } else if stop_reason == "claim_retries_exhausted" {
+                MaintenanceStatus::SkippedBusy
+            } else {
+                MaintenanceStatus::Clean
+            })
         })
     }
 
@@ -625,6 +634,43 @@ impl ReclusterTableInterpreter {
                 )
                 .await?
             else {
+                if !claimed_segments.is_empty()
+                    && self
+                        .plan_round(
+                            tbl.as_ref(),
+                            push_downs,
+                            *limit,
+                            &mut ReclusterCarry::default(),
+                            &HashSet::new(),
+                            round_ttl.map(|ttl| ttl.drop.clone()),
+                        )
+                        .await?
+                        .is_some()
+                {
+                    if claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
+                        warn!(
+                            event = "recluster.claim_retries_exhausted",
+                            table_id = tbl.get_id(),
+                            claim_retries;
+                            "Recluster stopped at segment claim retry limit"
+                        );
+                        return Ok(ReclusterRoundOutcome::ClaimRetriesExhausted);
+                    }
+                    claim_retries += 1;
+                    carry.reset();
+                    sleep_claim_backoff().await;
+                    self.ctx.evict_table_from_cache(catalog, database, table)?;
+                    tbl = self.ctx.get_table(catalog, database, table).await?;
+                    verify_pinned_table(
+                        &self.ctx,
+                        catalog,
+                        database,
+                        tbl.as_ref(),
+                        self.plan.pinned_target.get(),
+                    )
+                    .await?;
+                    continue;
+                }
                 return Ok(ReclusterRoundOutcome::NoParts);
             };
             match claims

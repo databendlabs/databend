@@ -26,6 +26,7 @@ pub use part::SegmentRefreshStats;
 pub use part::UnifiedRefreshPartInfo;
 pub use part::VirtualRefreshMode;
 pub use plan::PlannedUnifiedRefresh;
+pub use plan::RefreshPlanCarry;
 pub use plan::RefreshPlanOptions;
 pub use plan::plan_unified_refresh;
 pub use processor::UnifiedRefreshPipelineParams;

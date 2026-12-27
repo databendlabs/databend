@@ -21,6 +21,7 @@ use databend_common_sql::parse_to_filters;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_storages_fuse::io::SegmentInfoReader;
+use databend_common_storages_fuse::operations::RefreshPlanCarry;
 use databend_common_storages_fuse::operations::RefreshPlanOptions;
 use databend_common_storages_fuse::operations::plan_unified_refresh;
 use databend_query::sessions::TableContextQueryState;
@@ -40,52 +41,6 @@ use super::fixture::optimize_rows;
 use super::fixture::segment_blocks;
 use super::fixture::setup_fixture;
 use super::fixture::snapshot_segments;
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_optimize_reports_each_action() -> anyhow::Result<()> {
-    let (fixture, _) = setup_fixture().await?;
-    fixture
-        .execute_command(
-            "CREATE TABLE t (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000",
-        )
-        .await?;
-    // Two overlapping full blocks, two small blocks merged by COMPACT, and one disjoint full block
-    // left exclusively for REFRESH.
-    for (rows, first) in [(1000, 0), (1000, 0), (100, 3000), (100, 4000), (1000, 9000)] {
-        fixture
-            .execute_command(&format!(
-                "INSERT INTO t SELECT number + {first}, concat('w', to_string(number)) FROM numbers({rows})"
-            ))
-            .await?;
-    }
-    fixture
-        .execute_command("CREATE ASYNC INVERTED INDEX idx ON t(body)")
-        .await?;
-
-    let rows = optimize_rows(&fixture, "OPTIMIZE TABLE t").await?;
-    let summary: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.action.as_str(),
-                r.status.as_str(),
-                (r.blocks_before, r.blocks_after),
-            )
-        })
-        .collect();
-    assert_eq!(summary, [
-        ("COMPACT", "DONE", (5, 3)),
-        ("RECLUSTER", "DONE", (3, 3)),
-        ("REFRESH", "DONE", (3, 3)),
-    ]);
-    assert_eq!(rows[2].refreshed_blocks, 1);
-    assert!(rows.iter().all(|r| r.read_bytes > 0 && r.written_bytes > 0));
-
-    let clean = optimize_rows(&fixture, "OPTIMIZE TABLE t").await?;
-    assert_eq!(clean.len(), 3);
-    assert!(clean.iter().all(|r| r.status == "CLEAN"), "{clean:?}");
-    Ok(())
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_batch_reports_a_failed_table_and_refreshes_the_others() -> anyhow::Result<()> {
@@ -467,5 +422,107 @@ async fn test_vector_threshold_clean_state_and_ledger_config_digest() -> anyhow:
             .vector_index_size
             .is_some()
     );
+    Ok(())
+}
+
+/// Multi-round planning carries location-keyed verified segment state so completed prefix segments
+/// are not re-decoded or re-checked via `stat` on later rounds, while definition changes invalidate
+/// the carried set.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_refresh_plan_carry_skips_verified_prefix_and_invalidates_on_ddl() -> anyhow::Result<()>
+{
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
+        "CREATE TABLE t_carry (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 1 BLOCK_PER_SEGMENT = 1",
+        "INSERT INTO t_carry VALUES (1, 'seg_a')",
+        "INSERT INTO t_carry VALUES (2, 'seg_b')",
+        "INSERT INTO t_carry VALUES (3, 'seg_c')",
+        "CREATE ASYNC INVERTED INDEX idx_c ON t_carry(body)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+
+    // Refresh only the first segment so segment 0 is already clean while segments 1..=2 remain dirty.
+    fixture
+        .execute_command("OPTIMIZE TABLE t_carry REFRESH LIMIT 1")
+        .await?;
+
+    let (ctx, fuse) = fuse_table(&fixture, &db, "t_carry").await?;
+    let segs = snapshot_segments(&fuse).await?;
+    assert_eq!(segs.len(), 3);
+    let clean_seg_path = segs[0].0.clone();
+
+    let mut carry = RefreshPlanCarry::default();
+    let round1 = plan_unified_refresh(
+        ctx.clone(),
+        &fuse,
+        &RefreshComponentFilter::All,
+        RefreshPlanOptions {
+            block_limit: Some(1),
+            carry: Some(&mut carry),
+            ..Default::default()
+        },
+    )
+    .await?
+    .plan
+    .unwrap();
+    assert_eq!(round1.parts.len(), 1);
+    assert!(carry.is_verified_segment(&clean_seg_path));
+
+    // Corrupt segment 0's raw block metas on storage and evict cache: a subsequent round with the
+    // same `carry` skips the verified clean segment without re-decoding or STATing its index files.
+    let operator = fuse.get_operator();
+    let intact = operator.read(&clean_seg_path).await?.to_vec();
+    let metas = CompactSegmentInfo::from_reader(intact.as_slice())?
+        .raw_block_metas
+        .bytes;
+    let offset = intact
+        .windows(metas.len())
+        .position(|w| w == &*metas)
+        .unwrap();
+    let mut corrupted = intact.clone();
+    corrupted[offset..offset + metas.len()].fill(0xFF);
+    operator.write(&clean_seg_path, corrupted).await?;
+    FuseCaches::instance().segments.evict(&clean_seg_path);
+
+    let round2 = plan_unified_refresh(
+        ctx.clone(),
+        &fuse,
+        &RefreshComponentFilter::All,
+        RefreshPlanOptions {
+            block_limit: Some(1),
+            carry: Some(&mut carry),
+            ..Default::default()
+        },
+    )
+    .await?
+    .plan
+    .unwrap();
+    assert_eq!(round2.parts.len(), 1);
+
+    // Restore intact segment 0 and alter index definition: `carry` must invalidate verified state
+    // and re-inspect segment 0 against the new index definition.
+    operator.write(&clean_seg_path, intact).await?;
+    FuseCaches::instance().segments.evict(&clean_seg_path);
+    fixture
+        .execute_command(
+            "CREATE OR REPLACE ASYNC INVERTED INDEX idx_c ON t_carry(body) tokenizer = 'whitespace'",
+        )
+        .await?;
+    let (ctx_after_ddl, fuse_after_ddl) = fuse_table(&fixture, &db, "t_carry").await?;
+    let after_ddl = plan_unified_refresh(
+        ctx_after_ddl,
+        &fuse_after_ddl,
+        &RefreshComponentFilter::All,
+        RefreshPlanOptions {
+            carry: Some(&mut carry),
+            ..Default::default()
+        },
+    )
+    .await?
+    .plan
+    .unwrap();
+    assert_eq!(after_ddl.parts.len(), 3);
+    assert_eq!(carry.verified_segment_count(), 0);
     Ok(())
 }

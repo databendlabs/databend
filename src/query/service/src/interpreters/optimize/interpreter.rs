@@ -75,19 +75,14 @@ impl OptimizeInterpreter {
     async fn run_stage(
         &self,
         action: &'static str,
-        execute: BoxFuture<'_, Result<bool>>,
+        execute: BoxFuture<'_, Result<MaintenanceStatus>>,
     ) -> Result<MaintenanceReport> {
         let ctx = &self.ctx;
         let meter = MaintenanceMeter::start(ctx);
         let before = self.load_table().await?;
-        let did_work = execute.await?;
+        let status = execute.await?;
         let after = self.load_table().await?;
 
-        let status = if did_work {
-            MaintenanceStatus::Done
-        } else {
-            MaintenanceStatus::Clean
-        };
         let mut report =
             MaintenanceReport::new(&self.plan.database, &self.plan.table, action, status);
         report.blocks_before = block_count(&before);

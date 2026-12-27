@@ -214,6 +214,9 @@ async fn test_selection_must_not_probe_protected_columns() -> anyhow::Result<()>
         "CREATE TABLE t (id INT, secret STRING)",
         "INSERT INTO t VALUES (1, 'topsecret')",
         "CREATE ASYNC INVERTED INDEX idx ON t(secret)",
+        "CREATE TABLE t_loc_race (id INT, secret STRING)",
+        "INSERT INTO t_loc_race VALUES (1, 'topsecret')",
+        "CREATE ASYNC INVERTED INDEX idx_race ON t_loc_race(secret)",
         "CREATE TABLE t_seed (id INT, secret TUPLE(a INT, b TUPLE(x INT, y INT)), public TUPLE(p INT, q INT))",
     ] {
         fixture.execute_command(sql).await?;
@@ -264,6 +267,10 @@ async fn test_selection_must_not_probe_protected_columns() -> anyhow::Result<()>
             GrantObject::Table("default".into(), db.clone(), "t".into()),
             Privilege::Alter.into(),
         ),
+        (
+            GrantObject::Table("default".into(), db.clone(), "t_loc_race".into()),
+            Privilege::Alter.into(),
+        ),
     ])
     .await?;
 
@@ -287,6 +294,23 @@ async fn test_selection_must_not_probe_protected_columns() -> anyhow::Result<()>
         fixture
             .execute_command("OPTIMIZE TABLE t REFRESH WHERE block_location = 'no/such/block'")
             .await,
+    );
+
+    // TOCTOU: authorizing `WHERE segment_location = ...` without `SELECT` and then renaming a data
+    // column to `segment_location` before round execution must enforce `SELECT` rather than push
+    // down a data predicate that skipped `SELECT` authorization.
+    let (race_ctx, race_interp) = authorize(
+        &session,
+        "OPTIMIZE TABLE t_loc_race REFRESH WHERE segment_location = 'topsecret'",
+    )
+    .await?;
+    fixture
+        .execute_command("ALTER TABLE t_loc_race RENAME COLUMN secret TO segment_location")
+        .await?;
+    expects_err(
+        "location-to-column rename toctou",
+        ErrorCode::PERMISSION_DENIED,
+        race_interp.execute(race_ctx).await,
     );
 
     for (tbl_name, policy_id, col_name) in [("t", 9001, "secret"), ("t_derived", 9002, "secret")] {

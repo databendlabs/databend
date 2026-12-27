@@ -23,6 +23,7 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
+use databend_common_sql::Planner;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
@@ -31,6 +32,8 @@ use databend_common_storages_fuse::operations::RefreshCommitOutcome;
 use databend_common_storages_fuse::operations::RefreshCommitReceipt;
 use databend_common_storages_fuse::operations::RefreshPlanOptions;
 use databend_common_storages_fuse::operations::plan_unified_refresh;
+use databend_common_version::BUILD_INFO;
+use databend_query::interpreters::InterpreterFactory;
 use databend_query::locks::CoordinationManager;
 use databend_query::physical_plans::build_refresh_physical_plan;
 use databend_query::pipelines::executor::ExecutorSettings;
@@ -746,6 +749,80 @@ async fn test_optimize_segment_claims_cooperate_without_blocking_dml() -> anyhow
         ("t_claim", 0, "SKIPPED_BUSY")
     );
 
+    // COMPACT, COMPACT SEGMENT, and RECLUSTER stages also report SKIPPED_BUSY rather than CLEAN
+    // when another maintenance query holds all compactable/reclusterable segments.
+    for sql in [
+        "SET compact_newest_data_wait_secs = 0",
+        "CREATE TABLE t_claim_compact (id INT NOT NULL) CLUSTER BY (id) ROW_PER_BLOCK = 10 BLOCK_PER_SEGMENT = 10",
+        "INSERT INTO t_claim_compact VALUES (1), (3)",
+        "INSERT INTO t_claim_compact VALUES (2), (4)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let (compact_claim_ctx, compact_fuse) = fuse_table(&fixture, &db, "t_claim_compact").await?;
+    let compact_segs: Vec<String> = snapshot_segments(&compact_fuse)
+        .await?
+        .into_iter()
+        .map(|loc| loc.0)
+        .collect();
+    assert_eq!(compact_segs.len(), 2);
+    let compact_claim = CoordinationManager::instance()
+        .try_segment_claim(
+            compact_claim_ctx.clone(),
+            compact_fuse.get_id(),
+            compact_segs,
+        )
+        .await?
+        .expect("compactable segments should be claimable");
+    let busy_stages = optimize_rows(
+        &fixture,
+        "OPTIMIZE TABLE t_claim_compact COMPACT, RECLUSTER, REFRESH",
+    )
+    .await?;
+    assert_eq!(busy_stages.len(), 3);
+    assert_eq!(
+        (
+            busy_stages[0].action.as_str(),
+            busy_stages[0].status.as_str()
+        ),
+        ("COMPACT", "SKIPPED_BUSY")
+    );
+    assert_eq!(
+        (
+            busy_stages[1].action.as_str(),
+            busy_stages[1].status.as_str()
+        ),
+        ("RECLUSTER", "SKIPPED_BUSY")
+    );
+    let busy_compact_seg = optimize_rows(
+        &fixture,
+        "OPTIMIZE TABLE t_claim_compact COMPACT SEGMENT, REFRESH",
+    )
+    .await?;
+    assert_eq!(
+        (
+            busy_compact_seg[0].action.as_str(),
+            busy_compact_seg[0].status.as_str(),
+        ),
+        ("COMPACT SEGMENT", "SKIPPED_BUSY")
+    );
+    drop(compact_claim);
+    CoordinationManager::instance()
+        .wait_query_segment_claims_released(compact_claim_ctx.as_ref(), compact_fuse.get_id())
+        .await;
+    let done_compact =
+        optimize_rows(&fixture, "OPTIMIZE TABLE t_claim_compact COMPACT, REFRESH").await?;
+    assert_eq!(
+        (
+            done_compact[0].action.as_str(),
+            done_compact[0].status.as_str()
+        ),
+        ("COMPACT", "DONE")
+    );
+    fixture
+        .execute_command("UNSET compact_newest_data_wait_secs")
+        .await?;
+
     fixture
         .execute_command("UPDATE t_claim SET body = 'seg0_updated' WHERE id = 1")
         .await?;
@@ -842,6 +919,73 @@ async fn test_refresh_commits_in_bounded_rounds() -> anyhow::Result<()> {
     assert_eq!(
         optimize_rows(&fixture, "OPTIMIZE TABLE t_segloc REFRESH").await?[0].status,
         "CLEAN"
+    );
+    Ok(())
+}
+
+/// Opportunistic post-write auto-compaction (`enable_compact_after_write = 1`) yields immediately
+/// when an active `UPDATE`/`DELETE`/`MERGE` holds `LockKey::Table`, so the concurrent mutation
+/// commits cleanly without `UnresolvableConflict` while explicit `OPTIMIZE TABLE` stays lock-free.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_auto_compact_hook_yields_to_table_lock_preserving_dml() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
+        "CREATE TABLE t_hook (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 10",
+        "INSERT INTO t_hook VALUES (1, 'v0')",
+        "INSERT INTO t_hook VALUES (2, 'v0')",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+
+    // Session B plans an UPDATE (`enable_table_lock = 1`), acquiring `LockKey::Table` and
+    // snapshotting the target segments before execution commits.
+    let dml_session = new_worker_session(&fixture, &db, 1).await?;
+    let dml_ctx = dml_session.create_query_context(&BUILD_INFO).await?;
+    let (dml_plan, _) = Planner::new(dml_ctx.clone())
+        .plan_sql("UPDATE t_hook SET body = 'v1' WHERE id = 1")
+        .await?;
+    let dml_interp = InterpreterFactory::get(dml_ctx.clone(), &dml_plan).await?;
+
+    // Session A inserts with aggressive auto-compaction settings. The INSERT itself succeeds
+    // without blocking, and its post-write compact hook yields to Session B's table lock instead
+    // of compacting segment 0 underneath Session B.
+    let writer_session = new_worker_session(&fixture, &db, 1).await?;
+    for (k, v) in [
+        ("enable_compact_after_write", "1"),
+        ("auto_compaction_imperfect_blocks_threshold", "2"),
+        ("compact_newest_data_wait_secs", "0"),
+    ] {
+        writer_session
+            .get_settings()
+            .set_setting(k.to_string(), v.to_string())?;
+    }
+    exec_on(&writer_session, "INSERT INTO t_hook VALUES (3, 'v0')").await?;
+
+    let blocks_during_lock = query_u64_row_on(
+        &fixture.default_session(),
+        &format!("SELECT count() FROM fuse_block('{db}', 't_hook')"),
+        1,
+    )
+    .await?[0];
+    assert_eq!(blocks_during_lock, 3);
+
+    // Session B's UPDATE commits cleanly without UnresolvableConflict.
+    let _: Vec<_> = dml_interp.execute(dml_ctx).await?.try_collect().await?;
+    assert_eq!(
+        query_i64s_on(
+            &fixture.default_session(),
+            "SELECT id FROM t_hook WHERE body = 'v1' ORDER BY id",
+        )
+        .await?,
+        vec![1]
+    );
+    assert_eq!(
+        query_i64s_on(
+            &fixture.default_session(),
+            "SELECT id FROM t_hook ORDER BY id",
+        )
+        .await?,
+        vec![1, 2, 3]
     );
     Ok(())
 }

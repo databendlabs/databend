@@ -38,6 +38,7 @@ use databend_common_storages_fuse::operations::is_gc_candidate_segment_block;
 use databend_common_storages_fuse::operations::slice_summary;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::VACUUM2_OBJECT_KEY_PREFIX;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_USER_DICTIONARY_LOCATION;
 use futures_util::TryStreamExt;
 use log::info;
@@ -350,7 +351,10 @@ pub async fn do_vacuum2(
                     block
                         .bloom_index_locations()
                         .map(|location| &location.0)
-                        .filter(|path| path.starts_with(target_bloom_index_prefix))
+                        .filter(|path| {
+                            path.strip_prefix(target_bloom_index_prefix)
+                                .is_some_and(|name| name.starts_with(VACUUM2_OBJECT_KEY_PREFIX))
+                        })
                         .cloned(),
                 );
                 if let Some(virtual_block_meta) = block.virtual_block_meta.as_ref() {
