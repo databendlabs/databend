@@ -21,6 +21,7 @@ use std::time::Instant;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_sql::plans::MaintenanceAuthPin;
@@ -173,7 +174,10 @@ async fn compact_table(
             .await
         {
             Ok(guard) => guard,
-            Err(err) if lock_opt == LockTableOption::LockNoRetry => {
+            Err(err)
+                if lock_opt == LockTableOption::LockNoRetry
+                    && err.code() == ErrorCode::TABLE_ALREADY_LOCKED =>
+            {
                 info!(
                     "Skip compact hook on {}.{} because table lock is busy: {}",
                     compact_target.database, compact_target.table, err

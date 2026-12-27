@@ -525,23 +525,26 @@ async fn test_refresh_plan_carry_skips_verified_prefix_and_invalidates_on_ddl() 
     assert_eq!(after_ddl.parts.len(), 3);
     assert_eq!(carry.verified_segment_count(), 0);
 
-    // Pruning shifts `loaded_segments` relative to `batch`: with `[A pruned, X dirty, C clean]`,
-    // verified-segment tracking must record C's own segment location rather than X's batch slot.
+    // Fuse prepends newest segments first (`[id=3, id=2, id=1]`), so pruning `id = 3` at `batch[0]`
+    // shifts `loaded_segments` (`[id=2 dirty, id=1 clean]`) relative to `batch`: verified-segment
+    // tracking must record `id = 1`'s own segment location rather than `batch[1]` (`id = 2`).
     for sql in [
         "CREATE TABLE t_prune_carry (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 1 BLOCK_PER_SEGMENT = 1",
-        "INSERT INTO t_prune_carry VALUES (1, 'seg_pruned')",
+        "INSERT INTO t_prune_carry VALUES (1, 'seg_clean')",
         "INSERT INTO t_prune_carry VALUES (2, 'seg_dirty')",
-        "INSERT INTO t_prune_carry VALUES (3, 'seg_clean')",
+        "INSERT INTO t_prune_carry VALUES (3, 'seg_pruned')",
         "CREATE ASYNC INVERTED INDEX idx_pc ON t_prune_carry(body)",
-        "OPTIMIZE TABLE t_prune_carry REFRESH WHERE id = 3",
+        "OPTIMIZE TABLE t_prune_carry REFRESH WHERE id = 1",
     ] {
         fixture.execute_command(sql).await?;
     }
     let (pc_ctx, pc_fuse) = fuse_table(&fixture, &db, "t_prune_carry").await?;
     let pc_table: Arc<dyn Table> = pc_ctx.get_table("default", &db, "t_prune_carry").await?;
+    let pc_segs = snapshot_segments(&pc_fuse).await?;
+    assert_eq!(pc_segs.len(), 3);
     let mut dirty_loc = None;
     let mut clean_loc = None;
-    for loc in snapshot_segments(&pc_fuse).await? {
+    for loc in pc_segs {
         let blk = segment_blocks(&pc_fuse, &loc).await?.remove(0);
         if blk
             .inverted_index_metas
@@ -559,7 +562,7 @@ async fn test_refresh_plan_carry_skips_verified_prefix_and_invalidates_on_ddl() 
     }
     let (dirty_loc, clean_loc) = (dirty_loc.unwrap(), clean_loc.unwrap());
     let push_down = PushDownInfo {
-        filters: Some(parse_to_filters(pc_ctx.clone(), pc_table, "id >= 2")?),
+        filters: Some(parse_to_filters(pc_ctx.clone(), pc_table, "id <= 2")?),
         ..Default::default()
     };
     let mut prune_carry = RefreshPlanCarry::default();

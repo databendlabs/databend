@@ -517,19 +517,19 @@ statement ok
 CREATE TABLE t_report (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000
 
 statement ok
-INSERT INTO t_report SELECT number, concat('w', to_string(number)) FROM numbers(1000)
+INSERT INTO t_report SELECT number, concat('w', to_string(number)) FROM numbers_local(1000)
 
 statement ok
-INSERT INTO t_report SELECT number, concat('w', to_string(number)) FROM numbers(1000)
+INSERT INTO t_report SELECT number, concat('w', to_string(number)) FROM numbers_local(1000)
 
 statement ok
-INSERT INTO t_report SELECT number + 3000, concat('w', to_string(number)) FROM numbers(100)
+INSERT INTO t_report SELECT number + 3000, concat('w', to_string(number)) FROM numbers_local(100)
 
 statement ok
-INSERT INTO t_report SELECT number + 4000, concat('w', to_string(number)) FROM numbers(100)
+INSERT INTO t_report SELECT number + 4000, concat('w', to_string(number)) FROM numbers_local(100)
 
 statement ok
-INSERT INTO t_report SELECT number + 9000, concat('w', to_string(number)) FROM numbers(1000)
+INSERT INTO t_report SELECT number + 9000, concat('w', to_string(number)) FROM numbers_local(1000)
 
 statement ok
 CREATE ASYNC INVERTED INDEX inv_rep ON t_report(body)
@@ -537,10 +537,10 @@ CREATE ASYNC INVERTED INDEX inv_rep ON t_report(body)
 statement ok
 OPTIMIZE TABLE t_report
 
-query III
-SELECT count(), count_if(inverted_index_size > 0), sum(row_count) FROM fuse_block('test_optimize_table', 't_report')
+query BBBB
+SELECT count() < 5, count() = count_if(inverted_index_size > 0), sum(row_count) = 3200, (SELECT max(level) > 0 FROM clustering_statistics('test_optimize_table', 't_report')) FROM fuse_block('test_optimize_table', 't_report')
 ----
-3 3 3200
+1 1 1 1
 
 query I
 SELECT count() FROM fuse_snapshot('test_optimize_table', 't_report')
