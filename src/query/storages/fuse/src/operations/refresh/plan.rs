@@ -54,6 +54,27 @@ pub struct PlannedUnifiedRefresh {
     pub deferred_vector_after_stored: bool,
 }
 
+impl PlannedUnifiedRefresh {
+    /// The blocks to refresh and their size.
+    pub fn workload(&self) -> Result<(usize, ProgressValues)> {
+        let mut total = ProgressValues::default();
+        for part in &self.parts.partitions {
+            let block = &UnifiedRefreshPartInfo::from_part(part)?.block_meta;
+            total.rows += block.row_count as usize;
+            total.bytes += block.block_size as usize;
+        }
+        Ok((self.parts.len(), total))
+    }
+
+    pub fn components(&self) -> ComponentBlockCounts {
+        let mut components = ComponentBlockCounts::default();
+        for (_, counts) in self.seg_stats.values() {
+            components.merge(*counts);
+        }
+        components
+    }
+}
+
 const VC_DISABLED_MSG: &str =
     "Virtual column write is disabled for table, set table option enable_virtual_column=true first";
 
@@ -286,6 +307,12 @@ pub async fn plan_unified_refresh(
         if ctx.get_abort_notify().has_notified() {
             return Err(ErrorCode::aborting().with_context("planning unified refresh"));
         }
+        ctx.set_status_info(&format!(
+            "Looking for blocks to refresh: segments={}/{} blocks={}",
+            b_idx * batch_sz,
+            cand_segs.len(),
+            parts.len(),
+        ));
         let rem_limit = (user_limit < usize::MAX).then(|| user_limit.saturating_sub(parts.len()));
         if rem_limit == Some(0) {
             exhausted_snapshot = false;

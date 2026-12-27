@@ -25,6 +25,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_storages_common_table_meta::meta::Location;
 
 use crate::plans::RefreshSelection;
+use crate::plans::maintenance_report_schema;
 
 /// The derived data that a refresh builds for the blocks that miss it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,22 +120,12 @@ impl RefreshPlan {
     }
 
     pub fn schema(&self) -> DataSchemaRef {
-        let uint64 = DataType::Number(NumberDataType::UInt64);
-        let fields = if self.legacy_scalar_output {
-            vec![DataField::new("refreshed_blocks", uint64)]
-        } else {
-            vec![
-                DataField::new("database", DataType::String),
-                DataField::new("table", DataType::String),
-                DataField::new("components", DataType::String),
-                DataField::new("refreshed_blocks", uint64.clone()),
-                DataField::new("read_bytes", uint64.clone()),
-                DataField::new("written_bytes", uint64.clone()),
-                DataField::new("status", DataType::String),
-                DataField::new("duration_ms", uint64),
-                DataField::new_nullable("error", DataType::String),
-            ]
-        };
-        Arc::new(DataSchema::new(fields))
+        if !self.legacy_scalar_output {
+            return maintenance_report_schema();
+        }
+        Arc::new(DataSchema::new(vec![DataField::new(
+            "refreshed_blocks",
+            DataType::Number(NumberDataType::UInt64),
+        )]))
     }
 }

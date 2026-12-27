@@ -152,13 +152,22 @@ pub(crate) fn needs_spatial_refresh(
         })
 }
 
+/// The file with the bloom and ngram filters of `block`.
+pub(crate) fn bloom_index_path(block: &BlockMeta) -> String {
+    match &block.bloom_filter_index_location {
+        Some((path, _)) => path.clone(),
+        None => TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(
+            &block.location.0,
+        ),
+    }
+}
+
 pub(crate) async fn load_existing_bloom_meta(
     operator: &Operator,
     block: &BlockMeta,
     policy: CachePolicy,
 ) -> Result<Option<Arc<BloomIndexMeta>>> {
-    let path =
-        TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(&block.location.0);
+    let path = bloom_index_path(block);
     let stat = match operator.stat(&path).await {
         Ok(stat) => stat,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),

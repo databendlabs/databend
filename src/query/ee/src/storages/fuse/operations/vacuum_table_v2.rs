@@ -277,6 +277,10 @@ pub async fn do_vacuum2(
         .meta_location_generator()
         .block_spatial_index_prefix();
     let mut protected_spatial_locations = HashSet::new();
+    let target_bloom_index_prefix = fuse_table
+        .meta_location_generator()
+        .block_bloom_index_prefix();
+    let mut protected_bloom_locations = HashSet::new();
     let target_virtual_block_prefix = fuse_table
         .meta_location_generator()
         .virtual_block_location_prefix();
@@ -339,6 +343,11 @@ pub async fn do_vacuum2(
                 {
                     protected_spatial_locations.insert(path.clone());
                 }
+                if let Some((path, _)) = block.bloom_filter_index_location.as_ref()
+                    && path.starts_with(target_bloom_index_prefix)
+                {
+                    protected_bloom_locations.insert(path.clone());
+                }
                 if let Some(virtual_block_meta) = block.virtual_block_meta.as_ref() {
                     let path = virtual_block_meta
                         .virtual_location
@@ -396,6 +405,7 @@ pub async fn do_vacuum2(
         removed_inverted_index_v2,
         removed_vector_index,
         removed_spatial_index,
+        removed_bloom_index,
         removed_virtual_column,
         removed_dictionaries,
     ) = futures_util::try_join!(
@@ -453,6 +463,20 @@ pub async fn do_vacuum2(
             if is_column_oriented {
                 Ok(0)
             } else {
+                purge_refreshed_bloom_index_objects(
+                    operator,
+                    &ctx,
+                    target_bloom_index_prefix,
+                    &protected_bloom_locations,
+                    gc_root_timestamp,
+                )
+                .await
+            }
+        },
+        async {
+            if is_column_oriented {
+                Ok(0)
+            } else {
                 purge_virtual_column_objects(
                     operator,
                     &ctx,
@@ -473,19 +497,20 @@ pub async fn do_vacuum2(
         ),
     )?;
     ctx.set_status_info(&format!(
-        "Removed unreferenced index/virtual-column objects for table {}, elapsed: {:?}, inverted_v2: {}, vector: {}, spatial: {}, virtual_column: {}, dictionaries: {}",
+        "Removed unreferenced index/virtual-column objects for table {}, elapsed: {:?}, inverted_v2: {}, vector: {}, spatial: {}, bloom: {}, virtual_column: {}, dictionaries: {}",
         table_info.desc,
         start.elapsed(),
         removed_inverted_index_v2,
         removed_vector_index,
         removed_spatial_index,
+        removed_bloom_index,
         removed_virtual_column,
         removed_dictionaries,
     ));
 
     let start = std::time::Instant::now();
 
-    // Bloom indexes are still derived from data-block paths. Current `_i_i_v2` objects are deleted
+    // Bloom indexes written along with a block are still derived from data-block paths. Current `_i_i_v2` objects are deleted
     // by the reference-aware scan above. Historical `_i_i` objects stay on the old block-addressed
     // path: they are not vacuumed here. Column group files are data files too, and their Bloom
     // indexes are derived from their paths the same way.
@@ -565,6 +590,7 @@ pub async fn do_vacuum2(
     let removed_files = removed_inverted_index_v2
         + removed_vector_index
         + removed_spatial_index
+        + removed_bloom_index
         + removed_virtual_column
         + removed_dictionaries
         + block_gc_stats.removed_files
@@ -795,6 +821,61 @@ async fn purge_spatial_index_objects(
         removed += pending.len();
     }
     Ok(removed)
+}
+
+/// Removes the bloom index files that a refresh of ngram indexes wrote and that no protected
+/// block references: `h{uuid_v7}_v{N}.parquet` older than the GC root. The files under `prefix`
+/// without the `h` belong to the block of the same UUID and are removed with it.
+async fn purge_refreshed_bloom_index_objects(
+    operator: &Operator,
+    ctx: &Arc<dyn TableContext>,
+    prefix: &str,
+    protected_locations: &HashSet<String>,
+    gc_root_timestamp: DateTime<Utc>,
+) -> Result<usize> {
+    let until = FuseTable::vacuum2_until_prefix(prefix, gc_root_timestamp);
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
+    let refreshed_prefix = format!("{prefix}{VACUUM2_OBJECT_KEY_PREFIX}");
+    let mut lister = match operator.lister(&refreshed_prefix).await {
+        Ok(lister) => lister,
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut orphans = Vec::new();
+    while let Some(entry) = lister.try_next().await? {
+        if let Err(err) = ctx.check_aborting() {
+            return Err(err.with_context(format!(
+                "aborted while scanning refreshed bloom indexes under {prefix}"
+            )));
+        }
+        let path = entry.path();
+        if path >= until.as_str() {
+            break;
+        }
+        if entry.metadata().is_dir()
+            || !path.starts_with(&refreshed_prefix)
+            || protected_locations.contains(path)
+        {
+            continue;
+        }
+        match try_extract_uuid_v7_timestamp_from_path(path) {
+            Ok(Some(timestamp)) if timestamp < uuid_cutoff => orphans.push(path.to_string()),
+            Ok(_) => {}
+            Err(error) => warn!(
+                "skip bloom index with unparsable UUID during vacuum: path={path}, error={error}"
+            ),
+        }
+    }
+
+    let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let bloom_meta_cache = &FuseCaches::instance().index_metas.bloom;
+    for paths in orphans.chunks(VACUUM2_BLOCK_DELETE_CHUNK_SIZE) {
+        for path in paths {
+            bloom_meta_cache.evict(path);
+        }
+        file_remover.remove_file_in_batch(paths).await?;
+    }
+    Ok(orphans.len())
 }
 
 /// Removes virtual-column sidecar files under `_vb_v2/` not referenced by protected blocks.
@@ -1433,6 +1514,50 @@ mod tests {
                     dal.exists(preserved).await?,
                     "expected same-ms {preserved} preserved"
                 );
+            }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refreshed_bloom_index_gc_keeps_files_in_use() -> anyhow::Result<()> {
+            const PREFIX: &str = "1/2/_i_b_v2/";
+
+            let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+            let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+            let dal = Operator::new(Memory::default())?.finish();
+            let gc_root = Utc
+                .with_ymd_and_hms(2025, 1, 2, 0, 0, 0)
+                .single()
+                .expect("valid gc-root timestamp");
+            let path = |prefix: &str, seconds: i64| {
+                let uuid = databend_storages_common_table_meta::meta::uuid_from_date_time(
+                    gc_root + chrono::Duration::seconds(seconds),
+                );
+                format!("{PREFIX}{prefix}{}_v4.parquet", uuid.simple())
+            };
+            let orphan = path("h", -60);
+            let kept = [
+                // Referenced by a protected block.
+                path("h", -120),
+                // Written by a statement that has yet to commit.
+                path("h", 0),
+                path("h", 1),
+                // Written along with a block, which vacuum removes it with.
+                path("", -120),
+                format!("{PREFIX}h000000000000-not-a-uuid_v4.parquet"),
+            ];
+            for path in kept.iter().chain([&orphan]) {
+                dal.write(path, vec![1]).await?;
+            }
+
+            let protected = HashSet::from([kept[0].clone()]);
+            let removed =
+                purge_refreshed_bloom_index_objects(&dal, &ctx, PREFIX, &protected, gc_root)
+                    .await?;
+            assert_eq!(removed, 1);
+            assert!(!dal.exists(&orphan).await?);
+            for path in &kept {
+                assert!(dal.exists(path).await?, "expected {path} to survive");
             }
             Ok(())
         }

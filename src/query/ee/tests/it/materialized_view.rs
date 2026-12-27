@@ -341,7 +341,7 @@ async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Resul
                 .unwrap()
                 .to_string()
         };
-        Ok::<_, anyhow::Error>((text(1), text(6), text(8)))
+        Ok::<_, anyhow::Error>((text(1), text(3), text(11)))
     };
 
     let ctx = fixture.new_query_ctx().await?;
@@ -365,7 +365,7 @@ async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Resul
     );
     set_meta_user(&session, user).await?;
     let (table, status, _) = optimize().await?;
-    assert_eq!((table.as_str(), status.as_str()), ("'mv'", "'REFRESHED'"));
+    assert_eq!((table.as_str(), status.as_str()), ("'mv'", "'DONE'"));
     let view = catalog.get_table(&tenant, "mv_dst", "mv").await?;
     assert_eq!(view.get_table_info().meta.statistics.number_of_rows, 1);
     Ok(())

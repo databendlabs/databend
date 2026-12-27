@@ -115,9 +115,10 @@ impl TableHookTask {
         let write_progress_value = write_progress.as_ref().get_values();
         let scan_progress = ctx.get_scan_progress();
         let scan_progress_value = scan_progress.as_ref().get_values();
+        let total_scan_value = ctx.get_total_scan_value();
 
         match compact_table(
-            ctx,
+            ctx.clone(),
             compact_target,
             compaction_limits,
             self.lock_opt.clone(),
@@ -138,6 +139,7 @@ impl TableHookTask {
         // reset the progress value
         write_progress.set(&write_progress_value);
         scan_progress.set(&scan_progress_value);
+        ctx.restore_total_scan_value(&total_scan_value);
         metrics_inc_compact_hook_compact_time_ms(
             op_name,
             compact_start_at.elapsed().as_millis() as u64,

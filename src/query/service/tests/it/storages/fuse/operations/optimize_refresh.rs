@@ -73,12 +73,14 @@ use futures_util::TryStreamExt;
 
 type Result<T = ()> = anyhow::Result<T>;
 
-/// A result row of a refresh.
+/// A result row of `OPTIMIZE`.
 #[derive(Debug)]
 struct Row {
     table: String,
+    action: String,
+    blocks: (u64, u64),
     components: String,
-    blocks: u64,
+    refreshed_blocks: u64,
     read_bytes: u64,
     written_bytes: u64,
     status: String,
@@ -87,7 +89,12 @@ struct Row {
 
 impl Row {
     fn summary(&self) -> (&str, &str, u64, &str) {
-        (&self.table, &self.components, self.blocks, &self.status)
+        (
+            &self.table,
+            &self.components,
+            self.refreshed_blocks,
+            &self.status,
+        )
     }
 }
 
@@ -127,12 +134,14 @@ impl Env {
                 let number = |column| value(column).to_string().parse::<u64>().unwrap();
                 rows.push(Row {
                     table: string(1),
-                    components: string(2),
-                    blocks: number(3),
-                    read_bytes: number(4),
-                    written_bytes: number(5),
-                    status: string(6),
-                    error: value(8).into_string().ok().map(str::to_string),
+                    action: string(2),
+                    status: string(3),
+                    blocks: (number(4), number(5)),
+                    refreshed_blocks: number(6),
+                    components: string(7),
+                    read_bytes: number(8),
+                    written_bytes: number(9),
+                    error: value(11).into_string().ok().map(str::to_string),
                 });
             }
         }
@@ -185,6 +194,44 @@ async fn plan_all(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_optimize_reports_each_action() -> Result {
+    let env = Env::setup().await?;
+    env.run(&["CREATE TABLE t (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000"])
+        .await?;
+    // Two full blocks that overlap, two small ones that are merged into one of them, and a full
+    // one that only the refresh touches.
+    for (rows, first) in [(1000, 0), (1000, 0), (100, 3000), (100, 4000), (1000, 9000)] {
+        env.run(&[&format!(
+            "INSERT INTO t SELECT number + {first}, concat('w', to_string(number)) FROM numbers({rows})"
+        )])
+        .await?;
+    }
+    env.run(&["CREATE ASYNC INVERTED INDEX idx ON t(body)"])
+        .await?;
+
+    let rows = env.rows("OPTIMIZE TABLE t").await?;
+    let actions: Vec<_> = rows
+        .iter()
+        .map(|row| (row.action.as_str(), row.status.as_str(), row.blocks))
+        .collect();
+    assert_eq!(actions, [
+        ("COMPACT", "DONE", (5, 3)),
+        ("RECLUSTER", "DONE", (3, 3)),
+        ("REFRESH", "DONE", (3, 3)),
+    ]);
+    assert_eq!(rows[2].refreshed_blocks, 1);
+    assert!(
+        rows.iter()
+            .all(|row| row.read_bytes > 0 && row.written_bytes > 0)
+    );
+
+    let rows = env.rows("OPTIMIZE TABLE t").await?;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.status == "CLEAN"), "{rows:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_batch_reports_a_failed_table_and_refreshes_the_others() -> Result {
     let env = Env::setup().await?;
     env.run(&[
@@ -207,10 +254,7 @@ async fn test_batch_reports_a_failed_table_and_refreshes_the_others() -> Result 
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].summary(), ("t_broken", "-", 0, "FAILED"));
     assert!(rows[0].error.is_some());
-    assert_eq!(
-        rows[1].summary(),
-        ("t_healthy", "index+virtual", 1, "REFRESHED")
-    );
+    assert_eq!(rows[1].summary(), ("t_healthy", "index+virtual", 1, "DONE"));
     assert!(rows[1].error.is_none());
     assert!(rows[1].read_bytes > 0 && rows[1].written_bytes > 0);
 
@@ -236,7 +280,7 @@ async fn test_refresh_builds_a_lost_index_file_again() -> Result {
     assert_eq!(rows[0].summary(), ("t", "index", 3, "PARTIAL_LIMIT"));
     // The limit covers the last block that misses the index.
     let rows = env.rows("OPTIMIZE TABLE t REFRESH LIMIT 1").await?;
-    assert_eq!(rows[0].summary(), ("t", "index", 1, "REFRESHED"));
+    assert_eq!(rows[0].summary(), ("t", "index", 1, "DONE"));
 
     let (_, table) = env.table("t").await?;
     let table = fuse(&table);
@@ -244,7 +288,7 @@ async fn test_refresh_builds_a_lost_index_file_again() -> Result {
     let index = &block.inverted_index_metas.as_ref().unwrap()[0].location.0;
     table.get_operator().delete(index).await?;
     let rows = env.rows("OPTIMIZE TABLE t REFRESH INDEX (idx)").await?;
-    assert_eq!(rows[0].summary(), ("t", "index", 1, "REFRESHED"));
+    assert_eq!(rows[0].summary(), ("t", "index", 1, "DONE"));
     let rows = env.rows("OPTIMIZE TABLE t REFRESH INDEX (idx)").await?;
     assert_eq!(rows[0].summary(), ("t", "-", 0, "CLEAN"));
     Ok(())
@@ -278,7 +322,7 @@ async fn test_refresh_superseded_by_a_concurrent_one_commits_nothing() -> Result
     assert_eq!(*receipt.lock(), Some(RefreshCommitOutcome::SupersededNoop));
 
     let rows = env.rows("OPTIMIZE TABLE t REFRESH").await?;
-    assert_eq!(rows[0].summary(), ("t", "index", 1, "REFRESHED"));
+    assert_eq!(rows[0].summary(), ("t", "index", 1, "DONE"));
     Ok(())
 }
 
@@ -381,7 +425,7 @@ async fn test_refresh_indexes_blocks_with_legacy_spatial_statistics() -> Result 
     assert_eq!(statistics(&block), SpatialStatistics::default());
 
     let rows = env.rows("OPTIMIZE TABLE t REFRESH").await?;
-    assert_eq!(rows[0].summary(), ("t", "index", 1, "REFRESHED"));
+    assert_eq!(rows[0].summary(), ("t", "index", 1, "DONE"));
     let (_, table) = env.table("t").await?;
     let location = segments(fuse(&table)).await?.remove(0);
     let block = blocks_of(fuse(&table), &location).await?.remove(0);
@@ -588,6 +632,6 @@ async fn test_selection_must_not_probe_protected_columns() -> Result {
         .await?;
     assert_eq!(filtered.execute(ctx).await.err().unwrap().code(), denied);
     let rows = env.rows(refresh).await?;
-    assert_eq!(rows[0].summary(), ("t", "index", 1, "REFRESHED"));
+    assert_eq!(rows[0].summary(), ("t", "index", 1, "DONE"));
     Ok(())
 }

@@ -41,10 +41,10 @@ use databend_common_storages_fuse::operations::plan_unified_refresh;
 use databend_common_storages_fuse::operations::virtual_column_source_fields;
 
 use super::filter::resolve_refresh_filter;
-use super::report::Meter;
-use super::report::RefreshProgress;
-use super::report::RefreshStatus;
-use super::report::TableReport;
+use crate::interpreters::common::MaintenanceMeter;
+use crate::interpreters::common::MaintenanceReport;
+use crate::interpreters::common::MaintenanceStatus;
+use crate::interpreters::common::block_count;
 use crate::interpreters::common::check_expected_table_id;
 use crate::physical_plans::build_refresh_physical_plan;
 use crate::pipelines::executor::ExecutorSettings;
@@ -57,6 +57,10 @@ use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
+use crate::sessions::TableContextTelemetry;
+
+/// The name of the action in the report.
+pub(super) const REFRESH: &str = "REFRESH";
 
 /// Plans again this often if other statements replace the segments being refreshed.
 const MAX_REPLANS: usize = 3;
@@ -75,6 +79,10 @@ pub(super) struct RefreshTarget {
 impl RefreshTarget {
     pub fn label(&self) -> String {
         format!("{}.{}", self.database, self.table)
+    }
+
+    pub fn report(&self, status: MaintenanceStatus) -> MaintenanceReport {
+        MaintenanceReport::new(&self.database, &self.table, REFRESH, status)
     }
 
     async fn load(&self, ctx: &Arc<QueryContext>) -> Result<Arc<dyn Table>> {
@@ -155,9 +163,9 @@ impl RefreshRequest {
         Ok(())
     }
 
-    /// Ngram indexes and virtual columns replace files that a concurrent refresh may replace
-    /// as well, so those take the table lock. The others only add files, and resolve
-    /// conflicts at commit.
+    /// Refreshes of ngram indexes and virtual columns wait for each other and for a vacuum of
+    /// the virtual columns, instead of building the same files twice. Correctness does not
+    /// depend on it: a refresh only adds files, and conflicts are resolved at commit.
     fn needs_table_lock(&self, table: &FuseTable) -> bool {
         if table.is_temp() {
             return false;
@@ -238,10 +246,9 @@ pub(super) async fn refresh_table(
     ctx: &Arc<QueryContext>,
     target: &RefreshTarget,
     request: &RefreshRequest,
-    progress: &RefreshProgress,
-) -> Result<TableReport> {
-    let meter = Meter::start(ctx);
-    let mut report = TableReport::new(&target.database, &target.table, RefreshStatus::Clean);
+) -> Result<MaintenanceReport> {
+    let meter = MaintenanceMeter::start(ctx);
+    let mut report = target.report(MaintenanceStatus::Clean);
     let mut remaining = request.limit;
     let mut first_digest = None;
 
@@ -254,7 +261,6 @@ pub(super) async fn refresh_table(
         }
         ctx.check_aborting()
             .map_err(|e| e.with_context("refreshing table"))?;
-        progress.enter(ctx, target.label());
         ctx.clear_table_meta_timestamps_cache();
         ctx.clear_pending_round_error();
 
@@ -263,6 +269,10 @@ pub(super) async fn refresh_table(
             resolve_refresh_filter(ctx, &table, &request.location_selection, &request.selection)?;
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
         request.check_license(ctx, fuse_table)?;
+        if attempt == 0 {
+            report.blocks_before = block_count(&table);
+        }
+        report.blocks_after = block_count(&table);
         let proof = CleanProof::of(ctx, fuse_table)?;
         // Blocks refreshed by an earlier attempt prove nothing about other definitions.
         let can_certify =
@@ -287,7 +297,7 @@ pub(super) async fn refresh_table(
         let exhausted = plan.exhausted_snapshot;
         let deferred = plan.deferred_vector_after_stored;
         let segments = plan.seg_stats.clone();
-        let outcome = execute(ctx, target, fuse_table, plan, lock_guard, progress).await?;
+        let outcome = execute(ctx, target, fuse_table, plan, lock_guard).await?;
         let (superseded, committed) = match outcome {
             RefreshCommitOutcome::SupersededNoop => continue,
             RefreshCommitOutcome::InPlaceNoSnapshot => (HashSet::new(), proof.snapshot.clone()),
@@ -298,7 +308,7 @@ pub(super) async fn refresh_table(
         };
         for (segment, (blocks, components)) in segments {
             if !superseded.contains(&segment) {
-                report.blocks += blocks;
+                report.refreshed_blocks += blocks;
                 report.components.merge(components);
                 remaining = remaining.map(|limit| limit.saturating_sub(blocks));
             }
@@ -307,18 +317,19 @@ pub(super) async fn refresh_table(
             continue;
         }
         if remaining == Some(0) && (!exhausted || !superseded.is_empty()) {
-            report.status = RefreshStatus::PartialLimit;
+            report.status = MaintenanceStatus::PartialLimit;
         } else if can_certify && exhausted && !deferred {
             proof.certify(ctx, target, committed);
         }
         break;
     }
 
-    let did_work = report.blocks > 0 || report.components.virtual_blocks > 0;
-    if did_work && report.status == RefreshStatus::Clean {
-        report.status = RefreshStatus::Refreshed;
+    let did_work = report.refreshed_blocks > 0 || report.components.virtual_blocks > 0;
+    if did_work && report.status == MaintenanceStatus::Clean {
+        report.status = MaintenanceStatus::Done;
     }
     meter.stop(ctx, &mut report);
+    report.log();
     Ok(report)
 }
 
@@ -349,8 +360,13 @@ async fn execute(
     table: &FuseTable,
     plan: PlannedUnifiedRefresh,
     lock_guard: Option<Arc<LockGuard>>,
-    progress: &RefreshProgress,
 ) -> Result<RefreshCommitOutcome> {
+    let (blocks, total) = plan.workload()?;
+    let _work = ctx.track_work(blocks, total);
+    ctx.set_status_info(&format!(
+        "Building {}",
+        plan.components().format_components()
+    ));
     let receipt = RefreshCommitReceipt::default();
     let plan = build_refresh_physical_plan(ctx, table, plan, Some(receipt.clone()))?;
     if !ctx.get_cluster().is_empty() {
@@ -376,10 +392,7 @@ async fn execute(
         ExecutorSettings::try_create(ctx.clone())?,
     )?;
     let result = match ctx.set_executor(executor.get_inner()) {
-        Ok(()) => {
-            progress.publish(ctx);
-            executor.execute().await
-        }
+        Ok(()) => executor.execute().await,
         Err(e) => Err(e),
     };
     drop(executor);

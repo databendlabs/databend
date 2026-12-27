@@ -434,8 +434,8 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
                 .iter()
                 .find(|old| old.location == block.location)
                 .unwrap();
-            // Ngram refresh still writes the original block-derived file.
-            assert_eq!(
+            // The replaced file stays as it is for the snapshots that reference it.
+            assert_ne!(
                 Some(bloom_location),
                 old.bloom_filter_index_location.as_ref()
             );
@@ -723,8 +723,8 @@ async fn refresh_batch_non_index_metadata(
     Ok(result)
 }
 
-// Read serialized filter payloads, not the whole file: refresh may append new
-// Ngram columns in place, but must not rebuild ordinary Bloom or valid siblings.
+// Read serialized filter payloads, not the whole file: refresh may add new
+// Ngram columns, but must not rebuild ordinary Bloom or valid siblings.
 async fn refresh_batch_filters(
     fixture: &TestFixture,
 ) -> anyhow::Result<BTreeMap<String, BTreeMap<String, Vec<u8>>>> {

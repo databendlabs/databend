@@ -489,11 +489,11 @@ SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table_ot
 0
 
 # Tables that miss nothing are left out of the result.
-query TTTIIITIT
+query TTTTIIITIIIT
 OPTIMIZE TABLES FROM test_optimize_table REFRESH
 ----
 
-query TTTIIITIT
+query TTTTIIITIIIT
 OPTIMIZE TABLES FROM test_optimize_table_other REFRESH LIMIT 0
 ----
 

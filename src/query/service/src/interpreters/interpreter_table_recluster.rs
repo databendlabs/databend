@@ -1094,7 +1094,9 @@ impl RoundProgressInfo {
     }
 
     fn sub_stage(&self, write_bytes: u64, cur_status: &str) -> &'static str {
-        if cur_status == "begin commit" || cur_status.starts_with("[FUSE-RECLUSTER] stage=commit") {
+        if cur_status.ends_with("begin commit")
+            || cur_status.contains("[FUSE-RECLUSTER] stage=commit")
+        {
             "commit"
         } else if self.blocks == 0 {
             "run(repack)"

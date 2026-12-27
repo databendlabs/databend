@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::PartInfoType;
@@ -35,6 +36,7 @@ use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockCompactMutator;
+use databend_common_storages_fuse::operations::CompactBlockPartInfo;
 use databend_common_storages_fuse::operations::CompactIndexMerger;
 use databend_common_storages_fuse::operations::CompactLazyPartInfo;
 use databend_common_storages_fuse::operations::CompactSource as FuseCompactSource;
@@ -56,6 +58,7 @@ use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
+use crate::physical_plans::physical_plan::PhysicalPlanCast;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 use crate::sessions::TableContextPartitionStats;
@@ -69,6 +72,33 @@ pub struct CompactSource {
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub ttl: Option<RemoteExpr<String>>,
+}
+
+impl CompactSource {
+    /// The blocks that the compaction in `plan` rewrites and their size. It is not known if
+    /// the workers choose the blocks themselves.
+    pub fn workload(plan: &PhysicalPlan) -> (usize, ProgressValues) {
+        let mut blocks = 0;
+        let mut total = ProgressValues::default();
+        if let Some(source) = CompactSource::from_physical_plan(plan) {
+            for part in &source.parts.partitions {
+                let Ok(CompactBlockPartInfo::CompactTaskInfo(task)) =
+                    CompactBlockPartInfo::from_part(part)
+                else {
+                    continue;
+                };
+                blocks += task.blocks.len();
+                for block in &task.blocks {
+                    total.rows += block.row_count as usize;
+                    total.bytes += block.block_size as usize;
+                }
+            }
+            return (blocks, total);
+        }
+        plan.children()
+            .next()
+            .map_or((blocks, total), Self::workload)
+    }
 }
 
 #[typetag::serde]

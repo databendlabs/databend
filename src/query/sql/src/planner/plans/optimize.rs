@@ -19,6 +19,7 @@ use crate::plans::Operator;
 use crate::plans::PhysicalOperator;
 use crate::plans::Plan;
 use crate::plans::RelOp;
+use crate::plans::maintenance_report_schema;
 
 /// The maintenance of one table in several stages, run in order.
 ///
@@ -34,9 +35,8 @@ pub struct OptimizePlan {
 }
 
 impl OptimizePlan {
-    /// The result of the last stage is the result of the statement.
     pub fn schema(&self) -> DataSchemaRef {
-        self.stages.last().map(Plan::schema).unwrap_or_default()
+        maintenance_report_schema()
     }
 }
 

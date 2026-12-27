@@ -90,6 +90,7 @@ use crate::servers::flight::v1::packets::NodePerfCounters;
 use crate::sessions::BuildInfoRef;
 use crate::sessions::Session;
 use crate::sessions::query_affect::QueryAffect;
+use crate::sessions::query_status::QueryStatus;
 use crate::sessions::runtime_filter_state::RuntimeFilterState;
 use crate::spillers;
 use crate::storages::Table;
@@ -186,7 +187,7 @@ pub struct QueryContextShared {
     pub(super) enable_sort_spill: Arc<AtomicBool>,
     pub(super) enable_auto_analyze: Arc<AtomicBool>,
     // Status info.
-    pub(super) status: Arc<RwLock<String>>,
+    pub(super) status: QueryStatus,
 
     // Client User-Agent
     pub(super) user_agent: Arc<RwLock<String>>,
@@ -326,7 +327,7 @@ impl QueryContextShared {
             num_fragmented_block_hint: Default::default(),
             enable_sort_spill: Arc::new(AtomicBool::new(true)),
             enable_auto_analyze: Arc::new(AtomicBool::new(false)),
-            status: Arc::new(RwLock::new("null".to_string())),
+            status: Default::default(),
             user_agent: Arc::new(RwLock::new("null".to_string())),
             join_spill_progress: Arc::new(Progress::create()),
             agg_spill_progress: Arc::new(Progress::create()),
@@ -988,8 +989,10 @@ impl QueryContextShared {
     }
 
     pub fn get_status_info(&self) -> String {
-        let status = self.status.read();
-        status.clone()
+        self.status.render(
+            self.scan_progress.get_values(),
+            self.write_progress.get_values(),
+        )
     }
 
     pub fn get_query_cache_metrics(&self) -> &DataCacheMetrics {

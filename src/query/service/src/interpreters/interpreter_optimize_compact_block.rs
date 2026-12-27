@@ -17,6 +17,8 @@ use std::sync::Arc;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_pipeline::core::ExecutionInfo;
+use databend_common_pipeline::core::always_callback;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::optimizer::ir::DefaultPhysicalPlanner;
@@ -24,6 +26,7 @@ use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::plans::OptimizeCompactBlock;
 
 use crate::interpreters::Interpreter;
+use crate::physical_plans::CompactSource;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::pipelines::PipelineBuildResult;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
@@ -96,6 +99,14 @@ impl Interpreter for OptimizeCompactBlockInterpreter {
                         build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan)
                             .await?;
                     build_res.main_pipeline.add_lock_guard(lock_guard);
+                    let (blocks, total) = CompactSource::workload(&physical_plan);
+                    let work = self.ctx.track_work(blocks, total);
+                    build_res.main_pipeline.set_on_finished(always_callback(
+                        move |_: &ExecutionInfo| {
+                            drop(work);
+                            Ok(())
+                        },
+                    ));
                 }
                 Err(e) => {
                     if e.code() != ErrorCode::NO_NEED_TO_COMPACT {

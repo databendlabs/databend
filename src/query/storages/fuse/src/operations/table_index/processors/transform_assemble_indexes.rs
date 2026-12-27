@@ -51,7 +51,6 @@ use crate::io::BloomIndexState;
 use crate::io::SpatialIndexBuilder;
 use crate::io::SpatialIndexResult;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::read::bloom::BloomColumnFilterReader;
 use crate::io::read::bloom::block_filter_reader::load_bloom_filter_by_columns;
 use crate::io::read::load_spatial_index_files;
 use crate::io::read::load_vector_index_meta;
@@ -60,6 +59,7 @@ use crate::operations::table_index::meta::BuiltSpatialIndex;
 use crate::operations::table_index::meta::IndexArtifact;
 use crate::operations::table_index::meta::IndexSpec;
 use crate::operations::table_index::meta::WrittenVectorIndex;
+use crate::operations::table_index::plan::bloom_index_path;
 use crate::operations::table_index::plan::load_existing_bloom_meta;
 use crate::operations::table_index::plan::load_existing_spatial_meta;
 
@@ -254,12 +254,9 @@ impl IndexArtifactAssembler {
     }
 
     async fn merge_blooms(&self, block: &mut BlockMeta, results: Vec<BloomIndex>) -> Result<u64> {
-        // Preserve Ngram refresh's fixed path and read/modify/write semantics.
-        // Only combine contributions here: ordinary Bloom filters are reused,
-        // never rebuilt or migrated as part of refresh.
-        let path = TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(
-            &block.location.0,
-        );
+        // Only combine contributions here: ordinary Bloom filters are copied from the file
+        // that this one replaces, never rebuilt or migrated as part of refresh.
+        let path = bloom_index_path(block);
         let existing_bloom =
             load_existing_bloom_meta(&self.operator, block, self.ctx.cache_policy()).await?;
         let mut fields = Vec::new();
@@ -275,22 +272,17 @@ impl IndexArtifactAssembler {
                 replaced_prefixes.insert(prefix);
             }
         }
-        let mut old_ngram_names = Vec::new();
         if let Some(meta) = &existing_bloom {
             let names = meta
                 .columns
                 .iter()
-                .filter_map(|(name, _)| {
-                    if replaced_prefixes
+                .map(|(name, _)| name)
+                .filter(|name| {
+                    !replaced_prefixes
                         .iter()
                         .any(|prefix| name.starts_with(prefix))
-                    {
-                        old_ngram_names.push(name.clone());
-                        None
-                    } else {
-                        Some(name.clone())
-                    }
                 })
+                .cloned()
                 .collect::<Vec<_>>();
             if !names.is_empty() {
                 let old = load_bloom_filter_by_columns(
@@ -323,19 +315,15 @@ impl IndexArtifactAssembler {
             filters,
             BlockFilter::VERSION,
         )?;
-        let state =
-            BloomIndexState::from_bloom_index(&bloom, (path.clone(), BlockFilter::VERSION))?;
+        let location = self
+            .locations
+            .gen_bloom_index_location(self.table_meta_timestamps);
+        let state = BloomIndexState::from_bloom_index(&bloom, location)?;
         let sz = state.size();
-        if !block.is_split() && block.bloom_filter_index_location.is_none() {
-            block.bloom_filter_index_location = Some(state.location.clone());
-        }
+        block.bloom_filter_index_location = Some(state.location.clone());
         block.bloom_filter_index_size = sz;
         block.ngram_filter_index_size = state.ngram_size();
-        let old_filter_keys = old_ngram_names
-            .iter()
-            .map(|name| BloomColumnFilterReader::cache_key(&path, name))
-            .collect();
-        BlockWriter::rewrite_bloom_index_state(&self.operator, state, old_filter_keys).await?;
+        BlockWriter::write_down_bloom_index_state(&self.operator, Some(state)).await?;
         Ok(sz)
     }
 

@@ -18,11 +18,9 @@
 //! - [`interpreter`]: the statement, over one table or many.
 //! - [`table_refresh`]: one table, in one read of each block and one commit.
 //! - [`filter`]: the `WHERE` clause, and what it may read.
-//! - [`report`]: the result rows and the progress.
 
 mod filter;
 mod interpreter;
-mod report;
 mod table_refresh;
 
 pub(crate) use filter::is_pure_location_refresh_selection;

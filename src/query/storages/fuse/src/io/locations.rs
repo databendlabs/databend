@@ -242,6 +242,26 @@ impl TableMetaLocationGenerator {
         )
     }
 
+    /// A new location for a bloom index that is written after its block, with ngram filters
+    /// added. The file it replaces may be referenced by other snapshots and by clones of the
+    /// table, and be cached by other nodes, so it must not be overwritten.
+    ///
+    /// Vacuum tells these files from those written along with a block, which have no
+    /// `VACUUM2_OBJECT_KEY_PREFIX` and are removed with the block.
+    pub fn gen_bloom_index_location(&self, table_meta_timestamps: TableMetaTimestamps) -> Location {
+        let uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
+        (
+            format!(
+                "{}{}{}_v{}.parquet",
+                self.block_bloom_index_prefix(),
+                VACUUM2_OBJECT_KEY_PREFIX,
+                uuid.as_simple(),
+                BlockFilter::VERSION,
+            ),
+            BlockFilter::VERSION,
+        )
+    }
+
     /// Generates a new immutable vector-index bundle location for one index build,
     /// `_i_v_v2/{index_version}/h{uuid}.index`, mirroring inverted-index V2.
     ///

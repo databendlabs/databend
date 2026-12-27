@@ -136,6 +136,27 @@ SELECT id, s_body FROM t_rewrite WHERE match(s_body, 'word7')
 7 stored word7
 7 stored word7
 
+# Blocks that miss a STORED column are routed by key as whole rows, vectors included.
+statement ok
+CREATE TABLE t_range_vector (id INT, vec VECTOR(3)) CLUSTER BY (id) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_range_vector SELECT number, [number, number + 1, number + 2]::VECTOR(3) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_range_vector SELECT number, [number, number + 1, number + 2]::VECTOR(3) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t_range_vector ADD COLUMN twice BIGINT AS (id * 2) STORED
+
+statement ok
+OPTIMIZE TABLE t_range_vector
+
+query III
+SELECT count(), count_if(l2_distance(vec, [id, id + 1, id + 2]::VECTOR(3)) > 0), count_if(twice <> id * 2) FROM t_range_vector
+----
+2000 0 0
+
 ## 3. Only derived data is refreshed: the rows of materialized views and dynamic tables stay
 ## those of their last own refresh.
 
@@ -187,7 +208,7 @@ SELECT sum(row_count), count_if(inverted_index_size > 0) = count() FROM fuse_blo
 statement ok
 OPTIMIZE TABLE dt_events
 
-query TTTIIITIT
+query TTTTIIITIIIT
 OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
 ----
 

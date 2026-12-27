@@ -20,17 +20,17 @@ use databend_common_catalog::database::is_system_database;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::DataBlock;
+use databend_common_expression::FromData;
+use databend_common_expression::types::UInt64Type;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_sql::plans::RefreshPlan;
 use databend_common_sql::plans::RefreshScope;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::RefreshCleanLedger;
+use log::info;
 
-use super::report::RefreshProgress;
-use super::report::RefreshStatus;
-use super::report::TableReport;
-use super::report::report_block;
-use super::report::scalar_block;
+use super::table_refresh::REFRESH;
 use super::table_refresh::RefreshRequest;
 use super::table_refresh::RefreshTarget;
 use super::table_refresh::is_known_clean;
@@ -38,6 +38,8 @@ use super::table_refresh::refresh_table;
 use super::table_refresh::resolve_database;
 use crate::interpreters::Interpreter;
 use crate::interpreters::access::check_refresh_mv_source_access;
+use crate::interpreters::common::MaintenanceReport;
+use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::check_expected_table_id;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -72,15 +74,12 @@ impl Interpreter for RefreshInterpreter {
     #[async_backtrace::framed]
     fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
         Box::pin(async move {
-            let progress = RefreshProgress::default();
-            let reports = match &self.plan.scope {
-                RefreshScope::Table { .. } => vec![self.refresh_one(&progress).await?],
-                RefreshScope::Tables { .. } => self.refresh_many(&progress).await?,
-            };
+            let reports = self.refresh().await?;
             let block = if self.plan.legacy_scalar_output {
-                scalar_block(reports.iter().map(|report| report.blocks).sum())
+                let blocks = reports.iter().map(|report| report.refreshed_blocks).sum();
+                DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![blocks])])
             } else {
-                report_block(&reports)
+                MaintenanceReport::to_block(&reports)
             };
             PipelineBuildResult::from_blocks(vec![block])
         })
@@ -88,7 +87,14 @@ impl Interpreter for RefreshInterpreter {
 }
 
 impl RefreshInterpreter {
-    async fn refresh_one(&self, progress: &RefreshProgress) -> Result<TableReport> {
+    pub(crate) async fn refresh(&self) -> Result<Vec<MaintenanceReport>> {
+        match &self.plan.scope {
+            RefreshScope::Table { .. } => Ok(vec![self.refresh_one().await?]),
+            RefreshScope::Tables { .. } => self.refresh_many().await,
+        }
+    }
+
+    async fn refresh_one(&self) -> Result<MaintenanceReport> {
         let RefreshScope::Table {
             catalog,
             database,
@@ -130,40 +136,48 @@ impl RefreshInterpreter {
             selection: self.plan.selection.clone(),
             limit: self.plan.limit,
         };
-        progress.discovered(1, 0);
-        let report = refresh_table(ctx, &target, &request, progress).await?;
-        progress.finish(&report);
-        Ok(report)
+        refresh_table(ctx, &target, &request).await
     }
 
     /// Refreshes the tables one after another, the small ones first. A table that fails is
     /// reported and does not keep the others from being refreshed. Tables that miss nothing
     /// are left out of the result.
-    async fn refresh_many(&self, progress: &RefreshProgress) -> Result<Vec<TableReport>> {
+    async fn refresh_many(&self) -> Result<Vec<MaintenanceReport>> {
         let ctx = &self.ctx;
         let _round_scope = ctx.enter_round_scoped_remote_errors();
-        let (targets, mut reports) = self.discover(progress).await?;
+        let (targets, mut reports) = self.discover().await?;
         let ledger = RefreshCleanLedger::instance();
         let tenant = ctx.get_tenant().tenant;
         let mut remaining = self.plan.limit;
 
-        for target in targets {
+        let tables = targets.len();
+        for (index, target) in targets.into_iter().enumerate() {
             if remaining == Some(0) {
                 break;
             }
+            let _scope = ctx.enter_status_scope(format!(
+                "OPTIMIZE TABLES {}/{tables} REFRESH {}",
+                index + 1,
+                target.label()
+            ));
             let claim = ledger.try_claim_table(&tenant, &target.catalog, target.table_id);
             let report = if claim.is_none() {
-                TableReport::new(&target.database, &target.table, RefreshStatus::SkippedBusy)
+                target.report(MaintenanceStatus::SkippedBusy)
             } else {
-                match self.refresh_discovered(&target, remaining, progress).await {
+                match self.refresh_discovered(&target, remaining).await {
                     Ok(report) => report,
                     Err(e) if self.is_canceled(&e) => return Err(e),
-                    Err(e) => TableReport::failed(&target.database, &target.table, e.message()),
+                    Err(e) => {
+                        let (database, table) = (&target.database, &target.table);
+                        let report =
+                            MaintenanceReport::failed(database, table, REFRESH, e.message());
+                        report.log();
+                        report
+                    }
                 }
             };
-            progress.finish(&report);
-            remaining = remaining.map(|limit| limit.saturating_sub(report.blocks));
-            if report.status != RefreshStatus::Clean {
+            remaining = remaining.map(|limit| limit.saturating_sub(report.refreshed_blocks));
+            if report.status != MaintenanceStatus::Clean {
                 reports.push(report);
             }
         }
@@ -174,8 +188,7 @@ impl RefreshInterpreter {
         &self,
         target: &RefreshTarget,
         limit: Option<u64>,
-        progress: &RefreshProgress,
-    ) -> Result<TableReport> {
+    ) -> Result<MaintenanceReport> {
         let ctx = &self.ctx;
         let table = ctx
             .get_table(&target.catalog, &target.database, &target.table)
@@ -183,7 +196,7 @@ impl RefreshInterpreter {
         if is_materialized_view_engine(table.engine()) {
             check_refresh_mv_source_access(ctx.clone(), table.as_ref()).await?;
         }
-        refresh_table(ctx, target, &RefreshRequest::all(limit), progress).await
+        refresh_table(ctx, target, &RefreshRequest::all(limit)).await
     }
 
     fn is_canceled(&self, error: &ErrorCode) -> bool {
@@ -193,10 +206,7 @@ impl RefreshInterpreter {
     }
 
     /// The tables that may miss something, and the databases that cannot be listed.
-    async fn discover(
-        &self,
-        progress: &RefreshProgress,
-    ) -> Result<(Vec<RefreshTarget>, Vec<TableReport>)> {
+    async fn discover(&self) -> Result<(Vec<RefreshTarget>, Vec<MaintenanceReport>)> {
         let RefreshScope::Tables {
             catalog,
             database,
@@ -219,7 +229,12 @@ impl RefreshInterpreter {
                 Ok(tables) => tables,
                 Err(e) if database.is_some() || self.is_canceled(&e) => return Err(e),
                 Err(e) => {
-                    failures.push(TableReport::failed(db.name(), "*", e.message()));
+                    failures.push(MaintenanceReport::failed(
+                        db.name(),
+                        "*",
+                        REFRESH,
+                        e.message(),
+                    ));
                     continue;
                 }
             };
@@ -251,7 +266,10 @@ impl RefreshInterpreter {
                 &right.table,
             ))
         });
-        progress.discovered(found.len(), clean);
+        info!(
+            "[OPTIMIZE] Found {} tables to refresh, {clean} are known to miss nothing",
+            found.len()
+        );
         Ok((
             found.into_iter().map(|(_, target)| target).collect(),
             failures,
