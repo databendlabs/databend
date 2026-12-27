@@ -30,7 +30,6 @@ use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::StatContext;
 use crate::plans::CreateTablePlan;
-use crate::plans::OptimizeCompactBlock;
 use crate::plans::Plan;
 
 impl SExpr {
@@ -153,10 +152,7 @@ impl Plan {
             Plan::TruncateTable(_) => Ok("TruncateTable".to_string()),
             Plan::Optimize(plan) => format_optimize_plan(plan, options, stat_context),
             Plan::OptimizeCompactSegment(plan) => Ok(format_compact_segment_plan(plan)),
-            Plan::OptimizeCompactBlock { s_expr } => {
-                let compact: OptimizeCompactBlock = s_expr.plan().clone().try_into()?;
-                Ok(format_compact_block_plan(&compact))
-            }
+            Plan::OptimizeCompactBlock(plan) => Ok(format_compact_block_plan(plan)),
             Plan::VacuumTable(_) => Ok("VacuumTable".to_string()),
             Plan::VacuumTables(_) => Ok("VacuumTables".to_string()),
             Plan::VacuumAll(_) => Ok("VacuumAll".to_string()),

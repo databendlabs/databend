@@ -67,12 +67,12 @@ use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterClusteringHistory;
 use crate::interpreters::common::MaintenanceTtl;
-use crate::interpreters::common::check_expected_table_id;
 use crate::interpreters::common::check_maintenance_target;
 use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
 use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::segment_claim::sleep_claim_backoff;
+use crate::interpreters::common::table_maintenance::verify_pinned_table;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
 use crate::interpreters::hook::vacuum_hook::hook_vacuum_temp_files;
@@ -398,7 +398,14 @@ impl ReclusterTableInterpreter {
             return Ok(None);
         }
         let tbl = self.ctx.get_table(catalog, database, table).await?;
-        check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+        verify_pinned_table(
+            &self.ctx,
+            catalog,
+            database,
+            tbl.as_ref(),
+            self.plan.pinned_target.get(),
+        )
+        .await?;
         check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
         if tbl.cluster_key_meta().is_none() {
             return Err(ErrorCode::UnclusteredTable(format!(
@@ -441,6 +448,14 @@ impl ReclusterTableInterpreter {
         } = &self.plan;
         self.ctx.evict_table_from_cache(catalog, database, table)?;
         let tbl = self.ctx.get_table(catalog, database, table).await?;
+        verify_pinned_table(
+            &self.ctx,
+            catalog,
+            database,
+            tbl.as_ref(),
+            self.plan.pinned_target.get(),
+        )
+        .await?;
         let Ok(fuse_table) = FuseTable::try_from_table(tbl.as_ref()) else {
             return Ok(None);
         };
@@ -458,6 +473,14 @@ impl ReclusterTableInterpreter {
                 .ctx
                 .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
                 .await?;
+            verify_pinned_table(
+                &self.ctx,
+                &self.plan.catalog,
+                &self.plan.database,
+                table.as_ref(),
+                self.plan.pinned_target.get(),
+            )
+            .await?;
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
             let threshold = settings.get_segment_zone_map_full_segment_threshold()?;
             fuse_table
@@ -499,7 +522,14 @@ impl ReclusterTableInterpreter {
                     &self.plan.table,
                 )
                 .await?;
-            check_expected_table_id(table.get_id(), self.plan.expected_table_id)?;
+            verify_pinned_table(
+                &self.ctx,
+                &self.plan.catalog,
+                &self.plan.database,
+                table.as_ref(),
+                self.plan.pinned_target.get(),
+            )
+            .await?;
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
             if fuse_table.is_transient() {
                 return Ok::<_, ErrorCode>(());
@@ -557,7 +587,14 @@ impl ReclusterTableInterpreter {
             self.ctx.evict_table_from_cache(catalog, database, table)?;
         }
         let mut tbl = self.ctx.get_table(catalog, database, table).await?;
-        check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+        verify_pinned_table(
+            &self.ctx,
+            catalog,
+            database,
+            tbl.as_ref(),
+            self.plan.pinned_target.get(),
+        )
+        .await?;
         progress.init_from_table(&self.ctx, tbl.as_ref()).await;
         progress.emit(&self.ctx, "plan", round, carry.scan_cursor(), None);
         let claims =
@@ -614,7 +651,14 @@ impl ReclusterTableInterpreter {
 
             self.ctx.evict_table_from_cache(catalog, database, table)?;
             tbl = self.ctx.get_table(catalog, database, table).await?;
-            check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+            verify_pinned_table(
+                &self.ctx,
+                catalog,
+                database,
+                tbl.as_ref(),
+                self.plan.pinned_target.get(),
+            )
+            .await?;
         };
         progress.table_segments = round_plan.commit_meta().snapshot.segments.len();
         let round_info = RoundProgressInfo::from_round_plan(

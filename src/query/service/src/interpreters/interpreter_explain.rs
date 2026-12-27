@@ -336,7 +336,7 @@ impl Interpreter for ExplainInterpreter {
                         if matches!(
                             other,
                             Plan::ReclusterTable(_)
-                                | Plan::OptimizeCompactBlock { .. }
+                                | Plan::OptimizeCompactBlock(_)
                                 | Plan::Refresh(_)
                         ) =>
                     {

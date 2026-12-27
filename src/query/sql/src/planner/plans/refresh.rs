@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::TableIndexType;
@@ -23,6 +22,8 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 
+use crate::plans::MaintenanceAuthPin;
+use crate::plans::PinnedTableTarget;
 use crate::plans::maintenance_report_schema;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,21 +50,6 @@ pub enum RefreshComponentFilter {
     },
 }
 
-/// The IDs that the access check resolved the names of a plan to. Execution fails if the names
-/// resolve to other objects by then. Clones of a plan share the pin.
-#[derive(Clone, Debug, Default)]
-pub struct RefreshAuthPin<T>(Arc<OnceLock<T>>);
-
-impl<T: Copy> RefreshAuthPin<T> {
-    pub fn set(&self, val: T) {
-        let _ = self.0.set(val);
-    }
-
-    pub fn get(&self) -> Option<T> {
-        self.0.get().copied()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum RefreshScope {
     Table {
@@ -71,14 +57,13 @@ pub enum RefreshScope {
         database: String,
         table: String,
         component: RefreshComponentFilter,
-        /// Database ID and table ID.
-        pinned_target: RefreshAuthPin<(u64, u64)>,
+        pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
     },
     /// The tables of `database`, or of every database but the system ones.
     Tables {
         catalog: String,
         database: Option<String>,
-        pinned_db_id: RefreshAuthPin<u64>,
+        pinned_db_id: MaintenanceAuthPin<u64>,
     },
 }
 

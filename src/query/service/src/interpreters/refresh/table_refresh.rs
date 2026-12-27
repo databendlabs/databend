@@ -17,7 +17,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::Expr;
-use databend_common_catalog::database::Database;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
@@ -31,6 +30,7 @@ use databend_common_pipeline::core::LockGuard;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::bind_table;
+use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_sql::plans::RefreshSelection;
 use databend_common_storages_fuse::FuseTable;
@@ -48,13 +48,13 @@ use crate::interpreters::common::MaintenanceMeter;
 use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::block_count;
-use crate::interpreters::common::check_expected_table_id;
 use crate::interpreters::common::segment_claim::MAX_CONFLICT_RETRIES;
 use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
 use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::segment_claim::sleep_claim_backoff;
 use crate::interpreters::common::table_maintenance::execute_pipeline;
+use crate::interpreters::common::table_maintenance::load_maintenance_table;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::build_refresh_physical_plan;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
@@ -75,13 +75,15 @@ pub(super) const REFRESH: &str = "REFRESH";
 pub(super) struct RefreshTarget {
     pub catalog: String,
     pub database: String,
-    /// `None` for a temporary table.
-    pub database_id: Option<u64>,
     pub table: String,
-    pub table_id: u64,
+    pub pinned: PinnedTableTarget,
 }
 
 impl RefreshTarget {
+    pub const fn table_id(&self) -> u64 {
+        self.pinned.table_id
+    }
+
     pub fn label(&self) -> String {
         format!("{}.{}", self.database, self.table)
     }
@@ -91,37 +93,16 @@ impl RefreshTarget {
     }
 
     async fn load(&self, ctx: &Arc<QueryContext>) -> Result<Arc<dyn Table>> {
-        ctx.evict_table_from_cache(&self.catalog, &self.database, &self.table)?;
-        let table = ctx
-            .get_table(&self.catalog, &self.database, &self.table)
-            .await?;
-        if let Some(id) = self.database_id {
-            resolve_database(ctx, &self.catalog, &self.database, Some(id)).await?;
-        }
-        check_expected_table_id(table.get_id(), Some(self.table_id))?;
+        let table = load_maintenance_table(
+            ctx,
+            &self.catalog,
+            &self.database,
+            &self.table,
+            Some(self.pinned),
+        )
+        .await?;
         table.check_mutable_for_maintenance()?;
         Ok(table)
-    }
-}
-
-/// Resolves a database, which must have the ID `expected_id` if given.
-pub(super) async fn resolve_database(
-    ctx: &Arc<QueryContext>,
-    catalog: &str,
-    database: &str,
-    expected_id: Option<u64>,
-) -> Result<Arc<dyn Database>> {
-    let resolved = ctx
-        .get_catalog(catalog)
-        .await?
-        .get_database(&ctx.get_tenant(), database)
-        .await?;
-    let id = resolved.get_db_info().database_id.db_id;
-    match expected_id {
-        Some(expected) if id != expected => Err(ErrorCode::InvalidOperation(format!(
-            "Maintenance target changed: database '{database}' resolved to id {id}, expected {expected}"
-        ))),
-        _ => Ok(resolved),
     }
 }
 
@@ -217,7 +198,7 @@ impl CleanProof {
             RefreshCleanLedger::instance().mark_clean(
                 &ctx.get_tenant().tenant,
                 &target.catalog,
-                target.table_id,
+                target.table_id(),
                 snapshot,
                 digest,
             );
@@ -416,7 +397,7 @@ async fn refresh_table_rounds(
 
         let claimed_segments = round
             .claims
-            .claimed_segments(ctx.as_ref(), target.table_id)
+            .claimed_segments(ctx.as_ref(), target.table_id())
             .await?;
 
         let outcome = plan_unified_refresh(
@@ -457,7 +438,7 @@ async fn refresh_table_rounds(
             .collect();
         let claim_guard = match round
             .claims
-            .try_claim(ctx.clone(), target.table_id, target_segments)
+            .try_claim(ctx.clone(), target.table_id(), target_segments)
             .await?
         {
             SegmentClaimAttempt::Acquired(guard) => guard,
@@ -473,14 +454,14 @@ async fn refresh_table_rounds(
         };
 
         let exhausted = plan.exhausted_snapshot;
-        let deferred = plan.deferred_vector_after_stored;
+        let deferred = plan.deferred_size_dependent;
         let segments = plan.seg_stats.clone();
         let had_claim = claim_guard.is_some();
         let exec_res = execute(ctx, target, fuse_table, plan, claim_guard).await;
         if had_claim {
             round
                 .claims
-                .wait_released(ctx.as_ref(), target.table_id)
+                .wait_released(ctx.as_ref(), target.table_id())
                 .await;
         }
         let outcome = exec_res?;

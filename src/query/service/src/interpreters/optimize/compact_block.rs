@@ -23,17 +23,18 @@ use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_pipeline::core::LockGuard;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::bind_table;
-use databend_common_sql::plans::OptimizeCompactBlock;
+use databend_common_sql::plans::OptimizeCompactBlockPlan;
+use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_storages_fuse::operations::CompactBlocksPlan;
 use futures::future::BoxFuture;
 
-use super::CompactionDriver;
-use super::RoundPlanResult;
-use super::load_maintenance_table;
-use super::run_compaction_rounds;
+use super::compaction::CompactionDriver;
+use super::compaction::RoundPlanResult;
+use super::compaction::run_compaction_rounds;
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::table_maintenance::execute_pipeline;
+use crate::interpreters::common::table_maintenance::load_maintenance_table;
 use crate::physical_plans::CompactSource;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::build_compact_block_plan;
@@ -50,14 +51,14 @@ const COMPACT_ROUND_SEGMENT_CAP: usize = MAX_SEGMENT_LOCATIONS_PER_CLAIM / 2;
 
 pub struct OptimizeCompactBlockInterpreter {
     ctx: Arc<QueryContext>,
-    plan: OptimizeCompactBlock,
+    plan: OptimizeCompactBlockPlan,
     lock_opt: LockTableOption,
 }
 
 impl OptimizeCompactBlockInterpreter {
     pub fn try_create(
         ctx: Arc<QueryContext>,
-        plan: OptimizeCompactBlock,
+        plan: OptimizeCompactBlockPlan,
         lock_opt: LockTableOption,
     ) -> Result<Self> {
         Ok(Self {
@@ -92,7 +93,7 @@ impl OptimizeCompactBlockInterpreter {
             &self.plan.catalog,
             &self.plan.database,
             &self.plan.table,
-            self.plan.expected_table_id,
+            self.plan.pinned_target.get(),
         )
         .await?;
         let claims = self.coordinator(table.as_ref())?;
@@ -140,13 +141,13 @@ impl CompactionDriver for CompactBlockDriver<'_> {
         &self.interpreter.ctx
     }
 
-    fn target(&self) -> (&str, &str, &str, Option<u64>) {
+    fn target(&self) -> (&str, &str, &str, Option<PinnedTableTarget>) {
         let plan = &self.interpreter.plan;
         (
             &plan.catalog,
             &plan.database,
             &plan.table,
-            plan.expected_table_id,
+            plan.pinned_target.get(),
         )
     }
 

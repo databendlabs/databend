@@ -21,23 +21,52 @@ use std::sync::atomic::Ordering;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::session_type::SessionType;
+use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
+use databend_common_sql::plans::RefreshComponentFilter;
+use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
 use databend_common_storages_fuse::operations::RefreshCleanLedger;
 use databend_common_storages_fuse::operations::RefreshCommitOutcome;
+use databend_common_storages_fuse::operations::RefreshCommitReceipt;
+use databend_common_storages_fuse::operations::RefreshPlanOptions;
+use databend_common_storages_fuse::operations::plan_unified_refresh;
 use databend_query::locks::CoordinationManager;
+use databend_query::physical_plans::build_refresh_physical_plan;
+use databend_query::pipelines::executor::ExecutorSettings;
+use databend_query::pipelines::executor::PipelineCompleteExecutor;
+use databend_query::schedulers::build_query_pipeline_without_render_result_set;
+use databend_query::sessions::QueryContext;
 use databend_query::sessions::Session;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::TestFixture;
 use futures_util::TryStreamExt;
 
-use super::Env;
-use super::Result;
-use super::exec_on;
-use super::execute_refresh_plan;
-use super::fuse;
-use super::plan_all;
-use super::query_i64_col_on;
-use super::segments;
+use super::fixture::exec_on;
+use super::fixture::fuse_table;
+use super::fixture::optimize_rows;
+use super::fixture::query_i64s_on;
+use super::fixture::query_u64_row_on;
+use super::fixture::setup_fixture;
+use super::fixture::snapshot_segments;
+
+async fn execute_refresh_plan(
+    ctx: Arc<QueryContext>,
+    table: &FuseTable,
+    plan: PlannedUnifiedRefresh,
+) -> anyhow::Result<Option<RefreshCommitOutcome>> {
+    let receipt = RefreshCommitReceipt::default();
+    let phys_plan = build_refresh_physical_plan(&ctx, table, plan, Some(receipt.clone()))?;
+    let mut build_res = build_query_pipeline_without_render_result_set(&ctx, &phys_plan).await?;
+    build_res.set_max_threads(2);
+    let mut pipelines = build_res.sources_pipelines;
+    pipelines.push(build_res.main_pipeline);
+    PipelineCompleteExecutor::from_pipelines(pipelines, ExecutorSettings::try_create(ctx)?)?
+        .execute()
+        .await?;
+    let outcome = receipt.lock().take();
+    Ok(outcome)
+}
 
 fn is_expected_concurrency_error(err: &ErrorCode) -> bool {
     matches!(
@@ -72,7 +101,7 @@ async fn new_worker_session(
     fixture: &TestFixture,
     database: &str,
     enable_table_lock: u64,
-) -> Result<Arc<Session>> {
+) -> anyhow::Result<Arc<Session>> {
     let session = fixture.new_session_with_type(SessionType::Dummy).await?;
     let user = fixture.default_session().get_current_user()?;
     session.set_authed_user(user, None).await?;
@@ -85,26 +114,42 @@ async fn new_worker_session(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_refresh_superseded_by_a_concurrent_one_commits_nothing() -> Result {
-    let env = Env::setup().await?;
-    env.run(&[
+async fn test_refresh_superseded_by_a_concurrent_one_commits_nothing() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
         "CREATE TABLE t (id INT, a STRING, b STRING)",
         "INSERT INTO t VALUES (1, 'alpha', 'beta')",
         "CREATE ASYNC INVERTED INDEX idx_a ON t(a)",
         "CREATE ASYNC INVERTED INDEX idx_b ON t(b)",
-    ])
-    .await?;
-    let (ctx, table) = env.table("t").await?;
-    let plan = plan_all(ctx.clone(), fuse(&table), None).await?.unwrap();
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let (ctx, fuse) = fuse_table(&fixture, &db, "t").await?;
+    let plan = plan_unified_refresh(
+        ctx.clone(),
+        &fuse,
+        &RefreshComponentFilter::All,
+        RefreshPlanOptions::default(),
+    )
+    .await?
+    .plan
+    .unwrap();
     assert_eq!(plan.active_indexes.len(), 2);
 
-    env.run(&["OPTIMIZE TABLE t REFRESH INDEX (idx_a)"]).await?;
+    fixture
+        .execute_command("OPTIMIZE TABLE t REFRESH INDEX (idx_a)")
+        .await?;
 
-    let outcome = execute_refresh_plan(ctx, fuse(&table), plan).await?;
+    let outcome = execute_refresh_plan(ctx, &fuse, plan).await?;
     assert_eq!(outcome, Some(RefreshCommitOutcome::SupersededNoop));
+    let row = &optimize_rows(&fixture, "OPTIMIZE TABLE t REFRESH").await?[0];
     assert_eq!(
-        env.row("OPTIMIZE TABLE t REFRESH").await?.summary(),
-        ("t", "index", 1, "DONE")
+        (
+            row.components.as_str(),
+            row.refreshed_blocks,
+            row.status.as_str()
+        ),
+        ("index", 1, "DONE")
     );
     Ok(())
 }
@@ -113,69 +158,73 @@ async fn test_refresh_superseded_by_a_concurrent_one_commits_nothing() -> Result
 /// conflict resolution preserves the refreshed index on the untouched segment, never overwrites
 /// the concurrent DML on the replaced segment, and a subsequent refresh finishes cleanly.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_refresh_partial_segment_conflict_keeps_untouched_and_replans() -> Result {
-    let env = Env::setup().await?;
-    env.run(&[
+async fn test_refresh_partial_segment_conflict_keeps_untouched_and_replans() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
         "CREATE TABLE t (id INT, body STRING) ROW_PER_BLOCK = 2 BLOCK_PER_SEGMENT = 1",
         "INSERT INTO t VALUES (1, 'seg0_alpha'), (2, 'seg0_beta')",
         "INSERT INTO t VALUES (3, 'seg1_gamma'), (4, 'seg1_delta')",
         "CREATE ASYNC INVERTED INDEX idx_inv ON t(body)",
         "CREATE ASYNC NGRAM INDEX idx_ng ON t(body) gram_size = 3",
-    ])
-    .await?;
+    ] {
+        fixture.execute_command(sql).await?;
+    }
 
-    let (ctx, table) = env.table("t").await?;
-    assert_eq!(segments(fuse(&table)).await?.len(), 2);
-
-    let plan = plan_all(ctx.clone(), fuse(&table), None).await?.unwrap();
+    let (ctx, fuse) = fuse_table(&fixture, &db, "t").await?;
+    assert_eq!(snapshot_segments(&fuse).await?.len(), 2);
+    let plan = plan_unified_refresh(
+        ctx.clone(),
+        &fuse,
+        &RefreshComponentFilter::All,
+        RefreshPlanOptions::default(),
+    )
+    .await?
+    .plan
+    .unwrap();
     assert_eq!(plan.parts.len(), 2);
 
-    env.run(&["DELETE FROM t WHERE id = 4"]).await?;
+    fixture
+        .execute_command("DELETE FROM t WHERE id = 4")
+        .await?;
 
-    let cov_exprs = [
-        "count()",
-        "count_if(inverted_index_size > 0)",
-        "count_if(ngram_index_size > 0)",
-    ];
-    let before = env.fuse_block_counts("t", &cov_exprs).await?;
+    let cov_sql = format!(
+        "SELECT count(), count_if(inverted_index_size > 0), count_if(ngram_index_size > 0) FROM fuse_block('{db}', 't')"
+    );
+    let session = fixture.default_session();
+    let before = query_u64_row_on(&session, &cov_sql, 3).await?;
     assert_eq!(before[0], 2);
     assert!(before[1] < 2 && before[2] < 2);
 
-    match execute_refresh_plan(ctx, fuse(&table), plan).await? {
+    match execute_refresh_plan(ctx, &fuse, plan).await? {
         Some(RefreshCommitOutcome::Committed(_, direct, superseded)) => {
             assert!(!direct, "commit had to rebase onto the concurrent DELETE");
-            assert_eq!(
-                superseded.len(),
-                1,
-                "only the mutated segment should be superseded"
-            );
+            assert_eq!(superseded.len(), 1);
         }
         other => panic!("expected partial rebase commit, got {other:?}"),
     }
 
-    let after = env.fuse_block_counts("t", &cov_exprs).await?;
+    let after = query_u64_row_on(&session, &cov_sql, 3).await?;
     assert_eq!(after[0], 2);
-    assert!(
-        after[1] > before[1] && after[2] > before[2],
-        "partial rebase should preserve refreshed indexes on untouched segment 0"
-    );
-    let row = env.row("OPTIMIZE TABLE t REFRESH").await?;
+    assert!(after[1] > before[1] && after[2] > before[2]);
+
+    let row = &optimize_rows(&fixture, "OPTIMIZE TABLE t REFRESH").await?[0];
     if after[1] < 2 || after[2] < 2 {
-        assert_eq!(row.summary(), ("t", "index", 1, "DONE"));
-        assert_eq!(
-            env.row("OPTIMIZE TABLE t REFRESH").await?.summary(),
-            ("t", "-", 0, "CLEAN")
-        );
+        assert_eq!((row.refreshed_blocks, row.status.as_str()), (1, "DONE"));
+        let clean = &optimize_rows(&fixture, "OPTIMIZE TABLE t REFRESH").await?[0];
+        assert_eq!(clean.status, "CLEAN");
     } else {
-        assert_eq!(row.summary(), ("t", "-", 0, "CLEAN"));
+        assert_eq!(row.status, "CLEAN");
     }
-    assert_eq!(env.fuse_block_counts("t", &cov_exprs).await?, vec![2, 2, 2]);
+    assert_eq!(query_u64_row_on(&session, &cov_sql, 3).await?, vec![
+        2, 2, 2
+    ]);
     assert_eq!(
-        env.query_i64_col("SELECT id FROM t ORDER BY id").await?,
+        query_i64s_on(&session, "SELECT id FROM t ORDER BY id").await?,
         vec![1, 2, 3]
     );
     assert_eq!(
-        env.query_i64_col(
+        query_i64s_on(
+            &session,
             "SELECT id FROM t WHERE match(body, 'seg0_alpha') OR body LIKE '%gamma%' ORDER BY id"
         )
         .await?,
@@ -187,58 +236,77 @@ async fn test_refresh_partial_segment_conflict_keeps_untouched_and_replans() -> 
 /// Concurrent `OPTIMIZE TABLES REFRESH` batches on the same node skip a table already claimed
 /// by another batch (`SKIPPED_BUSY`) without corrupting or failing the rest of the batch.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_optimize_tables_skips_busy_table_claimed_by_another_batch() -> Result {
-    let env = Env::setup().await?;
-    env.run(&[
+async fn test_optimize_tables_skips_busy_table_claimed_by_another_batch() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
         "CREATE TABLE t_busy (id INT, body STRING)",
         "INSERT INTO t_busy VALUES (1, 'busy_doc')",
         "CREATE ASYNC INVERTED INDEX idx_busy ON t_busy(body)",
         "CREATE TABLE t_free (id INT, body STRING)",
         "INSERT INTO t_free VALUES (1, 'free_doc')",
         "CREATE ASYNC INVERTED INDEX idx_free ON t_free(body)",
-    ])
-    .await?;
+    ] {
+        fixture.execute_command(sql).await?;
+    }
 
-    let (ctx, busy_tbl) = env.table("t_busy").await?;
+    let (ctx, busy_fuse) = fuse_table(&fixture, &db, "t_busy").await?;
     let claim = RefreshCleanLedger::instance()
-        .try_claim_table(&ctx.get_tenant().tenant, "default", busy_tbl.get_id())
+        .try_claim_table(&ctx.get_tenant().tenant, "default", busy_fuse.get_id())
         .expect("table should be unclaimed");
 
-    let batch = format!("OPTIMIZE TABLES FROM {} REFRESH", env.database);
-    let mut rows = env.rows(&batch).await?;
+    let batch_sql = format!("OPTIMIZE TABLES FROM {db} REFRESH");
+    let mut rows = optimize_rows(&fixture, &batch_sql).await?;
     rows.sort_by(|a, b| a.table.cmp(&b.table));
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].summary(), ("t_busy", "-", 0, "SKIPPED_BUSY"));
+    assert_eq!(
+        (
+            rows[0].table.as_str(),
+            rows[0].status.as_str(),
+            rows[0].refreshed_blocks
+        ),
+        ("t_busy", "SKIPPED_BUSY", 0)
+    );
     assert!(rows[0].error.is_none());
-    assert_eq!(rows[1].summary(), ("t_free", "index", 1, "DONE"));
+    assert_eq!(
+        (
+            rows[1].table.as_str(),
+            rows[1].status.as_str(),
+            rows[1].refreshed_blocks
+        ),
+        ("t_free", "DONE", 1)
+    );
 
     drop(claim);
+    let retried = optimize_rows(&fixture, &batch_sql).await?;
+    assert_eq!(retried.len(), 1);
     assert_eq!(
-        env.row(&batch).await?.summary(),
-        ("t_busy", "index", 1, "DONE")
+        (retried[0].table.as_str(), retried[0].status.as_str()),
+        ("t_busy", "DONE")
     );
-    assert!(env.rows(&batch).await?.is_empty());
+    assert!(optimize_rows(&fixture, &batch_sql).await?.is_empty());
     Ok(())
 }
 
-/// Concurrent multi-session `OPTIMIZE TABLE`, DML (`INSERT`/`UPDATE`/`DELETE`), and indexed reads
-/// (tested both with and without table locks) must never corrupt data, drop committed writes,
-/// corrupt historical snapshots, or cause index queries to diverge from a full scan.
+/// Multi-session `OPTIMIZE TABLE`, DML (`INSERT`/`UPDATE`/`DELETE`), and indexed reads (tested
+/// both with and without table locks) must never corrupt data, drop committed writes, corrupt
+/// historical snapshots, or cause index queries to diverge from a full scan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn test_concurrent_optimize_and_dml_preserves_data_and_indexes() -> Result {
+async fn test_concurrent_optimize_and_dml_preserves_data_and_indexes() -> anyhow::Result<()> {
     for enable_table_lock in [1u64, 0u64] {
         run_concurrent_optimize_and_dml(enable_table_lock).await?;
     }
     Ok(())
 }
 
-async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
-    let env = Arc::new(Env::setup().await?);
-    env.run(&[
+async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    let fixture = Arc::new(fixture);
+    for sql in [
         "SET vector_index_build_threshold = 0",
         "CREATE TABLE t (id INT NOT NULL, body STRING NOT NULL, vec VECTOR(3) NOT NULL, geom GEOMETRY, v VARIANT) CLUSTER BY (id) ROW_PER_BLOCK = 4 BLOCK_PER_SEGMENT = 2 ENABLE_VIRTUAL_COLUMN = TRUE",
-    ])
-    .await?;
+    ] {
+        fixture.execute_command(sql).await?;
+    }
 
     let mut initial_model = BTreeMap::<i64, String>::new();
     for batch in 0..4i64 {
@@ -256,27 +324,36 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
                 id % 11
             ));
         }
-        env.run(&[&format!("INSERT INTO t VALUES {}", vals.join(", "))])
+        fixture
+            .execute_command(&format!("INSERT INTO t VALUES {}", vals.join(", ")))
             .await?;
     }
-    env.run(&[
+    for sql in [
         "CREATE ASYNC INVERTED INDEX inv_body ON t(body)",
         "CREATE ASYNC NGRAM INDEX ng_body ON t(body) gram_size = 3",
         "CREATE ASYNC VECTOR INDEX vec_idx ON t(vec) distance = 'l2'",
         "CREATE ASYNC SPATIAL INDEX sp_idx ON t(geom)",
         "OPTIMIZE TABLE t REFRESH",
-    ])
-    .await?;
+    ] {
+        fixture.execute_command(sql).await?;
+    }
 
-    let snap_before = env.latest_snapshot_id("t").await?;
+    let (_, pre_fuse) = fuse_table(&fixture, &db, "t").await?;
+    let snap_before = pre_fuse
+        .read_table_snapshot()
+        .await?
+        .unwrap()
+        .snapshot_id
+        .simple()
+        .to_string();
+
     let stop = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
 
     for worker in 0..2usize {
-        let (env, stop) = (env.clone(), stop.clone());
+        let (fixture, db, stop) = (fixture.clone(), db.clone(), stop.clone());
         handles.push(GlobalIORuntime::instance().spawn(async move {
-            let session =
-                new_worker_session(&env.fixture, &env.database, enable_table_lock).await?;
+            let session = new_worker_session(&fixture, &db, enable_table_lock).await?;
             let cmds = [
                 "OPTIMIZE TABLE t",
                 "OPTIMIZE TABLE t COMPACT, REFRESH",
@@ -295,10 +372,9 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
     }
 
     {
-        let (env, stop) = (env.clone(), stop.clone());
+        let (fixture, db, stop) = (fixture.clone(), db.clone(), stop.clone());
         handles.push(GlobalIORuntime::instance().spawn(async move {
-            let session =
-                new_worker_session(&env.fixture, &env.database, enable_table_lock).await?;
+            let session = new_worker_session(&fixture, &db, enable_table_lock).await?;
             let mut step = 0usize;
             while !stop.load(Ordering::Relaxed) {
                 let tok = step % 7;
@@ -308,14 +384,10 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
                 } else {
                     format!("SELECT id FROM t WHERE body LIKE '%tok{tok} common%'")
                 };
-                match query_i64_col_on(&session, &sql).await {
+                match query_i64s_on(&session, &sql).await {
                     Ok(ids) => {
                         let unique: HashSet<_> = ids.iter().copied().collect();
-                        assert_eq!(
-                            ids.len(),
-                            unique.len(),
-                            "lock={enable_table_lock} duplicate ids during concurrent read"
-                        );
+                        assert_eq!(ids.len(), unique.len(), "duplicate ids during read");
                     }
                     Err(err) => assert!(
                         is_expected_concurrency_error(&err),
@@ -328,9 +400,9 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
     }
 
     let writer_handle = {
-        let (env, stop) = (env.clone(), stop.clone());
+        let (fixture, db, stop) = (fixture.clone(), db.clone(), stop.clone());
         GlobalIORuntime::instance().spawn(async move {
-            let session = new_worker_session(&env.fixture, &env.database, enable_table_lock).await?;
+            let session = new_worker_session(&fixture, &db, enable_table_lock).await?;
             let mut committed = BTreeMap::<i64, Option<String>>::new();
             let ctx_label = format!("lock={enable_table_lock} dml");
             for step in 0..12i64 {
@@ -384,21 +456,19 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
     }
 
     for _ in 0..4 {
-        let rows = env.rows("OPTIMIZE TABLE t").await?;
+        let rows = optimize_rows(&fixture, "OPTIMIZE TABLE t").await?;
         assert!(rows.iter().all(|r| r.status != "FAILED"), "{rows:?}");
         if rows.iter().all(|r| r.status == "CLEAN") {
             break;
         }
     }
-    let clean = env.rows("OPTIMIZE TABLE t").await?;
+    let clean = optimize_rows(&fixture, "OPTIMIZE TABLE t").await?;
     assert!(
         clean.iter().all(|r| r.status == "CLEAN"),
         "lock={enable_table_lock} expected convergence to CLEAN, got {clean:?}"
     );
 
-    // 1. Exact row-by-row equality against ground-truth model.
-    let got_blocks: Vec<_> = env
-        .fixture
+    let got_blocks: Vec<_> = fixture
         .execute_query("SELECT id, body, v['k']::INT FROM t ORDER BY id")
         .await?
         .try_collect()
@@ -414,30 +484,18 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
             assert!(got.insert(id, body).is_none(), "duplicate id {id}");
         }
     }
-    assert_eq!(
-        got, expected,
-        "lock={enable_table_lock} table contents diverged from committed DML model"
-    );
+    assert_eq!(got, expected);
 
-    // 2. 100% index and virtual-column coverage across every block.
-    let nums = env
-        .fuse_block_counts("t", &[
-            "count()",
-            "count_if(inverted_index_size > 0)",
-            "count_if(ngram_index_size > 0)",
-            "count_if(vector_index_size > 0)",
-            "count_if(spatial_index_size > 0)",
-            "count_if(virtual_column_size > 0)",
-        ])
-        .await?;
-    assert!(nums[0] > 0);
+    let check_session = new_worker_session(&fixture, &db, enable_table_lock).await?;
+    let cov_sql = format!(
+        "SELECT count(), count_if(inverted_index_size > 0), count_if(ngram_index_size > 0), count_if(vector_index_size > 0), count_if(spatial_index_size > 0), count_if(virtual_column_size > 0) FROM fuse_block('{db}', 't')"
+    );
+    let nums = query_u64_row_on(&check_session, &cov_sql, 6).await?;
     assert!(
-        nums.iter().all(|&n| n == nums[0]),
-        "lock={enable_table_lock} incomplete index coverage: {nums:?}"
+        nums[0] > 0 && nums.iter().all(|&n| n == nums[0]),
+        "{nums:?}"
     );
 
-    // 3. Every index type (inverted, ngram, spatial, vector) matches ground-truth model.
-    let check_session = new_worker_session(&env.fixture, &env.database, enable_table_lock).await?;
     for tok in 0..7i64 {
         let mut exp_ids: Vec<i64> = expected
             .keys()
@@ -445,22 +503,26 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
             .filter(|id| id % 7 == tok)
             .collect();
         exp_ids.sort_unstable();
-        let inv_ids = query_i64_col_on(
-            &check_session,
-            &format!("SELECT id FROM t WHERE match(body, 'tok{tok}') ORDER BY id"),
-        )
-        .await?;
-        let ng_ids = query_i64_col_on(
-            &check_session,
-            &format!("SELECT id FROM t WHERE body LIKE '%tok{tok} common%' ORDER BY id"),
-        )
-        .await?;
-        assert_eq!(inv_ids, exp_ids, "inverted index mismatch for tok{tok}");
-        assert_eq!(ng_ids, exp_ids, "ngram index mismatch for tok{tok}");
+        assert_eq!(
+            query_i64s_on(
+                &check_session,
+                &format!("SELECT id FROM t WHERE match(body, 'tok{tok}') ORDER BY id")
+            )
+            .await?,
+            exp_ids
+        );
+        assert_eq!(
+            query_i64s_on(
+                &check_session,
+                &format!("SELECT id FROM t WHERE body LIKE '%tok{tok} common%' ORDER BY id")
+            )
+            .await?,
+            exp_ids
+        );
     }
     let exp_sp: Vec<i64> = expected.keys().copied().filter(|id| id % 10 == 0).collect();
     assert_eq!(
-        query_i64_col_on(
+        query_i64s_on(
             &check_session,
             "SELECT id FROM t WHERE ST_INTERSECTS(geom, to_geometry('POINT(0 0)')) ORDER BY id",
         )
@@ -468,7 +530,7 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
         exp_sp
     );
     assert!(
-        !query_i64_col_on(
+        !query_i64s_on(
             &check_session,
             "SELECT id FROM t ORDER BY l2_distance(vec, [0, 0, 1]::VECTOR(3)) LIMIT 3",
         )
@@ -476,11 +538,10 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
         .is_empty()
     );
 
-    // 4. Historical snapshot captured before concurrency still returns exact initial rows.
     let mut exp_initial: Vec<i64> = initial_model.keys().copied().collect();
     exp_initial.sort_unstable();
     assert_eq!(
-        query_i64_col_on(
+        query_i64s_on(
             &check_session,
             &format!("SELECT id FROM t AT (SNAPSHOT => '{snap_before}') ORDER BY id"),
         )
@@ -493,7 +554,7 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
         .filter(|id| id % 7 == 1)
         .collect();
     assert_eq!(
-        query_i64_col_on(
+        query_i64s_on(
             &check_session,
             &format!(
                 "SELECT id FROM t AT (SNAPSHOT => '{snap_before}') WHERE body LIKE '%tok1 common%' ORDER BY id"
@@ -505,31 +566,33 @@ async fn run_concurrent_optimize_and_dml(enable_table_lock: u64) -> Result {
     Ok(())
 }
 
-/// Concurrent index DDL (`CREATE OR REPLACE` / `DROP`) racing with `OPTIMIZE TABLE` must never
-/// corrupt block metadata, lose rows, or resurrect a dropped index.
+/// Concurrent index DDL (`CREATE OR REPLACE`) racing with `OPTIMIZE TABLE` must never corrupt
+/// block metadata or lose rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_optimize_concurrent_index_ddl_safety() -> Result {
-    let env = Arc::new(Env::setup().await?);
-    env.run(&[
+async fn test_optimize_concurrent_index_ddl_safety() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    let fixture = Arc::new(fixture);
+    for sql in [
         "CREATE TABLE t (id INT NOT NULL, body STRING NOT NULL) CLUSTER BY (id) ROW_PER_BLOCK = 2",
         "INSERT INTO t VALUES (1, 'alpha needle'), (2, 'beta stone')",
         "INSERT INTO t VALUES (3, 'gamma needle'), (4, 'delta stone')",
         "CREATE ASYNC INVERTED INDEX inv_body ON t(body)",
         "CREATE ASYNC NGRAM INDEX ng_body ON t(body) gram_size = 3",
-    ])
-    .await?;
+    ] {
+        fixture.execute_command(sql).await?;
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (opt_env, opt_stop) = (env.clone(), stop.clone());
+    let (opt_fixture, opt_db, opt_stop) = (fixture.clone(), db.clone(), stop.clone());
     let opt_task = GlobalIORuntime::instance().spawn(async move {
-        let session = new_worker_session(&opt_env.fixture, &opt_env.database, 0).await?;
+        let session = new_worker_session(&opt_fixture, &opt_db, 0).await?;
         while !opt_stop.load(Ordering::Relaxed) {
             exec_allow_conflict(&session, "OPTIMIZE TABLE t", "concurrent index DDL").await;
         }
         Ok::<_, anyhow::Error>(())
     });
 
-    let ddl_session = new_worker_session(&env.fixture, &env.database, 0).await?;
+    let ddl_session = new_worker_session(&fixture, &db, 0).await?;
     for round in 0..6 {
         let gram = if round % 2 == 0 { 4 } else { 3 };
         for sql in [
@@ -542,13 +605,13 @@ async fn test_optimize_concurrent_index_ddl_safety() -> Result {
     stop.store(true, Ordering::Relaxed);
     opt_task.await??;
 
-    env.run(&["OPTIMIZE TABLE t"]).await?;
+    fixture.execute_command("OPTIMIZE TABLE t").await?;
     assert_eq!(
-        query_i64_col_on(&ddl_session, "SELECT id FROM t ORDER BY id").await?,
+        query_i64s_on(&ddl_session, "SELECT id FROM t ORDER BY id").await?,
         vec![1, 2, 3, 4]
     );
     assert_eq!(
-        query_i64_col_on(
+        query_i64s_on(
             &ddl_session,
             "SELECT id FROM t WHERE match(body, 'needle') ORDER BY id"
         )
@@ -556,7 +619,7 @@ async fn test_optimize_concurrent_index_ddl_safety() -> Result {
         vec![1, 3]
     );
     assert_eq!(
-        query_i64_col_on(
+        query_i64s_on(
             &ddl_session,
             "SELECT id FROM t WHERE body LIKE '%needle%' ORDER BY id"
         )
@@ -567,26 +630,39 @@ async fn test_optimize_concurrent_index_ddl_safety() -> Result {
 }
 
 /// `OPTIMIZE TABLE` (`COMPACT`, `COMPACT SEGMENT`, `REFRESH` including ngram & virtual columns)
-/// must never acquire or wait on `LockKey::Table`.
+/// never acquires or waits on `LockKey::Table`.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_optimize_does_not_hold_or_wait_on_table_lock() -> Result {
-    let env = Env::setup().await?;
-    env.seed_all_index_table("t_nolock", "nl").await?;
+async fn test_optimize_does_not_hold_or_wait_on_table_lock() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
+        "SET compact_newest_data_wait_secs = 0",
+        "SET vector_index_build_threshold = 0",
+        "CREATE TABLE t_nolock (id INT NOT NULL, body STRING NOT NULL, vec VECTOR(3) NOT NULL, geom GEOMETRY NOT NULL, v VARIANT NOT NULL) ROW_PER_BLOCK = 2 BLOCK_PER_SEGMENT = 4 ENABLE_VIRTUAL_COLUMN = TRUE",
+        "INSERT INTO t_nolock VALUES (1, 'alpha one', [1, 0, 0], to_geometry('POINT(0 0)'), '{\"k\": 1}')",
+        "INSERT INTO t_nolock VALUES (2, 'beta two', [0, 1, 0], to_geometry('POINT(1 1)'), '{\"k\": 2}')",
+        "INSERT INTO t_nolock VALUES (3, 'gamma three', [0, 0, 1], to_geometry('POINT(2 2)'), '{\"k\": 3}'), (4, 'delta four', [1, 1, 0], to_geometry('POINT(3 3)'), '{\"k\": 4}')",
+        "CREATE ASYNC INVERTED INDEX inv_nl ON t_nolock(body)",
+        "CREATE ASYNC NGRAM INDEX ng_nl ON t_nolock(body) gram_size = 3",
+        "CREATE ASYNC VECTOR INDEX vec_nl ON t_nolock(vec) distance = 'l2'",
+        "CREATE ASYNC SPATIAL INDEX sp_nl ON t_nolock(geom)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
 
-    let (holder_ctx, tbl) = env.table("t_nolock").await?;
+    let (holder_ctx, fuse) = fuse_table(&fixture, &db, "t_nolock").await?;
     let table_lock = holder_ctx
         .clone()
-        .acquire_table_lock_by_id("default", tbl.get_id(), &LockTableOption::LockWithRetry)
+        .acquire_table_lock_by_id("default", fuse.get_id(), &LockTableOption::LockWithRetry)
         .await?
         .expect("table lock enabled by default");
 
-    let rows = env.rows("OPTIMIZE TABLE t_nolock COMPACT, REFRESH").await?;
+    let rows = optimize_rows(&fixture, "OPTIMIZE TABLE t_nolock COMPACT, REFRESH").await?;
     assert_eq!(rows.len(), 2);
     assert_eq!(
         (
             rows[0].action.as_str(),
             rows[0].status.as_str(),
-            rows[0].blocks
+            (rows[0].blocks_before, rows[0].blocks_after)
         ),
         ("COMPACT", "DONE", (3, 2))
     );
@@ -595,19 +671,26 @@ async fn test_optimize_does_not_hold_or_wait_on_table_lock() -> Result {
         ("REFRESH", "DONE")
     );
 
-    env.append_two_full_segments("t_nolock").await?;
-    assert_eq!(env.segments("t_nolock").await?.len(), 3);
-    let seg_rows = env
-        .rows("OPTIMIZE TABLE t_nolock COMPACT SEGMENT, REFRESH")
-        .await?;
+    for sql in [
+        "INSERT INTO t_nolock VALUES (5, 'eps five', [0, 1, 1], to_geometry('POINT(4 4)'), '{\"k\": 5}'), (6, 'zeta six', [1, 0, 1], to_geometry('POINT(5 5)'), '{\"k\": 6}')",
+        "INSERT INTO t_nolock VALUES (7, 'eta seven', [1, 1, 1], to_geometry('POINT(6 6)'), '{\"k\": 7}'), (8, 'theta eight', [0, 0, 0], to_geometry('POINT(7 7)'), '{\"k\": 8}')",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let (_, before_seg_fuse) = fuse_table(&fixture, &db, "t_nolock").await?;
+    assert_eq!(snapshot_segments(&before_seg_fuse).await?.len(), 3);
+
+    let seg_rows =
+        optimize_rows(&fixture, "OPTIMIZE TABLE t_nolock COMPACT SEGMENT, REFRESH").await?;
     assert_eq!(
         (seg_rows[0].action.as_str(), seg_rows[0].status.as_str()),
         ("COMPACT SEGMENT", "DONE")
     );
-    assert_eq!(env.segments("t_nolock").await?.len(), 1);
-    let seg_clean = env
-        .rows("OPTIMIZE TABLE t_nolock COMPACT SEGMENT, REFRESH")
-        .await?;
+    let (_, after_seg_fuse) = fuse_table(&fixture, &db, "t_nolock").await?;
+    assert_eq!(snapshot_segments(&after_seg_fuse).await?.len(), 1);
+
+    let seg_clean =
+        optimize_rows(&fixture, "OPTIMIZE TABLE t_nolock COMPACT SEGMENT, REFRESH").await?;
     assert_eq!(
         (seg_clean[0].status.as_str(), seg_clean[1].status.as_str()),
         ("CLEAN", "CLEAN")
@@ -619,51 +702,49 @@ async fn test_optimize_does_not_hold_or_wait_on_table_lock() -> Result {
 /// While a segment claim is held on one segment, DML proceeds unblocked and concurrent
 /// `OPTIMIZE TABLE ... REFRESH` skips the claimed segment without falsely certifying clean.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_optimize_segment_claims_cooperate_without_blocking_dml() -> Result {
-    let env = Env::setup().await?;
-    env.run(&[
+async fn test_optimize_segment_claims_cooperate_without_blocking_dml() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
         "CREATE TABLE t_claim (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 1 BLOCK_PER_SEGMENT = 1",
         "INSERT INTO t_claim VALUES (1, 'seg0_doc')",
         "INSERT INTO t_claim VALUES (2, 'seg1_doc')",
         "CREATE ASYNC INVERTED INDEX inv_cl ON t_claim(body)",
         "CREATE ASYNC NGRAM INDEX ng_cl ON t_claim(body) gram_size = 3",
-    ])
-    .await?;
-    let (claim_ctx, claim_tbl) = env.table("t_claim").await?;
-    let claim_segs = segments(fuse(&claim_tbl)).await?;
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let (claim_ctx, claim_fuse) = fuse_table(&fixture, &db, "t_claim").await?;
+    let claim_segs = snapshot_segments(&claim_fuse).await?;
     assert_eq!(claim_segs.len(), 2);
     let seg_claim = CoordinationManager::instance()
-        .try_segment_claim(claim_ctx.clone(), claim_tbl.get_id(), vec![
+        .try_segment_claim(claim_ctx.clone(), claim_fuse.get_id(), vec![
             claim_segs[0].0.clone(),
         ])
         .await?
         .expect("segment 0 should be claimable");
 
-    assert_eq!(
-        env.row("OPTIMIZE TABLE t_claim REFRESH").await?.summary(),
-        ("t_claim", "index", 1, "DONE")
-    );
-    env.run(&["UPDATE t_claim SET body = 'seg0_updated' WHERE id = 1"])
+    let r1 = &optimize_rows(&fixture, "OPTIMIZE TABLE t_claim REFRESH").await?[0];
+    assert_eq!((r1.refreshed_blocks, r1.status.as_str()), (1, "DONE"));
+    fixture
+        .execute_command("UPDATE t_claim SET body = 'seg0_updated' WHERE id = 1")
         .await?;
     drop(seg_claim);
     CoordinationManager::instance()
-        .wait_query_segment_claims_released(claim_ctx.as_ref(), claim_tbl.get_id())
+        .wait_query_segment_claims_released(claim_ctx.as_ref(), claim_fuse.get_id())
         .await;
 
+    let r2 = &optimize_rows(&fixture, "OPTIMIZE TABLE t_claim REFRESH").await?[0];
+    assert_eq!((r2.refreshed_blocks, r2.status.as_str()), (1, "DONE"));
+    let r3 = &optimize_rows(&fixture, "OPTIMIZE TABLE t_claim REFRESH").await?[0];
+    assert_eq!(r3.status, "CLEAN");
     assert_eq!(
-        env.row("OPTIMIZE TABLE t_claim REFRESH").await?.summary(),
-        ("t_claim", "index", 1, "DONE")
-    );
-    assert_eq!(
-        env.row("OPTIMIZE TABLE t_claim REFRESH").await?.status,
-        "CLEAN"
-    );
-    assert_eq!(
-        env.fuse_block_counts("t_claim", &[
-            "count()",
-            "count_if(inverted_index_size > 0)",
-            "count_if(ngram_index_size > 0)",
-        ])
+        query_u64_row_on(
+            &fixture.default_session(),
+            &format!(
+                "SELECT count(), count_if(inverted_index_size > 0), count_if(ngram_index_size > 0) FROM fuse_block('{db}', 't_claim')"
+            ),
+            3,
+        )
         .await?,
         vec![2, 2, 2]
     );
@@ -673,27 +754,32 @@ async fn test_optimize_segment_claims_cooperate_without_blocking_dml() -> Result
 /// Bounded multi-round `REFRESH` commits in chunks of `compact_max_block_selection` so long
 /// refreshes never risk losing all progress or expiring writer leases.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_refresh_commits_in_bounded_rounds() -> Result {
-    let env = Env::setup().await?;
-    env.run(&[
+async fn test_refresh_commits_in_bounded_rounds() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
         "CREATE TABLE t_batch (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 1 BLOCK_PER_SEGMENT = 1",
         "INSERT INTO t_batch VALUES (1, 'b1'), (2, 'b2'), (3, 'b3'), (4, 'b4'), (5, 'b5')",
         "CREATE ASYNC INVERTED INDEX inv_b ON t_batch(body)",
-    ])
-    .await?;
-    let snaps_before = env.snapshot_count("t_batch").await?;
-    env.run(&["SET compact_max_block_selection = 2"]).await?;
-    let row = env.row("OPTIMIZE TABLE t_batch REFRESH").await?;
-    env.run(&["UNSET compact_max_block_selection"]).await?;
-    let snaps_after = env.snapshot_count("t_batch").await?;
-    assert_eq!(row.summary(), ("t_batch", "index", 5, "DONE"));
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let session = fixture.default_session();
+    let snap_sql = format!("SELECT count() FROM fuse_snapshot('{db}', 't_batch')");
+    let snaps_before = query_u64_row_on(&session, &snap_sql, 1).await?[0];
+
+    fixture
+        .execute_command("SET compact_max_block_selection = 2")
+        .await?;
+    let row = &optimize_rows(&fixture, "OPTIMIZE TABLE t_batch REFRESH").await?[0];
+    fixture
+        .execute_command("UNSET compact_max_block_selection")
+        .await?;
+    let snaps_after = query_u64_row_on(&session, &snap_sql, 1).await?[0];
+
+    assert_eq!((row.refreshed_blocks, row.status.as_str()), (5, "DONE"));
+    assert_eq!(snaps_after - snaps_before, 3);
     assert_eq!(
-        snaps_after - snaps_before,
-        3,
-        "5 blocks with batch size 2 should commit across 3 bounded rounds (2 + 2 + 1)"
-    );
-    assert_eq!(
-        env.row("OPTIMIZE TABLE t_batch REFRESH").await?.status,
+        optimize_rows(&fixture, "OPTIMIZE TABLE t_batch REFRESH").await?[0].status,
         "CLEAN"
     );
     Ok(())

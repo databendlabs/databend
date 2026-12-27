@@ -18,8 +18,15 @@ mod plan;
 mod processor;
 mod scan;
 
-pub use ledger::*;
-pub use part::*;
-pub use plan::*;
+pub use ledger::RefreshCleanLedger;
+pub use ledger::TableRefreshClaimGuard;
+pub use ledger::compute_refresh_digest;
+pub use part::ComponentBlockCounts;
+pub use part::SegmentRefreshStats;
+pub use part::UnifiedRefreshPartInfo;
+pub use part::VirtualRefreshMode;
+pub use plan::PlannedUnifiedRefresh;
+pub use plan::RefreshPlanOptions;
+pub use plan::plan_unified_refresh;
 pub use processor::UnifiedRefreshPipelineParams;
 pub(crate) use processor::project_columns;

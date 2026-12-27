@@ -290,6 +290,74 @@ SELECT id, label FROM t_ngram_then_stored WHERE body LIKE '%fusion%'
 ----
 1 L_1
 
+# Split block Ngram capability: unnamed REFRESH skips split blocks cleanly, whereas explicit named
+# REFRESH INDEX (ng_ns) / REFRESH NGRAM INDEX rejects split blocks via validate_block (error 1002).
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX ng_ns ON t_ngram_then_stored(body) gram_size = 4
+
+statement ok
+OPTIMIZE TABLE t_ngram_then_stored REFRESH
+
+statement error 1002
+OPTIMIZE TABLE t_ngram_then_stored REFRESH INDEX (ng_ns)
+
+statement error 1002
+REFRESH NGRAM INDEX ng_ns ON t_ngram_then_stored
+
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX ng_ns ON t_ngram_then_stored(body) gram_size = 3
+
+# Vector size_dependent capability: below threshold inspects as CLEAN; STORED materialization grows
+# block_size past BLOCK_SIZE_THRESHOLD and keeps clean-ledger deferred so the next pass builds it.
+statement ok
+SET vector_index_build_threshold = 10000
+
+statement ok
+CREATE TABLE t_stored_vec (id INT NOT NULL, emb VECTOR(4) NOT NULL) BLOCK_SIZE_THRESHOLD = 1000
+
+statement ok
+INSERT INTO t_stored_vec VALUES (1, [1.0, 0.0, 0.0, 0.0]::VECTOR(4)), (2, [0.0, 1.0, 0.0, 0.0]::VECTOR(4))
+
+statement ok
+CREATE ASYNC VECTOR INDEX v_sv ON t_stored_vec(emb) distance = 'l2'
+
+statement ok
+OPTIMIZE TABLE t_stored_vec REFRESH
+
+query I
+SELECT count_if(vector_index_size > 0) FROM fuse_block('test_optimize_table_ee', 't_stored_vec')
+----
+0
+
+query TTTTIIITIIIT
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+----
+
+statement ok
+ALTER TABLE t_stored_vec ADD COLUMN pad STRING AS (repeat('x', 500)) STORED
+
+statement ok
+OPTIMIZE TABLE t_stored_vec REFRESH
+
+query II
+SELECT (SELECT count_if(block_location LIKE '%/_cg/%') FROM fuse_column('test_optimize_table_ee', 't_stored_vec') WHERE column_name = 'pad'),
+       count_if(vector_index_size > 0)
+FROM fuse_block('test_optimize_table_ee', 't_stored_vec')
+----
+1 0
+
+statement ok
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+
+query I
+SELECT count_if(vector_index_size > 0) FROM fuse_block('test_optimize_table_ee', 't_stored_vec')
+----
+1
+
+query TTTTIIITIIIT
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+----
+
 statement ok
 UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold, enable_experimental_clone_table)
 

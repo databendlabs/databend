@@ -497,11 +497,10 @@ impl InterpreterFactory {
             Plan::OptimizeCompactSegment(compact_segment) => Ok(Arc::new(
                 OptimizeCompactSegmentInterpreter::try_create(ctx, *compact_segment.clone())?,
             )),
-            Plan::OptimizeCompactBlock { s_expr } => {
-                let compact = s_expr.plan().clone().try_into()?;
+            Plan::OptimizeCompactBlock(compact) => {
                 Ok(Arc::new(OptimizeCompactBlockInterpreter::try_create(
                     ctx,
-                    compact,
+                    *compact.clone(),
                     LockTableOption::LockWithRetry,
                 )?))
             }

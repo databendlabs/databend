@@ -15,10 +15,9 @@
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_expression::DataSchemaRef;
 
-use crate::plans::Operator;
-use crate::plans::PhysicalOperator;
+use crate::plans::MaintenanceAuthPin;
+use crate::plans::PinnedTableTarget;
 use crate::plans::Plan;
-use crate::plans::RelOp;
 use crate::plans::maintenance_report_schema;
 
 /// The maintenance of one table in several stages, run in order.
@@ -31,6 +30,7 @@ pub struct OptimizePlan {
     pub catalog: String,
     pub database: String,
     pub table: String,
+    pub pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
     pub stages: Vec<Plan>,
 }
 
@@ -45,28 +45,15 @@ pub struct OptimizeCompactSegmentPlan {
     pub catalog: String,
     pub database: String,
     pub table: String,
-    pub expected_table_id: Option<u64>,
+    pub pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
     pub num_segment_limit: Option<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct OptimizeCompactBlock {
+#[derive(Clone, Debug)]
+pub struct OptimizeCompactBlockPlan {
     pub catalog: String,
     pub database: String,
     pub table: String,
-    /// Automatic maintenance must not follow a name reused by another table.
-    pub expected_table_id: Option<u64>,
+    pub pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
     pub limit: CompactionLimits,
 }
-
-impl Operator for OptimizeCompactBlock {
-    fn rel_op(&self) -> RelOp {
-        RelOp::CompactBlock
-    }
-
-    fn arity(&self) -> usize {
-        0
-    }
-}
-
-impl PhysicalOperator for OptimizeCompactBlock {}

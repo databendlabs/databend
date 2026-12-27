@@ -21,17 +21,18 @@ use databend_common_catalog::table::TableExt;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::LockGuard;
 use databend_common_sql::plans::OptimizeCompactSegmentPlan;
+use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::CompactSegmentsPlan;
 use futures::future::BoxFuture;
 
-use super::CompactionDriver;
-use super::RoundPlanResult;
-use super::load_maintenance_table;
-use super::run_compaction_rounds;
+use super::compaction::CompactionDriver;
+use super::compaction::RoundPlanResult;
+use super::compaction::run_compaction_rounds;
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::table_maintenance::execute_pipeline;
+use crate::interpreters::common::table_maintenance::load_maintenance_table;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 
@@ -52,7 +53,7 @@ impl OptimizeCompactSegmentInterpreter {
             &self.plan.catalog,
             &self.plan.database,
             &self.plan.table,
-            self.plan.expected_table_id,
+            self.plan.pinned_target.get(),
         )
         .await?;
         table.check_mutable_for_maintenance()?;
@@ -125,13 +126,13 @@ impl CompactionDriver for CompactSegmentDriver<'_> {
         &self.interpreter.ctx
     }
 
-    fn target(&self) -> (&str, &str, &str, Option<u64>) {
+    fn target(&self) -> (&str, &str, &str, Option<PinnedTableTarget>) {
         let plan = &self.interpreter.plan;
         (
             &plan.catalog,
             &plan.database,
             &plan.table,
-            plan.expected_table_id,
+            plan.pinned_target.get(),
         )
     }
 

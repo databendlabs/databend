@@ -12,20 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Table-index definitions, dirty-state predicates, and artifact builders.
+//! Pluggable secondary-index lifecycle handlers and registry (`Inverted`, `Vector`, `Ngram`, `Spatial`).
 
-mod assemble;
-mod build;
-mod inverted_index;
-mod meta;
-mod plan;
+mod handler;
+mod inverted;
+mod ngram;
+mod presence;
+mod registry;
+mod spatial;
+mod spec;
+mod vector;
 
-pub(crate) use assemble::IndexArtifactAssembler;
-pub(crate) use meta::IndexArtifact;
-pub(crate) use meta::IndexSpec;
-pub(crate) use plan::IndexPresence;
-pub(crate) use plan::build_index_specs;
-pub(crate) use plan::load_existing_bloom_meta;
-pub(crate) use plan::load_existing_spatial_meta;
-pub(crate) use plan::needs_ngram_refresh;
-pub(crate) use plan::needs_spatial_refresh;
+pub(crate) use handler::BlockIndexState;
+pub(crate) use handler::InspectContext;
+pub(crate) use presence::IndexPresence;
+pub(crate) use registry::create_block_index_specs;
+pub(crate) use registry::create_column_group_index_specs;
+pub(crate) use registry::has_size_dependent_index;
+pub(crate) use registry::hash_index_refresh_configs;
+pub(crate) use registry::is_refreshable_index;
+pub(crate) use registry::matches_ast_index_type;
+pub(crate) use spec::BuiltIndexArtifact;
+pub(crate) use spec::IndexArtifactAssembler;
+pub(crate) use spec::IndexSpec;
+pub(crate) use spec::build_index_specs;
+pub(crate) use spec::probe_storage_dirty_indexes;

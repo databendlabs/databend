@@ -85,7 +85,6 @@ use crate::SegmentLocation;
 use crate::io::BlockReader;
 use crate::io::block_index::BlockIndexMergeSource;
 use crate::io::block_index::BlockIndexSpec;
-use crate::io::block_index::create_block_index_specs;
 use crate::operations::TtlDrop;
 use crate::operations::recluster::base::DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW;
 use crate::operations::recluster::base::DEFAULT_RECLUSTER_SEGMENT_LIMIT;
@@ -112,6 +111,7 @@ use crate::operations::recluster::base::range_wave_budgets;
 use crate::operations::recluster::base::select_scalar_segments;
 use crate::operations::recluster::base::split_windows_by_block_limit;
 use crate::operations::stored_leaf_column_ids;
+use crate::operations::table_index::create_block_index_specs;
 use crate::statistics::RangeMaxTree;
 
 const RANGE_WINDOW_MAX_BLOCKS: usize = 8_192;

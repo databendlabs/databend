@@ -684,7 +684,7 @@ impl QueryEntry {
             // DDL: Heavy actions.
             Plan::Optimize(_)
             | Plan::OptimizeCompactSegment(_)
-            | Plan::OptimizeCompactBlock { .. }
+            | Plan::OptimizeCompactBlock(_)
             | Plan::VacuumTable(_)
             | Plan::VacuumTables(_)
             | Plan::VacuumAll(_)

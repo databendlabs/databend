@@ -515,7 +515,6 @@ fn expr_is_replay_safe<K: ExprKind>(expr: &Expr<K>) -> bool {
         | RelOp::Udaf
         | RelOp::AsyncFunction
         | RelOp::MergeInto
-        | RelOp::CompactBlock
         | RelOp::MutationSource => false,
     };
     op_is_safe

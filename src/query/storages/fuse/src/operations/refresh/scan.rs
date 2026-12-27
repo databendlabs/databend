@@ -15,14 +15,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use databend_common_ast::ast;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_sql::plans::RefreshSelection;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -135,7 +133,7 @@ pub(super) fn resolve_index_specs(
         meta.indexes
             .values()
             .filter(|index| {
-                index.index_type != TableIndexType::Bloom
+                table_index::is_refreshable_index(index)
                     && index
                         .column_ids
                         .iter()
@@ -156,18 +154,12 @@ pub(super) fn resolve_index_specs(
                 let index = meta.indexes.get(name).ok_or_else(|| {
                     ErrorCode::RefreshIndexError(format!("{prefix} {name} does not exist"))
                 })?;
-                if let Some(expected_ast_type) = expected_type {
-                    let expected = match expected_ast_type {
-                        ast::TableIndexType::Inverted => TableIndexType::Inverted,
-                        ast::TableIndexType::Ngram => TableIndexType::Ngram,
-                        ast::TableIndexType::Vector => TableIndexType::Vector,
-                        ast::TableIndexType::Spatial => TableIndexType::Spatial,
-                    };
-                    if index.index_type != expected && index.index_type != TableIndexType::Bloom {
-                        return Err(ErrorCode::RefreshIndexError(format!(
-                            "Index {name} is not a {expected} index"
-                        )));
-                    }
+                if let Some(expected_type) = expected_type
+                    && !table_index::matches_ast_index_type(index, *expected_type)
+                {
+                    return Err(ErrorCode::RefreshIndexError(format!(
+                        "Index {name} is not a {expected_type} index"
+                    )));
                 }
             }
             names.clone()

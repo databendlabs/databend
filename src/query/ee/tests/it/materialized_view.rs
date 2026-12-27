@@ -360,6 +360,15 @@ async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Resul
     let (table, status, error) = optimize().await?;
     assert_eq!((table.as_str(), status.as_str()), ("mv", "FAILED"));
     assert!(error.contains("Permission denied"), "{error}");
+    for sql in [
+        "OPTIMIZE TABLE mv_dst.mv REFRESH",
+        "OPTIMIZE TABLE mv_dst.mv REFRESH VIRTUAL COLUMN",
+        "OPTIMIZE TABLE mv_dst.mv COMPACT",
+        "OPTIMIZE TABLE mv_dst.mv COMPACT SEGMENT",
+    ] {
+        let err = fixture.execute_command(sql).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
+    }
 
     user.grants.grant_privileges(
         &database("mv_src"),
@@ -368,6 +377,13 @@ async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Resul
     set_meta_user(&session, user).await?;
     let (table, status, _) = optimize().await?;
     assert_eq!((table.as_str(), status.as_str()), ("mv", "DONE"));
+    for sql in [
+        "OPTIMIZE TABLE mv_dst.mv COMPACT",
+        "OPTIMIZE TABLE mv_dst.mv COMPACT SEGMENT",
+        "OPTIMIZE TABLE mv_dst.mv REFRESH VIRTUAL COLUMN OVERWRITE",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
     let view = catalog.get_table(&tenant, "mv_dst", "mv").await?;
     assert_eq!(view.get_table_info().meta.statistics.number_of_rows, 1);
     Ok(())

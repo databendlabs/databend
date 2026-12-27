@@ -32,7 +32,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchema;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipeline;
@@ -70,10 +69,9 @@ use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 use crate::operations::TableMutationAggregator;
 use crate::operations::create_column_group_block_builder;
-use crate::operations::ensure_legacy_block;
 use crate::operations::rewritten_column_group;
 use crate::operations::stored_column;
-use crate::operations::table_index::IndexArtifact;
+use crate::operations::table_index::BuiltIndexArtifact;
 use crate::operations::table_index::IndexArtifactAssembler;
 use crate::operations::table_index::IndexSpec;
 use crate::operations::table_index::build_index_specs;
@@ -95,7 +93,7 @@ struct RefreshSharedConfig {
     base_reader: Arc<BlockReader>,
     stream_ctx: Option<StreamContext>,
     read_settings: ReadSettings,
-    index_specs: Vec<Arc<IndexSpec>>,
+    index_specs: Arc<Vec<Arc<IndexSpec>>>,
     assembler: IndexArtifactAssembler,
     vc_fields: Vec<usize>,
     vc_template: Option<VirtualColumnBuilder>,
@@ -114,7 +112,7 @@ struct BlockWork {
 struct BuiltBlockArtifacts {
     part: UnifiedRefreshPartInfo,
     stored_block: Option<BlockSerialization>,
-    index_artifacts: Vec<IndexArtifact>,
+    index_artifacts: Vec<BuiltIndexArtifact>,
     virtual_state: Option<VirtualColumnState>,
 }
 
@@ -183,13 +181,10 @@ impl Processor for UnifiedRefreshProcessor {
                     return Ok(Event::Finished);
                 };
                 let part = UnifiedRefreshPartInfo::from_part(&part_ptr)?.clone();
-                if part.missing_indexes.iter().any(|&idx| {
-                    config
-                        .index_specs
-                        .get(idx as usize)
-                        .is_some_and(|spec| spec.index.index_type == TableIndexType::Ngram)
-                }) {
-                    ensure_legacy_block(&part.block_meta, "ngram index refresh")?;
+                for &idx in &part.missing_indexes {
+                    if let Some(spec) = config.index_specs.get(idx as usize) {
+                        spec.handler.validate_block(&part.block_meta)?;
+                    }
                 }
 
                 let mut stored_indices = Vec::new();
@@ -374,7 +369,6 @@ impl Processor for UnifiedRefreshProcessor {
         };
         let index_artifacts = if work.part.has_index() {
             config.assembler.build_for_block(
-                &config.index_specs,
                 &work.part.missing_indexes,
                 &work.union_projection,
                 &work.part.block_meta.location.0,
@@ -576,15 +570,16 @@ impl FuseTable {
         } else {
             None
         };
-        let index_specs = if params.index_names.is_empty() {
+        let index_specs = Arc::new(if params.index_names.is_empty() {
             Vec::new()
         } else {
             build_index_specs(self, &params.index_names, true)?
-        };
+        });
         let read_settings = ReadSettings::from_ctx(&ctx)?;
         let assembler = IndexArtifactAssembler::create(
             ctx.clone(),
             self,
+            index_specs.clone(),
             read_settings,
             params.table_meta_timestamps,
         );

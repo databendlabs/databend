@@ -25,6 +25,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
 use databend_common_meta_app::schema::is_materialized_view_engine;
+use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_sql::plans::RefreshPlan;
 use databend_common_sql::plans::RefreshScope;
 use databend_common_storages_fuse::FuseTable;
@@ -38,13 +39,13 @@ use super::table_refresh::explain_table_refresh;
 use super::table_refresh::is_known_clean;
 use super::table_refresh::refresh_table;
 use super::table_refresh::refresh_table_for_batch;
-use super::table_refresh::resolve_database;
 use crate::interpreters::Interpreter;
 use crate::interpreters::access::check_refresh_mv_source_access;
 use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
-use crate::interpreters::common::check_expected_table_id;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
+use crate::interpreters::common::table_maintenance::resolve_database;
+use crate::interpreters::common::table_maintenance::verify_pinned_table;
 use crate::interpreters::optimize::MaintenanceExplain;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -150,17 +151,18 @@ impl RefreshInterpreter {
         let ctx = &self.ctx;
         let pinned = pinned_target.get();
         let table = ctx.get_table(catalog, database, name).await?;
-        check_expected_table_id(table.get_id(), pinned.map(|(_, table_id)| table_id))?;
+        verify_pinned_table(ctx, catalog, database, table.as_ref(), pinned).await?;
         FuseTable::try_from_table(table.as_ref()).map_err(|_| {
             ErrorCode::TableEngineNotSupported(format!(
                 "REFRESH is not supported for the table '{database}.{name}'. Table engine: '{}'",
                 table.engine()
             ))
         })?;
-        let database_id = if table.is_temp() {
+        let is_temp = table.is_temp();
+        let database_id = if is_temp {
             None
         } else {
-            let expected = pinned.map(|(database_id, _)| database_id);
+            let expected = pinned.and_then(|p| p.database_id);
             let resolved = resolve_database(ctx, catalog, database, expected).await?;
             Some(resolved.get_db_info().database_id.db_id)
         };
@@ -168,9 +170,12 @@ impl RefreshInterpreter {
         let target = RefreshTarget {
             catalog: catalog.clone(),
             database: database.clone(),
-            database_id,
             table: name.clone(),
-            table_id: table.get_id(),
+            pinned: PinnedTableTarget {
+                database_id,
+                table_id: table.get_id(),
+                is_temp: Some(is_temp),
+            },
         };
         let request = RefreshRequest {
             component: component.clone(),
@@ -208,7 +213,7 @@ impl RefreshInterpreter {
                 index + 1,
                 target.label()
             ));
-            let claim = ledger.try_claim_table(&tenant, &target.catalog, target.table_id);
+            let claim = ledger.try_claim_table(&tenant, &target.catalog, target.table_id());
             let report = if claim.is_none() {
                 target.report(MaintenanceStatus::SkippedBusy)
             } else {
@@ -301,12 +306,16 @@ impl RefreshInterpreter {
                     continue;
                 }
                 let info = table.get_table_info();
+                let db_id = db.get_db_info().database_id.db_id;
                 found.push((info.meta.statistics.compressed_data_bytes, RefreshTarget {
                     catalog: catalog.clone(),
                     database: db.name().to_string(),
-                    database_id: Some(db.get_db_info().database_id.db_id),
                     table: info.name.clone(),
-                    table_id: table.get_id(),
+                    pinned: PinnedTableTarget {
+                        database_id: Some(db_id),
+                        table_id: table.get_id(),
+                        is_temp: Some(false),
+                    },
                 }));
             }
         }

@@ -18,7 +18,6 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::OptimizePlan;
 use databend_common_sql::plans::Plan;
 use futures::future::BoxFuture;
@@ -33,12 +32,11 @@ use crate::interpreters::common::MaintenanceMeter;
 use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::block_count;
+use crate::interpreters::common::table_maintenance::load_maintenance_table;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextQueryState;
-use crate::sessions::TableContextTableAccess;
-use crate::sessions::TableContextTableManagement;
 
 /// Runs the stages of an `OPTIMIZE TABLE` in order and reports each. Each commits on its own,
 /// so that a conflict or an abort of a later stage keeps what the earlier ones did.
@@ -68,10 +66,10 @@ impl OptimizeInterpreter {
             catalog,
             database,
             table,
+            pinned_target,
             ..
         } = &self.plan;
-        self.ctx.evict_table_from_cache(catalog, database, table)?;
-        self.ctx.get_table(catalog, database, table).await
+        load_maintenance_table(&self.ctx, catalog, database, table, pinned_target.get()).await
     }
 
     async fn run_stage(
@@ -134,12 +132,10 @@ impl Interpreter for OptimizeInterpreter {
                             RefreshInterpreter::try_create(self.ctx.clone(), *plan.clone())?;
                         reports.extend(refresh.refresh().await?);
                     }
-                    Plan::OptimizeCompactBlock { s_expr } => {
-                        let compact_plan: OptimizeCompactBlock =
-                            s_expr.plan().clone().try_into()?;
+                    Plan::OptimizeCompactBlock(plan) => {
                         let compact = OptimizeCompactBlockInterpreter::try_create(
                             self.ctx.clone(),
-                            compact_plan,
+                            *plan.clone(),
                             LockTableOption::LockWithRetry,
                         )?;
                         reports.push(self.run_stage(action, compact.run_compact()).await?);

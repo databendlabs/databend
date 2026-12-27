@@ -12,195 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Table-index spec builder, dirty-state predicates, and adaptive prefix-LIST presence checker.
+//! Adaptive object-existence verifier for manifest-tracked secondary index files.
+//!
+//! Switches hot directory prefixes from individual `stat` calls to a bounded paginated `LIST`
+//! once `PREFIX_LIST_THRESHOLD` objects in that directory need verification.
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
-use databend_common_expression::TableSchemaRef;
-use databend_common_meta_app::schema::TableIndex;
-use databend_common_meta_app::schema::TableIndexType;
-use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::BloomIndex;
-use databend_storages_common_index::BloomIndexMeta;
-use databend_storages_common_index::SpatialIndexMeta;
-use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::SpatialStatistics;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::iter;
 use opendal::ErrorKind;
 use opendal::Operator;
 
-use crate::FUSE_TBL_INVERTED_INDEX_PREFIX_V2;
-use crate::FUSE_TBL_VECTOR_INDEX_PREFIX_V2;
-use crate::FuseTable;
-use crate::io::TableMetaLocationGenerator;
-use crate::io::read::bloom::block_filter_reader::load_index_meta;
-use crate::io::read::load_spatial_index_meta;
-use crate::operations::table_index::inverted_index::RefreshInvertedIndex;
-use crate::operations::table_index::meta::IndexSpec;
-
-/// Switch an index-v2 directory prefix from individual `stat` calls to a paginated `LIST`
-/// (1,000 objects per request) once this many objects in that prefix need verification.
 const PREFIX_LIST_THRESHOLD: usize = 128;
 
-/// Builds sorted, deduplicated [`IndexSpec`]s from `index_names`.
-///
-/// Both coordinator planning and distributed workers call this with the same sorted
-/// `index_names`, keeping per-part `missing_indexes: Vec<u16>` indices aligned across nodes.
-pub(crate) fn build_index_specs(
-    table: &FuseTable,
-    index_names: &[String],
-    load_inverted_builders: bool,
-) -> Result<Vec<Arc<IndexSpec>>> {
-    let schema = table.schema();
-    let operator = table.get_operator();
-    let mut specs = Vec::with_capacity(index_names.len());
-    for name in index_names.iter().collect::<BTreeSet<_>>() {
-        let index = table
-            .get_table_info()
-            .meta
-            .indexes
-            .get(name)
-            .ok_or_else(|| ErrorCode::RefreshIndexError(format!("Index: {name} not found")))?;
-        if index.index_type == TableIndexType::Bloom {
-            return Err(ErrorCode::RefreshIndexError(format!(
-                "BLOOM index {name} is not supported by this release and cannot be refreshed"
-            )));
-        }
-        let fields = index
-            .column_ids
-            .iter()
-            .map(|id| {
-                schema
-                    .fields()
-                    .iter()
-                    .position(|field| field.column_id() == *id)
-                    .ok_or_else(|| {
-                        ErrorCode::RefreshIndexError(format!(
-                            "Index {name} references missing column {id}"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let inverted = if load_inverted_builders && index.index_type == TableIndexType::Inverted {
-            Some(RefreshInvertedIndex::try_create_blocking(&operator, index)?)
-        } else {
-            None
-        };
-        specs.push(Arc::new(IndexSpec {
-            index: index.clone(),
-            schema: Arc::new(schema.project(&fields)),
-            fields,
-            inverted,
-        }));
-    }
-    Ok(specs)
+/// An index object recorded in `BlockMeta` whose existence and byte length must match on storage.
+#[derive(Clone, Debug)]
+pub(crate) struct ObjectCheck {
+    pub path: String,
+    pub expected_size: u64,
+    /// Optional directory component (e.g. `_i_i_v2`, `_i_v_v2`) eligible for batch prefix `LIST`.
+    pub list_dir_marker: Option<&'static str>,
 }
 
-pub(crate) fn needs_ngram_refresh(
-    index: &TableIndex,
-    schema: &TableSchemaRef,
-    bloom: Option<&BloomIndexMeta>,
-) -> Result<bool> {
-    let Some(meta) = bloom else {
-        return Ok(true);
-    };
-    let args = FuseTable::create_ngram_index_args(
-        &BTreeMap::from([(index.name.clone(), index.clone())]),
-        schema,
-        false,
-    )?;
-    Ok(!args.iter().all(|arg| {
-        let name = BloomIndex::build_filter_ngram_name(
-            arg.column_id(),
-            arg.gram_size(),
-            arg.bloom_size(),
-            arg.hash_algorithm(),
-        );
-        meta.columns.iter().any(|(column, _)| column == &name)
-    }))
-}
-
-pub(crate) fn needs_spatial_refresh(
-    block: &BlockMeta,
-    index: &TableIndex,
-    spatial: Option<&SpatialIndexMeta>,
-) -> bool {
-    let stats = block.spatial_stats.as_ref();
-    let is_proven_unindexable = |id: &ColumnId| {
-        block.row_count == 0
-            || stats
-                .and_then(|s| s.get(id))
-                .is_some_and(SpatialStatistics::is_unindexable)
-    };
-    if !index.column_ids.is_empty() && index.column_ids.iter().all(is_proven_unindexable) {
-        return false;
-    }
-    let Some(meta) = spatial else {
-        return true;
-    };
-    meta.metadata.get(&index.name) != Some(&index.version)
-        || !index.column_ids.iter().all(|id| {
-            is_proven_unindexable(id)
-                || (meta.columns.iter().any(|(name, _)| name == &id.to_string())
-                    && stats.is_some_and(|stats| stats.contains_key(id)))
-        })
-}
-
-/// The file with the bloom and ngram filters of `block`.
-pub(crate) fn bloom_index_path(block: &BlockMeta) -> String {
-    match &block.bloom_filter_index_location {
-        Some((path, _)) => path.clone(),
-        None => TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(
-            &block.location.0,
-        ),
-    }
-}
-
-pub(crate) async fn load_existing_bloom_meta(
-    operator: &Operator,
-    block: &BlockMeta,
-    policy: CachePolicy,
-) -> Result<Option<Arc<BloomIndexMeta>>> {
-    let path = bloom_index_path(block);
-    let stat = match operator.stat(&path).await {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let meta =
-        load_index_meta(operator.clone(), &path, stat.content_length(), None, policy).await?;
-    Ok(Some(meta))
-}
-
-pub(crate) async fn load_existing_spatial_meta(
-    operator: &Operator,
-    block: &BlockMeta,
-    policy: CachePolicy,
-) -> Result<Option<Arc<SpatialIndexMeta>>> {
-    let Some(location) = &block.spatial_index_location else {
-        return Ok(None);
-    };
-    match operator.stat(&location.0).await {
-        Ok(_) => Ok(Some(
-            load_spatial_index_meta(operator.clone(), &location.0, policy).await?,
-        )),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Verifies inverted/vector index objects exist with expected sizes, promoting hot v2
-/// directory prefixes from per-object `stat` to a bounded paginated `LIST`.
 pub(crate) struct IndexPresence {
     operator: Operator,
     ctx: Option<Arc<dyn TableContext>>,
@@ -239,13 +78,13 @@ impl IndexPresence {
 
     pub(crate) async fn find_missing(
         &mut self,
-        checks: &[(usize, u16, String, u64)],
+        checks: &[(usize, u16, ObjectCheck)],
         concurrency: usize,
         eager: bool,
     ) -> Result<Vec<(usize, u16)>> {
         let mut pending: HashMap<&str, usize> = HashMap::new();
-        for (_, _, path, _) in checks {
-            if let Some(prefix) = index_v2_prefix(path)
+        for (_, _, check) in checks {
+            if let Some(prefix) = listable_prefix(&check.path, check.list_dir_marker)
                 && !self.listed.contains_key(prefix)
             {
                 *pending.entry(prefix).or_insert(0) += 1;
@@ -273,30 +112,31 @@ impl IndexPresence {
 
         let mut missing = Vec::new();
         let mut stat_jobs = Vec::new();
-        for (slot, spec_idx, path, expected_size) in checks {
-            if let Some(prefix) = index_v2_prefix(path) {
+        for (slot, spec_idx, check) in checks {
+            if let Some(prefix) = listable_prefix(&check.path, check.list_dir_marker) {
                 match self.listed.get(prefix) {
-                    Some(Some(entries)) => match entries.get(path.trim_start_matches('/')).copied()
-                    {
-                        None => {
-                            missing.push((*slot, *spec_idx));
-                            continue;
-                        }
-                        Some(size) if size > 0 => {
-                            if size != *expected_size {
+                    Some(Some(entries)) => {
+                        match entries.get(check.path.trim_start_matches('/')).copied() {
+                            None => {
                                 missing.push((*slot, *spec_idx));
+                                continue;
                             }
-                            continue;
+                            Some(size) if size > 0 => {
+                                if size != check.expected_size {
+                                    missing.push((*slot, *spec_idx));
+                                }
+                                continue;
+                            }
+                            Some(_) => {}
                         }
-                        Some(_) => {}
-                    },
+                    }
                     Some(None) => {}
                     None => {
                         *self.seen.entry(prefix.to_string()).or_insert(0) += 1;
                     }
                 }
             }
-            stat_jobs.push((*slot, *spec_idx, path.clone(), *expected_size));
+            stat_jobs.push((*slot, *spec_idx, check.path.clone(), check.expected_size));
         }
 
         if !stat_jobs.is_empty() {
@@ -322,12 +162,10 @@ impl IndexPresence {
     }
 }
 
-fn index_v2_prefix(path: &str) -> Option<&str> {
+fn listable_prefix<'a>(path: &'a str, marker: Option<&str>) -> Option<&'a str> {
+    let marker = marker?;
     let prefix = &path[..=path.rfind('/')?];
-    prefix
-        .split('/')
-        .any(|s| s == FUSE_TBL_INVERTED_INDEX_PREFIX_V2 || s == FUSE_TBL_VECTOR_INDEX_PREFIX_V2)
-        .then_some(prefix)
+    prefix.split('/').any(|seg| seg == marker).then_some(prefix)
 }
 
 async fn list_prefix_sizes(
@@ -381,7 +219,17 @@ mod tests {
     use opendal::services::Memory;
 
     use super::*;
+    use crate::FUSE_TBL_INVERTED_INDEX_PREFIX_V2;
+    use crate::FUSE_TBL_VECTOR_INDEX_PREFIX_V2;
     use crate::io::TableMetaLocationGenerator;
+
+    fn inv_check(path: String, expected_size: u64) -> ObjectCheck {
+        ObjectCheck {
+            path,
+            expected_size,
+            list_dir_marker: Some(FUSE_TBL_INVERTED_INDEX_PREFIX_V2),
+        }
+    }
 
     #[tokio::test]
     async fn test_presence_checker_switches_to_prefix_list_and_handles_clones() -> Result<()> {
@@ -404,10 +252,12 @@ mod tests {
 
         let mut presence = IndexPresence::new(operator.clone(), None, 100);
         presence.threshold = 3;
-        // Small non-eager batch stays on `stat`; wrong expected size marks slot 1 missing.
         let m1 = presence
             .find_missing(
-                &[(0, 0, p1_a.clone(), 3), (1, 0, p1_b.clone(), 99)],
+                &[
+                    (0, 0, inv_check(p1_a.clone(), 3)),
+                    (1, 0, inv_check(p1_b.clone(), 99)),
+                ],
                 4,
                 false,
             )
@@ -415,15 +265,14 @@ mod tests {
         assert_eq!(m1, vec![(1, 0)]);
         assert_eq!(presence.listed_count(), 0);
 
-        // Next batch promotes table 42's prefix to LIST while leaving clone source (1 check) on stat.
         let m2 = presence
             .find_missing(
                 &[
-                    (0, 0, p1_a, 3),
-                    (1, 0, p1_b, 4),
-                    (2, 0, p1_c, 1),
-                    (3, 0, p1_missing, 1),
-                    (4, 0, p2_a, 2),
+                    (0, 0, inv_check(p1_a, 3)),
+                    (1, 0, inv_check(p1_b, 4)),
+                    (2, 0, inv_check(p1_c, 1)),
+                    (3, 0, inv_check(p1_missing, 1)),
+                    (4, 0, inv_check(p2_a, 2)),
                 ],
                 4,
                 true,
@@ -454,32 +303,43 @@ mod tests {
         let missing = presence
             .find_missing(
                 &[
-                    (0, 0, paths[0].clone(), 2),
-                    (1, 0, paths[1].clone(), 99),
-                    (2, 0, absent, 2),
+                    (0, 0, inv_check(paths[0].clone(), 2)),
+                    (1, 0, inv_check(paths[1].clone(), 99)),
+                    (2, 0, inv_check(absent, 2)),
                 ],
                 4,
                 true,
             )
             .await?;
         assert_eq!(missing, vec![(1, 0), (2, 0)]);
-        // Oversized prefix (>4 entries) bailed out of LIST and cached `None` to avoid re-listing.
         assert_eq!(presence.listed_count(), 0);
         assert_eq!(presence.listed.get("1/7/_i_i_v2/v1/"), Some(&None));
         Ok(())
     }
 
     #[test]
-    fn test_index_v2_prefix_extracts_version_directories() {
+    fn test_listable_prefix_extracts_version_directories() {
         let ts = TableMetaTimestamps::new(None, Duration::zero());
         let loc_gen = TableMetaLocationGenerator::new("1/42".to_string());
         let inv = loc_gen.gen_inverted_index_v2_location("v1", ts);
         let (vec, _) = loc_gen.gen_vector_index_v2_location("v2", ts);
         let ((blk, _), _) = loc_gen.gen_block_location(ts);
 
-        assert_eq!(index_v2_prefix(&inv), Some("1/42/_i_i_v2/v1/"));
-        assert_eq!(index_v2_prefix(&vec), Some("1/42/_i_v_v2/v2/"));
-        assert_eq!(index_v2_prefix("bundle"), None);
-        assert_eq!(index_v2_prefix(&blk), None);
+        assert_eq!(
+            listable_prefix(&inv, Some(FUSE_TBL_INVERTED_INDEX_PREFIX_V2)),
+            Some("1/42/_i_i_v2/v1/")
+        );
+        assert_eq!(
+            listable_prefix(&vec, Some(FUSE_TBL_VECTOR_INDEX_PREFIX_V2)),
+            Some("1/42/_i_v_v2/v2/")
+        );
+        assert_eq!(
+            listable_prefix("bundle", Some(FUSE_TBL_INVERTED_INDEX_PREFIX_V2)),
+            None
+        );
+        assert_eq!(
+            listable_prefix(&blk, Some(FUSE_TBL_INVERTED_INDEX_PREFIX_V2)),
+            None
+        );
     }
 }

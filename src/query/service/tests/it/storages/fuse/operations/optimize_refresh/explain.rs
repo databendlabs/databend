@@ -12,21 +12,69 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::Env;
-use super::Result;
+use databend_common_storages_fuse::FuseTable;
+use databend_query::test_kits::TestFixture;
+use futures_util::TryStreamExt;
+
+use super::fixture::fuse_table;
+use super::fixture::setup_fixture;
+
+async fn explain(fixture: &TestFixture, db: &str, sql: &str) -> anyhow::Result<String> {
+    let blocks: Vec<_> = fixture.execute_query(sql).await?.try_collect().await?;
+    let mut lines = Vec::new();
+    for block in &blocks {
+        for r in 0..block.num_rows() {
+            let line = block
+                .get_by_offset(0)
+                .index(r)
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .replace(db, "<db>");
+            lines.push(line);
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+async fn list_table_files(fuse: &FuseTable) -> anyhow::Result<Vec<String>> {
+    let prefix = format!("{}/", fuse.meta_location_generator().prefix());
+    let mut files: Vec<String> = fuse
+        .get_operator()
+        .list_with(&prefix)
+        .recursive(true)
+        .await?
+        .into_iter()
+        .map(|entry| entry.path().to_string())
+        .collect();
+    files.sort();
+    Ok(files)
+}
 
 /// Pins logical and physical `EXPLAIN` plan shapes for `OPTIMIZE TABLE`, `COMPACT`,
 /// `COMPACT SEGMENT`, `RECLUSTER`, `REFRESH`, and `OPTIMIZE TABLES`, and proves `EXPLAIN`
 /// (including `COMPACT SEGMENT`) never writes segment or stats files to storage.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_optimize_explain_plan_shapes() -> Result {
-    let env = Env::setup().await?;
-    env.run(&["SET max_threads = 4"]).await?;
-    env.seed_all_index_table("t_plain", "plain").await?;
+async fn test_optimize_explain_plan_shapes() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
+        "SET max_threads = 4",
+        "SET compact_newest_data_wait_secs = 0",
+        "SET vector_index_build_threshold = 0",
+        "CREATE TABLE t_plain (id INT NOT NULL, body STRING NOT NULL, vec VECTOR(3) NOT NULL, geom GEOMETRY NOT NULL, v VARIANT NOT NULL) ROW_PER_BLOCK = 2 BLOCK_PER_SEGMENT = 4 ENABLE_VIRTUAL_COLUMN = TRUE",
+        "INSERT INTO t_plain VALUES (1, 'alpha one', [1, 0, 0], to_geometry('POINT(0 0)'), '{\"k\": 1}')",
+        "INSERT INTO t_plain VALUES (2, 'beta two', [0, 1, 0], to_geometry('POINT(1 1)'), '{\"k\": 2}')",
+        "INSERT INTO t_plain VALUES (3, 'gamma three', [0, 0, 1], to_geometry('POINT(2 2)'), '{\"k\": 3}'), (4, 'delta four', [1, 1, 0], to_geometry('POINT(3 3)'), '{\"k\": 4}')",
+        "CREATE ASYNC INVERTED INDEX inv_plain ON t_plain(body)",
+        "CREATE ASYNC NGRAM INDEX ng_plain ON t_plain(body) gram_size = 3",
+        "CREATE ASYNC VECTOR INDEX vec_plain ON t_plain(vec) distance = 'l2'",
+        "CREATE ASYNC SPATIAL INDEX sp_plain ON t_plain(geom)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
 
     assert_eq!(
-        env.explain("EXPLAIN (LOGICAL) OPTIMIZE TABLE t_plain")
-            .await?,
+        explain(&fixture, &db, "EXPLAIN (LOGICAL) OPTIMIZE TABLE t_plain").await?,
         "\
 OptimizeTable: default.<db>.t_plain
 ├── Stage 1/2: OptimizeCompactBlock: default.<db>.t_plain
@@ -34,7 +82,7 @@ OptimizeTable: default.<db>.t_plain
     );
 
     assert_eq!(
-        env.explain("EXPLAIN OPTIMIZE TABLE t_plain").await?,
+        explain(&fixture, &db, "EXPLAIN OPTIMIZE TABLE t_plain").await?,
         "\
 OptimizeTable: <db>.t_plain
 ├── Stage 1/2: COMPACT
@@ -58,10 +106,11 @@ OptimizeTable: <db>.t_plain
             └── coordination: segment_claims (max_segments_per_round: 128)"
     );
 
-    env.run(&["SET compact_max_block_selection = 2"]).await?;
+    fixture
+        .execute_command("SET compact_max_block_selection = 2")
+        .await?;
     assert_eq!(
-        env.explain("EXPLAIN OPTIMIZE TABLE t_plain REFRESH")
-            .await?,
+        explain(&fixture, &db, "EXPLAIN OPTIMIZE TABLE t_plain REFRESH").await?,
         "\
 CommitSink
 └── RefreshSource
@@ -73,11 +122,13 @@ CommitSink
     ├── virtual_segments: 2
     └── coordination: segment_claims (max_segments_per_round: 128)"
     );
-    env.run(&["UNSET compact_max_block_selection"]).await?;
+    fixture
+        .execute_command("UNSET compact_max_block_selection")
+        .await?;
 
-    env.run(&["OPTIMIZE TABLE t_plain"]).await?;
+    fixture.execute_command("OPTIMIZE TABLE t_plain").await?;
     assert_eq!(
-        env.explain("EXPLAIN OPTIMIZE TABLE t_plain").await?,
+        explain(&fixture, &db, "EXPLAIN OPTIMIZE TABLE t_plain").await?,
         "\
 OptimizeTable: <db>.t_plain
 ├── Stage 1/2: COMPACT
@@ -87,11 +138,21 @@ OptimizeTable: <db>.t_plain
     );
 
     // COMPACT SEGMENT EXPLAIN must match exact plan shape and write zero files to storage.
-    env.append_two_full_segments("t_plain").await?;
-    let files_before = env.list_table_files("t_plain").await?;
+    for sql in [
+        "INSERT INTO t_plain VALUES (5, 'eps five', [0, 1, 1], to_geometry('POINT(4 4)'), '{\"k\": 5}'), (6, 'zeta six', [1, 0, 1], to_geometry('POINT(5 5)'), '{\"k\": 6}')",
+        "INSERT INTO t_plain VALUES (7, 'eta seven', [1, 1, 1], to_geometry('POINT(6 6)'), '{\"k\": 7}'), (8, 'theta eight', [0, 0, 0], to_geometry('POINT(7 7)'), '{\"k\": 8}')",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let (_, plain_fuse) = fuse_table(&fixture, &db, "t_plain").await?;
+    let files_before = list_table_files(&plain_fuse).await?;
     assert_eq!(
-        env.explain("EXPLAIN OPTIMIZE TABLE t_plain COMPACT SEGMENT")
-            .await?,
+        explain(
+            &fixture,
+            &db,
+            "EXPLAIN OPTIMIZE TABLE t_plain COMPACT SEGMENT"
+        )
+        .await?,
         "\
 CommitSink
 └── CompactSegment
@@ -100,30 +161,42 @@ CommitSink
     ├── stopped_at_limit: false
     └── coordination: segment_claims (max_segments_per_round: 128)"
     );
-    let files_after = env.list_table_files("t_plain").await?;
+    let files_after = list_table_files(&plain_fuse).await?;
     assert_eq!(
         files_before, files_after,
         "EXPLAIN COMPACT SEGMENT must not write any files to storage"
     );
 
-    env.run(&["OPTIMIZE TABLE t_plain COMPACT SEGMENT"]).await?;
+    fixture
+        .execute_command("OPTIMIZE TABLE t_plain COMPACT SEGMENT")
+        .await?;
     assert_eq!(
-        env.explain("EXPLAIN OPTIMIZE TABLE t_plain COMPACT SEGMENT")
-            .await?,
+        explain(
+            &fixture,
+            &db,
+            "EXPLAIN OPTIMIZE TABLE t_plain COMPACT SEGMENT"
+        )
+        .await?,
         "CompactSegmentNoOp"
     );
 
     // Clustered table: 3-stage expansion and canonical reordering.
-    env.run(&[
+    for sql in [
         "CREATE TABLE t_clustered (id INT NOT NULL, body STRING NOT NULL) CLUSTER BY (id) ROW_PER_BLOCK = 2 BLOCK_PER_SEGMENT = 4",
         "INSERT INTO t_clustered VALUES (1, 'one'), (3, 'three')",
         "INSERT INTO t_clustered VALUES (2, 'two')",
         "INSERT INTO t_clustered VALUES (4, 'four')",
         "CREATE ASYNC INVERTED INDEX inv_cl ON t_clustered(body)",
-    ])
-    .await?;
+    ] {
+        fixture.execute_command(sql).await?;
+    }
     assert_eq!(
-        env.explain("EXPLAIN (LOGICAL) OPTIMIZE TABLE t_clustered REFRESH INDEX (inv_cl) LIMIT 10, RECLUSTER FINAL LIMIT 5, COMPACT LIMIT 2").await?,
+        explain(
+            &fixture,
+            &db,
+            "EXPLAIN (LOGICAL) OPTIMIZE TABLE t_clustered REFRESH INDEX (inv_cl) LIMIT 10, RECLUSTER FINAL LIMIT 5, COMPACT LIMIT 2"
+        )
+        .await?,
         "\
 OptimizeTable: default.<db>.t_clustered
 ├── Stage 1/3: OptimizeCompactBlock: default.<db>.t_clustered (segment_limit=2)
@@ -131,7 +204,7 @@ OptimizeTable: default.<db>.t_clustered
 └── Stage 3/3: Refresh: default.<db>.t_clustered (components=INDEX (inv_cl), limit=10)"
     );
     assert_eq!(
-        env.explain("EXPLAIN OPTIMIZE TABLE t_clustered").await?,
+        explain(&fixture, &db, "EXPLAIN OPTIMIZE TABLE t_clustered").await?,
         "\
 OptimizeTable: <db>.t_clustered
 ├── Stage 1/3: COMPACT
@@ -166,10 +239,11 @@ OptimizeTable: <db>.t_clustered
     );
 
     assert_eq!(
-        env.explain(&format!(
-            "EXPLAIN OPTIMIZE TABLES FROM {} REFRESH LIMIT 50",
-            env.database
-        ))
+        explain(
+            &fixture,
+            &db,
+            &format!("EXPLAIN OPTIMIZE TABLES FROM {db} REFRESH LIMIT 50")
+        )
         .await?,
         "\
 RefreshTables
@@ -178,8 +252,7 @@ RefreshTables
 └── coordination: segment_claims (max_segments_per_round: 128)"
     );
     assert_eq!(
-        env.explain("EXPLAIN (LOGICAL) OPTIMIZE TABLES REFRESH")
-            .await?,
+        explain(&fixture, &db, "EXPLAIN (LOGICAL) OPTIMIZE TABLES REFRESH").await?,
         "RefreshTables: default.*"
     );
     Ok(())

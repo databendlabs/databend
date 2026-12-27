@@ -36,18 +36,18 @@ use databend_common_meta_app::schema::is_materialized_view_engine;
 
 use crate::binder::Binder;
 use crate::normalize_identifier;
-use crate::optimizer::ir::SExpr;
+use crate::plans::MaintenanceAuthPin;
 use crate::plans::MaintenanceTarget;
-use crate::plans::OptimizeCompactBlock;
+use crate::plans::OptimizeCompactBlockPlan;
 use crate::plans::OptimizeCompactSegmentPlan;
 use crate::plans::OptimizePlan;
+use crate::plans::PinnedTableTarget;
 use crate::plans::Plan;
 use crate::plans::ReclusterPlan;
 use crate::plans::RefreshComponentFilter;
 use crate::plans::RefreshPlan;
 use crate::plans::RefreshScope;
 use crate::plans::RefreshSelection;
-use crate::plans::RelOperator;
 
 impl Binder {
     #[async_backtrace::framed]
@@ -66,16 +66,13 @@ impl Binder {
         } else {
             order_actions(&stmt.actions)?
         };
-        let needs_table = actions.len() > 1
-            || actions
-                .iter()
-                .any(|action| matches!(action, OptimizeTableAction::Recluster { .. }));
+        let needs_table = actions
+            .iter()
+            .any(|action| matches!(action, OptimizeTableAction::Recluster { .. }));
         if needs_table && loaded_table.is_none() {
             loaded_table = Some(self.ctx.get_table(&catalog, &database, &table).await?);
         }
-        let expected_table_id = (actions.len() > 1)
-            .then(|| loaded_table.as_ref().map(|t| t.get_id()))
-            .flatten();
+        let pinned_target = MaintenanceAuthPin::default();
 
         let mut stages = Vec::with_capacity(actions.len());
         for action in actions {
@@ -83,7 +80,7 @@ impl Binder {
                 &catalog,
                 &database,
                 &table,
-                expected_table_id,
+                pinned_target.clone(),
                 loaded_table.as_deref(),
                 action,
             )?);
@@ -94,6 +91,7 @@ impl Binder {
                 catalog,
                 database,
                 table,
+                pinned_target,
                 stages,
             })),
         })
@@ -104,7 +102,7 @@ impl Binder {
         catalog: &str,
         database: &str,
         table: &str,
-        expected_table_id: Option<u64>,
+        pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
         loaded_table: Option<&dyn Table>,
         action: OptimizeTableAction,
     ) -> Result<Plan> {
@@ -114,21 +112,16 @@ impl Binder {
             OptimizeTableAction::Compact {
                 target: CompactTarget::Block,
                 limit,
-            } => {
-                let compact_block = RelOperator::CompactBlock(OptimizeCompactBlock {
-                    catalog,
-                    database,
-                    table,
-                    expected_table_id,
-                    limit: CompactionLimits {
-                        segment_limit: limit.map(|limit| limit as usize),
-                        block_limit: None,
-                    },
-                });
-                Plan::OptimizeCompactBlock {
-                    s_expr: Box::new(SExpr::create_leaf(Arc::new(compact_block))),
-                }
-            }
+            } => Plan::OptimizeCompactBlock(Box::new(OptimizeCompactBlockPlan {
+                catalog,
+                database,
+                table,
+                pinned_target,
+                limit: CompactionLimits {
+                    segment_limit: limit.map(|limit| limit as usize),
+                    block_limit: None,
+                },
+            })),
             OptimizeTableAction::Compact {
                 target: CompactTarget::Segment,
                 limit,
@@ -136,7 +129,7 @@ impl Binder {
                 catalog,
                 database,
                 table,
-                expected_table_id,
+                pinned_target,
                 num_segment_limit: limit.map(|limit| limit as usize),
             })),
             OptimizeTableAction::Recluster {
@@ -165,7 +158,7 @@ impl Binder {
                     database,
                     table,
                     target,
-                    expected_table_id,
+                    pinned_target,
                     limit: limit.map(|limit| limit as usize),
                     selection: selection.map(|selection| *selection),
                     is_final,
@@ -194,6 +187,7 @@ impl Binder {
                 self.refresh_table_plan(
                     (catalog, database, table),
                     component,
+                    pinned_target,
                     selection.as_deref(),
                     limit,
                     false,
@@ -248,6 +242,7 @@ impl Binder {
             RefreshComponentFilter::VirtualColumns {
                 overwrite: stmt.overwrite,
             },
+            Default::default(),
             stmt.selection.as_deref(),
             // This statement takes LIMIT 0 as no limit.
             stmt.limit.filter(|limit| *limit > 0),
@@ -264,6 +259,7 @@ impl Binder {
             RefreshComponentFilter::StoredColumns {
                 columns: self.normalize_object_identifiers(&stmt.columns),
             },
+            Default::default(),
             stmt.selection.as_deref(),
             stmt.limit,
             true,
@@ -274,6 +270,7 @@ impl Binder {
         &self,
         (catalog, database, table): (String, String, String),
         component: RefreshComponentFilter,
+        pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
         selection: Option<&Expr>,
         limit: Option<u64>,
         legacy_scalar_output: bool,
@@ -284,7 +281,7 @@ impl Binder {
                 database,
                 table,
                 component,
-                pinned_target: Default::default(),
+                pinned_target,
             },
             location_selection: selection.and_then(|s| self.parse_refresh_location_selection(s)),
             selection: selection.cloned(),

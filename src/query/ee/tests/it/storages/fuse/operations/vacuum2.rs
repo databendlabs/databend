@@ -57,6 +57,7 @@ use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
+use databend_query::test_kits::expects_ok;
 use databend_query::test_kits::query_count;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
@@ -1957,23 +1958,6 @@ async fn table_blocks(
     Ok(blocks)
 }
 
-async fn assert_query_pretty(
-    fixture: &TestFixture,
-    sql: &str,
-    expected: &[&str],
-) -> anyhow::Result<()> {
-    let rows = fixture
-        .execute_query(sql)
-        .await?
-        .try_collect::<Vec<DataBlock>>()
-        .await?;
-    assert_eq!(
-        databend_common_expression::block_debug::pretty_format_blocks(&rows)?,
-        expected.join("\n")
-    );
-    Ok(())
-}
-
 /// A legacy block whose ngram index was refreshed (`h..._v4.parquet`) and then split by
 /// STORED-column materialization stores that Bloom file in `column_groups[0].bloom` with
 /// `bloom_filter_index_location == None`. VACUUM must protect it (and any clone referencing
@@ -2065,10 +2049,14 @@ async fn test_vacuum2_keeps_refreshed_bloom_for_split_block() -> anyhow::Result<
     // Bloom file was purged.
     assert_eq!(stored_refreshed_blooms, expected_live);
 
-    assert_query_pretty(
-        &fixture,
-        &format!("select id, tag from {db_name}.{tbl_name} where body like '%fusion%'"),
-        &[
+    expects_ok(
+        "split block ngram query after vacuum",
+        fixture
+            .execute_query(&format!(
+                "select id, tag from {db_name}.{tbl_name} where body like '%fusion%'"
+            ))
+            .await,
+        vec![
             "+----------+----------+",
             "| Column 0 | Column 1 |",
             "+----------+----------+",
@@ -2077,10 +2065,14 @@ async fn test_vacuum2_keeps_refreshed_bloom_for_split_block() -> anyhow::Result<
         ],
     )
     .await?;
-    assert_query_pretty(
-        &fixture,
-        &format!("select id from {db_name}.{clone_name} where body like '%storage%'"),
-        &[
+    expects_ok(
+        "clone ngram query after vacuum",
+        fixture
+            .execute_query(&format!(
+                "select id from {db_name}.{clone_name} where body like '%storage%'"
+            ))
+            .await,
+        vec![
             "+----------+",
             "| Column 0 |",
             "+----------+",

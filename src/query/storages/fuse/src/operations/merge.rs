@@ -31,7 +31,7 @@ use super::mutation::SegmentIndex;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::JsonPathStatisticsBuilder;
-use crate::io::block_index::create_block_index_specs;
+use crate::operations::table_index::create_block_index_specs;
 use crate::statistics::ClusterStatsGenerator;
 
 impl FuseTable {

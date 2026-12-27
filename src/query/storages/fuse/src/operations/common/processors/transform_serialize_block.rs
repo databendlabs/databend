@@ -53,8 +53,6 @@ use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
 use crate::io::JsonPathStatisticsBuilder;
 use crate::io::VirtualColumnBuilder;
-use crate::io::block_index::create_block_index_specs;
-use crate::io::block_index::create_column_group_index_specs;
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
@@ -65,6 +63,8 @@ use crate::operations::mutation::SerializeDataMeta;
 use crate::operations::recluster::ReclusterIndexInput;
 use crate::operations::recluster::ReclusterIndexOutput;
 use crate::operations::recluster::ReclusterIndexRowRange;
+use crate::operations::table_index::create_block_index_specs;
+use crate::operations::table_index::create_column_group_index_specs;
 use crate::statistics::ClusterStatsGenerator;
 
 #[allow(clippy::large_enum_variant)]

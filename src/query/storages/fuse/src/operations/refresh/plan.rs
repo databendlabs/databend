@@ -27,27 +27,21 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::TableIndex;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_sql::plans::RefreshSelection;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
-use futures::StreamExt;
-use futures::TryStreamExt;
 use futures::future::try_join_all;
-use futures::stream::iter;
 use parking_lot::Mutex;
 
 use super::part::ComponentBlockCounts;
@@ -84,7 +78,8 @@ pub struct PlannedUnifiedRefresh {
     pub table_meta_timestamps: TableMetaTimestamps,
     pub seg_stats: HashMap<usize, SegmentRefreshStats>,
     pub exhausted_snapshot: bool,
-    pub deferred_vector_after_stored: bool,
+    pub deferred_size_dependent: bool,
+    pub distributable: bool,
 }
 
 impl PlannedUnifiedRefresh {
@@ -147,12 +142,8 @@ struct RefreshPlanConfig<'a> {
     vc_segment_mode: bool,
     strict_index_errors: bool,
     named_indexes_requested: bool,
-    has_ngram: bool,
-    has_spatial: bool,
-    vector_threshold: usize,
-    thresholds: BlockThresholds,
+    inspect_ctx: table_index::InspectContext,
     change_tracking: bool,
-    ctx_policy: CachePolicy,
     policy: CachePolicy,
     io_concurrency: usize,
 }
@@ -220,6 +211,7 @@ async fn inspect_segment_batch(
 ) -> Result<Vec<SegmentCandidates>> {
     let mut candidates = Vec::new();
     let mut file_checks = Vec::new();
+    let mut probe_jobs = Vec::new();
     let mut guaranteed = 0usize;
     let mut stop_segment = None;
 
@@ -280,37 +272,21 @@ async fn inspect_segment_batch(
 
             let slot = candidates.len();
             let mut missing_indexes = Vec::new();
+            let mut probe_indexes = Vec::new();
             for (spec_idx, spec) in config.index_specs.iter().enumerate() {
-                let meta = match spec.index.index_type {
-                    TableIndexType::Inverted => block_meta
-                        .inverted_index_meta(&spec.index.name)
-                        .filter(|m| {
-                            !m.location.0.is_empty()
-                                && m.index_version == spec.index.version
-                                && m.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
-                        }),
-                    TableIndexType::Vector => {
-                        let eligible = config.thresholds.should_build_vector_index(
-                            config.vector_threshold,
-                            block_meta.row_count as usize,
-                            block_meta.block_size as usize,
-                            block_meta.file_size as usize,
-                        );
-                        if !eligible {
-                            continue;
-                        }
-                        block_meta
-                            .vector_index_meta(&spec.index.name)
-                            .filter(|m| m.index_version == spec.index.version)
+                match spec.handler.inspect(spec, block_meta, &config.inspect_ctx) {
+                    table_index::BlockIndexState::Clean => {}
+                    table_index::BlockIndexState::Dirty => missing_indexes.push(spec_idx as u16),
+                    table_index::BlockIndexState::VerifyObject(check) => {
+                        file_checks.push((slot, spec_idx as u16, check));
                     }
-                    _ => continue,
-                };
-                match meta {
-                    Some(m) => {
-                        file_checks.push((slot, spec_idx as u16, m.location.0.clone(), m.size))
+                    table_index::BlockIndexState::ProbeStorage => {
+                        probe_indexes.push(spec_idx as u16);
                     }
-                    None => missing_indexes.push(spec_idx as u16),
                 }
+            }
+            if !probe_indexes.is_empty() {
+                probe_jobs.push((slot, block_meta.clone(), probe_indexes));
             }
 
             let needs_virtual_column = config.virtual_column_overwrite.is_some_and(|overwrite| {
@@ -377,55 +353,14 @@ async fn inspect_segment_batch(
             candidates[slot].1.part.missing_indexes.push(spec_idx);
         }
     }
-    if (config.has_ngram || config.has_spatial) && !candidates.is_empty() {
-        let operator = config.table.get_operator();
-        let specs = Arc::new(config.index_specs.clone());
-        let (has_ngram, has_spatial, ctx_policy) =
-            (config.has_ngram, config.has_spatial, config.ctx_policy);
-        let jobs: Vec<_> = candidates
-            .iter()
-            .enumerate()
-            .map(|(slot, (_, cand))| (slot, cand.part.block_meta.clone()))
-            .collect();
-        let tasks = iter(jobs).map(|(slot, meta)| {
-            let (operator, specs) = (operator.clone(), specs.clone());
-            async move {
-                let bloom = if has_ngram {
-                    table_index::load_existing_bloom_meta(&operator, &meta, ctx_policy).await?
-                } else {
-                    None
-                };
-                let spatial = if has_spatial {
-                    table_index::load_existing_spatial_meta(&operator, &meta, ctx_policy).await?
-                } else {
-                    None
-                };
-                let mut missing = Vec::new();
-                for (spec_idx, spec) in specs.iter().enumerate() {
-                    let dirty = match spec.index.index_type {
-                        TableIndexType::Ngram => table_index::needs_ngram_refresh(
-                            &spec.index,
-                            &spec.schema,
-                            bloom.as_deref(),
-                        )?,
-                        TableIndexType::Spatial => table_index::needs_spatial_refresh(
-                            &meta,
-                            &spec.index,
-                            spatial.as_deref(),
-                        ),
-                        _ => false,
-                    };
-                    if dirty {
-                        missing.push(spec_idx as u16);
-                    }
-                }
-                Ok::<_, ErrorCode>((slot, missing))
-            }
-        });
-        for (slot, missing) in tasks
-            .buffered(config.io_concurrency)
-            .try_collect::<Vec<_>>()
-            .await?
+    if !probe_jobs.is_empty() {
+        for (slot, missing) in table_index::probe_storage_dirty_indexes(
+            &config.inspect_ctx,
+            &config.index_specs,
+            probe_jobs,
+            config.io_concurrency,
+        )
+        .await?
         {
             candidates[slot].1.part.missing_indexes.extend(missing);
         }
@@ -462,9 +397,8 @@ async fn inspect_segment_batch(
                 }
                 return false;
             }
-            !(spec.index.index_type == TableIndexType::Ngram
-                && (cand.part.block_meta.is_split() || on_stored))
-                || config.named_indexes_requested
+            config.named_indexes_requested
+                || spec.handler.auto_refresh(&cand.part.block_meta, on_stored)
         });
         if cand.part.has_stored()
             || cand.part.has_index()
@@ -680,12 +614,6 @@ pub async fn plan_unified_refresh(
         table_schema,
         schema_with_stream: schema_with_stream.clone(),
         stored_targets,
-        has_ngram: index_specs
-            .iter()
-            .any(|spec| spec.index.index_type == TableIndexType::Ngram),
-        has_spatial: index_specs
-            .iter()
-            .any(|spec| spec.index.index_type == TableIndexType::Spatial),
         index_specs,
         virtual_column_overwrite,
         virtual_source_column_ids,
@@ -695,10 +623,13 @@ pub async fn plan_unified_refresh(
             component,
             RefreshComponentFilter::Indexes { names, .. } if !names.is_empty()
         ),
-        vector_threshold: ctx.get_settings().get_vector_index_build_threshold()? as usize,
-        thresholds: table.get_block_thresholds(),
+        inspect_ctx: table_index::InspectContext {
+            operator: table.get_operator(),
+            cache_policy: ctx_policy,
+            thresholds: table.get_block_thresholds(),
+            vector_build_threshold: ctx.get_settings().get_vector_index_build_threshold()? as usize,
+        },
         change_tracking: table.change_tracking_enabled(),
-        ctx_policy,
         policy,
         io_concurrency: (max_threads * 4).clamp(32, 128),
     };
@@ -927,6 +858,9 @@ pub async fn plan_unified_refresh(
         .enumerate()
         .map(|(new_idx, &old_idx)| (old_idx, new_idx as u16))
         .collect();
+    let distributable = active_spec_indices
+        .iter()
+        .all(|&old_idx| config.index_specs[old_idx as usize].handler.distributable());
     let active_indexes: Vec<TableIndex> = active_spec_indices
         .into_iter()
         .map(|old_idx| config.index_specs[old_idx as usize].index.clone())
@@ -941,12 +875,8 @@ pub async fn plan_unified_refresh(
         })
         .collect();
 
-    let has_vector_index = table
-        .get_table_info()
-        .meta
-        .indexes
-        .values()
-        .any(|index| index.index_type == TableIndexType::Vector);
+    let deferred_size_dependent =
+        !touched_stored.is_empty() && table_index::has_size_dependent_index(table);
     let table_meta_timestamps = ctx.get_table_meta_timestamps(table, Some(snapshot.clone()))?;
     let expected_stored_columns = schema_with_stream
         .fields()
@@ -969,7 +899,8 @@ pub async fn plan_unified_refresh(
             table_meta_timestamps,
             seg_stats,
             exhausted_snapshot: exhausted_snapshot && !skipped_claimed,
-            deferred_vector_after_stored: has_vector_index && !touched_stored.is_empty(),
+            deferred_size_dependent,
+            distributable,
         },
         skipped_claimed,
     ))

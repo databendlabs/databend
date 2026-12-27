@@ -176,7 +176,6 @@ impl SubqueryDecorrelatorOptimizer {
                 | RelOperator::Mutation(_)
                 | RelOperator::MutationSource(_)
                 | RelOperator::MaterializedCTERef(_)
-                | RelOperator::CompactBlock(_)
         ) {
             return Ok(None);
         }
@@ -331,8 +330,7 @@ impl SubqueryDecorrelatorOptimizer {
             | RelOperator::RecursiveCteScan(_)
             | RelOperator::Mutation(_)
             | RelOperator::MutationSource(_)
-            | RelOperator::MaterializedCTERef(_)
-            | RelOperator::CompactBlock(_) => unreachable!(),
+            | RelOperator::MaterializedCTERef(_) => unreachable!(),
         }
     }
 

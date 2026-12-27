@@ -22,11 +22,11 @@ use std::sync::LazyLock;
 
 use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
-use databend_common_meta_app::schema::TableIndexType;
 use parking_lot::Mutex;
 
 use crate::FuseTable;
 use crate::operations::stored_column::stored_sql;
+use crate::operations::table_index;
 use crate::operations::virtual_column::virtual_column_source_fields;
 
 const DEFAULT_CAPACITY: usize = 65_536;
@@ -38,7 +38,6 @@ pub fn compute_refresh_digest(table: &FuseTable, vector_threshold: usize) -> Opt
     let schema = table.schema();
     let mut hasher = DefaultHasher::new();
     let mut has_any = false;
-    let mut has_vector_index = false;
 
     for field in schema.fields() {
         if let Some(sql) = stored_sql(field) {
@@ -47,9 +46,8 @@ pub fn compute_refresh_digest(table: &FuseTable, vector_threshold: usize) -> Opt
         }
     }
     for (name, index) in &table.get_table_info().meta.indexes {
-        if index.index_type != TableIndexType::Bloom {
+        if table_index::is_refreshable_index(index) {
             has_any = true;
-            has_vector_index |= index.index_type == TableIndexType::Vector;
             (
                 2u8,
                 name,
@@ -63,19 +61,7 @@ pub fn compute_refresh_digest(table: &FuseTable, vector_threshold: usize) -> Opt
             }
         }
     }
-    if has_vector_index {
-        let thresholds = table.get_block_thresholds();
-        vector_threshold.hash(&mut hasher);
-        (
-            thresholds.max_rows_per_block,
-            thresholds.min_rows_per_block,
-            thresholds.max_bytes_per_block,
-            thresholds.min_bytes_per_block,
-            thresholds.max_compressed_per_block,
-            thresholds.min_compressed_per_block,
-        )
-            .hash(&mut hasher);
-    }
+    table_index::hash_index_refresh_configs(table, vector_threshold, &mut hasher);
     if table.enable_virtual_column() {
         let (_, variant_indices) = virtual_column_source_fields(&schema);
         if !variant_indices.is_empty() {

@@ -23,8 +23,10 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::is_materialized_view_engine;
+use databend_common_sql::plans::MaintenanceAuthPin;
 use databend_common_sql::plans::MaintenanceTarget;
-use databend_common_sql::plans::OptimizeCompactBlock;
+use databend_common_sql::plans::OptimizeCompactBlockPlan;
+use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_sql::plans::ReclusterPlan;
 use log::info;
 
@@ -162,11 +164,13 @@ async fn compact_table(
 
     let compact_start = Instant::now();
     let compact_result: Result<()> = async {
-        let compact_block = OptimizeCompactBlock {
+        let compact_block = OptimizeCompactBlockPlan {
             catalog: compact_target.catalog.clone(),
             database: compact_target.database.clone(),
             table: compact_target.table.clone(),
-            expected_table_id: Some(compact_target.table_id),
+            pinned_target: MaintenanceAuthPin::pinned(PinnedTableTarget::table_id(
+                compact_target.table_id,
+            )),
             limit: compaction_limits.clone(),
         };
         let compact_interpreter = OptimizeCompactBlockInterpreter::try_create(
@@ -235,7 +239,9 @@ async fn compact_table(
                     database: compact_target.database.clone(),
                     table: compact_target.table.clone(),
                     target,
-                    expected_table_id: Some(compact_target.table_id),
+                    pinned_target: MaintenanceAuthPin::pinned(PinnedTableTarget::table_id(
+                        compact_target.table_id,
+                    )),
                     limit: Some(settings.get_auto_compaction_segments_limit()? as usize),
                     selection: None,
                     is_final: false,

@@ -114,7 +114,6 @@ impl PropertyEnforcer {
                 PhysicalRelOperator::Sequence(_) => vec![None, Some(req.clone())],
                 PhysicalRelOperator::MaterializedCTE(_)
                 | PhysicalRelOperator::Mutation(_)
-                | PhysicalRelOperator::CompactBlock(_)
                 | PhysicalRelOperator::MutationSource(_) => vec![None; s_expr.arity()],
                 other => other
                     .derive_children_required_columns(s_expr.arity(), req)

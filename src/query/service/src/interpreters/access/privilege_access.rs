@@ -57,7 +57,6 @@ use databend_common_sql::plans::CreateStreamPlan;
 use databend_common_sql::plans::InsertInputSource;
 use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::ModifyColumnAction;
-use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::PresignAction;
 use databend_common_sql::plans::RewriteKind;
 use databend_common_sql::plans::SetScalarsOrQuery;
@@ -501,7 +500,7 @@ impl PrivilegeAccess {
         Ok(Some(object))
     }
 
-    fn access_system_history(
+    pub(super) fn access_system_history(
         &self,
         catalog_name: Option<&str>,
         db_name: Option<&str>,
@@ -2801,13 +2800,7 @@ impl AccessChecker for PrivilegeAccess {
                 return Ok(())
             }
             Plan::ReclusterTable(plan) => {
-                match &plan.target {
-                    MaintenanceTarget::Table => self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Alter, false, false).await?,
-                    MaintenanceTarget::MaterializedView { .. } => {
-                        let table = self.ctx.get_table(&plan.catalog, &plan.database, &plan.table).await?;
-                        self.validate_mv_source_access(table.as_ref()).await?
-                    }
-                }
+                self.validate_recluster_access(plan).await?;
             }
             Plan::TruncateTable(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Delete, false, false).await?
@@ -2818,11 +2811,10 @@ impl AccessChecker for PrivilegeAccess {
                 }
             }
             Plan::OptimizeCompactSegment(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
+                self.validate_compact_access(&plan.catalog, &plan.database, &plan.table, &plan.pinned_target).await?;
             }
-            Plan::OptimizeCompactBlock { s_expr, .. } => {
-                let plan: OptimizeCompactBlock = s_expr.plan().clone().try_into()?;
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
+            Plan::OptimizeCompactBlock(plan) => {
+                self.validate_compact_access(&plan.catalog, &plan.database, &plan.table, &plan.pinned_target).await?;
             }
             Plan::VacuumTable(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?

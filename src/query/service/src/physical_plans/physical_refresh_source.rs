@@ -23,8 +23,6 @@ use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_meta_app::schema::TableIndex;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_storages_fuse::FuseTable;
@@ -82,12 +80,8 @@ pub struct RefreshSource {
     pub spec: RefreshSpec,
 }
 
-fn should_distribute_refresh(clustered: bool, part_count: usize, indexes: &[TableIndex]) -> bool {
-    clustered
-        && part_count > 1
-        && !indexes
-            .iter()
-            .any(|index| index.index_type == TableIndexType::Ngram)
+fn should_distribute_refresh(clustered: bool, part_count: usize, distributable: bool) -> bool {
+    clustered && part_count > 1 && distributable
 }
 
 pub fn build_refresh_physical_plan(
@@ -103,7 +97,7 @@ pub fn build_refresh_physical_plan(
     let distributed = should_distribute_refresh(
         !ctx.get_cluster().is_empty(),
         plan.parts.len(),
-        &plan.active_indexes,
+        plan.distributable,
     );
     let components = plan.components();
     let active_index_names: Vec<String> = plan
@@ -376,17 +370,8 @@ mod tests {
         assert_eq!(dec.spec.segment_layouts[&0].direct_paths[0].path, "price");
         assert!(dec.spec.presampled_blocks.lock().is_empty());
 
-        let mk = |index_type| TableIndex {
-            name: "i".into(),
-            column_ids: vec![1],
-            sync_creation: false,
-            options: Default::default(),
-            index_type,
-            version: "v1".into(),
-        };
-        let (inv, ng) = (mk(TableIndexType::Inverted), mk(TableIndexType::Ngram));
-        assert!(should_distribute_refresh(true, 4, &[inv.clone()]));
-        assert!(!should_distribute_refresh(true, 4, &[ng]));
-        assert!(!should_distribute_refresh(true, 1, &[inv]));
+        assert!(should_distribute_refresh(true, 4, true));
+        assert!(!should_distribute_refresh(true, 4, false));
+        assert!(!should_distribute_refresh(true, 1, true));
     }
 }

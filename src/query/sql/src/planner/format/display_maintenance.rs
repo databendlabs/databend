@@ -17,7 +17,7 @@ use databend_common_exception::Result;
 
 use super::display::FormatOptions;
 use crate::optimizer::ir::StatContext;
-use crate::plans::OptimizeCompactBlock;
+use crate::plans::OptimizeCompactBlockPlan;
 use crate::plans::OptimizeCompactSegmentPlan;
 use crate::plans::OptimizePlan;
 use crate::plans::ReclusterPlan;
@@ -70,7 +70,7 @@ pub(super) fn format_optimize_plan(
     Ok(root.format_pretty()?.trim_end().to_string())
 }
 
-pub(super) fn format_compact_block_plan(plan: &OptimizeCompactBlock) -> String {
+pub(super) fn format_compact_block_plan(plan: &OptimizeCompactBlockPlan) -> String {
     let mut parts = Vec::new();
     if let Some(limit) = plan.limit.segment_limit {
         parts.push(format!("segment_limit={limit}"));

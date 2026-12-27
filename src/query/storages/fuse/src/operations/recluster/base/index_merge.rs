@@ -58,10 +58,10 @@ use crate::io::block_index::BlockIndexMergeContext;
 use crate::io::block_index::BlockIndexMergeSource;
 pub use crate::io::block_index::BlockIndexSourceRows as ReclusterIndexRowRange;
 use crate::io::block_index::WrittenBlockIndexOutput;
-use crate::io::block_index::create_block_index_specs;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 use crate::operations::mutation::CompactIndexTarget;
+use crate::operations::table_index::create_block_index_specs;
 
 /// Shared wave-level lineage across `LineageSource`, `ReclusterIndexMergeState`, and `RowMapping`
 /// so early lineage publication retains one copy per output instead of cloning full vectors.

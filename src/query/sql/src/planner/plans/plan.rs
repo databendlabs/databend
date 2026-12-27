@@ -144,6 +144,7 @@ use crate::plans::InspectWarehousePlan;
 use crate::plans::KillPlan;
 use crate::plans::ModifyTableColumnPlan;
 use crate::plans::ModifyTableCommentPlan;
+use crate::plans::OptimizeCompactBlockPlan;
 use crate::plans::OptimizeCompactSegmentPlan;
 use crate::plans::OptimizePlan;
 use crate::plans::PresignPlan;
@@ -349,9 +350,7 @@ pub enum Plan {
     // Optimize
     Optimize(Box<OptimizePlan>),
     OptimizeCompactSegment(Box<OptimizeCompactSegmentPlan>),
-    OptimizeCompactBlock {
-        s_expr: Box<SExpr>,
-    },
+    OptimizeCompactBlock(Box<OptimizeCompactBlockPlan>),
 
     // Insert
     Insert(Box<Insert>),
@@ -569,7 +568,7 @@ impl Plan {
             | Plan::DataMutation { .. }
             | Plan::Optimize(_)
             | Plan::OptimizeCompactSegment(_)
-            | Plan::OptimizeCompactBlock { .. } => QueryKind::Update,
+            | Plan::OptimizeCompactBlock(_) => QueryKind::Update,
             Plan::Refresh(p) if !p.legacy_scalar_output => QueryKind::Update,
             _ => QueryKind::Other,
         }

@@ -19,7 +19,6 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_sql::MetadataRef;
-use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::Plan;
 use futures::future::BoxFuture;
 
@@ -50,7 +49,7 @@ impl MaintenanceExplain {
 
 pub(super) fn stage_action_name(stage: &Plan) -> Result<&'static str> {
     match stage {
-        Plan::OptimizeCompactBlock { .. } => Ok("COMPACT"),
+        Plan::OptimizeCompactBlock(_) => Ok("COMPACT"),
         Plan::OptimizeCompactSegment(_) => Ok("COMPACT SEGMENT"),
         Plan::ReclusterTable(_) => Ok("RECLUSTER"),
         Plan::Refresh(_) => Ok("REFRESH"),
@@ -69,11 +68,10 @@ pub(crate) fn explain_maintenance_plan<'a>(
 ) -> BoxFuture<'a, Result<Option<MaintenanceExplain>>> {
     Box::pin(async move {
         let explained = match plan {
-            Plan::OptimizeCompactBlock { s_expr } => {
-                let compact: OptimizeCompactBlock = s_expr.plan().clone().try_into()?;
+            Plan::OptimizeCompactBlock(plan) => {
                 let interpreter = OptimizeCompactBlockInterpreter::try_create(
                     ctx.clone(),
-                    compact,
+                    (**plan).clone(),
                     LockTableOption::LockWithRetry,
                 )?;
                 match interpreter.explain_physical_plan().await? {
