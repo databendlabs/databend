@@ -41,6 +41,7 @@ use databend_common_storages_fuse::operations::RefreshCommitReceipt;
 use databend_common_storages_fuse::operations::RefreshPlanOptions;
 use databend_common_storages_fuse::operations::compute_refresh_digest;
 use databend_common_storages_fuse::operations::plan_unified_refresh;
+use databend_storages_common_table_meta::meta::Location;
 
 use super::filter::resolve_refresh_filter;
 use crate::interpreters::access::check_refresh_virtual_column_access;
@@ -368,7 +369,9 @@ async fn refresh_table_rounds(
     let mut conflict_retries = 0usize;
     let mut claim_retries = 0usize;
     let mut any_skipped_claimed = false;
+    let mut exhausted_claim_retries = false;
     let mut started = false;
+    let mut successor_segment_locs: Option<Vec<Location>> = None;
 
     loop {
         if conflict_retries > MAX_CONFLICT_RETRIES {
@@ -400,14 +403,18 @@ async fn refresh_table_rounds(
             .claimed_segments(ctx.as_ref(), target.table_id())
             .await?;
 
+        let (location_selection, segment_locs) = match &successor_segment_locs {
+            Some(locs) => (None, Some(locs.clone())),
+            None => (round.location.clone(), None),
+        };
         let outcome = plan_unified_refresh(
             ctx.clone(),
             fuse_table,
             &request.component,
             RefreshPlanOptions {
                 push_down: round.push_down,
-                location_selection: round.location,
-                segment_locs: None,
+                location_selection,
+                segment_locs,
                 block_limit: round.round_block_limit,
                 max_segments: round.round_seg_limit,
                 claimed_segments: Some(&claimed_segments),
@@ -422,7 +429,9 @@ async fn refresh_table_rounds(
                 sleep_claim_backoff().await;
                 continue;
             }
-            if can_certify && !any_skipped_claimed {
+            if outcome.skipped_claimed {
+                exhausted_claim_retries = true;
+            } else if can_certify && !any_skipped_claimed {
                 proof.certify(ctx, target, proof.snapshot.clone());
             }
             break;
@@ -445,6 +454,7 @@ async fn refresh_table_rounds(
             SegmentClaimAttempt::Contended => {
                 any_skipped_claimed = true;
                 if claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
+                    exhausted_claim_retries = true;
                     break;
                 }
                 claim_retries += 1;
@@ -472,8 +482,24 @@ async fn refresh_table_rounds(
             }
             RefreshCommitOutcome::InPlaceNoSnapshot => (HashSet::new(), proof.snapshot.clone()),
             // A commit onto a snapshot this refresh did not plan certifies nothing.
-            RefreshCommitOutcome::Committed(snapshot, direct, superseded) => {
-                (superseded, direct.then_some(snapshot))
+            RefreshCommitOutcome::Committed {
+                snapshot_location,
+                direct,
+                superseded,
+                replaced_segments,
+            } => {
+                if let Some(locs) = &mut successor_segment_locs {
+                    for loc in locs.iter_mut() {
+                        if let Some(next) = replaced_segments.get(&loc.0) {
+                            *loc = next.clone();
+                        }
+                    }
+                } else if let Some(RefreshSelection::SegmentLocation(seg_path)) = &round.location
+                    && let Some(next) = replaced_segments.get(seg_path)
+                {
+                    successor_segment_locs = Some(vec![next.clone()]);
+                }
+                (superseded, direct.then_some(snapshot_location))
             }
         };
         let mut round_blocks = 0u64;
@@ -510,6 +536,10 @@ async fn refresh_table_rounds(
         break;
     }
 
+    let did_work = report.refreshed_blocks > 0 || report.components.virtual_blocks > 0;
+    if !did_work && exhausted_claim_retries && report.status == MaintenanceStatus::Clean {
+        report.status = MaintenanceStatus::SkippedBusy;
+    }
     Ok(())
 }
 

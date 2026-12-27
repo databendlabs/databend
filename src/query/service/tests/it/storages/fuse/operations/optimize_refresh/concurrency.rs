@@ -196,7 +196,9 @@ async fn test_refresh_partial_segment_conflict_keeps_untouched_and_replans() -> 
     assert!(before[1] < 2 && before[2] < 2);
 
     match execute_refresh_plan(ctx, &fuse, plan).await? {
-        Some(RefreshCommitOutcome::Committed(_, direct, superseded)) => {
+        Some(RefreshCommitOutcome::Committed {
+            direct, superseded, ..
+        }) => {
             assert!(!direct, "commit had to rebase onto the concurrent DELETE");
             assert_eq!(superseded.len(), 1);
         }
@@ -725,6 +727,25 @@ async fn test_optimize_segment_claims_cooperate_without_blocking_dml() -> anyhow
 
     let r1 = &optimize_rows(&fixture, "OPTIMIZE TABLE t_claim REFRESH").await?[0];
     assert_eq!((r1.refreshed_blocks, r1.status.as_str()), (1, "DONE"));
+
+    // Only segment 0 remains dirty and is still claimed: both single-table and batch REFRESH must
+    // report SKIPPED_BUSY rather than CLEAN.
+    let busy_single = &optimize_rows(&fixture, "OPTIMIZE TABLE t_claim REFRESH").await?[0];
+    assert_eq!(
+        (busy_single.refreshed_blocks, busy_single.status.as_str()),
+        (0, "SKIPPED_BUSY")
+    );
+    let busy_batch = optimize_rows(&fixture, &format!("OPTIMIZE TABLES FROM {db} REFRESH")).await?;
+    assert_eq!(busy_batch.len(), 1);
+    assert_eq!(
+        (
+            busy_batch[0].table.as_str(),
+            busy_batch[0].refreshed_blocks,
+            busy_batch[0].status.as_str(),
+        ),
+        ("t_claim", 0, "SKIPPED_BUSY")
+    );
+
     fixture
         .execute_command("UPDATE t_claim SET body = 'seg0_updated' WHERE id = 1")
         .await?;
@@ -780,6 +801,46 @@ async fn test_refresh_commits_in_bounded_rounds() -> anyhow::Result<()> {
     assert_eq!(snaps_after - snaps_before, 3);
     assert_eq!(
         optimize_rows(&fixture, "OPTIMIZE TABLE t_batch REFRESH").await?[0].status,
+        "CLEAN"
+    );
+
+    // A `segment_location` filter on a segment with more dirty blocks than
+    // `compact_max_block_selection` tracks the successor segment location across rounds.
+    for sql in [
+        "CREATE TABLE t_segloc (id INT NOT NULL, body STRING NOT NULL) ROW_PER_BLOCK = 1 BLOCK_PER_SEGMENT = 10",
+        "INSERT INTO t_segloc VALUES (1, 's1'), (2, 's2'), (3, 's3')",
+        "CREATE ASYNC INVERTED INDEX inv_sl ON t_segloc(body)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let (_, seg_fuse) = fuse_table(&fixture, &db, "t_segloc").await?;
+    let seg_locs = snapshot_segments(&seg_fuse).await?;
+    assert_eq!(seg_locs.len(), 1);
+    let seg_snap_sql = format!("SELECT count() FROM fuse_snapshot('{db}', 't_segloc')");
+    let seg_snaps_before = query_u64_row_on(&session, &seg_snap_sql, 1).await?[0];
+
+    fixture
+        .execute_command("SET compact_max_block_selection = 2")
+        .await?;
+    let seg_row = &optimize_rows(
+        &fixture,
+        &format!(
+            "OPTIMIZE TABLE t_segloc REFRESH WHERE segment_location = '{}'",
+            seg_locs[0].0
+        ),
+    )
+    .await?[0];
+    fixture
+        .execute_command("UNSET compact_max_block_selection")
+        .await?;
+    let seg_snaps_after = query_u64_row_on(&session, &seg_snap_sql, 1).await?[0];
+    assert_eq!(
+        (seg_row.refreshed_blocks, seg_row.status.as_str()),
+        (3, "DONE")
+    );
+    assert_eq!(seg_snaps_after - seg_snaps_before, 2);
+    assert_eq!(
+        optimize_rows(&fixture, "OPTIMIZE TABLE t_segloc REFRESH").await?[0].status,
         "CLEAN"
     );
     Ok(())

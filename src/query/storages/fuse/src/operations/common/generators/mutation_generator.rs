@@ -15,6 +15,7 @@
 databend_common_tracing::register_module_tag!("[SINK-COMMIT]");
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -45,7 +46,12 @@ use crate::statistics::reducers::deduct_statistics_mut;
 pub enum RefreshCommitOutcome {
     InPlaceNoSnapshot,
     SupersededNoop,
-    Committed(String, bool, HashSet<usize>),
+    Committed {
+        snapshot_location: String,
+        direct: bool,
+        superseded: HashSet<usize>,
+        replaced_segments: HashMap<String, Location>,
+    },
 }
 
 pub type RefreshCommitReceipt = Arc<Mutex<Option<RefreshCommitOutcome>>>;
@@ -106,31 +112,39 @@ impl MutationGenerator {
     ) -> Option<(RefreshCommitReceipt, RefreshCommitOutcome)> {
         let receipt = self.refresh_commit_receipt.as_ref()?.clone();
         let snap_segs: HashSet<&Location> = snapshot.segments.iter().collect();
-        let mut sup = HashSet::new();
+        let base_segs = self.base_snapshot.segments();
+        let mut superseded = HashSet::new();
+        let mut replaced_segments = HashMap::new();
+        let mut record = |idx: usize, new_loc: &Location| {
+            if snap_segs.contains(new_loc) {
+                if let Some(old_loc) = base_segs.get(idx) {
+                    replaced_segments.insert(old_loc.0.clone(), new_loc.clone());
+                }
+            } else {
+                superseded.insert(idx);
+            }
+        };
         match &self.conflict_resolve_ctx {
             ConflictResolveContext::RefreshSegments(r) => {
-                sup.extend(
-                    r.iter()
-                        .filter(|(_, c)| !snap_segs.contains(&c.location))
-                        .map(|(&i, _)| i),
-                );
+                for (&idx, committed) in r {
+                    record(idx, &committed.location);
+                }
             }
             ConflictResolveContext::ModifiedSegmentExistsInLatest(c) => {
-                sup.extend(
-                    c.replaced_segments
-                        .iter()
-                        .filter(|(_, l)| !snap_segs.contains(l))
-                        .map(|(&i, _)| i),
-                );
+                for (&idx, loc) in &c.replaced_segments {
+                    record(idx, loc);
+                }
             }
             _ => return None,
         }
         let direct = snapshot.prev_snapshot_id == self.base_snapshot.snapshot_id()
-            && snapshot.segments.len() == self.base_snapshot.segments().len();
-        Some((
-            receipt,
-            RefreshCommitOutcome::Committed(snapshot_location.into(), direct, sup),
-        ))
+            && snapshot.segments.len() == base_segs.len();
+        Some((receipt, RefreshCommitOutcome::Committed {
+            snapshot_location: snapshot_location.into(),
+            direct,
+            superseded,
+            replaced_segments,
+        }))
     }
 }
 
