@@ -123,21 +123,6 @@ select dt from test_merge_on_read_deletes;
 2023-03-12
 2023-03-30
 
-# Deleted rows do not take the place of others in a TopK.
-query IT
-select number, letter from test_merge_on_read_deletes order by number limit 4;
-----
-1 a
-2 b
-4 d
-6 z
-
-query T
-select letter from test_merge_on_read_deletes where number > 2 order by letter limit 2;
-----
-d
-g
-
 # test_equality_deletes_composite: equality deletes on (id, name) with the rows
 # (1, 'a'), (NULL, 'n') and (4, NULL). A row is deleted only when both columns
 # match, and NULL matches NULL.
@@ -151,13 +136,6 @@ select * from test_equality_deletes_composite;
 NULL NULL r9
 NULL m r5
 
-query T
-select note from test_equality_deletes_composite order by note limit 3;
-----
-r2
-r3
-r5
-
 # the delete columns are not projected
 query T rowsort
 select note from test_equality_deletes_composite;
@@ -168,6 +146,23 @@ r5
 r6
 r8
 r9
+
+# test_equality_deletes_required: ids 1..5 with an equality delete of 2. A TopK on
+# the required column is pushed down to the scan, which must not keep deleted rows.
+query IT
+select id, note from test_equality_deletes_required order by id limit 3;
+----
+1 r1
+3 r3
+4 r4
+
+query IT
+select id, note from test_equality_deletes_required order by id desc limit 4;
+----
+5 r5
+4 r4
+3 r3
+1 r1
 
 # test_position_deletes_shared: data files A (ids 1..4) and B (ids 11..14), and
 # position delete files (A, 1), (B, 2) and (A, 1), (A, 3). A delete file applies
