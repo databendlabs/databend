@@ -78,10 +78,15 @@ impl IndexPresence {
     ) {
         self.operator = operator;
         self.ctx = ctx;
-        self.max_list_entries = self.max_list_entries.max(max_list_entries);
-        // Directory listings can miss index objects written by the round that just committed;
-        // retain only positive `stat`-verified immutable objects across rounds.
-        self.listed.clear();
+        if max_list_entries > self.max_list_entries {
+            self.max_list_entries = max_list_entries;
+            self.listed.clear();
+        } else {
+            // Directory listings can miss index objects written by the round that just committed;
+            // drop cached entry maps while preserving over-cap `None` prefixes and positive `stat`
+            // verifications across rounds.
+            self.listed.retain(|_, entries| entries.is_none());
+        }
         self.seen.clear();
     }
 
@@ -444,6 +449,57 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(presence.listed_count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rebind_preserves_oversized_prefix_stat_fallback() -> Result<()> {
+        let operator = Operator::new(Memory::default())?.finish();
+        let ts = TableMetaTimestamps::new(None, Duration::zero());
+        let owner = TableMetaLocationGenerator::new("1/100".to_string());
+
+        let (o1, o2, o3, o4) = (
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+        );
+        for p in [&o1, &o2, &o3, &o4] {
+            operator.write(p, vec![1, 2]).await?;
+        }
+
+        let mut presence = IndexPresence::new(operator.clone(), None, 2);
+        presence.threshold = 2;
+        assert!(
+            presence
+                .find_missing(
+                    &[(0, 0, inv_check(o1, 2)), (1, 0, inv_check(o2, 2))],
+                    4,
+                    true,
+                )
+                .await?
+                .is_empty()
+        );
+        assert_eq!(presence.listed.get("1/100/_i_i_v2/v1/"), Some(&None));
+
+        // Equal or lower `max_list_entries` keeps the over-cap `None` fallback decision across
+        // rounds so subsequent rounds do not repeat capped directory traversals.
+        presence.rebind(operator.clone(), None, 2);
+        assert_eq!(presence.listed.get("1/100/_i_i_v2/v1/"), Some(&None));
+        assert!(
+            presence
+                .find_missing(
+                    &[(0, 0, inv_check(o3, 2)), (1, 0, inv_check(o4, 2))],
+                    4,
+                    true,
+                )
+                .await?
+                .is_empty()
+        );
+
+        // Raising `max_list_entries` clears the previous over-cap marker.
+        presence.rebind(operator, None, 10);
+        assert!(presence.listed.is_empty());
         Ok(())
     }
 }

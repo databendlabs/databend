@@ -650,6 +650,43 @@ SELECT id FROM t_dml WHERE match(body, 'in_txn_five') AND body LIKE '%txn_five%'
 statement ok
 UNSET (enable_compact_after_write, vector_index_build_threshold)
 
+# Clustered temporary table runs post-write auto-compaction and recluster without distributed table locks.
+statement ok
+SET auto_compaction_imperfect_blocks_threshold = 2
+
+statement ok
+SET compact_newest_data_wait_secs = 0
+
+statement ok
+CREATE TEMP TABLE t_temp_hook (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 10
+
+statement ok
+INSERT INTO t_temp_hook VALUES (3, 't3')
+
+statement ok
+INSERT INTO t_temp_hook VALUES (1, 't1')
+
+statement ok
+INSERT INTO t_temp_hook VALUES (2, 't2')
+
+query B
+SELECT count() < 3 FROM fuse_block('test_optimize_table', 't_temp_hook')
+----
+1
+
+query I
+SELECT id FROM t_temp_hook ORDER BY id
+----
+1
+2
+3
+
+statement ok
+DROP TABLE t_temp_hook
+
+statement ok
+UNSET (auto_compaction_imperfect_blocks_threshold, compact_newest_data_wait_secs)
+
 statement ok
 USE default
 

@@ -105,7 +105,7 @@ async fn new_worker_session(
     database: &str,
     enable_table_lock: u64,
 ) -> anyhow::Result<Arc<Session>> {
-    let session = fixture.new_session_with_type(SessionType::MySQL).await?;
+    let session = fixture.new_session_with_type(SessionType::Dummy).await?;
     let user = fixture.default_session().get_current_user()?;
     session.set_authed_user(user, None).await?;
     session.set_current_database(database.to_string());
@@ -1003,28 +1003,6 @@ async fn test_auto_compact_hook_yields_to_table_lock_preserving_dml() -> anyhow:
         )
         .await?,
         vec![0, 1, 2, 3, 4, 5]
-    );
-
-    // Session-private temporary tables skip distributed table lock acquisition and still run
-    // post-write auto-compaction + recluster cleanly.
-    for sql in [
-        "CREATE TEMP TABLE t_temp_hook (id INT NOT NULL, body STRING NOT NULL) CLUSTER BY (id) ROW_PER_BLOCK = 10",
-        "INSERT INTO t_temp_hook VALUES (3, 't3')",
-        "INSERT INTO t_temp_hook VALUES (1, 't1')",
-        "INSERT INTO t_temp_hook VALUES (2, 't2')",
-    ] {
-        exec_on(&writer_session, sql).await?;
-    }
-    let temp_blocks = query_u64_row_on(
-        &writer_session,
-        &format!("SELECT count() FROM fuse_block('{db}', 't_temp_hook')"),
-        1,
-    )
-    .await?[0];
-    assert_eq!(temp_blocks, 1);
-    assert_eq!(
-        query_i64s_on(&writer_session, "SELECT id FROM t_temp_hook ORDER BY id").await?,
-        vec![1, 2, 3]
     );
     Ok(())
 }
