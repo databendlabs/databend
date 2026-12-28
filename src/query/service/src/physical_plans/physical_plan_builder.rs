@@ -31,13 +31,9 @@ use databend_common_sql::optimizer::ir::PlannedQuery;
 use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::PhysicalRelOperator;
-use databend_common_storages_fuse::FuseBlockPartInfo;
-use databend_common_storages_fuse::FuseLazyPartInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 
-use crate::physical_plans::MutationSource;
-use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::finalize_broadcast_right_joins;
 use crate::physical_plans::optimize_distributed_fuse_pruning;
@@ -137,50 +133,9 @@ impl PhysicalPlanBuilder {
             })?;
             plan = optimize_distributed_fuse_pruning(&plan, &self.distributed_fuse_pruning_scans);
             plan.adjust_plan_id(&mut 0);
-            self.publish_synchronous_pruning_stats(&plan);
         }
 
         Ok(plan)
-    }
-
-    #[recursive::recursive]
-    fn publish_synchronous_pruning_stats(&self, plan: &PhysicalPlan) {
-        // Only leaves own pruning results. In particular, a FuseBlockRead and
-        // its FusePrune refer to the same scan on either side of an exchange.
-        let mut children = plan.children().peekable();
-        if children.peek().is_some() {
-            for child in children {
-                self.publish_synchronous_pruning_stats(child);
-            }
-            return;
-        }
-        let mutation = MutationSource::from_physical_plan(plan);
-        let (parts, stats) = if let Some(source) = mutation {
-            (&source.partitions, &source.statistics)
-        } else if let Some(source) = plan.try_find_single_data_source() {
-            (&source.parts, &source.statistics)
-        } else {
-            return;
-        };
-        // A materialized view can produce the same Fuse partitions as a table.
-        // Count the snapshot once, before workers prune their lazy segments.
-        let first = parts.partitions.first().map(|p| p.as_any());
-        let stats = if first.is_some_and(|p| p.is::<FuseLazyPartInfo>()) {
-            PartStatistics {
-                partitions_total: stats.partitions_total,
-                ..PartStatistics::default_exact()
-            }
-        } else if mutation.is_some()
-            || first.is_some_and(|p| p.is::<FuseBlockPartInfo>())
-            || stats.pruning_stats != Default::default()
-            // A cached, fully pruned scan has neither parts nor pruning costs.
-            || (first.is_none() && stats.partitions_total > 0)
-        {
-            stats.clone()
-        } else {
-            return;
-        };
-        self.ctx.set_pruned_partitions_stats(plan.get_id(), stats);
     }
 
     #[async_recursion::async_recursion(#[recursive::recursive])]

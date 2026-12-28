@@ -30,15 +30,19 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::PlanProfile;
 use databend_common_pipeline::core::PlanScope;
 use databend_common_sql::Metadata;
+use databend_common_storages_fuse::FuseBlockPartInfo;
+use databend_common_storages_fuse::FuseLazyPartInfo;
 use dyn_clone::DynClone;
 use serde::Deserializer;
 use serde::Serializer;
 
 use crate::physical_plans::MutationSource;
+use crate::physical_plans::UnionAll;
 use crate::physical_plans::format::FormatContext;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::format::SimplePhysicalFormat;
 use crate::pipelines::PipelineBuilder;
+use crate::sessions::TableContextPartitionStats;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PhysicalPlanMeta {
@@ -313,10 +317,64 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlan {
     }
 }
 
+// Workers supply the surviving blocks for lazy scans; only the snapshot total
+// is known before pruning. Eager scans already have their final statistics.
+fn planned_stats(stats: &PartStatistics, lazy: bool) -> PartStatistics {
+    if lazy {
+        PartStatistics {
+            partitions_total: stats.partitions_total,
+            ..PartStatistics::default_exact()
+        }
+    } else {
+        stats.clone()
+    }
+}
+
+pub(crate) fn publish_scan_stats(
+    ctx: &dyn TableContextPartitionStats,
+    id: u32,
+    source: &DataSourcePlan,
+) {
+    let first = source.parts.partitions.first().map(|p| p.as_any());
+    let lazy = first.is_some_and(|p| p.is::<FuseLazyPartInfo>());
+    if lazy || first.is_some_and(|p| p.is::<FuseBlockPartInfo>())
+        || source.statistics.pruning_stats != Default::default()
+        // A cached, fully pruned scan has neither parts nor pruning costs.
+        || (first.is_none() && source.statistics.partitions_total > 0)
+    {
+        ctx.set_pruned_partitions_stats(id, planned_stats(&source.statistics, lazy));
+    }
+}
+
 impl PhysicalPlan {
     pub fn new<T: IPhysicalPlan + 'static>(inner: T) -> PhysicalPlan {
         PhysicalPlan {
             inner: Box::new(inner),
+        }
+    }
+
+    /// Publish once on the coordinator, not when building speculative plans.
+    #[recursive::recursive]
+    pub(crate) fn publish_pruning_stats(&self, ctx: &dyn TableContextPartitionStats) {
+        // Recursive CTEs schedule each branch separately on every iteration.
+        if UnionAll::from_physical_plan(self).is_some_and(|u| !u.cte_scan_names.is_empty()) {
+            return;
+        }
+        if let Some(source) = MutationSource::from_physical_plan(self) {
+            let first = source.partitions.partitions.first();
+            let lazy = first.is_some_and(|p| p.as_any().is::<FuseLazyPartInfo>());
+            ctx.set_pruned_partitions_stats(self.get_id(), planned_stats(&source.statistics, lazy));
+            return;
+        }
+        // FuseBlockRead and FusePrune describe the same scan. Count only leaves.
+        let mut children = self.children().peekable();
+        if children.peek().is_none()
+            && let Some(source) = self.try_find_single_data_source()
+        {
+            publish_scan_stats(ctx, self.get_id(), source);
+        }
+        for child in children {
+            child.publish_pruning_stats(ctx);
         }
     }
 

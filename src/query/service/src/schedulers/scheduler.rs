@@ -84,6 +84,9 @@ pub async fn build_query_pipeline_without_render_result_set(
     ctx: &Arc<QueryContext>,
     plan: &PhysicalPlan,
 ) -> Result<PipelineBuildResult> {
+    // Plans rejected by the folding budget or served from the result cache
+    // never reach this point. Publish before fragments split across workers.
+    plan.publish_pruning_stats(ctx.as_ref());
     let mut build_res = if !plan.is_distributed_plan() {
         build_local_pipeline(ctx, plan).await
     } else {

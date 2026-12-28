@@ -59,6 +59,7 @@ use crate::physical_plans::FormatContext;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanBuilder;
+use crate::physical_plans::publish_scan_stats;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
@@ -727,6 +728,8 @@ impl ExplainInterpreter {
         let mut pipelines = vec![];
         let max_threads = self.ctx.get_settings().get_max_threads()? as usize;
         for (id, source) in sources {
+            // Plain EXPLAIN runs pruning without scheduling the query pipeline.
+            publish_scan_stats(self.ctx.as_ref(), id, &source);
             if let Some(mut pipeline) = self.build_prune_pipeline(metadata, &source, id)? {
                 pipeline.set_max_threads(max_threads);
                 pipelines.push(pipeline);
