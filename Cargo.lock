@@ -3600,7 +3600,6 @@ dependencies = [
  "num-derive",
  "num-traits",
  "paste",
- "percent-encoding",
  "prost 0.14.3",
  "serde",
  "serde_json",

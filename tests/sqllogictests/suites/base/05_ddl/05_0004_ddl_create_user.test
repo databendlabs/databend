@@ -19,6 +19,11 @@ DROP USER IF EXISTS 'test-f'
 statement ok
 CREATE USER 'test-a' IDENTIFIED BY 'password'
 
+query I
+SELECT count(*) FROM system.users WHERE name = 'test-a' AND stage_id IS NULL
+----
+1
+
 statement error 2202
 CREATE USER 'test-a' IDENTIFIED BY 'password'
 

@@ -478,9 +478,9 @@ fn test_user_stage_instance_id_pb_from_to() -> anyhow::Result<()> {
 
     let legacy_stage = mt::principal::StageInfo::new_user_stage("alice", None);
     assert_eq!(legacy_stage.stage_prefix(), "/stage/user/alice/");
-    // Escaped usernames stay within a single path component.
-    let stage = mt::principal::StageInfo::new_user_stage("alice\\x", user.stage_id);
-    assert_eq!(stage.stage_prefix(), "/stage_v2/user/alice%5Cx/12345/");
+    // Percent-encoding this name alone would exceed S3's 1024-byte key limit.
+    let stage = mt::principal::StageInfo::new_user_stage(&"测".repeat(116), user.stage_id);
+    assert_eq!(stage.stage_prefix(), "/stage_v2/user/12345/");
     let pb = stage.to_pb();
     assert_eq!(pb.min_reader_ver, 196);
     assert_eq!(mt::principal::StageInfo::from_pb(pb)?, stage);

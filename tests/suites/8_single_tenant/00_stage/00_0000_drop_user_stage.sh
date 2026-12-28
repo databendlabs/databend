@@ -38,7 +38,7 @@ stage_prefix() {
 	local prefix
 	prefix=$(stage_s3_prefix @~ --user "$1" --password "$2") || return
 	# This regression intentionally checks the physical layout and instance ID.
-	[[ $prefix =~ /stage_v2/user/$1/[0-9]+/$ ]] || return 1
+	[[ $prefix =~ /stage_v2/user/[0-9]+/$ ]] || return 1
 	printf '%s\n' "$prefix"
 }
 
@@ -90,7 +90,14 @@ neighbor_prefix=$(stage_prefix "$neighbor" "$password")
 # Both users allocate from the same increasing sequence, not per-name counters.
 old_id=${old_prefix%/}
 neighbor_id=${neighbor_prefix%/}
-(( ${old_id##*/} < ${neighbor_id##*/} ))
+old_id=${old_id##*/}
+neighbor_id=${neighbor_id##*/}
+(( old_id < neighbor_id ))
+
+# Resolve the physical IDs as admin, then check the same lookup respects row visibility.
+lookup="SELECT name FROM system.users WHERE stage_id IN ($old_id, $neighbor_id) ORDER BY stage_id"
+[[ $(bendsql_connect_root --output tsv --query="$lookup") == "$user"$'\n'"$neighbor" ]]
+[[ $(bendsql_connect_user "$user" "$password" --output tsv --quote-style=never --query="$lookup") == "$user" ]]
 
 printf 'Stage files before drop: '
 count_stage_files "$user" "$password"
@@ -110,6 +117,7 @@ printf 'Neighbor stage: '
 count_stage_files "$neighbor" "$password"
 new_prefix=$(stage_prefix "$user" "$new_password")
 [[ $new_prefix != "$old_prefix" ]]
+[[ $(bendsql_connect_root --output tsv --query="SELECT count(*) FROM system.users WHERE stage_id = $old_id") == 0 ]]
 [[ $new_prefix != "$neighbor_prefix" ]]
 
 # ALTER preserves the stage ID, while replacement creates a fresh instance.

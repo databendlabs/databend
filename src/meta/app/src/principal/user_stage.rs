@@ -25,15 +25,10 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_io::constants::NAN_BYTES_SNAKE;
 use databend_common_io::escape_string;
-use percent_encoding::AsciiSet;
-use percent_encoding::NON_ALPHANUMERIC;
-use percent_encoding::utf8_percent_encode;
 
 use crate::principal::FileFormatParams;
 use crate::principal::UserIdentity;
 use crate::storage::StorageParams;
-
-const STAGE_PATH_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'_').remove(b'-');
 
 // -- Internal stage
 // CREATE [ OR REPLACE ] [ TEMPORARY ] STAGE [ IF NOT EXISTS ] <internal_stage_name>
@@ -531,13 +526,8 @@ impl StageInfo {
             }
             StageType::Internal => format!("/stage/internal/{}/", self.stage_name),
             StageType::User => match self.stage_id {
-                // Outside /stage/ to avoid legacy named stages. The name identifies retired
-                // roots after the user record is gone; the ID isolates same-name accounts.
-                Some(id) => format!(
-                    "/stage_v2/user/{}/{}/",
-                    utf8_percent_encode(&self.stage_name, STAGE_PATH_COMPONENT),
-                    id,
-                ),
+                // Keep the object key independent of username length and outside legacy /stage/.
+                Some(id) => format!("/stage_v2/user/{id}/"),
                 None => format!("/stage/user/{}/", self.stage_name),
             },
         }
