@@ -4,6 +4,9 @@ create or replace database db_09_0065
 statement ok
 use db_09_0065
 
+statement ok
+set enable_encoded_columns = 0
+
 # `a`, `b` and `n` are only filtered on, `s` and `p` are also output: the leading conjuncts on
 # the former are evaluated first, and the other prewhere columns decoded for the rows that pass.
 statement ok
