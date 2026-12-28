@@ -24,7 +24,7 @@ use databend_common_meta_store::LocalMetaService;
 use databend_common_settings::Settings;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_version::BUILD_INFO;
-use databend_enterprise_query::license::RealLicenseManager;
+use databend_enterprise_license::RealLicenseManager;
 use databend_enterprise_query::test_kits::context::EESetup;
 use databend_meta_runtime::DatabendRuntime;
 use databend_query::sessions::Session;

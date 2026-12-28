@@ -22,29 +22,28 @@ use anyhow::anyhow;
 use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
+use databend_common_base::base::BuildInfoRef;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_catalog::session_type::SessionType;
 use databend_common_config::CacheConfig;
 use databend_common_config::Config;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_license::license::Feature;
-use databend_common_license::license_manager::LicenseManager;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_common_settings::Settings;
 use databend_common_storage::init_operator;
 use databend_common_users::UserApiProvider;
 use databend_common_users::builtin::BuiltIn;
 use databend_common_version::BUILD_INFO;
-use databend_enterprise_query::license::RealLicenseManager;
+use databend_common_version::DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY;
+use databend_enterprise_license::RealLicenseManager;
 use databend_meta::configs::MetaServiceConfig;
 use databend_meta_cli_config::MetaConfig;
 use databend_meta_client::ClientHandle;
 use databend_meta_client::MetaGrpcClient;
 use databend_meta_client::types::protobuf::ExportRequest;
 use databend_meta_runtime::DatabendRuntime;
-use databend_query::sessions::BuildInfoRef;
-use databend_query::sessions::SessionManager;
 use futures::TryStream;
 use futures::TryStreamExt;
 use log::debug;
@@ -111,8 +110,10 @@ pub fn init_query(cfg: &InnerConfig) -> Result<()> {
 /// We only need to call it while backup since we can't access metasrv while
 /// restoring.
 pub async fn verify_query_license(cfg: &InnerConfig, version: BuildInfoRef) -> Result<()> {
-    RealLicenseManager::init(cfg.query.tenant_id.tenant_name().to_string())?;
-    SessionManager::init(cfg)?;
+    RealLicenseManager::init(
+        cfg.query.tenant_id.tenant_name().to_string(),
+        DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,
+    )?;
     UserApiProvider::init(
         cfg.meta.to_meta_grpc_client_conf(),
         &CacheConfig::default(),
@@ -122,10 +123,8 @@ pub async fn verify_query_license(cfg: &InnerConfig, version: BuildInfoRef) -> R
     )
     .await?;
 
-    let session_manager = SessionManager::create(cfg);
-    let session = session_manager.create_session(SessionType::Dummy).await?;
-    let session = session_manager.register_session(session)?;
-    let settings = session.get_settings();
+    let settings = Settings::create(cfg.query.tenant_id.clone());
+    settings.load_session_changes().await?;
 
     LicenseManagerSwitch::instance().check_enterprise_enabled(
         settings.get_enterprise_license(version),

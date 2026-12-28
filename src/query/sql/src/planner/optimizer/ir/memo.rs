@@ -138,7 +138,6 @@ impl Memo {
             PhysicalRelOperator::Sequence(_) => vec![None, Some(parent_req)],
             PhysicalRelOperator::MaterializedCTE(_)
             | PhysicalRelOperator::Mutation(_)
-            | PhysicalRelOperator::CompactBlock(_)
             | PhysicalRelOperator::MutationSource(_) => vec![None; m_expr.children.len()],
             other => other
                 .derive_children_required_columns(m_expr.children.len(), &parent_req)

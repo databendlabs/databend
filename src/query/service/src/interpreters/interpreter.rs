@@ -457,8 +457,7 @@ fn need_acquire_lock(ctx: Arc<QueryContext>, stmt: &Statement) -> bool {
         | Statement::MergeInto(_)
         | Statement::Update(_)
         | Statement::Delete(_)
-        | Statement::TruncateTable(_)
-        | Statement::OptimizeTable(_) => true,
+        | Statement::TruncateTable(_) => true,
         Statement::AlterTable(AlterTableStmt { action, .. }) => matches!(
             action,
             AlterTableAction::MaterializeTableTtl

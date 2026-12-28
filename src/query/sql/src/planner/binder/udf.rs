@@ -148,6 +148,11 @@ impl Binder {
         udf_definition: &UDFDefinition,
     ) -> Result<UserDefinedFunction> {
         let name = normalize_identifier(udf_name, &self.name_resolution_ctx).to_string();
+        if is_builtin_function(&name.to_lowercase()) {
+            return Err(ErrorCode::UdfAlreadyExists(format!(
+                "UDF already exists: '{name}'; It is a builtin function"
+            )));
+        }
         let description = udf_description.clone().unwrap_or_default();
         match udf_definition {
             UDFDefinition::LambdaUDF {

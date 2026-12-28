@@ -1,0 +1,368 @@
+# OPTIMIZE TABLE on tables with STORED columns, materialized views, and dynamic tables.
+
+statement ok
+CREATE OR REPLACE DATABASE test_optimize_table_ee
+
+statement ok
+USE test_optimize_table_ee
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET enable_stored_column_rewrite = 0
+
+statement ok
+SET vector_index_build_threshold = 0
+
+## 1. A refresh builds STORED columns and the indexes and virtual columns on them together.
+
+statement ok
+CREATE TABLE t_fused (id INT NOT NULL, vec VECTOR(3), base_v VARIANT) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_fused VALUES (1, [1, 0, 0], '[1, 2]'), (2, [0, 1, 0], '{}')
+
+statement ok
+ALTER TABLE t_fused ADD COLUMN s_tag STRING NOT NULL AS (concat('item_', id::STRING, '_ searchable')) STORED
+
+statement ok
+ALTER TABLE t_fused ADD COLUMN s_var VARIANT NOT NULL AS (object_construct('score', id * 100, 'tier', 'gold')) STORED
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_tag ON t_fused(s_tag)
+
+statement ok
+CREATE ASYNC VECTOR INDEX vec_vec ON t_fused(vec) distance = 'l2'
+
+statement error unmaterialized STORED column
+OPTIMIZE TABLE t_fused REFRESH INDEX
+
+statement error unmaterialized STORED column
+REFRESH INVERTED INDEX inv_tag ON t_fused
+
+statement error 1058
+OPTIMIZE TABLE t_fused REFRESH STORED COLUMN (no_such_column)
+
+statement error 1006
+OPTIMIZE TABLE t_fused REFRESH STORED COLUMN (id)
+
+# The second statement builds the vector index that depends on the size of the block.
+statement ok
+OPTIMIZE TABLE t_fused REFRESH
+
+statement ok
+OPTIMIZE TABLE t_fused REFRESH
+
+query IIIII
+SELECT (SELECT count_if(block_location LIKE '%/_cg/%') FROM fuse_column('test_optimize_table_ee', 't_fused') WHERE column_name IN ('s_tag', 's_var')), count(), count_if(inverted_index_size > 0), count_if(vector_index_size > 0), count_if(virtual_column_size > 0) FROM fuse_block('test_optimize_table_ee', 't_fused')
+----
+2 1 1 1 1
+
+query ITI
+SELECT id, s_tag, s_var['score']::INT FROM t_fused WHERE match(s_tag, 'item_2_')
+----
+2 item_2_ searchable 200
+
+statement ok
+CREATE TABLE t_columns (id INT NOT NULL)
+
+statement ok
+INSERT INTO t_columns VALUES (1)
+
+statement ok
+ALTER TABLE t_columns ADD COLUMN s1 BIGINT NOT NULL AS (id + 1) STORED
+
+statement ok
+ALTER TABLE t_columns ADD COLUMN s2 BIGINT NOT NULL AS (id + 2) STORED
+
+statement ok
+OPTIMIZE TABLE t_columns REFRESH STORED COLUMN (s1)
+
+query T
+SELECT column_name FROM fuse_column('test_optimize_table_ee', 't_columns') WHERE column_name IN ('s1', 's2')
+----
+s1
+
+query I
+REFRESH STORED COLUMN ON t_columns
+----
+1
+
+query III
+SELECT id, s1, s2 FROM t_columns
+----
+1 2 3
+
+## 2. A rewrite computes the STORED columns that blocks miss and builds the ASYNC indexes on
+## them, without a refresh in between.
+
+statement ok
+CREATE TABLE t_rewrite (id INT NOT NULL, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_rewrite SELECT number, concat('word', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_rewrite SELECT number, concat('word', to_string(number)) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t_rewrite ADD COLUMN s_body STRING AS (concat('stored ', body)) STORED
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_s_body ON t_rewrite(s_body)
+
+statement ok
+OPTIMIZE TABLE t_rewrite
+
+query BB
+SELECT count() = count_if(inverted_index_size > 0), sum(row_count) = 2000 FROM fuse_block('test_optimize_table_ee', 't_rewrite')
+----
+1 1
+
+query I
+REFRESH STORED COLUMN ON t_rewrite
+----
+0
+
+query I
+REFRESH INVERTED INDEX inv_s_body ON t_rewrite
+----
+0
+
+query IT
+SELECT id, s_body FROM t_rewrite WHERE match(s_body, 'word7')
+----
+7 stored word7
+7 stored word7
+
+# Blocks that miss a STORED column are routed by key as whole rows, vectors included.
+statement ok
+CREATE TABLE t_range_vector (id INT, vec VECTOR(3)) CLUSTER BY (id) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_range_vector SELECT number, [number, number + 1, number + 2]::VECTOR(3) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_range_vector SELECT number, [number, number + 1, number + 2]::VECTOR(3) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t_range_vector ADD COLUMN twice BIGINT AS (id * 2) STORED
+
+statement ok
+OPTIMIZE TABLE t_range_vector
+
+query III
+SELECT count(), count_if(l2_distance(vec, [id, id + 1, id + 2]::VECTOR(3)) > 0), count_if(twice <> id * 2) FROM t_range_vector
+----
+2000 0 0
+
+## 3. Only derived data is refreshed: the rows of materialized views and dynamic tables stay
+## those of their last own refresh.
+
+statement ok
+CREATE TABLE t_events (id INT NOT NULL, category STRING NOT NULL) CHANGE_TRACKING = TRUE
+
+statement ok
+INSERT INTO t_events VALUES (1, 'alpha'), (2, 'beta')
+
+statement ok
+CREATE MATERIALIZED VIEW mv_events AS SELECT id, category FROM t_events WHERE id >= 2
+
+statement ok
+CREATE DYNAMIC TABLE dt_events AS SELECT id, category FROM t_events
+
+statement ok
+REFRESH MATERIALIZED VIEW mv_events
+
+statement ok
+CREATE INVERTED INDEX inv_category ON mv_events(category)
+
+statement ok
+INSERT INTO t_events VALUES (3, 'gamma')
+
+statement ok
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+
+query II
+SELECT sum(row_count), count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table_ee', 'mv_events')
+----
+1 1
+
+query I
+SELECT count() FROM dt_events
+----
+2
+
+statement ok
+REFRESH MATERIALIZED VIEW mv_events
+
+statement ok
+OPTIMIZE TABLE mv_events
+
+query IB
+SELECT sum(row_count), count_if(inverted_index_size > 0) = count() FROM fuse_block('test_optimize_table_ee', 'mv_events')
+----
+2 1
+
+statement ok
+OPTIMIZE TABLE dt_events
+
+query TTTTIIITIIIT
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+----
+
+## 4. Split blocks (partial UPDATE & STORED materialization) and clone isolation safety.
+
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE t_split_safe (id INT NOT NULL, a INT, body STRING) ENABLE_PARTIAL_UPDATE = TRUE ROW_PER_BLOCK = 2
+
+statement ok
+INSERT INTO t_split_safe VALUES (1, 10, 'alpha needle'), (2, 20, 'beta stone')
+
+statement ok
+INSERT INTO t_split_safe VALUES (3, 30, 'gamma needle'), (4, 40, 'delta stone')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_sp ON t_split_safe(body)
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_sp ON t_split_safe(body) gram_size = 3
+
+# Refresh ngram while blocks are still legacy, then clone before splitting/rewriting.
+statement ok
+OPTIMIZE TABLE t_split_safe REFRESH
+
+statement ok
+CREATE TABLE t_split_clone CLONE t_split_safe
+
+# Partial UPDATE splits blocks; explicit ngram refresh on a split block succeeds on column-group
+# bloom files and full OPTIMIZE TABLE converges cleanly while preserving every updated value.
+statement ok
+UPDATE t_split_safe SET a = a + 100 WHERE id IN (1, 3)
+
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX ng_sp ON t_split_safe(body) gram_size = 4
+
+statement ok
+OPTIMIZE TABLE t_split_safe REFRESH INDEX (ng_sp)
+
+statement ok
+OPTIMIZE TABLE t_split_safe
+
+query IIT
+SELECT id, a, body FROM t_split_safe WHERE match(body, 'needle') AND body LIKE '%needle%' ORDER BY id
+----
+1 110 alpha needle
+3 130 gamma needle
+
+# Clone keeps its original rows and gram_size = 3 ngram index untouched.
+query II
+SELECT id, a FROM t_split_clone WHERE body LIKE '%needle%' ORDER BY id
+----
+1 10
+3 30
+
+# Ngram refresh followed by STORED column split preserves both STORED values and ngram queries.
+statement ok
+CREATE TABLE t_ngram_then_stored (id INT NOT NULL, body STRING) ROW_PER_BLOCK = 2
+
+statement ok
+INSERT INTO t_ngram_then_stored VALUES (1, 'first fusion'), (2, 'second vector')
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_ns ON t_ngram_then_stored(body) gram_size = 3
+
+statement ok
+OPTIMIZE TABLE t_ngram_then_stored REFRESH
+
+statement ok
+ALTER TABLE t_ngram_then_stored ADD COLUMN label STRING AS (concat('L_', id::STRING)) STORED
+
+statement ok
+OPTIMIZE TABLE t_ngram_then_stored REFRESH STORED COLUMN
+
+query IT
+SELECT id, label FROM t_ngram_then_stored WHERE body LIKE '%fusion%'
+----
+1 L_1
+
+# Split block Ngram capability: unnamed REFRESH skips split blocks cleanly, whereas explicit named
+# REFRESH INDEX (ng_ns) / REFRESH NGRAM INDEX rejects split blocks via validate_block (error 1002).
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX ng_ns ON t_ngram_then_stored(body) gram_size = 4
+
+statement ok
+OPTIMIZE TABLE t_ngram_then_stored REFRESH
+
+statement error 1002
+OPTIMIZE TABLE t_ngram_then_stored REFRESH INDEX (ng_ns)
+
+statement error 1002
+REFRESH NGRAM INDEX ng_ns ON t_ngram_then_stored
+
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX ng_ns ON t_ngram_then_stored(body) gram_size = 3
+
+# Vector size_dependent capability: below threshold inspects as CLEAN; STORED materialization grows
+# block_size past BLOCK_SIZE_THRESHOLD and keeps clean-ledger deferred so the next pass builds it.
+statement ok
+SET vector_index_build_threshold = 10000
+
+statement ok
+CREATE TABLE t_stored_vec (id INT NOT NULL, emb VECTOR(4) NOT NULL) BLOCK_SIZE_THRESHOLD = 1000
+
+statement ok
+INSERT INTO t_stored_vec VALUES (1, [1.0, 0.0, 0.0, 0.0]::VECTOR(4)), (2, [0.0, 1.0, 0.0, 0.0]::VECTOR(4))
+
+statement ok
+CREATE ASYNC VECTOR INDEX v_sv ON t_stored_vec(emb) distance = 'l2'
+
+statement ok
+OPTIMIZE TABLE t_stored_vec REFRESH
+
+query I
+SELECT count_if(vector_index_size > 0) FROM fuse_block('test_optimize_table_ee', 't_stored_vec')
+----
+0
+
+query TTTTIIITIIIT
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+----
+
+statement ok
+ALTER TABLE t_stored_vec ADD COLUMN pad STRING AS (repeat('x', 500)) STORED
+
+statement ok
+OPTIMIZE TABLE t_stored_vec REFRESH
+
+query II
+SELECT (SELECT count_if(block_location LIKE '%/_cg/%') FROM fuse_column('test_optimize_table_ee', 't_stored_vec') WHERE column_name = 'pad'),
+       count_if(vector_index_size > 0)
+FROM fuse_block('test_optimize_table_ee', 't_stored_vec')
+----
+1 0
+
+statement ok
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+
+query I
+SELECT count_if(vector_index_size > 0) FROM fuse_block('test_optimize_table_ee', 't_stored_vec')
+----
+1
+
+query TTTTIIITIIIT
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+----
+
+statement ok
+UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold, enable_experimental_clone_table)
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_optimize_table_ee

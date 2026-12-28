@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod handler;
+mod vacuum_derived_objects;
 pub mod vacuum_drop_tables;
 pub mod vacuum_table_v2;
 pub mod vacuum_temporary_files;

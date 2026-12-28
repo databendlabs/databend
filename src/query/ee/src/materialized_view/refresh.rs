@@ -275,7 +275,7 @@ impl<'a> MaterializedViewRefresh<'a> {
         }
 
         if let Some(batch_limit) = max_batch_size {
-            if let Some((batch_table, batch_seq)) = source_table
+            if let Some(batch_table) = source_table
                 .find_stream_batch_snapshot(
                     checkpoint
                         .as_ref()
@@ -289,9 +289,9 @@ impl<'a> MaterializedViewRefresh<'a> {
                 )
                 .await?
             {
-                source_seq = batch_seq;
-                source_snapshot_location = batch_table.snapshot_loc();
-                source_table = batch_table.as_ref().clone();
+                source_table = *batch_table;
+                source_seq = source_table.get_table_info().ident.seq;
+                source_snapshot_location = source_table.snapshot_loc();
             }
         }
 

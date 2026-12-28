@@ -594,6 +594,7 @@ pub fn get_query_kind(stmt: &Statement) -> QueryKind {
         | Statement::Delete(_)
         | Statement::MergeInto(_)
         | Statement::OptimizeTable(_)
+        | Statement::OptimizeTables(_)
         | Statement::Update(_) => QueryKind::Update,
         _ => QueryKind::Other,
     }

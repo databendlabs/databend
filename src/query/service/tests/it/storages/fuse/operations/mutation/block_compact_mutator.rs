@@ -119,7 +119,7 @@ async fn test_safety() -> anyhow::Result<()> {
                 .map(|id| ClusterKeyInfo::new((id, "(id)".to_string()), ClusterType::Linear)),
             Default::default(),
         );
-        let selections = block_compact_mutator.target_select().await?;
+        let (selections, _) = block_compact_mutator.target_select().await?;
         if selections.is_empty() {
             continue;
         }

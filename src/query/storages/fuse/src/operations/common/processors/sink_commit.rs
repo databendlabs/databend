@@ -159,6 +159,12 @@ enum PurgeMode {
 impl<F> CommitSink<F>
 where F: SnapshotGenerator + Send + Sync + 'static
 {
+    fn mutation_gen(&self) -> Option<&MutationGenerator> {
+        self.snapshot_gen
+            .as_any()
+            .downcast_ref::<MutationGenerator>()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_create(
         table: &FuseTable,
@@ -573,6 +579,11 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // therefore, we can safely proceed.
 
                 if self.snapshot_gen.is_noop_against(&previous) {
+                    if let Some(g) = self.mutation_gen() {
+                        g.record_refresh_outcome(
+                            crate::operations::common::RefreshCommitOutcome::SupersededNoop,
+                        );
+                    }
                     info!(
                         event = "commit.refresh_noop",
                         table_id = table_info.ident.table_id,
@@ -603,16 +614,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             &mut table_statistics,
                             &snapshot,
                         );
-                        let reconciler = if self
-                            .snapshot_gen
-                            .as_any()
-                            .downcast_ref::<MutationGenerator>()
-                            .is_some_and(|g| {
-                                !matches!(
-                                    g.mutation_kind,
-                                    MutationKind::Insert | MutationKind::Replace
-                                )
-                            }) {
+                        let reconciler = if self.mutation_gen().is_some_and(|g| {
+                            !matches!(
+                                g.mutation_kind,
+                                MutationKind::Insert | MutationKind::Replace
+                            )
+                        }) {
                             StoredSnapshotReconciler::try_new(
                                 self.ctx.clone(),
                                 &self.dal,
@@ -725,6 +732,11 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // Reset the flag so subsequent mutations (or retries) re-evaluate their own no-op status.
                 self.pending_noop_commit = false;
                 if skip_commit {
+                    if let Some(g) = self.mutation_gen() {
+                        g.record_refresh_outcome(
+                            crate::operations::common::RefreshCommitOutcome::InPlaceNoSnapshot,
+                        );
+                    }
                     // The target table is unchanged, but consumed streams must still advance.
                     // Otherwise the stream keeps pointing at an old snapshot, which may later be
                     // purged and make the stream unreadable.
@@ -853,6 +865,10 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     None
                 };
 
+                let pending_refresh_receipt = self
+                    .mutation_gen()
+                    .and_then(|g| g.prepare_committed_refresh(&snapshot, &location));
+
                 let commit_result = async {
                     if self.acquire_commit_lock {
                         self.table = self.table.refresh(self.ctx.as_ref()).await?;
@@ -895,6 +911,9 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 let (_, deleted_rows) = logical_delta;
                 match commit_result {
                     Ok(_) => {
+                        if let Some((receipt, outcome)) = pending_refresh_receipt {
+                            *receipt.lock() = Some(outcome);
+                        }
                         // The deletion is committed even if post-commit cleanup fails.
                         if let Some(ttl) = &self.expected_ttl
                             && deleted_rows > 0

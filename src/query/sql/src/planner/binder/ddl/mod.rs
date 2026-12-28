@@ -24,6 +24,7 @@ mod index_spec;
 pub(crate) mod materialized_view;
 mod network_policy;
 mod notification;
+mod optimize;
 mod password_policy;
 mod procedure;
 mod role;

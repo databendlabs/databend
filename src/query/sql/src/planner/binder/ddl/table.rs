@@ -27,7 +27,6 @@ use databend_common_ast::ast::ClusterOption;
 use databend_common_ast::ast::ClusterType as AstClusterType;
 use databend_common_ast::ast::ColumnDefinition;
 use databend_common_ast::ast::ColumnExpr;
-use databend_common_ast::ast::CompactTarget;
 use databend_common_ast::ast::ConstraintDefinition;
 use databend_common_ast::ast::ConstraintType as AstConstraintType;
 use databend_common_ast::ast::CreateTableSource;
@@ -43,8 +42,6 @@ use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::IntervalKind;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::ModifyColumnAction;
-use databend_common_ast::ast::OptimizeTableAction as AstOptimizeTableAction;
-use databend_common_ast::ast::OptimizeTableStmt;
 use databend_common_ast::ast::Query;
 use databend_common_ast::ast::RenameTableStmt;
 use databend_common_ast::ast::ShowCreateTableStmt;
@@ -73,7 +70,6 @@ use databend_common_ast::parser::tokenize_sql;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::table::CompactionLimits;
 use databend_common_catalog::table::NavigationPoint;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_config::GlobalConfig;
@@ -106,7 +102,6 @@ use databend_common_meta_app::schema::SecurityPolicyColumnMap;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableMeta;
-use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::set_s3_storage_class;
@@ -153,7 +148,6 @@ use crate::binder::ConstraintExprBinder;
 use crate::binder::StageResolver;
 use crate::binder::scalar::ScalarBinder;
 use crate::materialize_ttl_predicate;
-use crate::optimizer::ir::SExpr;
 use crate::parse_computed_expr_to_string;
 use crate::planner::binder::ddl::database::DEFAULT_STORAGE_CONNECTION;
 use crate::planner::binder::ddl::database::DEFAULT_STORAGE_PATH;
@@ -192,12 +186,8 @@ use crate::plans::ModifyColumnAction as ModifyColumnActionInPlan;
 use crate::plans::ModifyTableColumnPlan;
 use crate::plans::ModifyTableCommentPlan;
 use crate::plans::ModifyTableConnectionPlan;
-use crate::plans::OptimizeCompactBlock;
-use crate::plans::OptimizeCompactSegmentPlan;
 use crate::plans::Plan;
-use crate::plans::ReclusterPlan;
 use crate::plans::RefreshTableCachePlan;
-use crate::plans::RelOperator;
 use crate::plans::RenameTableColumnPlan;
 use crate::plans::RenameTablePlan;
 use crate::plans::RevertTablePlan;
@@ -2247,84 +2237,6 @@ impl Binder {
             database,
             table,
         })))
-    }
-
-    #[async_backtrace::framed]
-    pub(in crate::planner::binder) async fn bind_optimize_table(
-        &mut self,
-        _bind_context: &mut BindContext,
-        stmt: &OptimizeTableStmt,
-    ) -> Result<Plan> {
-        let OptimizeTableStmt {
-            catalog,
-            database,
-            table,
-            action: ast_action,
-            limit,
-        } = stmt;
-
-        let (catalog, database, table) =
-            self.normalize_object_identifier_triple(catalog, database, table);
-        let limit = limit.map(|v| v as usize);
-        let plan = match ast_action {
-            AstOptimizeTableAction::Compact { target } => match target {
-                CompactTarget::Block => {
-                    let compact_block = RelOperator::CompactBlock(OptimizeCompactBlock {
-                        catalog,
-                        database,
-                        table,
-                        expected_table_id: None,
-                        limit: CompactionLimits {
-                            segment_limit: limit,
-                            block_limit: None,
-                        },
-                    });
-                    let s_expr = SExpr::create_leaf(Arc::new(compact_block));
-                    Plan::OptimizeCompactBlock {
-                        s_expr: Box::new(s_expr),
-                    }
-                }
-                CompactTarget::Segment => {
-                    Plan::OptimizeCompactSegment(Box::new(OptimizeCompactSegmentPlan {
-                        catalog,
-                        database,
-                        table,
-                        num_segment_limit: limit,
-                    }))
-                }
-            },
-            AstOptimizeTableAction::Recluster {
-                is_final,
-                selection,
-            } => {
-                let target_table = self.ctx.get_table(&catalog, &database, &table).await?;
-                let target = if is_materialized_view_engine(target_table.engine()) {
-                    self.check_materialized_view_license()?;
-                    if selection.is_some() {
-                        return Err(ErrorCode::Unimplemented(
-                            "RECLUSTER WHERE is not supported for materialized views",
-                        ));
-                    }
-                    MaintenanceTarget::MaterializedView {
-                        table_id: target_table.get_id(),
-                    }
-                } else {
-                    MaintenanceTarget::Table
-                };
-                Plan::ReclusterTable(Box::new(ReclusterPlan {
-                    catalog,
-                    database,
-                    table,
-                    target,
-                    expected_table_id: None,
-                    limit,
-                    selection: selection.as_deref().cloned(),
-                    is_final: *is_final,
-                }))
-            }
-        };
-
-        Ok(plan)
     }
 
     #[async_backtrace::framed]
