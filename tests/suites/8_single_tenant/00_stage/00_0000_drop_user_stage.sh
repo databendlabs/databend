@@ -129,6 +129,18 @@ write_stage_file "$user" "$new_password"
 printf 'Replacement stage after writing a file: '
 count_stage_files "$user" "$new_password"
 
+# POST /v1/users uses CREATE OR REPLACE, not ALTER. Replace the populated neighbor.
+curl -fsS -u root: "http://${QUERY_MYSQL_HANDLER_HOST}:${QUERY_HTTP_HANDLER_PORT}/v1/users" \
+	-H 'Content-Type: application/json' \
+	-d "{\"name\":\"$neighbor\",\"auth_type\":\"double_sha1_password\",\"auth_string\":\"$new_password\"}" \
+	-o /dev/null
+http_prefix=$(stage_prefix "$neighbor" "$new_password")
+[[ $http_prefix != "$neighbor_prefix" ]]
+printf 'Retired S3 objects after HTTP replacement: '
+count_s3_objects "$neighbor_prefix"
+printf 'Other user stage after HTTP replacement: '
+count_stage_files "$user" "$new_password"
+
 for attempt in 1 2 3; do
 	bendsql_connect_root_null --query="CREATE USER IF NOT EXISTS $user IDENTIFIED BY '$new_password';"
 	write_stage_file "$user" "$new_password"

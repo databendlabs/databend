@@ -14,6 +14,8 @@ After altering the user: 1
 After replacing the user: 0
 Retired S3 objects after replacement: 0
 Replacement stage after writing a file: 1
+Retired S3 objects after HTTP replacement: 0
+Other user stage after HTTP replacement: 1
 S3 objects before concurrent drop 1: 1
 S3 objects after concurrent drop 1: 0
 S3 objects before concurrent drop 2: 1

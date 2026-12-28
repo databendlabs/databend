@@ -48,8 +48,9 @@ pub(crate) async fn can_purge_user_stage(
     if !StageInfo::is_valid_prefix_name(&user.name) {
         return Ok(false);
     }
-    // Legacy cleanup does not depend on the rollout setting. Until activation,
-    // serialize account maintenance with writes and other DDL for the same username.
+    // The rollout controls ID allocation, not DROP cleanup. While new accounts can
+    // reuse this root, operators must serialize same-name DDL and writes: the user
+    // record's sequence check cannot protect files written by a replacement.
     let user_mgr = UserApiProvider::instance();
     // LegacyInternal named stage `user` can address every legacy user prefix.
     if user_mgr

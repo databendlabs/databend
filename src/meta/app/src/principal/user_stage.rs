@@ -531,7 +531,8 @@ impl StageInfo {
             }
             StageType::Internal => format!("/stage/internal/{}/", self.stage_name),
             StageType::User => match self.stage_id {
-                // Keep this outside /stage/, where a legacy named stage can own any directory.
+                // Outside /stage/ to avoid legacy named stages. The name identifies retired
+                // roots after the user record is gone; the ID isolates same-name accounts.
                 Some(id) => format!(
                     "/stage_v2/user/{}/{}/",
                     utf8_percent_encode(&self.stage_name, STAGE_PATH_COMPONENT),
