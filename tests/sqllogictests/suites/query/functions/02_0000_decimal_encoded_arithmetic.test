@@ -1,5 +1,5 @@
-# Run with both decoded scans (the default) and FOR-encoded Decimal columns.
-# run-with-settings: enable_encoded_columns=1
+# Run with both FOR-encoded Decimal columns (the default) and decoded scans.
+# run-with-settings: enable_encoded_columns=0
 
 statement ok
 CREATE OR REPLACE TABLE decimal_encoded_arithmetic(id INT NOT NULL, whole DECIMAL(38,0) NOT NULL, tiny DECIMAL(38,20) NOT NULL, nullable_whole DECIMAL(38,0) NULL) STORAGE_FORMAT = 'parquet'

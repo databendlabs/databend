@@ -298,7 +298,7 @@ where
     }
 
     fn update_column(&mut self, column: &Column) {
-        self.in_memory_size += column.memory_size(false);
+        self.in_memory_size += column.stored_memory_size();
         if column.len() == 0 {
             return;
         }

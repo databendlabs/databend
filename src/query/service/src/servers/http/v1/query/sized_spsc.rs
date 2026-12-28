@@ -668,10 +668,15 @@ mod tests {
     use std::time::Duration;
 
     use databend_common_exception::ErrorCode;
+    use databend_common_expression::Column;
     use databend_common_expression::FromData;
+    use databend_common_expression::types::DictColumn;
+    use databend_common_expression::types::EncodedColumn;
     use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::NarrowBuffer;
     use databend_common_expression::types::Number;
     use databend_common_expression::types::NumberType;
+    use databend_common_expression::types::StringType;
     use databend_common_pipeline_transforms::traits::DataBlockSpill;
     use databend_common_pipeline_transforms::traits::Location;
     use proptest::prelude::*;
@@ -765,6 +770,26 @@ mod tests {
                 _ => Err(ErrorCode::Internal("Unsupported location type")),
             }
         }
+    }
+
+    #[test]
+    fn test_page_size_ignores_unreferenced_dictionary_values() {
+        let values = (0..64)
+            .map(|i| format!("{i:04}{}", "x".repeat(128 * 1024)))
+            .collect::<Vec<_>>();
+        let keys = NarrowBuffer::pack((0..40).map(|_| 0), 63);
+        let column = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
+            keys,
+            StringType::from_data(values),
+        ))));
+        let block = DataBlock::new_from_columns(vec![column]);
+        assert!(block.memory_size() > 8 * 1024 * 1024);
+
+        // 40 rows of 128 KiB are 5 MiB, more than one page of 4 MiB but less than two.
+        let mut builder = PageBuilder::new(10_000);
+        let remain = builder.try_append_block(block).unwrap();
+        assert_eq!(builder.num_rows(), 31);
+        assert!(PageBuilder::new(10_000).try_append_block(remain).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
