@@ -164,6 +164,21 @@ select id, note from test_equality_deletes_required order by id desc limit 4;
 3 r3
 1 r1
 
+# test_equality_deletes_renamed: rows (1, 3), (2, 8), (3, 9) with an equality
+# delete of a = 3 (field id 1). a is then renamed to k and b to a, without
+# rewriting the data or delete files. The delete still applies to field id 1.
+query II rowsort
+select k, a from test_equality_deletes_renamed;
+----
+1 3
+2 8
+
+query I
+select k from test_equality_deletes_renamed order by k limit 2;
+----
+1
+2
+
 # test_position_deletes_shared: data files A (ids 1..4) and B (ids 11..14), and
 # position delete files (A, 1), (B, 2) and (A, 1), (A, 3). A delete file applies
 # only its positions of the data file being read, and a position deleted twice

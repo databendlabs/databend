@@ -538,10 +538,17 @@ fn collect_equality_delete_rows(
                 }
             })?;
         let delete_field = TableField::from_foreign_arrow(schema.field(field_idx))?;
+        // Iceberg identifies columns by field ID. The delete file keeps the name
+        // from when it was written, which a later rename can reuse for another column.
         let (field_index, table_field) = table_schema
-            .column_with_name(delete_field.name())
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.column_id() as i32 == *field_id)
             .ok_or_else(|| {
-                ErrorCode::UnknownColumn(format!("Unknown column name: {}", delete_field.name()))
+                ErrorCode::UnknownColumn(format!(
+                    "Unknown Iceberg field id {field_id} in equality delete file {path}"
+                ))
             })?;
         related_columns.push(field_index);
 
@@ -718,16 +725,24 @@ mod tests {
     }
 
     fn table_schema() -> TableSchema {
-        TableSchema::new(vec![
-            TableField::new(
-                "a",
-                TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32))),
-            ),
-            TableField::new(
-                "b",
-                TableDataType::Nullable(Box::new(TableDataType::String)),
-            ),
-        ])
+        // Iceberg schemas keep field IDs in `column_id`; `TableSchema::new` would
+        // reassign them from 0.
+        TableSchema::new_from_column_ids(
+            vec![
+                TableField::new_from_column_id(
+                    "a",
+                    TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32))),
+                    1,
+                ),
+                TableField::new_from_column_id(
+                    "b",
+                    TableDataType::Nullable(Box::new(TableDataType::String)),
+                    2,
+                ),
+            ],
+            Default::default(),
+            3,
+        )
     }
 
     fn delete_batch(a: Vec<Option<i32>>, b: Vec<Option<&str>>) -> RecordBatch {
@@ -801,6 +816,59 @@ mod tests {
         // Only (1, 'x') and (NULL, 'y') are deleted.
         assert_eq!(eval_filter(&table_schema, &filter, &block), vec![
             false, true, true, false, true, true
+        ]);
+    }
+
+    #[test]
+    fn test_equality_deletes_follow_field_id_after_rename() {
+        // a (id 1) renamed to k, then b (id 2) renamed to a. The delete file still
+        // stores the historical name `a` with field id 1 and value 3.
+        let table_schema = TableSchema::new_from_column_ids(
+            vec![
+                TableField::new_from_column_id(
+                    "k",
+                    TableDataType::Number(NumberDataType::Int32),
+                    1,
+                ),
+                TableField::new_from_column_id(
+                    "a",
+                    TableDataType::Number(NumberDataType::Int32),
+                    2,
+                ),
+            ],
+            Default::default(),
+            3,
+        );
+        let field =
+            arrow_schema::Field::new("a", arrow_schema::DataType::Int32, false).with_metadata(
+                HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]),
+            );
+        let batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![
+            Arc::new(Int32Array::from(vec![3])),
+        ])
+        .unwrap();
+        let mut row_matches = Vec::new();
+        let mut related_columns = Vec::new();
+        collect_equality_delete_rows(
+            &table_schema,
+            &[1],
+            "delete.parquet",
+            &batch,
+            &mut row_matches,
+            &mut related_columns,
+        )
+        .unwrap();
+        assert_eq!(related_columns, vec![0]);
+        let filter = build_equality_delete_filter(row_matches).unwrap();
+
+        let block = DataBlock::new_from_columns(vec![
+            Int32Type::from_data(vec![1, 2, 3]),
+            Int32Type::from_data(vec![3, 8, 9]),
+        ]);
+        // Only the row with original column a = 3 is deleted. Binding the delete
+        // to the reused name `a` would instead drop the row with k = 1.
+        assert_eq!(eval_filter(&table_schema, &filter, &block), vec![
+            true, true, false
         ]);
     }
 
