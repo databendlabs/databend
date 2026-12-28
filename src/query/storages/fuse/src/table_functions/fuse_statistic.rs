@@ -171,7 +171,13 @@ impl<'a> FuseStatisticImpl<'a> {
         let schema = self.table.schema();
         for (i, stats) in col_stats.iter() {
             // Get column name by column id
-            let table_field = schema.field_of_column_id(**i)?;
+            let table_field = match schema.field_of_column_id(**i) {
+                Ok(field) => field,
+                // An ATTACH table with a column list reads the statistics of the columns it
+                // does not show as well.
+                Err(_) if FuseTable::has_attached_column_list(&schema) => continue,
+                Err(err) => return Err(err),
+            };
             col_names.push(table_field.name.clone());
             col_ndvs.push(
                 column_distinct_values

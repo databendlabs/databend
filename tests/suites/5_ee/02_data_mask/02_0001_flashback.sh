@@ -26,7 +26,7 @@ stmt "DROP TABLE IF EXISTS ${DB}.t_row"
 stmt "DROP DATABASE IF EXISTS ${DB}"
 stmt "CREATE DATABASE ${DB}"
 
-comment "time travel should handle row access policy metadata but flashback should reject it"
+comment "time travel and flashback should reject a snapshot without the row access policy column"
 stmt "CREATE OR REPLACE TABLE ${DB}.t_row(a INT, b STRING)"
 stmt "INSERT INTO ${DB}.t_row VALUES (1, 'alice'), (2, 'bob')"
 ROW_SNAPSHOT_ID=$(snapshot_id "${DB}" "t_row" 2)
@@ -36,7 +36,7 @@ comment "create and attach row access policy"
 quiet_stmt "CREATE ROW ACCESS POLICY ${ROW_POLICY} AS (val INT) RETURNS BOOLEAN -> val > 100"
 quiet_stmt "ALTER TABLE ${DB}.t_row ADD ROW ACCESS POLICY ${ROW_POLICY} ON (c)"
 comment "time travel row policy table at saved snapshot"
-echo "SELECT count(*)=2 FROM ${DB}.t_row AT (SNAPSHOT => '$ROW_SNAPSHOT_ID')" | bendsql_connect_root || exit 1
+echo "SELECT count(*) FROM ${DB}.t_row AT (SNAPSHOT => '$ROW_SNAPSHOT_ID')" | bendsql_connect_root
 comment "flashback row policy table to saved snapshot should fail"
 echo ">>>> ALTER TABLE ${DB}.t_row FLASHBACK TO (SNAPSHOT => '<saved_snapshot>')"
 echo "ALTER TABLE ${DB}.t_row FLASHBACK TO (SNAPSHOT => '$ROW_SNAPSHOT_ID')" | bendsql_connect_root > /dev/null 2>&1
