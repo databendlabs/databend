@@ -468,6 +468,7 @@ pub struct FusePruner {
     /// a centroid budget.
     pub vector_cluster_column: Option<(ColumnId, u32)>,
     pub(crate) block_thresholds: BlockThresholds,
+    pub(crate) stat_columns: Option<Arc<HashSet<ColumnId>>>,
 }
 
 pub(crate) struct PrunedRefreshSegment {
@@ -560,6 +561,7 @@ impl FusePruner {
             deleted_segments: vec![],
             vector_cluster_column: None,
             block_thresholds: BlockThresholds::default(),
+            stat_columns: None,
         })
     }
 
@@ -618,6 +620,7 @@ impl FusePruner {
                             &seg,
                             policy,
                             &pctx.pruning_cost,
+                            None,
                         )?;
                         let vschema = seg.summary.virtual_segment_schema.clone();
                         let vs = pctx.project_virtual_segment_schema(vschema.as_ref());
@@ -677,6 +680,7 @@ impl FusePruner {
                 let segment_pruner = segment_pruner.clone();
                 let pruning_ctx = self.pruning_ctx.clone();
                 let push_down = self.push_down.clone();
+                let stat_columns = self.stat_columns.clone();
                 let pruning_cost = self.pruning_ctx.pruning_cost.clone();
 
                 async move {
@@ -716,6 +720,7 @@ impl FusePruner {
                                 compact_segment_info,
                                 CachePolicy::READ_ONLY.at_most(pruning_ctx.ctx.cache_policy()),
                                 &pruning_cost,
+                                None,
                             )?;
                             let projected_virtual_schema = pruning_ctx
                                 .project_virtual_segment_schema(
@@ -740,6 +745,7 @@ impl FusePruner {
                                 &info,
                                 pruning_ctx.ctx.cache_policy(),
                                 &pruning_cost,
+                                stat_columns.as_deref(),
                             )?;
                             if let Some(probability) = sample_probability {
                                 if block_metas.len() <= SMALL_DATASET_SAMPLE_THRESHOLD {

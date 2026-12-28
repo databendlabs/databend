@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod projected_blocks;
 mod segment;
 mod segment_zone_map;
 mod snapshot;
