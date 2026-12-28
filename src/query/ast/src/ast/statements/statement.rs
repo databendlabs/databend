@@ -793,7 +793,7 @@ impl ParameterizeQuery {
             FileLocation::Uri(uri) => {
                 // The first path component identifies the HF repository or IPFS CID.
                 uri.path = match uri.protocol.as_str() {
-                    "hf" | "huggingface" | "ipfs" => {
+                    "hf" | "huggingface" | "ipfs" | "ipns" => {
                         let source = uri
                             .path
                             .trim_start_matches('/')

@@ -215,7 +215,7 @@ fn test_parameterize_for_hash() {
     }
 
     assert_eq!(template("SELECT 42"), "SELECT NULL");
-    for prefix in ["hf://org", "ipfs://ipfs"] {
+    for prefix in ["hf://org", "ipfs://ipfs", "ipns://ipfs"] {
         let copy = |path: &str| template(&format!("COPY INTO t FROM '{prefix}/{path}'"));
         assert_eq!(copy("a/day1/"), copy("a/day2/"));
         assert_ne!(copy("a/day1/"), copy("b/day1/"));
