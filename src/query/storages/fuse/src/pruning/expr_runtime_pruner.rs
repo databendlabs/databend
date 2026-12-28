@@ -93,9 +93,9 @@ impl ExprRuntimePruner {
             );
 
             if !should_prune
-                && matches!(entry.kind, RuntimeFilterExprKind::Inlist)
-                && entry.inlist_value_count > 0
-                && entry.inlist_value_count <= self.inlist_bloom_prune_threshold
+                && let RuntimeFilterExprKind::Inlist { value_count } = entry.kind
+                && value_count > 0
+                && value_count <= self.inlist_bloom_prune_threshold
             {
                 should_prune = match self.prune_inlist_by_bloom_index(filter, part).await {
                     Ok(pruned) => pruned,
@@ -223,8 +223,7 @@ mod tests {
             3,
             vec![RuntimeFilterExpr {
                 filter_id: 0,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: 3,
+                kind: RuntimeFilterExprKind::Inlist { value_count: 3 },
                 expr,
                 stats: stats.clone(),
             }],
@@ -277,8 +276,7 @@ mod tests {
                 3,
                 vec![RuntimeFilterExpr {
                     filter_id: 0,
-                    kind: RuntimeFilterExprKind::Inlist,
-                    inlist_value_count: 3,
+                    kind: RuntimeFilterExprKind::Inlist { value_count: 3 },
                     expr: inlist_expr("y", values)?,
                     stats: Arc::new(RuntimeFilterStats::default()),
                 }],
@@ -305,8 +303,7 @@ mod tests {
             3,
             vec![RuntimeFilterExpr {
                 filter_id: 0,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: 3,
+                kind: RuntimeFilterExprKind::Inlist { value_count: 3 },
                 expr: inlist_expr("y", &[11, 20, 31])?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
@@ -331,8 +328,7 @@ mod tests {
             3,
             vec![RuntimeFilterExpr {
                 filter_id: 0,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: 3,
+                kind: RuntimeFilterExprKind::Inlist { value_count: 3 },
                 expr: inlist_expr("y", &[11, 21, 31])?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
@@ -359,8 +355,7 @@ mod tests {
             1,
             vec![RuntimeFilterExpr {
                 filter_id: 0,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: 1,
+                kind: RuntimeFilterExprKind::Inlist { value_count: 1 },
                 expr: inlist_expr_plus("y", 10, 25)?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
@@ -585,8 +580,7 @@ mod tests {
             2,
             vec![RuntimeFilterExpr {
                 filter_id: 0,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: 3,
+                kind: RuntimeFilterExprKind::Inlist { value_count: 3 },
                 expr: inlist_expr("y", &[11, 21, 31])?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
@@ -616,8 +610,7 @@ mod tests {
             10,
             vec![RuntimeFilterExpr {
                 filter_id: 0,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: 10,
+                kind: RuntimeFilterExprKind::Inlist { value_count: 10 },
                 expr: inlist_expr_u64("y", &(50000u64..50010).collect::<Vec<_>>())?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],

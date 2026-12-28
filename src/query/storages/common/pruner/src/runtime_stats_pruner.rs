@@ -36,7 +36,7 @@ use crate::ProfileGuard;
 
 #[derive(Clone, Copy)]
 pub enum RuntimeFilterExprKind {
-    Inlist,
+    Inlist { value_count: usize },
     MinMax,
 }
 
@@ -44,7 +44,6 @@ pub enum RuntimeFilterExprKind {
 pub struct RuntimeFilterExpr {
     pub filter_id: usize,
     pub kind: RuntimeFilterExprKind,
-    pub inlist_value_count: usize,
     pub expr: Expr<String>,
     pub stats: Arc<RuntimeFilterStats>,
 }
@@ -55,8 +54,9 @@ impl RuntimeFilterExpr {
         if let Some(expr) = entry.inlist.clone() {
             exprs.push(Self {
                 filter_id: entry.id,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: entry.inlist_value_count,
+                kind: RuntimeFilterExprKind::Inlist {
+                    value_count: entry.inlist_value_count,
+                },
                 expr,
                 stats: entry.stats.clone(),
             });
@@ -65,7 +65,6 @@ impl RuntimeFilterExpr {
             exprs.push(Self {
                 filter_id: entry.id,
                 kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
                 expr,
                 stats: entry.stats.clone(),
             });
@@ -79,7 +78,6 @@ impl RuntimeFilterExpr {
             exprs.push(Self {
                 filter_id: entry.id,
                 kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
                 expr,
                 stats: entry.stats.clone(),
             });
@@ -87,8 +85,9 @@ impl RuntimeFilterExpr {
         if let Some(expr) = entry.inlist.clone() {
             exprs.push(Self {
                 filter_id: entry.id,
-                kind: RuntimeFilterExprKind::Inlist,
-                inlist_value_count: entry.inlist_value_count,
+                kind: RuntimeFilterExprKind::Inlist {
+                    value_count: entry.inlist_value_count,
+                },
                 expr,
                 stats: entry.stats.clone(),
             });
@@ -321,7 +320,6 @@ mod tests {
             RuntimeFilterExpr {
                 filter_id: 0,
                 kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
                 expr: min_max_expr("y", 50, 60)?,
                 stats: stats.clone(),
             },
@@ -344,7 +342,6 @@ mod tests {
             RuntimeFilterExpr {
                 filter_id: 0,
                 kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
                 expr: min_max_expr("y", 30, 60)?,
                 stats: stats.clone(),
             },
@@ -367,7 +364,6 @@ mod tests {
             RuntimeFilterExpr {
                 filter_id: 0,
                 kind: RuntimeFilterExprKind::MinMax,
-                inlist_value_count: 0,
                 // The block domain is y=[10,40], so y+10=[20,50] cannot
                 // intersect the runtime-filter range [51,60].
                 expr: min_max_expr_plus("y", 10, 51, 60)?,
@@ -390,7 +386,6 @@ mod tests {
         let mk_entry = |id, expr| RuntimeFilterExpr {
             filter_id: id,
             kind: RuntimeFilterExprKind::MinMax,
-            inlist_value_count: 0,
             expr,
             stats: Arc::new(RuntimeFilterStats::default()),
         };
