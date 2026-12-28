@@ -168,7 +168,6 @@ SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'uns
 statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
 SELECT count(*) FROM t GROUP BY ROLLUP(current_user())
 
-# Named by alias.
 # key_domain: ordinary-only, alias
 statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
 SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(u)
@@ -185,7 +184,6 @@ SELECT grouping_sets_js_inc(a) AS k, count(*) FROM t GROUP BY ROLLUP(k)
 statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
 SELECT nextval(grouping_sets_seq) AS k, count(*) FROM t GROUP BY ROLLUP(k)
 
-# Named by position.
 # key_domain: ordinary-only, position
 statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
 SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(1)
@@ -194,7 +192,6 @@ SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(1)
 statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
 SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY ROLLUP(1)
 
-# Inside a key.
 # key_domain: ordinary-only, inside-key
 statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
 SELECT a, count(*) FROM t GROUP BY GROUPING SETS ((a), (unnest([a, a + 10]) + 1))
@@ -283,7 +280,6 @@ SELECT k IS NULL, count(*) FROM (SELECT nextval(grouping_sets_seq) AS k FROM t) 
 
 ## A node without identity: a stage location
 
-# Stage locations.
 # key_domain: no-identity, expression
 statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
 SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(@foo)

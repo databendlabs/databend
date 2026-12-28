@@ -375,13 +375,9 @@ impl Binder {
         self.bind_select_list(input_context, &clauses, &mut forms)
     }
 
-    /// Bind the SELECT items collected in `clauses` by `lower_select_clauses`.
-    ///
-    /// In a grouped query the list is bound after the keys are known, within
-    /// the grouping scope, so that every expression over a key binds to the
-    /// key output; `forms` holds the pre-aggregate forms that GROUP BY and
-    /// WHERE refer to, see `grouped_select.rs`. Without a grouping scope the
-    /// items are bound as they are, and no item has a pre-aggregate form.
+    /// In a grouped query, bind the SELECT list after key registration so
+    /// matching expressions read the key outputs. `forms` holds the
+    /// pre-aggregate expressions used by GROUP BY and WHERE.
     pub(crate) fn bind_select_list<'a>(
         &mut self,
         input_context: &mut BindContext,
@@ -397,14 +393,11 @@ impl Binder {
             .as_ref()
             .and_then(|scope| scope.key_identities.clone());
         let mut output = SelectList::default();
-        // The bound items before the current one by position, whose aliases
-        // later expression items see, so that an alias resolves to the
-        // pre-aggregate form of its item where needed.
+        // Later items can reference earlier SELECT aliases.
         let mut prev_items = Vec::with_capacity(clauses.len());
 
         for position in 0..clauses.len() {
             let item = clauses.item(position);
-            // An item that GROUP BY refers to by position or alias is the key.
             let item_key = key_identities
                 .as_ref()
                 .and_then(|identities| identities.item_key(position));

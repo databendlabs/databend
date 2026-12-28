@@ -21,17 +21,13 @@
 //! plus one. A global aggregate has an active scope without keys, where only
 //! columns are checked.
 //!
-//! Keys match by how they are written, without binding the node, see
-//! `identity.rs`. A key of grouping sets out of its domain is rejected; an
-//! ordinary one is only matched where its SELECT item is named, by position
-//! or alias.
+//! Matching uses expression identities without binding the node; see
+//! `identity.rs` for supported expressions and exceptions.
 //!
-//! The pre-aggregate form of a SELECT item, which an alias stands for before
-//! the aggregate and in the arguments of aggregate functions, is bound with
-//! the scope suspended, see `pre_aggregate.rs`. After the aggregate, an item
-//! only has a form if binding it registers no aggregate or set-returning
-//! function, binds no subquery and allocates no symbol, see
-//! [`TypeChecker::is_grouping_key_eligible`]. Debug builds check this.
+//! Before aggregation, including in aggregate arguments, aliases use their
+//! pre-aggregate forms with this SELECT's grouping scope suspended. After
+//! aggregation, such a form is allowed only if binding it has no
+//! phase-sensitive effects; see [`TypeChecker::is_grouping_key_eligible`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -85,7 +81,6 @@ pub(super) struct GroupingKeyState {
 pub(super) struct GroupingKeyMemo {
     /// Whether a subtree binds without phase-sensitive effects, by node.
     eligibility: HashMap<usize, bool>,
-    /// The identities of nodes, see `identity.rs`.
     identity: identity::IdentityMemo,
 }
 
@@ -102,10 +97,7 @@ pub(super) struct PhaseEffects {
 
 impl CoreExprArena<'_> {
     /// What the column references under `id` refer to, under the nodes that
-    /// `eligibility_children` walks but lambda bodies, as they are walked, so
-    /// that a caller may stop at the first it needs. The SELECT items that
-    /// aggregate facts walk differ, see `CoreExprArena::depends_on_aggregate`:
-    /// they include lambda bodies and window functions.
+    /// `eligibility_children` walks, skipping lambda bodies.
     pub(super) fn grouping_key_references(
         &self,
         id: CoreExprId,
@@ -461,8 +453,6 @@ where A: TypeCheckAdapter
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    /// The identities of the nodes of the arena being bound, see
-    /// `IdentityContext`.
     fn identity(&mut self) -> IdentityContext<'_, 'a> {
         IdentityContext::new(
             self.select_items.as_ref().map(|items| items.exprs()),
@@ -546,8 +536,6 @@ where A: TypeCheckAdapter
                 self.bind_derived(BoundColumnRef { span, column }.into(), data_type),
             ));
         };
-        // An access over the key output, with the paths the key does not
-        // consume.
         let CoreExpr::MapAccess {
             span,
             expr_span,

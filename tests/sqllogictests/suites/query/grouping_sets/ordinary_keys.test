@@ -22,13 +22,11 @@ CREATE OR REPLACE SEQUENCE grouping_ordinary_seq
 
 ## Subqueries
 
-# A subquery key named by position.
 query II
 SELECT (SELECT max(a) FROM ab) AS k, count(*) FROM ab GROUP BY 1
 ----
 2 3
 
-# Or by alias.
 query II
 SELECT (SELECT max(a) FROM ab) AS k, count(*) FROM ab GROUP BY k
 ----
@@ -116,7 +114,6 @@ SELECT unnest([1, 2]) + 10, count(*) FROM (VALUES (1)) v(a) GROUP BY unnest([1, 
 11 1
 12 1
 
-# The same holds for column arguments.
 query II rowsort
 SELECT unnest([a, a + 1]) + 10, count(*) FROM (VALUES (1)) v(a) GROUP BY unnest([a, a + 1]) + 10
 ----
@@ -210,7 +207,6 @@ SELECT grouping_ordinary_inc(ab.a), count(*) FROM ab GROUP BY grouping_ordinary_
 2 2
 3 1
 
-# Session functions in keys.
 query TI rowsort
 SELECT concat(current_database(), a::STRING), count(*) FROM ab GROUP BY concat(current_database(), a::STRING)
 ----

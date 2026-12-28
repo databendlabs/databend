@@ -838,7 +838,6 @@ mod tests {
 
     #[test]
     fn lambda_params_resolve_to_their_positions() {
-        // Counted out from the innermost lambda.
         assert_eq!(
             lambda_params_of("array_transform(p, x -> array_transform(p, y -> x + y))"),
             vec![
@@ -848,7 +847,6 @@ mod tests {
                 ("y".to_string(), param(0, 0)),
             ]
         );
-        // The position in the parameter list.
         assert_eq!(lambda_params_of("map_filter(p, (k, v) -> v > k)"), vec![
             ("k".to_string(), param(0, 0)),
             ("p".to_string(), None),

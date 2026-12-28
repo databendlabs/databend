@@ -173,12 +173,10 @@ impl AccessPath {
     }
 }
 
-/// Lookups by position of the SELECT item.
+/// Lookups by SELECT item position.
 #[derive(Default)]
 struct ItemMemo {
-    /// See `item_access_path`.
     paths: HashMap<usize, Option<AccessPath>>,
-    /// See `select_item_key`.
     keys: HashMap<usize, Option<usize>>,
 }
 
@@ -187,11 +185,10 @@ struct ItemMemo {
 pub(super) enum KeyMatch {
     /// The node is the key.
     Exact(usize),
-    /// The node is an access whose first `consumed` paths of its own reach
-    /// the key: it reads the key output and takes the rest of its paths from
-    /// it.
+    /// Apply the remaining access paths to the key output after skipping
+    /// the first `consumed` paths.
     Prefix { key: usize, consumed: usize },
-    /// The node is a part of a key, but neither a key nor an access over one.
+    /// The node is part of a key but does not match a key output.
     Part,
 }
 
@@ -199,9 +196,7 @@ pub(super) enum KeyMatch {
 #[derive(Clone, Debug, Default)]
 pub struct GroupingKeyIdentities {
     parts: HashMap<(NodeTag, PartChildren), PartId>,
-    /// By part.
     column_free: Vec<bool>,
-    /// The parts that are accesses.
     accesses: HashMap<PartId, AccessPath>,
     /// Part to position in the group items.
     keys: HashMap<PartId, usize>,
@@ -276,7 +271,6 @@ impl GroupingKeyIdentities {
         self.item_keys.get(&position).copied()
     }
 
-    /// Whether the part has no columns, see the module documentation.
     fn is_column_free(&self, part: PartId) -> bool {
         self.column_free[part as usize]
     }
@@ -479,10 +473,6 @@ pub(super) fn is_param_in_subtree(param: LambdaParamId, lambda_depth: usize) -> 
     param.depth < lambda_depth
 }
 
-/// What the identity of a node depends on besides the node, see the module
-/// documentation: the SELECT items whose aliases expand, how the names of
-/// user-defined functions are normalized, and the lambdas entered so far.
-/// Nothing is bound.
 pub(super) struct IdentityContext<'s, 'e> {
     items: Option<&'s SelectClauseExprs<'e>>,
     object_names: &'s NameResolutionContext,
@@ -578,10 +568,7 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         })
     }
 
-    /// Run `f` on `child` of the node `id`, inside the lambda if it is the
-    /// body of one. The names of the body are resolved, as a lambda body sees
-    /// them, see `resolve_names.rs`, to the positions of the parameters, see
-    /// `NodeTag::LambdaParam`.
+    /// Enter the lambda scope only for its body, not for its arguments.
     fn with_identity_child<T>(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -629,14 +616,9 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         })
     }
 
-    /// The column that the SELECT item at `position` is, if it is a column
-    /// named as its item, `a` or `a AS a`, or a column that `*` expands to:
-    /// its alias is a name of the column, so a reference to the item is the
-    /// column, in the keys of any SELECT. Another item, `a AS k` too, stands
-    /// for its value, and its alias expands only for the keys of its own
-    /// SELECT, see `alias_reference`: in a subquery, `k + 1` is `k` plus one,
-    /// not a key `a + 1` of the enclosing SELECT. A cast over the column,
-    /// which takes its name, is no column.
+    /// A bare column (`a`, `a AS a`, or a column expanded from `*`) keeps
+    /// its column identity across scopes. A renamed column or a cast does
+    /// not: its alias expands only for keys of its own SELECT.
     fn item_column(&self, position: usize) -> Option<Symbol> {
         let items = self.items?;
         let item = items.item(position);
@@ -659,8 +641,6 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         let ResolvedRef::Items(items) = arena.resolved_ref(id)?.ok()? else {
             return None;
         };
-        // Items that are columns of their names are those columns, see
-        // `item_column`.
         if items
             .iter()
             .all(|item| self.item_column(item.position()).is_some())
@@ -747,11 +727,9 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         }
     }
 
-    /// `j['x']['y']` over the key `j['x']`, see the module documentation. The
-    /// longest key wins, as the outermost node does. Over the key `j`, the
-    /// base itself matches, so this is not reached. Only the keys that end in
-    /// the paths of this node are tried: binding its base, which may be an
-    /// alias of an access, reads the others.
+    /// Try the longest key prefix first, but only if it consumes a path
+    /// from this node. Binding the base handles prefixes within the base,
+    /// including paths introduced by expanding its alias.
     fn access_prefix_key(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -1006,14 +984,12 @@ impl Registered {
     }
 }
 
-/// The nodes that a subtree has no identity for, in the order they are
-/// written.
+/// Identity failures in written order. A SELECT item named by GROUP BY
+/// can contain subqueries, so track its first non-subquery failure too.
 #[derive(Clone)]
 struct Unidentified {
-    /// The first of them.
     first: NoIdentity,
-    /// The first that is not a subquery, which a SELECT item that is a key
-    /// may hold, see `KeyRegistry::add_item`.
+    /// The first failure other than a subquery, if any.
     other: Option<NoIdentity>,
 }
 
@@ -1064,8 +1040,6 @@ pub(crate) struct KeyRegistry {
 }
 
 impl KeyRegistry {
-    /// For the keys of an ordinary GROUP BY, which may have the nodes of
-    /// `NodeTag::is_ordinary_only`.
     pub(crate) fn ordinary() -> Self {
         Self::new(GroupingKeyIdentities {
             ordinary: true,
@@ -1088,12 +1062,8 @@ impl KeyRegistry {
         self.identities
     }
 
-    /// Whether each way in `written` that GROUP BY writes a key reads only
-    /// the keys registered so far, written in a SELECT whose items are
-    /// `items`, see `register`. Then the key is computed from them after the
-    /// aggregate, where the nodes written as it are matched to them; else it
-    /// needs a group item of its own, even if its bound form is computed
-    /// from theirs, e.g. after folding.
+    /// A key can be computed after aggregation only if every written form
+    /// reads the registered keys without relying on folding.
     pub(crate) fn reads_only_keys(
         &self,
         items: &SelectClauseExprs<'_>,
@@ -1108,12 +1078,8 @@ impl KeyRegistry {
         })
     }
 
-    /// Register `key` as each way in `written` that GROUP BY writes it, in a
-    /// SELECT whose items are `items`; `object_names` normalizes the names of
-    /// user-defined functions, as the session does. The names of the keys
-    /// are resolved, as GROUP BY binds them; their identities read nothing
-    /// that binding adds. Every way is registered, and the first without an
-    /// identity is returned.
+    /// Register every written form of `key`, continuing after failures and
+    /// returning the first one.
     pub(crate) fn register(
         &mut self,
         items: &SelectClauseExprs<'_>,
@@ -1121,8 +1087,6 @@ impl KeyRegistry {
         written: &[WrittenKey],
         key: usize,
     ) -> std::result::Result<(), NoIdentity> {
-        // Registering only reads how nodes are identified, never the lookups
-        // that the memo holds.
         let mut memo = IdentityMemo::default();
         let mut cx = IdentityContext::new(Some(items), object_names, &mut memo);
         let mut result = Ok(());

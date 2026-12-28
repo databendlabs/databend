@@ -82,57 +82,13 @@ use crate::plans::Visitor;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
-/// Information for `GROUPING SETS`.
-///
-/// `GROUPING SETS` will generate several `GROUP BY` sets, and union their results. For example:
-///
-/// ```sql
-/// SELECT min(a), b, c FROM t GROUP BY GROUPING SETS (b, c);
-/// ```
-///
-/// is equal to:
-///
-/// ```sql
-/// (SELECT min(a), b, NULL FROM t GROUP BY b) UNION (SELECT min(a), NULL, c FROM t GROUP BY c);
-/// ```
-///
-/// In Databend, we do not really rewrite the plan to a `UNION` plan.
-/// We will add a new virtual column `_grouping_id` to the group by items,
-/// where `_grouping_id` is the result value of function [grouping](https://docs.databend.com/sql/sql-functions/other-functions/grouping).
-///
-/// For example, we will rewrite the SQL above to:
-///
-/// ```sql
-/// SELECT min(a), b, c FROM t GROUP BY (b, c, _grouping_id);
-/// ```
-///
-/// To get the right result, we also need to fill dummy data for each grouping set.
-///
-/// The above SQL again, if the columns' data is:
-///
-///  a  |  b  |  c
-/// --- | --- | ---
-///  1  |  2  |  3
-///  4  |  5  |  6
-///
-/// We will expand the data to:
-///
-/// - Grouping sets (b):
-///
-///  a  |  b  |   c    | grouping(b,c)
-/// --- | --- |  ---   |    ---
-///  1  |  2  |  NULL  |     2 (0b10)
-///  4  |  5  |  NULL  |     2 (0b10)
-///
-/// - Grouping sets (c):
-///
-///  a  |   b    |  c  | grouping(b,c)
-/// --- |  ---   | --- |   ---
-///  1  |  NULL  |  3  |    1 (0b01)
-///  4  |  NULL  |  6  |    1 (0b01)
+/// Bound grouping sets. The optimizer may rewrite them to `UNION ALL`;
+/// native expansion instead nulls out omitted keys and groups by
+/// `_grouping_id` as well as the key outputs. `grouping()` reads the mask
+/// to distinguish omitted keys from input NULLs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct GroupingSetsInfo {
-    /// Index for virtual column `grouping_id`.
+    /// Binding for the `_grouping_id` mask.
     pub grouping_id_column: ColumnBinding,
     /// The keys of each grouping set, as the output symbols in `group_items`.
     ///
@@ -306,12 +262,8 @@ pub struct AggregateInfo {
     /// Output columns of aggregation, including group items and aggregate functions.
     output_columns: Vec<ColumnBinding>,
 
-    /// Mapping: (group item) -> (index of group item in `group_items`)
-    /// This is used to check if a scalar expression is a group item.
-    /// For example, `SELECT count(*) FROM t GROUP BY a+1 HAVING a+1+1`.
-    /// The group item `a+1` is involved in `a+1+1`, so it's a valid `HAVING`.
-    /// We will check the validity by lookup this map with display name.
-    /// The Index is the index of the group item in `group_items`, eg [0, 1, 2]
+    /// Bound key expression to its position in `group_items`. Post-aggregate
+    /// matching uses `GroupingKeyIdentities` instead.
     group_items_map: HashMap<ScalarExpr, usize>,
 
     /// Information of grouping sets
@@ -1548,16 +1500,12 @@ impl Binder {
                 build.add_to_set(position);
                 continue;
             }
-            // An item that refers to a SELECT item, by position or by alias,
-            // is that item, which is a key itself.
             let positions = match item {
                 GroupItem::Position(position) => Ok((None, vec![*position])),
                 GroupItem::Expr { root, name, .. } => {
                     Self::group_item_alias_positions(arena, *root).ok_or((*root, name))
                 }
             };
-            // What the key is written as: its expression, or the SELECT
-            // items it names.
             let written: Vec<WrittenKey> = match &positions {
                 Ok((_, positions)) => positions
                     .iter()
@@ -1616,7 +1564,6 @@ impl Binder {
         }
         let new_keys = &bind_context.aggregate_info.group_items[first_new_key..];
 
-        // Check group by contains aggregate functions or not
         let f = |scalar: &ScalarExpr| {
             scalar.is_aggregate() || matches!(scalar, ScalarExpr::WindowFunction(_))
         };
@@ -1645,7 +1592,6 @@ impl Binder {
             return Err(err);
         }
 
-        // If it's `GROUP BY GROUPING SETS`, ignore the optimization below.
         if collect_grouping_sets {
             return Ok(());
         }
