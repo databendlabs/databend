@@ -1023,6 +1023,16 @@ impl DataBlock {
 
         DataBlock::new(columns, self.num_rows)
     }
+
+    /// Decodes the encoded columns, see [`Column::decode_owned`].
+    pub fn decode_owned(self) -> DataBlock {
+        let num_rows = self.num_rows;
+        let entries = self.entries.into_iter().map(|entry| match entry {
+            BlockEntry::Column(column) => BlockEntry::Column(column.decode_owned()),
+            entry => entry,
+        });
+        DataBlock::from_iter(entries, num_rows)
+    }
 }
 
 impl Eq for Box<dyn BlockMetaInfo> {}

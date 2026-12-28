@@ -109,6 +109,18 @@ settings (enable_encoded_columns = 1) copy into @stage_09_0076 from (select s fr
 ----
 100 11880 <slt:ignore>
 
+# A string of at most 12 bytes is inlined in its 16 byte view and adds no bytes to it.
+statement ok
+create or replace table short_src (s string not null) row_per_block = 10000
+
+statement ok
+insert into short_src select concat('k', (number % 10)::string) from numbers(10000)
+
+query III
+settings (enable_encoded_columns = 1) copy into @stage_09_0076/short/ from short_src file_format = (type = parquet)
+----
+10000 160000 <slt:ignore>
+
 statement ok
 drop stage stage_09_0076
 

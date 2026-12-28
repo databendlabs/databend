@@ -829,6 +829,15 @@ fn test_encoded_logical_size() {
     }
     assert_eq!(dict.slice(0..0).memory_size(true), 0);
 
+    // The stored size is that of the plain column, where short strings are inlined in the views.
+    assert_eq!(dict.stored_memory_size(), strings.memory_size(false));
+    assert_eq!(nullable.stored_memory_size(), expected.memory_size(false));
+    let inlined = dict_column(&["abc", "defg"], &[0, 1, 0]);
+    let expected = StringType::from_data(vec!["abc", "defg", "abc"]);
+    assert_eq!(inlined.stored_memory_size(), 3 * 16);
+    assert_eq!(expected.stored_memory_size(), 3 * 16);
+    assert_eq!(inlined.memory_size(true), expected.memory_size(true));
+
     // A dictionary with more values than rows is dropped, a smaller one is kept.
     let few_rows = dict.slice(0..2).maybe_gc();
     assert_eq!(few_rows, strings.slice(0..2));

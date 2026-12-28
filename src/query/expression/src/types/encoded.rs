@@ -292,14 +292,19 @@ impl DictColumn {
         with_narrow_buffer!(&self.keys, |b| self.take_values(b.as_slice()))
     }
 
-    fn decoded_size(&self, validity: Option<&Bitmap>) -> usize {
+    /// Bytes of the rows once decoded, with `view_bytes` the bytes a string adds to its view.
+    fn decoded_size(
+        &self,
+        validity: Option<&Bitmap>,
+        view_bytes: impl Fn(&View) -> usize,
+    ) -> usize {
         let Column::String(values) = &self.values else {
             return (self.values.memory_size(true) * self.len())
                 .checked_div(self.values.len())
                 .unwrap_or_default();
         };
         let views = values.views().as_slice();
-        let value_len = |key: u64| views[key as usize].length as usize;
+        let value_len = |key: u64| view_bytes(&views[key as usize]);
         let bytes: usize = match validity {
             Some(validity) => self
                 .keys
@@ -1222,8 +1227,23 @@ impl EncodedColumn {
     /// so its value is not counted.
     pub fn decoded_size(&self, validity: Option<&Bitmap>) -> usize {
         match self {
-            EncodedColumn::Dict(c) => c.decoded_size(validity),
+            EncodedColumn::Dict(c) => c.decoded_size(validity, |view| view.length as usize),
             EncodedColumn::For(c) => c.deltas().len() * c.decoded_width(),
+        }
+    }
+
+    /// [`Self::decoded_size`] as `memory_size(false)` counts a plain column, where a string
+    /// inlined in its view adds no bytes to it.
+    fn stored_size(&self, validity: Option<&Bitmap>) -> usize {
+        match self {
+            EncodedColumn::Dict(c) => c.decoded_size(validity, |view| {
+                if view.is_inline() {
+                    0
+                } else {
+                    view.length as usize
+                }
+            }),
+            EncodedColumn::For(_) => self.decoded_size(validity),
         }
     }
 
@@ -1439,11 +1459,14 @@ impl Column {
 
     /// Bytes of the column when read back from storage, where in-memory encodings are not kept.
     pub fn stored_memory_size(&self) -> usize {
-        let is_encoded = match self {
-            Column::Nullable(column) => column.column().is_encoded(),
-            column => column.is_encoded(),
-        };
-        self.memory_size(is_encoded)
+        match self {
+            Column::Encoded(encoded) => encoded.stored_size(None),
+            Column::Nullable(column) if let Column::Encoded(encoded) = column.column() => {
+                let validity = column.validity();
+                encoded.stored_size(Some(validity)) + validity.as_slice().0.len()
+            }
+            column => column.memory_size(false),
+        }
     }
 
     /// Decodes an encoded column, also inside `Nullable`; other columns are returned unchanged.
