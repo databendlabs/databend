@@ -61,8 +61,8 @@ SELECT b, sum(sum(a)) OVER () FROM ab
 statement error (?s)1065.*aggregate functions can not be used in lambda function
 SELECT array_transform([1, 2], x -> x + sum(a)) FROM ab
 
-# A SQL UDF whose body aggregates, also through another UDF, is expanded
-# where it is called. A name in a lambda of the body is the lambda parameter.
+# A SQL UDF whose body aggregates, also through another UDF, makes the
+# calling SELECT grouped. Names in the UDF body bind in its own scope.
 query IIII
 SELECT grouping_ordinary_sum(a), grouping_ordinary_sum_typed(a), grouping_ordinary_sum_nested(a), grouping_ordinary_sum_lambda(a) FROM ab
 ----
@@ -156,6 +156,66 @@ query I
 SELECT a FROM t GROUP BY ROLLUP(a) HAVING grouping_ordinary_sum(a) > 2
 ----
 NULL
+
+# One parameter can read the input in an aggregate and the key outside it.
+statement ok
+CREATE FUNCTION grouping_ordinary_mix AS (x) -> sum(x) + x
+
+statement ok
+CREATE FUNCTION grouping_ordinary_mix_nested AS (y) -> grouping_ordinary_mix(y) * 2
+
+statement ok
+CREATE FUNCTION grouping_ordinary_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]
+
+query IIII rowsort
+SELECT a, grouping_ordinary_mix(a), grouping_ordinary_mix_nested(a), grouping_ordinary_capture(a) FROM ab GROUP BY ROLLUP(a)
+----
+1 3 6 3
+2 4 8 4
+NULL NULL NULL NULL
+
+query II
+SELECT grouping_ordinary_sum(a), grouping_ordinary_sum(b) FROM ab
+----
+4 12
+
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT grouping_ordinary_mix(b) FROM ab GROUP BY a
+
+# A subquery in the body captures the already bound parameter. It does not
+# inherit the caller's tables, columns, or CTEs.
+statement ok
+CREATE FUNCTION grouping_ordinary_sub AS (x) -> sum(x) + (SELECT x FROM (SELECT 1 AS y))
+
+query II rowsort
+SELECT a, grouping_ordinary_sub(a) FROM ab GROUP BY a
+----
+1 3
+2 4
+
+statement ok
+CREATE FUNCTION grouping_ordinary_sub_table AS (x) -> sum(x) + (SELECT count(*) FROM t)
+
+statement error (?s)1065.*SQL UDF body cannot read a table or view
+SELECT grouping_ordinary_sub_table(a) FROM ab
+
+statement error (?s)1065.*SQL UDF body cannot read a table or view
+WITH t AS (SELECT 1 AS a) SELECT grouping_ordinary_sub_table(a) FROM t
+
+statement ok
+DROP FUNCTION grouping_ordinary_sub_table
+
+statement ok
+DROP FUNCTION grouping_ordinary_sub
+
+statement ok
+DROP FUNCTION grouping_ordinary_capture
+
+statement ok
+DROP FUNCTION grouping_ordinary_mix_nested
+
+statement ok
+DROP FUNCTION grouping_ordinary_mix
 
 ## grouping()
 

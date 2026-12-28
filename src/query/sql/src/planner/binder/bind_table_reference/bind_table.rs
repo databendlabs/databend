@@ -158,6 +158,27 @@ impl Binder {
             }
         }
 
+        if self.definition_scope.is_udf_query() {
+            // A UDF can name a local CTE, but never a catalog object or an
+            // enclosing caller CTE. Look up local outer CTEs without probing
+            // the catalog first.
+            let mut parent = may_reference_cte
+                .then_some(bind_context.parent.as_mut())
+                .flatten();
+            while let Some(context) = parent {
+                if let Some(cte) = context.cte_context.cte_map.get(&table_name).cloned()
+                    && !cte.user_specified_materialized
+                {
+                    return self.bind_cte(*span, context, &table_name, alias, &cte);
+                }
+                parent = context.parent.as_mut();
+            }
+            return Err(
+                ErrorCode::SemanticError("a SQL UDF body cannot read a table or view")
+                    .set_span(*span),
+            );
+        }
+
         // User-materialized CTEs scan temporary tables in the session namespace,
         // even when their producer is bound in a view's namespace.
         if cte_suffix_name.is_some() {

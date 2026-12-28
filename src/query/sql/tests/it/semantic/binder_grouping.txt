@@ -24,11 +24,11 @@ EvalScalar
 
 
 === sql_udf_aggregate_makes_select_grouped ===
-description: A SQL UDF whose body aggregates is expanded where it is called, so the SELECT is grouped and the Aggregate computes its sum.
+description: A SQL UDF whose body aggregates makes the SELECT that calls it grouped, and the Aggregate computes its sum.
 sql: SELECT agg_udf(a) FROM t
 status: ok
 EvalScalar
-├── scalars: [agg_udf(sum(a) (#2)) AS (#3)]
+├── scalars: [agg_udf(sum(x) (#2)) AS (#3)]
 └── Aggregate(Initial)
     ├── group items: []
     ├── aggregate functions: [sum(t.a (#0)) AS (#2)]
@@ -641,7 +641,7 @@ description: The argument of a SQL UDF used outside the aggregate in its body re
 sql: SELECT agg_udf2(a, b) FROM t GROUP BY ROLLUP(b)
 status: ok
 EvalScalar
-├── scalars: [agg_udf2(plus(sum(a) (#4), b (#2))) AS (#5)]
+├── scalars: [agg_udf2(plus(sum(x) (#4), b (#2))) AS (#5)]
 └── Aggregate(Initial)
     ├── group items: [b (#2) AS (#2), _grouping_id (#3) AS (#3)]
     ├── aggregate functions: [sum(t.a (#0)) AS (#4)]

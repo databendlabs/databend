@@ -93,8 +93,18 @@ impl Binder {
     ) -> Result<(SExpr, BindContext)> {
         bind_context.definition_scope = self.definition_scope.clone();
         let mut with = query.with.clone();
-        bind_context.allow_virtual_column = self.is_virtual_column_rewrite_enabled();
-        if self.ctx.get_settings().get_enable_auto_materialize_cte()? {
+        let udf_query = self.definition_scope.is_udf_query();
+        if udf_query
+            && with
+                .as_ref()
+                .is_some_and(|with| with.ctes.iter().any(|cte| cte.user_specified_materialized))
+        {
+            return Err(ErrorCode::SemanticError(
+                "a SQL UDF body cannot materialize a CTE as a table",
+            ));
+        }
+        bind_context.allow_virtual_column = !udf_query && self.is_virtual_column_rewrite_enabled();
+        if !udf_query && self.ctx.get_settings().get_enable_auto_materialize_cte()? {
             if let Some(with) = &mut with {
                 if !with.recursive {
                     self.auto_materialize_cte(with, query)?;

@@ -79,6 +79,7 @@ where A: TypeCheckAdapter
         let dialect = adapter.sql_dialect()?;
         let item_values = aliases.values();
         let allow_stored_column_rewrite = adapter.allow_stored_column_rewrite();
+        let sql_udf_depth = bind_context.definition_scope.sql_udf_depth();
         Ok(Self {
             bind_context,
             adapter,
@@ -90,6 +91,7 @@ where A: TypeCheckAdapter
             item_values,
             select_items: None,
             in_aggregate_function: false,
+            sql_udf_depth,
             in_window_function: false,
             apply_masking_policy: true,
             masking_where_aliases: None,
@@ -312,9 +314,8 @@ where A: TypeCheckAdapter
     /// aliases it binds with.
     pub(super) fn resolve_names_here(&mut self, arena: &mut CoreExprArena<'_>, root: CoreExprId) {
         let env = self.name_env_here();
-        // An expression built while binding the body of a definition, such
-        // as the expanded body of a SQL UDF that it calls, is in the
-        // definition, see `CoreExprArena::resolve_definition`.
+        // An expression built while binding a definition resolves in that
+        // definition's namespace.
         if let ScopeKind::Definition(binding) = &self.scope.kind {
             let signature = binding.signature.clone();
             let implicit = signature

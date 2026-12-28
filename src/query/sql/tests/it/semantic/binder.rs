@@ -630,8 +630,8 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             sql: "SETTINGS (inlist_to_join_threshold = 2) SELECT array_transform([a], x -> sql_in_list(x)) FROM t",
         },
         SqlTestCase {
-            name: "aggregating_sql_udf_argument_captured_by_body_lambda_is_rejected",
-            description: "An aggregating SQL UDF is expanded with its arguments as written: `a` substituted for `x` in the body lambda `a -> x` would be bound to the lambda parameter, not to the column, so the call is rejected.",
+            name: "aggregating_sql_udf_argument_is_not_captured_by_body_lambda",
+            description: "The body of a SQL UDF that aggregates names only its parameters: the lambda parameter `a` of the body does not capture the argument `a`, which the body reads as bound where the call is.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
                 "CREATE OR REPLACE FUNCTION sql_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]",
@@ -639,8 +639,8 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             sql: "SELECT a, sql_capture(a) FROM t GROUP BY a",
         },
         SqlTestCase {
-            name: "aggregating_sql_udf_argument_with_other_name_is_substituted_in_body_lambda",
-            description: "An argument whose names no lambda parameter of the body shadows is substituted in the lambda body, as a capture of the column.",
+            name: "aggregating_sql_udf_argument_in_body_lambda_reads_key",
+            description: "An argument read in a lambda of the body, after the aggregate, reads the key output, a capture of the lambda.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
                 "CREATE OR REPLACE FUNCTION sql_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]",
@@ -648,13 +648,59 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             sql: "SELECT b, sql_capture(b) FROM t GROUP BY b",
         },
         SqlTestCase {
-            name: "aggregating_sql_udf_argument_binding_its_own_lambda_name_is_substituted",
-            description: "A name that a lambda of the argument binds is not free in the argument, so the lambda parameter of the body does not shadow it.",
+            name: "aggregating_sql_udf_argument_with_its_own_lambda",
+            description: "An argument with a lambda of its own is bound where the call is, in both forms.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
                 "CREATE OR REPLACE FUNCTION sql_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]",
             ],
             sql: "SELECT b, sql_capture(array_sum(array_transform([b], a -> a + 1))) FROM t GROUP BY b",
+        },
+        SqlTestCase {
+            name: "aggregating_sql_udf_argument_before_and_after_aggregate",
+            description: "The argument is read before the aggregate in `sum(x)` and after it in `+ x`, where it is the key.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + x",
+            ],
+            sql: "SELECT a, sql_mix(a) FROM t GROUP BY a",
+        },
+        SqlTestCase {
+            name: "aggregating_sql_udf_argument_after_aggregate_must_be_grouped",
+            description: "Read after the aggregate, the argument must be grouped, as written where the call is.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + x",
+            ],
+            sql: "SELECT sql_mix(b) FROM t GROUP BY a",
+        },
+        SqlTestCase {
+            name: "nested_aggregating_sql_udf_reads_both_forms",
+            description: "A SQL UDF that aggregates through another passes each form of its argument to the one it calls.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + x",
+                "CREATE OR REPLACE FUNCTION sql_mix_twice AS (y) -> sql_mix(y) * 2",
+            ],
+            sql: "SELECT a, sql_mix_twice(a) FROM t GROUP BY a",
+        },
+        SqlTestCase {
+            name: "sql_udf_body_cannot_read_a_table",
+            description: "A subquery in a SQL UDF cannot bind a catalog table, including when the body aggregates.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_sum_sub AS (x) -> sum(x) + (SELECT count(*) FROM t)",
+            ],
+            sql: "SELECT sql_sum_sub(a) FROM t",
+        },
+        SqlTestCase {
+            name: "aggregating_sql_udf_in_lambda_body_is_rejected",
+            description: "A lambda body is evaluated per element, so a SQL UDF that aggregates cannot be called in one.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + x",
+            ],
+            sql: "SELECT array_transform([a], z -> sql_mix(z)) FROM t",
         },
         SqlTestCase {
             name: "scalar_sql_udf_argument_is_not_captured_by_body_lambda",
@@ -950,7 +996,7 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
         },
         SqlTestCase {
             name: "sql_udf_aggregate_makes_select_grouped",
-            description: "A SQL UDF whose body aggregates is expanded where it is called, so the SELECT is grouped and the Aggregate computes its sum.",
+            description: "A SQL UDF whose body aggregates makes the SELECT that calls it grouped, and the Aggregate computes its sum.",
             setup_sqls: T_AGG_UDF,
             sql: "SELECT agg_udf(a) FROM t",
         },
