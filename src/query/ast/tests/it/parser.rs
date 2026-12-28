@@ -215,6 +215,32 @@ fn test_parameterize_for_hash() {
     }
 
     assert_eq!(template("SELECT 42"), "SELECT NULL");
+    for prefix in ["hf://org", "ipfs://ipfs"] {
+        let copy = |path: &str| template(&format!("COPY INTO t FROM '{prefix}/{path}'"));
+        assert_eq!(copy("a/day1/"), copy("a/day2/"));
+        assert_ne!(copy("a/day1/"), copy("b/day1/"));
+    }
+    for prefix in ["COPY INTO t FROM", "PRESIGN DOWNLOAD"] {
+        let stage = |s: &str| template(&format!("{prefix} @{s}"));
+        assert_eq!(stage("s"), stage("s/"));
+        assert_eq!(stage("s"), stage("/s"));
+        assert_ne!(stage("/s"), stage("/other"));
+    }
+    let export = |source: &str| template(&format!("COPY INTO @out FROM (SELECT * FROM {source})"));
+    assert_eq!(export("@src/day1/"), export("@src/day2/"));
+    assert_ne!(export("@src/day1/"), export("@other/day1/"));
+    assert_eq!(
+        export("@src (FILES => ('a'))"),
+        export("@src (FILES => ('b','c'))")
+    );
+    assert_eq!(
+        export("@src (PATTERN => 'a.*')"),
+        export("@src (PATTERN => 'b.*')")
+    );
+    assert_ne!(
+        template("SELECT * FROM @src/day1/"),
+        template("SELECT * FROM @src/day2/")
+    );
     assert_eq!(
         template("COPY INTO t FROM @s/a FILES = ('a.csv')"),
         template("COPY INTO t FROM @s/b FILES = ('b.csv', 'c.csv')"),

@@ -1,0 +1,21 @@
+# check_copy_hashes.py waits for these exact requests in both history storage modes.
+query TIII
+SELECT i.kind, count(*), count(DISTINCT h.query_hash), count(DISTINCT h.query_parameterized_hash)
+FROM system_history.query_history h JOIN copy_hash_ids i ON h.query_id = i.qid
+WHERE h.log_type = 2 AND h.query_hash <> '' AND h.query_parameterized_hash <> ''
+GROUP BY i.kind ORDER BY i.kind
+----
+download 3 3 1
+export 3 3 1
+import 2 2 1
+transfer 2 2 1
+
+query I
+SELECT count(DISTINCT h.query_parameterized_hash)
+FROM system_history.query_history h JOIN copy_hash_ids i ON h.query_id = i.qid
+WHERE h.log_type = 2
+----
+4
+
+statement ok
+DROP TABLE copy_hash_ids

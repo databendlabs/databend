@@ -36,24 +36,40 @@ def main():
             rows, _ = query(WRITER, f"SELECT n FROM {name} ORDER BY n")
             assert rows == expected, rows
 
-        ids = exports + imports + downloads
-        id_list = ", ".join(f"'{qid}'" for qid in ids)
+        transfers = []
+        for n in (1, 2):
+            query(
+                WRITER,
+                f"COPY INTO @{name}/day{n}/ FROM (SELECT {n} AS n) FILE_FORMAT=(TYPE=PARQUET)",
+            )
+            _, transfer_id = query(
+                WRITER,
+                f"COPY INTO @{name}/out{n}/ FROM (SELECT * FROM @{name}/day{n}/) FILE_FORMAT=(TYPE=PARQUET)",
+            )
+            transfers.append(transfer_id)
+            rows, _ = query(WRITER, f"SELECT n FROM @{name}/out{n}/")
+            assert rows == [[str(n)]], rows
 
-        def logged_hashes():
+        # Pass only this run's IDs to the history-enabled SQL logic suite.
+        groups = {
+            "export": exports,
+            "import": imports,
+            "download": downloads,
+            "transfer": transfers,
+        }
+        values = [f"('{kind}', '{qid}')" for kind, ids in groups.items() for qid in ids]
+        query(WRITER, "CREATE OR REPLACE TABLE copy_hash_ids (kind STRING, qid STRING)")
+        query(WRITER, "INSERT INTO copy_hash_ids VALUES " + ", ".join(values))
+
+        def history_ready():
             rows, _ = query(
                 WRITER,
-                "SELECT query_id, query_hash, query_parameterized_hash "
-                f"FROM system_history.query_history WHERE log_type = 2 AND query_id IN ({id_list})",
+                "SELECT count(*) FROM system_history.query_history h "
+                "JOIN copy_hash_ids i ON h.query_id = i.qid WHERE h.log_type = 2",
             )
-            if len(rows) == len(ids):
-                return {qid: (raw, param) for qid, raw, param in rows}
+            return int(rows[0][0]) == len(values)
 
-        hashes = wait_for("COPY and PRESIGN history", logged_hashes)
-        for group in (exports, imports, downloads):
-            assert len({hashes[q][0] for q in group}) == len(group), hashes
-            assert len({hashes[q][1] for q in group}) == 1, hashes
-        assert all(raw and param for raw, param in hashes.values()), hashes
-        assert len({param for _, param in hashes.values()}) == 3, hashes
+        wait_for("COPY and PRESIGN history", history_ready)
     finally:
         query(WRITER, f"DROP TABLE IF EXISTS {name}")
         query(WRITER, f"DROP STAGE {name}")
