@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_exception::ErrorCode;
@@ -32,11 +31,10 @@ use databend_common_sql::optimizer::ir::PlannedQuery;
 use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::PhysicalRelOperator;
+use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseLazyPartInfo;
-use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::table::FUSE_ENGINE;
 
 use crate::physical_plans::MutationSource;
 use crate::physical_plans::PhysicalPlanCast;
@@ -156,31 +154,31 @@ impl PhysicalPlanBuilder {
             }
             return;
         }
-        let (parts, stats) = if let Some(source) = MutationSource::from_physical_plan(plan) {
+        let mutation = MutationSource::from_physical_plan(plan);
+        let (parts, stats) = if let Some(source) = mutation {
             (&source.partitions, &source.statistics)
         } else if let Some(source) = plan.try_find_single_data_source() {
-            let is_fuse = matches!(&source.source_info, DataSourceInfo::TableSource(t)
-                if matches!(t.engine(), FUSE_ENGINE | STREAM_ENGINE));
-            if !is_fuse && source.statistics.pruning_stats == Default::default() {
-                return;
-            }
             (&source.parts, &source.statistics)
         } else {
             return;
         };
-        // The snapshot block count belongs to the coordinator. Workers publish
-        // only what survived pruning on their own subset of segments.
-        let stats = if parts
-            .partitions
-            .first()
-            .is_some_and(|p| p.as_any().is::<FuseLazyPartInfo>())
-        {
+        // A materialized view can produce the same Fuse partitions as a table.
+        // Count the snapshot once, before workers prune their lazy segments.
+        let first = parts.partitions.first().map(|p| p.as_any());
+        let stats = if first.is_some_and(|p| p.is::<FuseLazyPartInfo>()) {
             PartStatistics {
                 partitions_total: stats.partitions_total,
                 ..PartStatistics::default_exact()
             }
-        } else {
+        } else if mutation.is_some()
+            || first.is_some_and(|p| p.is::<FuseBlockPartInfo>())
+            || stats.pruning_stats != Default::default()
+            // A cached, fully pruned scan has neither parts nor pruning costs.
+            || (first.is_none() && stats.partitions_total > 0)
+        {
             stats.clone()
+        } else {
+            return;
         };
         self.ctx.set_pruned_partitions_stats(plan.get_id(), stats);
     }
