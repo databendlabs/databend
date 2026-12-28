@@ -12,6 +12,7 @@ source setup_test_data.sh
 
 echo "2. Running log table checks..."
 ./check_logs_table.sh
+python3 ./check_copy_hashes.py
 bash ./check_named_object_access.sh
 
 echo "3. Running ETL failure and recovery tests..."
