@@ -2841,36 +2841,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "databend-bendsave"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "databend-common-base",
- "databend-common-config",
- "databend-common-license",
- "databend-common-meta-control",
- "databend-common-settings",
- "databend-common-storage",
- "databend-common-users",
- "databend-common-version",
- "databend-enterprise-license",
- "databend-meta",
- "databend-meta-cli-config",
- "databend-meta-client",
- "databend-meta-runtime",
- "form_urlencoded",
- "futures",
- "http 1.6.0",
- "log",
- "logforth",
- "opendal 0.55.0",
- "tokio",
- "toml 0.8.22",
-]
-
-[[package]]
 name = "databend-binaries"
 version = "0.1.0"
 dependencies = [

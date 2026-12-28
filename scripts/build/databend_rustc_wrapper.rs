@@ -132,7 +132,7 @@ fn is_hot_native_crate(name: &str) -> bool {
 /// Binaries that link the execution crates but never run queries, so the ThinLTO backend only has
 /// to lower their bitcode. Optimizing it again costs about as much as for `databend-query`.
 fn is_auxiliary_bin(name: &str) -> bool {
-    matches!(name, "databend_bendsave" | "databend_planner_replay")
+    name == "databend_planner_replay"
 }
 
 struct WrapperEnv {
@@ -826,7 +826,6 @@ mod tests {
     fn links_auxiliary_bins_without_lto_optimization() {
         let env_cfg = test_env();
         for (name, auxiliary) in [
-            ("databend_bendsave", true),
             ("databend_planner_replay", true),
             ("databend_meta", false),
             ("databend_metactl", false),

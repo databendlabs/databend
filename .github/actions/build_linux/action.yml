@@ -95,7 +95,7 @@ runs:
       if: inputs.artifacts == 'all'
       shell: bash
       run: |
-        artifacts="meta,metactl,metabench,metaverifier,query,sqllogictests,bendsave"
+        artifacts="meta,metactl,metabench,metaverifier,query,sqllogictests"
         binaries=""
         for artifact in ${artifacts//,/ }; do
           binaries="${binaries} --bin databend-$artifact"

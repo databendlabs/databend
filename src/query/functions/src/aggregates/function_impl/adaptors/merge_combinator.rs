@@ -19,7 +19,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::Scalar;
+use databend_common_expression::StateAddr;
 use databend_common_expression::StateSerdeType;
 use databend_common_expression::types::AggregateFunctionParam;
 use databend_common_expression::types::AggregateStateDataType;
@@ -120,7 +122,7 @@ impl Combinator for MergeCombinator {
         signature: AggregateSignature,
         _metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         if ORDERED && !signature.order_by.is_empty() {
             let (input_types, order_by) = super::sort_combinator::sort_runtime_inputs(
@@ -128,7 +130,11 @@ impl Combinator for MergeCombinator {
                 &signature.order_by,
             );
             let state = super::sort_combinator::sort_state_description(&state);
-            let eval = super::sort_combinator::SortEval::new(eval, input_types, order_by);
+            let eval = Box::new(super::sort_combinator::SortEval::new(
+                eval,
+                input_types,
+                order_by,
+            ));
             self.finish(signature, state, eval)
         } else {
             self.finish(signature, state, eval)
@@ -141,7 +147,7 @@ impl MergeCombinator {
         mut self,
         nested_signature: AggregateSignature,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         let state_type = StateSerdeType::new(state.serde_items().to_vec()).data_type();
         let argument_type = self.signature.args_type[0].remove_nullable();
@@ -178,11 +184,11 @@ impl MergeCombinator {
             FunctionInputLayout::Identity,
             self.metadata.into_features(),
             state,
-            MergeEval {
+            Box::new(MergeEval {
                 nested: eval,
                 returns_state: self.returns_state,
                 migration,
-            },
+            }),
         )))
     }
 
@@ -468,13 +474,13 @@ fn persist_params(params: &[Scalar]) -> Result<Vec<AggregateFunctionParam>> {
         .collect()
 }
 
-struct MergeEval<I> {
-    nested: I,
+struct MergeEval {
+    nested: Box<dyn AggregateEval>,
     returns_state: bool,
     migration: Option<StateMigration>,
 }
 
-impl<I> MergeEval<I> {
+impl MergeEval {
     fn physical_input(&self, entry: &BlockEntry) -> (BlockEntry, Option<Bitmap>) {
         let validity = column_merge_validity(entry, None);
         let entry = entry.clone().remove_nullable();
@@ -493,7 +499,7 @@ impl<I> MergeEval<I> {
     }
 }
 
-impl<I: AggregateEval> AggregateEval for MergeEval<I> {
+impl AggregateEval for MergeEval {
     fn init_state(&self, state: AggrState<'_>) {
         self.nested.init_state(state)
     }
@@ -554,6 +560,10 @@ impl<I: AggregateEval> AggregateEval for MergeEval<I> {
         self.nested.merge_states(input)
     }
 
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        self.nested.merge_states_keys(states, rhs)
+    }
+
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         if self.returns_state {
             let places = [input.state.addr];
@@ -564,6 +574,19 @@ impl<I: AggregateEval> AggregateEval for MergeEval<I> {
             })
         } else {
             self.nested.merge_result(input)
+        }
+    }
+
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        if self.returns_state {
+            let builders = builder.as_tuple_mut().unwrap().as_mut_slice();
+            self.nested.serialize(SerializeInput { states, builders })
+        } else {
+            self.nested.merge_result_keys(states, builder)
         }
     }
 

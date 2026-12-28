@@ -37,7 +37,7 @@ use super::UnaryEvalAdapter;
 use super::UnaryOrNull;
 use super::UnaryState;
 use super::UnaryStateEval;
-use super::input_rows::InputRowsEval;
+use super::input_rows::with_input_rows_flag;
 
 fn with_selected_version(
     state: AggregateStateDescription,
@@ -141,7 +141,7 @@ where C: Combinator
                 signature,
                 self.metadata,
                 state,
-                InputRowsEval::new(eval, input_rows_flag),
+                with_input_rows_flag(Box::new(eval), input_rows_flag),
             )
         } else {
             let eval =
@@ -150,7 +150,7 @@ where C: Combinator
                 signature,
                 self.metadata,
                 state,
-                InputRowsEval::new(eval, input_rows_flag),
+                with_input_rows_flag(Box::new(eval), input_rows_flag),
             )
         }
     }
@@ -180,7 +180,7 @@ where C: Combinator
         };
         let state = with_selected_version(state, self.state_settings);
         let combinator = self.combinator.with_state_settings(self.state_settings);
-        let eval = InputRowsEval::new(eval, input_rows_flag);
+        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
         combinator.create::<false>(signature, self.metadata, state, eval)
     }
 
@@ -206,7 +206,7 @@ where C: Combinator
             state
         };
         let state = with_selected_version(state, self.state_settings);
-        let eval = InputRowsEval::new(eval, input_rows_flag);
+        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
         self.combinator
             .with_state_settings(self.state_settings)
             .create::<false>(signature, self.metadata, state, eval)
@@ -295,7 +295,7 @@ where C: Combinator
                 signature,
                 self.metadata,
                 state,
-                InputRowsEval::new(MultiArgOrNullEval::new(eval), input_rows_flag),
+                with_input_rows_flag(Box::new(MultiArgOrNullEval::new(eval)), input_rows_flag),
             )
     }
 }
@@ -343,7 +343,7 @@ where C: Combinator
         let state = with_selected_version(state, self.state_settings);
         let signature = build_signature(&self.call, return_type);
         self.combinator
-            .create::<false>(signature, self.metadata, state, eval)
+            .create::<false>(signature, self.metadata, state, Box::new(eval))
     }
 
     /// Native nullable kernels keep v1's input-presence flag while retaining
@@ -370,7 +370,7 @@ where C: Combinator
             build_signature(&self.call, return_type),
             self.metadata,
             state,
-            InputRowsEval::new(eval, enabled),
+            with_input_rows_flag(Box::new(eval), enabled),
         )
     }
 
@@ -401,7 +401,7 @@ where C: Combinator
                 signature,
                 self.metadata,
                 state,
-                InputRowsEval::new(eval, input_rows_flag),
+                with_input_rows_flag(Box::new(eval), input_rows_flag),
             )
     }
 }

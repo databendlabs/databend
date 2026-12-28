@@ -8,7 +8,6 @@ edition = "2024"
 [workspace]
 resolver = "2"
 members = [
-    "src/bendsave",
     "src/binaries",
     "src/meta/api",
     "src/meta/app",
@@ -34,7 +33,6 @@ members = [
     "tests/sqllogictests",
 ]
 default-members = [
-    "src/bendsave",
     "src/binaries",
     "src/meta/api",
     "src/meta/app",
@@ -250,7 +248,6 @@ enum_dispatch = "0.3.13"
 enumflags2 = { version = "0.7.7", features = ["serde"] }
 ethnum = { version = "1.5.2", features = ["serde", "macros"] }
 foreign_vec = "0.1.0"
-form_urlencoded = { version = "1" }
 futures = "0.3.24"
 futures-util = "0.3.24"
 geo = { version = "0.32.0", features = ["use-serde"] }

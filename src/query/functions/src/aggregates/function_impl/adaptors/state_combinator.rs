@@ -55,15 +55,15 @@ pub(crate) fn aggregate_state_data_type(
     })))
 }
 
-pub(crate) struct StateEval<I> {
-    nested: I,
+pub(crate) struct StateEval {
+    nested: Box<dyn AggregateEval>,
     strip_nullable_input: bool,
     nullable_input_result_flag: bool,
 }
 
-impl<I> StateEval<I> {
+impl StateEval {
     pub(crate) fn new(
-        nested: I,
+        nested: Box<dyn AggregateEval>,
         strip_nullable_input: bool,
         nullable_input_result_flag: bool,
     ) -> Self {
@@ -116,9 +116,7 @@ impl<I> StateEval<I> {
     }
 }
 
-impl<I> AggregateEval for StateEval<I>
-where I: AggregateEval
-{
+impl AggregateEval for StateEval {
     fn init_state(&self, state: AggrState<'_>) {
         if self.nullable_input_result_flag {
             *Self::nullable_input_flag(state) = 0;
@@ -250,6 +248,18 @@ where I: AggregateEval
         self.nested.merge_states(input)
     }
 
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        if self.nullable_input_result_flag {
+            for (state, rhs) in states.iter().zip(states.with_places(rhs).iter()) {
+                if *Self::nullable_input_flag(rhs) != 0 {
+                    *Self::nullable_input_flag(state) = 1;
+                }
+            }
+        }
+        self.nested
+            .merge_states_keys(self.nested_states(states), rhs)
+    }
+
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         let places = [input.state.addr];
         let builders = input.builder.as_tuple_mut().unwrap().as_mut_slice();
@@ -267,6 +277,15 @@ where I: AggregateEval
             states: AggregateStateSet::new(&places, input.state.loc),
             builders,
         })
+    }
+
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        let builders = builder.as_tuple_mut().unwrap().as_mut_slice();
+        self.serialize(SerializeInput { states, builders })
     }
 
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
@@ -327,7 +346,7 @@ pub(crate) fn create_state_null_result_function(
         FunctionInputLayout::Identity,
         call_metadata.into_features(),
         state,
-        StateNullResultEval { result },
+        Box::new(StateNullResultEval { result }),
     )))
 }
 
