@@ -30,6 +30,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::CommitSink as FuseCommitSink;
 use databend_common_storages_fuse::operations::MutationGenerator;
 use databend_common_storages_fuse::operations::MutationLogEntry;
+use databend_common_storages_fuse::operations::RefreshCommitReceipt;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformMergeCommitMeta;
 use databend_common_storages_fuse::operations::TruncateGenerator;
@@ -159,20 +160,23 @@ impl IPhysicalPlan for CommitSink {
                     expected_indexes,
                     expected_stored_columns,
                     pre_resolved_mutations,
+                    commit_receipt,
                 ) = match &self.commit_type {
                     CommitType::Mutation { kind, merge_meta } => {
-                        (*kind, *merge_meta, &[][..], &[][..], &[][..])
+                        (*kind, *merge_meta, &[][..], &[][..], &[][..], None)
                     }
                     CommitType::Refresh {
                         expected_indexes,
                         expected_stored_columns,
                         pre_resolved_mutations,
+                        commit_receipt,
                     } => (
                         MutationKind::Refresh,
                         false,
                         expected_indexes.as_slice(),
                         expected_stored_columns.as_slice(),
                         pre_resolved_mutations.as_slice(),
+                        commit_receipt.clone(),
                     ),
                     CommitType::Truncate { .. } => unreachable!(),
                 };
@@ -224,7 +228,8 @@ impl IPhysicalPlan for CommitSink {
 
                 let snapshot_gen = MutationGenerator::new(self.snapshot.clone(), kind)
                     .with_expected_indexes(expected_indexes.to_vec())
-                    .with_expected_stored_columns(expected_stored_columns.to_vec());
+                    .with_expected_stored_columns(expected_stored_columns.to_vec())
+                    .with_refresh_commit_receipt(commit_receipt);
                 builder.main_pipeline.add_sink(|input| {
                     FuseCommitSink::try_create(
                         table,
@@ -261,5 +266,7 @@ pub enum CommitType {
         expected_stored_columns: Vec<(ColumnId, String)>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pre_resolved_mutations: Vec<MutationLogEntry>,
+        #[serde(skip, default)]
+        commit_receipt: Option<RefreshCommitReceipt>,
     },
 }

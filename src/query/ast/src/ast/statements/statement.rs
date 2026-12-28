@@ -213,6 +213,7 @@ pub enum Statement {
     RenameTable(RenameTableStmt),
     TruncateTable(TruncateTableStmt),
     OptimizeTable(OptimizeTableStmt),
+    OptimizeTables(OptimizeTablesStmt),
     VacuumTable(VacuumTableStmt),
     VacuumTables(VacuumTablesStmt),
     VacuumAll(VacuumAllStmt),
@@ -786,7 +787,7 @@ impl Statement {
     pub fn allowed_in_multi_statement(&self) -> bool {
         match self {
             Statement::OptimizeTable(stmt) => {
-                matches!(stmt.action, OptimizeTableAction::Compact { .. })
+                matches!(stmt.actions[..], [OptimizeTableAction::Compact { .. }])
             }
             Statement::Query(..)
             | Statement::Explain { .. }
@@ -839,6 +840,7 @@ impl Statement {
             | Statement::ShowTablesStatus(..)
             | Statement::ShowDropTables(..)
             | Statement::VacuumTable(..)
+            | Statement::OptimizeTables(..)
             | Statement::VacuumTables(..)
             | Statement::VacuumAll(..)
             | Statement::VacuumDropTable(..)
@@ -1227,6 +1229,7 @@ impl Display for Statement {
             Statement::RenameTable(stmt) => write!(f, "{stmt}")?,
             Statement::TruncateTable(stmt) => write!(f, "{stmt}")?,
             Statement::OptimizeTable(stmt) => write!(f, "{stmt}")?,
+            Statement::OptimizeTables(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumTable(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumTables(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumAll(stmt) => write!(f, "{stmt}")?,

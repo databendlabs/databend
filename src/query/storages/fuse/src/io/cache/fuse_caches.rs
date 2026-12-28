@@ -189,6 +189,7 @@ impl FuseCaches {
     /// Registers the process-wide instance. Called once, right after the cache manager is set up.
     pub fn init(manager: &CacheManager) {
         GlobalInstance::set(Self::new(manager));
+        crate::operations::RefreshCleanLedger::init_global();
     }
 
     /// The caches read under `policy` too (`MemCache::with_policy`): with

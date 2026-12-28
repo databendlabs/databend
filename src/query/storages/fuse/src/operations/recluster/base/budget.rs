@@ -135,14 +135,15 @@ pub fn current_node_memory_budget(
     ))
 }
 
-/// Returns true if `table` has any synchronous inverted index.
-pub fn table_has_sync_inverted_index(table: &FuseTable) -> bool {
+/// Returns true if `table` has any inverted index. Recluster and compact build the `ASYNC`
+/// ones as well.
+pub fn table_has_inverted_index(table: &FuseTable) -> bool {
     table
         .get_table_info()
         .meta
         .indexes
         .values()
-        .any(|idx| matches!(idx.index_type, TableIndexType::Inverted) && idx.sync_creation)
+        .any(|idx| matches!(idx.index_type, TableIndexType::Inverted))
 }
 
 /// Bounds concurrent `TransformSerializeBlock` instances downstream of a recluster source,

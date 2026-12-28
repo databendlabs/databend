@@ -25,7 +25,6 @@ use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
-use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
 use databend_common_catalog::table::Table;
@@ -34,17 +33,14 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRefExt;
-use databend_common_functions::local_fn;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_common_metrics::storage::metrics_inc_segment_claim_conflicts;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::TypeChecker;
 use databend_common_sql::bind_table;
-use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::ReclusterPlan;
@@ -66,18 +62,21 @@ use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use log::error;
 use log::info;
 use log::warn;
-use rand::Rng;
 
 use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterClusteringHistory;
+use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::MaintenanceTtl;
-use crate::interpreters::common::check_expected_table_id;
 use crate::interpreters::common::check_maintenance_target;
+use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
+use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
+use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
+use crate::interpreters::common::segment_claim::sleep_claim_backoff;
+use crate::interpreters::common::table_maintenance::verify_pinned_table;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
 use crate::interpreters::hook::vacuum_hook::hook_vacuum_temp_files;
-use crate::locks::CoordinationManager;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::CommitType;
 use crate::physical_plans::Exchange;
@@ -102,7 +101,6 @@ use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
 use crate::sessions::TableContextTelemetry;
 
-const MAX_SEGMENT_CLAIM_RETRIES: usize = 3;
 const ZONE_MAP_REFRESH_ROUNDS: usize = 10;
 const RECLUSTER_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -186,6 +184,19 @@ impl Interpreter for ReclusterTableInterpreter {
 
     #[async_backtrace::framed]
     fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            self.run_recluster().await?;
+            Ok(PipelineBuildResult::create())
+        })
+    }
+}
+
+impl ReclusterTableInterpreter {
+    /// Runs recluster rounds and returns the resulting stage status.
+    #[async_backtrace::framed]
+    pub(crate) fn run_recluster(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<MaintenanceStatus>> {
         Box::pin(async move {
             let ctx = self.ctx.clone();
             let recluster_timeout_secs = ctx.get_settings().get_recluster_timeout_secs()?;
@@ -346,12 +357,16 @@ impl Interpreter for ReclusterTableInterpreter {
             }
 
             result?;
-            Ok(PipelineBuildResult::create())
+            Ok(if committed_rounds > 0 {
+                MaintenanceStatus::Done
+            } else if stop_reason == "claim_retries_exhausted" {
+                MaintenanceStatus::SkippedBusy
+            } else {
+                MaintenanceStatus::Clean
+            })
         })
     }
-}
 
-impl ReclusterTableInterpreter {
     async fn init_vector_final_carry(&self, carry: &mut ReclusterCarry) -> Result<VectorFinalPlan> {
         if self.plan.is_final && self.plan.limit != Some(0) && self.plan.selection.is_none() {
             match self.vector_recluster_blocks().await {
@@ -392,7 +407,14 @@ impl ReclusterTableInterpreter {
             return Ok(None);
         }
         let tbl = self.ctx.get_table(catalog, database, table).await?;
-        check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+        verify_pinned_table(
+            &self.ctx,
+            catalog,
+            database,
+            tbl.as_ref(),
+            self.plan.pinned_target.get(),
+        )
+        .await?;
         check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
         if tbl.cluster_key_meta().is_none() {
             return Err(ErrorCode::UnclusteredTable(format!(
@@ -435,6 +457,14 @@ impl ReclusterTableInterpreter {
         } = &self.plan;
         self.ctx.evict_table_from_cache(catalog, database, table)?;
         let tbl = self.ctx.get_table(catalog, database, table).await?;
+        verify_pinned_table(
+            &self.ctx,
+            catalog,
+            database,
+            tbl.as_ref(),
+            self.plan.pinned_target.get(),
+        )
+        .await?;
         let Ok(fuse_table) = FuseTable::try_from_table(tbl.as_ref()) else {
             return Ok(None);
         };
@@ -452,6 +482,14 @@ impl ReclusterTableInterpreter {
                 .ctx
                 .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
                 .await?;
+            verify_pinned_table(
+                &self.ctx,
+                &self.plan.catalog,
+                &self.plan.database,
+                table.as_ref(),
+                self.plan.pinned_target.get(),
+            )
+            .await?;
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
             let threshold = settings.get_segment_zone_map_full_segment_threshold()?;
             fuse_table
@@ -493,7 +531,14 @@ impl ReclusterTableInterpreter {
                     &self.plan.table,
                 )
                 .await?;
-            check_expected_table_id(table.get_id(), self.plan.expected_table_id)?;
+            verify_pinned_table(
+                &self.ctx,
+                &self.plan.catalog,
+                &self.plan.database,
+                table.as_ref(),
+                self.plan.pinned_target.get(),
+            )
+            .await?;
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
             if fuse_table.is_transient() {
                 return Ok::<_, ErrorCode>(());
@@ -551,11 +596,18 @@ impl ReclusterTableInterpreter {
             self.ctx.evict_table_from_cache(catalog, database, table)?;
         }
         let mut tbl = self.ctx.get_table(catalog, database, table).await?;
-        check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+        verify_pinned_table(
+            &self.ctx,
+            catalog,
+            database,
+            tbl.as_ref(),
+            self.plan.pinned_target.get(),
+        )
+        .await?;
         progress.init_from_table(&self.ctx, tbl.as_ref()).await;
         progress.emit(&self.ctx, "plan", round, carry.scan_cursor(), None);
-        let claim_manager =
-            (use_segment_claims && !tbl.is_temp()).then(CoordinationManager::instance);
+        let claims =
+            SegmentClaimCoordinator::new(&self.ctx, self.allow_segment_claims, tbl.is_temp())?;
         let mut claim_retries = 0;
         let (round_plan, claim_guard, round_ttl) = loop {
             check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
@@ -567,13 +619,9 @@ impl ReclusterTableInterpreter {
             }
             self.build_push_downs(push_downs, &tbl)?;
 
-            let claimed_segments = if let Some(claim_manager) = &claim_manager {
-                claim_manager
-                    .claimed_segments(self.ctx.as_ref(), tbl.get_id())
-                    .await?
-            } else {
-                HashSet::new()
-            };
+            let claimed_segments = claims
+                .claimed_segments(self.ctx.as_ref(), tbl.get_id())
+                .await?;
             let round_ttl = ttl.filter(|ttl| ttl.binding.validate(tbl.get_table_info()).is_ok());
             let Some((round_plan, segments)) = self
                 .plan_round(
@@ -586,20 +634,53 @@ impl ReclusterTableInterpreter {
                 )
                 .await?
             else {
+                if !claimed_segments.is_empty()
+                    && self
+                        .plan_round(
+                            tbl.as_ref(),
+                            push_downs,
+                            *limit,
+                            &mut ReclusterCarry::default(),
+                            &HashSet::new(),
+                            round_ttl.map(|ttl| ttl.drop.clone()),
+                        )
+                        .await?
+                        .is_some()
+                {
+                    if claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
+                        warn!(
+                            event = "recluster.claim_retries_exhausted",
+                            table_id = tbl.get_id(),
+                            claim_retries;
+                            "Recluster stopped at segment claim retry limit"
+                        );
+                        return Ok(ReclusterRoundOutcome::ClaimRetriesExhausted);
+                    }
+                    claim_retries += 1;
+                    carry.reset();
+                    sleep_claim_backoff().await;
+                    self.ctx.evict_table_from_cache(catalog, database, table)?;
+                    tbl = self.ctx.get_table(catalog, database, table).await?;
+                    verify_pinned_table(
+                        &self.ctx,
+                        catalog,
+                        database,
+                        tbl.as_ref(),
+                        self.plan.pinned_target.get(),
+                    )
+                    .await?;
+                    continue;
+                }
                 return Ok(ReclusterRoundOutcome::NoParts);
             };
-            let Some(claim_manager) = &claim_manager else {
-                break (round_plan, None, round_ttl);
-            };
-
-            let claim = claim_manager
-                .try_segment_claim(self.ctx.clone(), tbl.get_id(), segments)
-                .await?;
-            if claim.is_some() {
-                break (round_plan, claim, round_ttl);
+            match claims
+                .try_claim(self.ctx.clone(), tbl.get_id(), segments)
+                .await?
+            {
+                SegmentClaimAttempt::Acquired(claim) => break (round_plan, claim, round_ttl),
+                SegmentClaimAttempt::Contended => {}
             }
 
-            metrics_inc_segment_claim_conflicts();
             if claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
                 warn!(
                     event = "recluster.claim_retries_exhausted",
@@ -612,12 +693,18 @@ impl ReclusterTableInterpreter {
             claim_retries += 1;
 
             carry.reset();
-            let delay_ms = rand::thread_rng().gen_range(5..=20);
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            sleep_claim_backoff().await;
 
             self.ctx.evict_table_from_cache(catalog, database, table)?;
             tbl = self.ctx.get_table(catalog, database, table).await?;
-            check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+            verify_pinned_table(
+                &self.ctx,
+                catalog,
+                database,
+                tbl.as_ref(),
+                self.plan.pinned_target.get(),
+            )
+            .await?;
         };
         progress.table_segments = round_plan.commit_meta().snapshot.segments.len();
         let round_info = RoundProgressInfo::from_round_plan(
@@ -634,7 +721,7 @@ impl ReclusterTableInterpreter {
         let mut physical_plan = self.build_physical_plan(
             tbl.as_ref(),
             round_plan,
-            claim_manager.is_some(),
+            claims.is_enabled(),
             carry.is_index_merge_disabled(),
             round_ttl,
         )?;
@@ -659,10 +746,8 @@ impl ReclusterTableInterpreter {
                                     !carry.is_lineage_disabled(),
                                     carry.can_shrink_range_wave(),
                                 ));
-                    if will_retry && let Some(claim_manager) = &claim_manager {
-                        claim_manager
-                            .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
-                            .await;
+                    if will_retry {
+                        claims.wait_released(self.ctx.as_ref(), tbl.get_id()).await;
                     }
                     return Err(err);
                 }
@@ -741,10 +826,8 @@ impl ReclusterTableInterpreter {
                             !carry.is_lineage_disabled(),
                             carry.can_shrink_range_wave(),
                         ));
-            if will_retry && let Some(claim_manager) = &claim_manager {
-                claim_manager
-                    .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
-                    .await;
+            if will_retry {
+                claims.wait_released(self.ctx.as_ref(), tbl.get_id()).await;
             }
         }
         execution_result?;
@@ -976,14 +1059,7 @@ impl ReclusterTableInterpreter {
         };
 
         if is_distributed {
-            input = PhysicalPlan::new(Exchange {
-                input,
-                kind: FragmentKind::Merge,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            });
+            input = Exchange::merge(input);
         }
 
         Ok(PhysicalPlan::new(CommitSink {
@@ -1029,17 +1105,8 @@ impl ReclusterTableInterpreter {
                 true,
             )?;
             let (scalar, _) = *type_checker.resolve(expr)?;
-            let filter = cast_expr_to_non_null_boolean(
-                scalar.as_expr_with(&|col| col.column_name.clone())?,
-            )?;
-            let inverted_filter = local_fn!("not").call(vec![filter.clone()])?;
-            *push_downs = Some(PushDownInfo {
-                filters: Some(Filters {
-                    filter: filter.as_remote_expr(),
-                    inverted_filter: inverted_filter.as_remote_expr(),
-                }),
-                ..PushDownInfo::default()
-            });
+            *push_downs =
+                Some(crate::interpreters::common::table_maintenance::scalar_to_push_down(&scalar)?);
         }
         Ok(())
     }
@@ -1094,7 +1161,9 @@ impl RoundProgressInfo {
     }
 
     fn sub_stage(&self, write_bytes: u64, cur_status: &str) -> &'static str {
-        if cur_status == "begin commit" || cur_status.starts_with("[FUSE-RECLUSTER] stage=commit") {
+        if cur_status.ends_with("begin commit")
+            || cur_status.contains("[FUSE-RECLUSTER] stage=commit")
+        {
             "commit"
         } else if self.blocks == 0 {
             "run(repack)"

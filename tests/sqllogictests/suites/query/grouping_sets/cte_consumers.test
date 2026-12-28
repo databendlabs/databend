@@ -13,6 +13,8 @@
 # run-with-settings: enable_cascading_grouping_sets=0
 # run-with-settings: optimizer_skip_list=HierarchicalGroupingSetsToUnion
 # run-with-settings: grouping_sets_to_union=0
+#
+# Checklist `cte_readers`, see README.md.
 
 statement ok
 CREATE OR REPLACE DATABASE grouping_sets_cte_consumers
@@ -39,7 +41,16 @@ FROM numbers(1000) WHERE number >= 700
 statement ok
 SET max_block_size = 4
 
-## Reading only the keys
+statement ok
+CREATE TABLE d(p INT NOT NULL, name STRING NOT NULL)
+
+statement ok
+INSERT INTO d SELECT number, concat('n', number::STRING) FROM numbers(20)
+
+statement ok
+INSERT INTO d SELECT number, concat('n', number::STRING) FROM numbers(40) WHERE number >= 20
+
+## Reading only some columns
 
 # The grand total of each form becomes a constant scan.
 query IIIII
@@ -94,13 +105,56 @@ GROUP BY g
 2 3
 3 1
 
+# Reading only some aggregates or only grouping() of ROLLUP, whose levels the
+# hierarchical rewrite derives from each other, and of GROUPING SETS, also
+# where AVG keeps the rewrite from the hierarchical form.
+query IIII
+SELECT count(*), count(p), sum(s1), sum(c)
+FROM (SELECT p, a, sum(v) AS s1, count(*) AS c, max(v) AS m FROM t GROUP BY ROLLUP(p, a)) x
+----
+161 160 1498500 3000
+
+query III
+SELECT count(*), count(p), sum(s1)
+FROM (SELECT p, a, b, sum(v) AS s1, count(*) AS c FROM t GROUP BY ROLLUP(p, a, b)) x
+----
+401 400 1998000
+
+query II rowsort
+SELECT g, count(*)
+FROM (SELECT p, grouping(p, a) AS g, sum(v) AS s FROM t GROUP BY ROLLUP(p, a)) x
+GROUP BY g
+----
+0 120
+1 40
+3 1
+
+query III
+SELECT count(*), count(a), sum(s1)
+FROM (SELECT p, a, sum(v) AS s1, max(v) AS m FROM t GROUP BY GROUPING SETS ((p), (a), ())) x
+----
+44 3 1498500
+
+query II
+SELECT count(*), sum(s)
+FROM (SELECT p, a, avg(v) AS m, sum(v) AS s FROM t GROUP BY GROUPING SETS ((p), (a), ())) x
+----
+44 1498500
+
+query II rowsort
+SELECT g, count(*)
+FROM (SELECT a, grouping(p, a) AS g, sum(v) AS s FROM t GROUP BY GROUPING SETS ((p), (a), ())) x
+GROUP BY g
+----
+1 40
+2 3
+3 1
+
 # Counting the output rows reads no column at all.
 query I
 SELECT count(*) FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x
 ----
 164
-
-## Reading some of the aggregates
 
 # The grand total keeps the used aggregate and still reads its input.
 query IIII
@@ -148,8 +202,6 @@ SELECT count(*) FROM (SELECT DISTINCT p FROM (SELECT p, a, sum(v) AS s FROM t GR
 ----
 41
 
-## Grouping sets in subqueries and set operations
-
 query I
 SELECT count(*) FROM t
 WHERE p IN (SELECT p FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x WHERE a IS NULL)
@@ -167,6 +219,23 @@ SELECT (SELECT count(*) FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a
 ----
 164
 
+# Correlated subqueries over the grouping sets, and over each row of them.
+query II
+SELECT count(*), sum(c)
+FROM (
+    SELECT x.p, x.a, (SELECT count(*) FROM d WHERE d.p < x.p) AS c
+    FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x
+) y
+----
+164 3120
+
+query II
+SELECT count(*), sum(s)
+FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x
+WHERE s > (SELECT max(s) / 10 FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) y WHERE y.p = x.p)
+----
+160 999000
+
 # Two independent chains under one UNION ALL.
 query III
 SELECT count(*), count(p), count(a) FROM (
@@ -176,8 +245,6 @@ SELECT count(*), count(p), count(a) FROM (
 ) x
 ----
 325 320 243
-
-## CTEs over grouping sets
 
 # A CTE inlined at both references, each reading only its keys.
 statement ok
@@ -198,27 +265,6 @@ SELECT count(*), count(p) FROM x
 ----
 164 160
 
-## Copies of one subquery
-
-# Referencing the alias of a scalar subquery again copies the bound subquery, so
-# both copies rewrite to CTEs derived from the same expression. Each copy needs
-# CTE names of its own.
-query II
-SELECT (SELECT sum(s) FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x) AS c1, c1 + 1
-----
-1998000 1998001
-
-query II
-SELECT count(*), sum(c)
-FROM (
-    SELECT p, (SELECT count(*) FROM (SELECT p, sum(v) AS s FROM t GROUP BY ROLLUP(p)) x) AS c
-    FROM t WHERE c + p > 0
-) w
-----
-1000 41000
-
-## Writing the keys
-
 # INSERT and CREATE TABLE AS plan their SELECT the same way.
 statement ok
 CREATE TABLE keys(p INT NULL, a INT NULL)
@@ -234,63 +280,9 @@ SELECT count(*), count(p), count(a), (SELECT count(*) FROM keys_ctas) FROM keys
 ----
 164 160 123 161
 
-## Grouping sets over inputs that run on one node
+## Joins
 
-statement ok
-CREATE TABLE d(p INT NOT NULL, name STRING NOT NULL)
-
-statement ok
-INSERT INTO d SELECT number, concat('n', number::STRING) FROM numbers(20)
-
-statement ok
-INSERT INTO d SELECT number, concat('n', number::STRING) FROM numbers(40) WHERE number >= 20
-
-# A sorted LIMIT runs on one node. On a cluster, the CTE over its rows is
-# redistributed by a constant key: all rows reach one executor, while every
-# executor runs readers.
-query IIII
-SELECT count(*), count(p), count(a), sum(s)
-FROM (SELECT p, a, sum(v) AS s FROM (SELECT * FROM t ORDER BY v LIMIT 900) z GROUP BY CUBE(p, a)) x
-----
-164 160 123 1618200
-
-query II
-SELECT count(*), sum(s) FROM (
-    (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a) ORDER BY s LIMIT 30)
-    UNION ALL
-    (SELECT p, b, sum(v) AS s FROM t GROUP BY ROLLUP(p, b) ORDER BY s DESC LIMIT 30)
-) x
-----
-60 979505
-
-query IIII
-SELECT count(*), count(p), count(a), sum(m)
-FROM (
-    SELECT p, a, max(rn) AS m
-    FROM (SELECT p, a, v, row_number() OVER (PARTITION BY p ORDER BY v) AS rn FROM t) z
-    GROUP BY ROLLUP(p, a)
-) x
-----
-161 160 120 3905
-
-## Readers under joins, windows and correlated subqueries
-
-# A window without PARTITION BY reads every level on one node.
-query III
-SELECT count(*), sum(s), sum(rn)
-FROM (
-    SELECT p, a, s, row_number() OVER (ORDER BY s, p, a) AS rn
-    FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x
-) y
-----
-164 1998000 13530
-
-# So does a full join on a non-equal condition.
-query II
-SELECT count(*), sum(s) FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x FULL JOIN d ON x.p > d.p
-----
-3129 20770000
-
+# A join with the input.
 query III
 SELECT count(*), sum(x.s), count(t.p)
 FROM t JOIN (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x ON t.p = x.p AND t.a = x.a
@@ -308,6 +300,12 @@ FROM t JOIN (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x ON t.p = x.p
 
 statement ok
 UNSET enforce_broadcast_join
+
+# A full join on a non-equal condition runs on one node.
+query II
+SELECT count(*), sum(s) FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x FULL JOIN d ON x.p > d.p
+----
+3129 20770000
 
 # Both sides of the join read grouping sets, from two chains.
 query III
@@ -345,23 +343,64 @@ FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x JOIN (SELECT * FROM
 ----
 0 NULL
 
+## Inputs that run on one node
+
+# A sorted LIMIT runs on one node. On a cluster, the CTE over its rows is
+# redistributed by a constant key: all rows reach one executor, while every
+# executor runs readers.
+query IIII
+SELECT count(*), count(p), count(a), sum(s)
+FROM (SELECT p, a, sum(v) AS s FROM (SELECT * FROM t ORDER BY v LIMIT 900) z GROUP BY CUBE(p, a)) x
+----
+164 160 123 1618200
+
 query II
-SELECT count(*), sum(c)
+SELECT count(*), sum(s) FROM (
+    (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a) ORDER BY s LIMIT 30)
+    UNION ALL
+    (SELECT p, b, sum(v) AS s FROM t GROUP BY ROLLUP(p, b) ORDER BY s DESC LIMIT 30)
+) x
+----
+60 979505
+
+query IIII
+SELECT count(*), count(p), count(a), sum(m)
 FROM (
-    SELECT x.p, x.a, (SELECT count(*) FROM d WHERE d.p < x.p) AS c
+    SELECT p, a, max(rn) AS m
+    FROM (SELECT p, a, v, row_number() OVER (PARTITION BY p ORDER BY v) AS rn FROM t) z
+    GROUP BY ROLLUP(p, a)
+) x
+----
+161 160 120 3905
+
+# A window without PARTITION BY reads every level on one node.
+query III
+SELECT count(*), sum(s), sum(rn)
+FROM (
+    SELECT p, a, s, row_number() OVER (ORDER BY s, p, a) AS rn
     FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x
 ) y
 ----
-164 3120
+164 1998000 13530
+
+## Copies of one subquery
+
+# Referencing the alias of a scalar subquery again copies the bound subquery, so
+# both copies rewrite to CTEs derived from the same expression. Each copy needs
+# CTE names of its own.
+query II
+SELECT (SELECT sum(s) FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x) AS c1, c1 + 1
+----
+1998000 1998001
 
 query II
-SELECT count(*), sum(s)
-FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) x
-WHERE s > (SELECT max(s) / 10 FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY CUBE(p, a)) y WHERE y.p = x.p)
+SELECT count(*), sum(c)
+FROM (
+    SELECT p, (SELECT count(*) FROM (SELECT p, sum(v) AS s FROM t GROUP BY ROLLUP(p)) x) AS c
+    FROM t WHERE c + p > 0
+) w
 ----
-160 999000
-
-## More copies of one subquery
+1000 41000
 
 # Aliases of scalar subqueries referenced again in GROUP BY, HAVING, ORDER BY
 # and other aliases.
@@ -400,6 +439,8 @@ SELECT grouping_sets_cte_consumers_twice((SELECT count(*) FROM (SELECT p, a, sum
 
 statement ok
 DROP FUNCTION grouping_sets_cte_consumers_twice
+
+## Cleanup
 
 statement ok
 UNSET max_block_size

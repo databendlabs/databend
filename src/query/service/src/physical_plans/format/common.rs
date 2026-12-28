@@ -347,6 +347,7 @@ use databend_common_pipeline::core::PlanProfile;
 
 pub struct SimplePhysicalFormat<'a> {
     meta: &'a PhysicalPlanMeta,
+    nodes: Vec<FormatTreeNode<String>>,
     children: Vec<Box<dyn PhysicalFormat + 'a>>,
 }
 
@@ -355,7 +356,19 @@ impl<'a> SimplePhysicalFormat<'a> {
         meta: &'a PhysicalPlanMeta,
         children: Vec<Box<dyn PhysicalFormat + 'a>>,
     ) -> Box<dyn PhysicalFormat + 'a> {
-        Box::new(Self { meta, children })
+        Self::with_nodes(meta, Vec::new(), children)
+    }
+
+    pub fn with_nodes(
+        meta: &'a PhysicalPlanMeta,
+        nodes: Vec<FormatTreeNode<String>>,
+        children: Vec<Box<dyn PhysicalFormat + 'a>>,
+    ) -> Box<dyn PhysicalFormat + 'a> {
+        Box::new(Self {
+            meta,
+            nodes,
+            children,
+        })
     }
 }
 
@@ -366,7 +379,7 @@ impl<'a> PhysicalFormat for SimplePhysicalFormat<'a> {
 
     #[recursive::recursive]
     fn format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
-        let mut children = vec![];
+        let mut children = self.nodes.clone();
         for child in self.children.iter() {
             children.push(child.dispatch(ctx)?);
         }

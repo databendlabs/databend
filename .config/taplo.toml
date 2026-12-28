@@ -51,7 +51,6 @@ include = ["src/**/Cargo.toml", "tests/**/Cargo.toml"]
 schema = { path = ".config/version-schema.json" }
 include = ["src/**/Cargo.toml"]
 exclude = [
-    "src/bendsave/Cargo.toml",
     "src/binaries/Cargo.toml",
     "src/meta/binaries/Cargo.toml",
     "src/meta/cli-config/Cargo.toml",

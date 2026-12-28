@@ -552,12 +552,12 @@ pub fn create_udaf_script_function(
             vec![StateSerdeItem::Binary(None)],
         )
         .with_manual_drop(true),
-        AggregateUdfScript {
+        Box::new(AggregateUdfScript {
             display_name,
             runtime,
             argument_schema,
             init_state,
-        },
+        }),
     )))
 }
 

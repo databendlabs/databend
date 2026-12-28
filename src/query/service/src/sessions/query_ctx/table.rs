@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use databend_common_meta_app::schema::LockKey;
+use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
 
 use super::*;
 
@@ -164,7 +165,9 @@ impl TableContextTableAccess for QueryContext {
         table_id: u64,
         lock_opt: &LockTableOption,
     ) -> Result<Option<Arc<LockGuard>>> {
-        if !self.get_settings().get_enable_table_lock().unwrap_or(false) {
+        if is_temp_table_id(table_id)
+            || !self.get_settings().get_enable_table_lock().unwrap_or(false)
+        {
             return Ok(None);
         }
 

@@ -28,7 +28,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use databend_storages_common_index::SourceRows;
@@ -44,6 +43,7 @@ use crate::operations::ReclusterIndexMergeState;
 use crate::operations::ReclusterIndexOutput;
 use crate::operations::SerializeBlock;
 use crate::operations::index_merge_writer_budget;
+use crate::operations::table_has_inverted_index;
 
 /// Sources whose inverted indexes average fewer bytes are indexed again: opening a small
 /// index costs about as much as tokenizing its rows. On S3, sources of 18 KiB merged 28%
@@ -62,7 +62,7 @@ pub struct CompactIndexMerger {
 }
 
 impl CompactIndexMerger {
-    /// `None` when the setting is off or the table has no inverted index built on write.
+    /// `None` when the setting is off or the table has no inverted index.
     pub fn try_create(
         ctx: Arc<dyn TableContext>,
         table: &FuseTable,
@@ -73,10 +73,7 @@ impl CompactIndexMerger {
         if !settings.get_enable_recluster_inverted_index_merge()? {
             return Ok(None);
         }
-        // Only the inverted indexes that writes build can be merged.
-        if !table.table_info.meta.indexes.values().any(|index| {
-            matches!(index.index_type, TableIndexType::Inverted) && index.sync_creation
-        }) {
+        if !table_has_inverted_index(table) {
             return Ok(None);
         }
         // All lanes share up to max_threads concurrent merges, each with one worker.

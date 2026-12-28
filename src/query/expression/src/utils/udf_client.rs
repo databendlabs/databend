@@ -104,8 +104,9 @@ impl UDFFlightClient {
         request_timeout: u64,
         user_agent: &str,
     ) -> Result<Arc<Endpoint>> {
+        // tonic builds the rustls config from the process-wide default provider.
+        databend_common_base::tls::ensure_crypto_provider();
         let tls_config = ClientTlsConfig::new().with_native_roots();
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let endpoint = Endpoint::from_shared(addr.to_string())
             .map_err(|err| {
                 ErrorCode::UDFServerConnectError(format!("Invalid UDF Server address: {err}"))

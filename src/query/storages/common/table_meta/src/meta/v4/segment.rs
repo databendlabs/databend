@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::io::Read;
 use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_frozen_api::FrozenAPI;
 use databend_common_frozen_api::frozen_api;
 use serde::Deserialize;
@@ -35,6 +37,7 @@ use crate::meta::format::MetaCompression;
 use crate::meta::format::SegmentHeader;
 use crate::meta::format::compress;
 use crate::meta::format::decode_segment_header;
+use crate::meta::format::decompress;
 use crate::meta::format::encode;
 use crate::meta::format::read_and_deserialize;
 use crate::meta::v2::BlockMeta;
@@ -280,6 +283,20 @@ impl CompactSegmentInfo {
     pub fn block_metas(&self) -> Result<Vec<Arc<BlockMeta>>> {
         self.raw_block_metas.block_metas()
     }
+
+    pub fn block_metas_with_stats(
+        &self,
+        columns: &HashSet<ColumnId>,
+    ) -> Result<Vec<Arc<BlockMeta>>> {
+        let raw = &self.raw_block_metas;
+        if raw.encoding != MetaEncoding::MessagePack {
+            return self.block_metas();
+        }
+        let bytes = decompress(&raw.compression, raw.bytes.as_slice())?;
+        let blocks = super::projected_blocks::decode(&bytes, columns)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        validate_blocks(blocks)
+    }
 }
 
 fn read_block_metas<R>(
@@ -300,7 +317,10 @@ where
             .collect());
     }
 
-    let blocks: Vec<Arc<BlockMeta>> = read_and_deserialize(reader, size, encoding, compression)?;
+    validate_blocks(read_and_deserialize(reader, size, encoding, compression)?)
+}
+
+fn validate_blocks(blocks: Vec<Arc<BlockMeta>>) -> Result<Vec<Arc<BlockMeta>>> {
     // A reader stitches the columns of a split block from its groups. Reject a split block that
     // breaks the invariants this relies on before any reader sees it.
     for block in &blocks {
@@ -692,6 +712,25 @@ mod tests {
                 DecimalSize::new_unchecked(10, 2)
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_projected_block_stats_are_scan_local() -> Result<()> {
+        let segment = CompactSegmentInfo::from_reader(Cursor::new(current_segment().to_bytes()?))?;
+        let full = segment.block_metas()?;
+        for ids in [
+            HashSet::new(),
+            HashSet::from([2, 99]),
+            HashSet::from([1, 3]),
+        ] {
+            let mut expected = full.clone();
+            Arc::make_mut(&mut expected[0])
+                .col_stats
+                .retain(|id, _| ids.contains(id));
+            assert_eq!(segment.block_metas_with_stats(&ids)?, expected);
+        }
+        assert_eq!(segment.block_metas()?, full);
         Ok(())
     }
 

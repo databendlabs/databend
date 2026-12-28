@@ -18,6 +18,7 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
 use databend_common_metrics::storage::*;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractSegment;
@@ -53,10 +54,21 @@ impl SegmentPruner {
         &self,
         segment_locs: Vec<SegmentLocation>,
     ) -> Result<Vec<(SegmentLocation, Arc<T::Segment>)>> {
+        self.pruning_generic_with_policy::<T>(segment_locs, self.pruning_ctx.ctx.cache_policy())
+            .await
+    }
+
+    #[async_backtrace::framed]
+    pub async fn pruning_generic_with_policy<T: PrunedSegmentMeta>(
+        &self,
+        segment_locs: Vec<SegmentLocation>,
+        policy: CachePolicy,
+    ) -> Result<Vec<(SegmentLocation, Arc<T::Segment>)>> {
         if segment_locs.is_empty() {
             return Ok(vec![]);
         }
 
+        let policy = policy.at_most(self.pruning_ctx.ctx.cache_policy());
         let mut res = Vec::with_capacity(segment_locs.len());
 
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
@@ -73,7 +85,7 @@ impl SegmentPruner {
                         segment_location.location.clone(),
                         &self.projection,
                         self.table_schema.clone(),
-                        self.pruning_ctx.ctx.cache_policy(),
+                        policy,
                     ),
                 )
                 .await
@@ -126,6 +138,16 @@ impl SegmentPruner {
         segment_locs: Vec<SegmentLocation>,
     ) -> Result<Vec<(SegmentLocation, Arc<CompactSegmentInfo>)>> {
         self.pruning_generic::<PrunedCompactSegmentMeta>(segment_locs)
+            .await
+    }
+
+    #[async_backtrace::framed]
+    pub(crate) async fn pruning_with_policy(
+        &self,
+        segment_locs: Vec<SegmentLocation>,
+        policy: CachePolicy,
+    ) -> Result<Vec<(SegmentLocation, Arc<CompactSegmentInfo>)>> {
+        self.pruning_generic_with_policy::<PrunedCompactSegmentMeta>(segment_locs, policy)
             .await
     }
 }

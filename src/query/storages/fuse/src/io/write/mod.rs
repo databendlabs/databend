@@ -37,6 +37,7 @@ pub use block_writer::serialize_block;
 pub use block_writer::write_data;
 pub use bloom_index_writer::BloomIndexRebuilder;
 pub use bloom_index_writer::BloomIndexState;
+pub(crate) use bloom_index_writer::BloomIndexWriteSpec;
 pub use inverted_index_writer::InvertedIndexBuilder;
 pub use inverted_index_writer::InvertedIndexWriter;
 pub(crate) use inverted_index_writer::create_index_schema;

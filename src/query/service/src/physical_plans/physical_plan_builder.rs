@@ -214,7 +214,6 @@ impl PhysicalPlanBuilder {
             PhysicalRelOperator::MutationSource(mutation_source) => {
                 self.build_mutation_source(mutation_source, required).await
             }
-            PhysicalRelOperator::CompactBlock(compact) => self.build_compact_block(compact).await,
             PhysicalRelOperator::MaterializedCTE(materialized_cte) => {
                 self.build_materialized_cte(s_expr, materialized_cte, stat_info)
                     .await

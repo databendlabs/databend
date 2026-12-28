@@ -754,6 +754,14 @@ SELECT * from s;"#,
         r#"drop role if exists 'test'"#,
         r#"OPTIMIZE TABLE catalog.db.t COMPACT SEGMENT LIMIT 10;"#,
         r#"OPTIMIZE TABLE t COMPACT LIMIT 10;"#,
+        r#"OPTIMIZE TABLE t;"#,
+        r#"OPTIMIZE TABLE db.t REFRESH WHERE c1 > 0 LIMIT 10, COMPACT SEGMENT LIMIT 2, RECLUSTER FINAL WHERE c1 IN (1, 2) LIMIT 3;"#,
+        r#"OPTIMIZE TABLE t REFRESH INDEX;"#,
+        r#"OPTIMIZE TABLE t REFRESH INDEX (idx1, idx2);"#,
+        r#"OPTIMIZE TABLE t REFRESH STORED COLUMN (s1) WHERE c1 > 0;"#,
+        r#"OPTIMIZE TABLE t REFRESH VIRTUAL COLUMN OVERWRITE LIMIT 1;"#,
+        r#"OPTIMIZE TABLES REFRESH;"#,
+        r#"OPTIMIZE TABLES FROM catalog.db REFRESH LIMIT 10;"#,
         r#"OPTIMIZE TABLE t PURGE;"#,
         r#"OPTIMIZE TABLE db.t PURGE;"#,
         r#"ALTER TABLE t CLUSTER BY(c1);"#,
@@ -1801,6 +1809,27 @@ fn test_removed_syntax() {
         assert!(
             parse_sql(&tokens, Dialect::PostgreSQL).is_err(),
             "removed syntax should fail to parse: {case}"
+        );
+    }
+}
+
+#[test]
+fn test_invalid_optimize_syntax() {
+    let cases = [
+        "OPTIMIZE TABLE t PURGE, REFRESH",
+        "OPTIMIZE TABLE t LIMIT 10",
+        "OPTIMIZE TABLE t COMPACT,",
+        "OPTIMIZE TABLE t REFRESH INDEX ()",
+        "OPTIMIZE TABLES",
+        "OPTIMIZE TABLES COMPACT",
+        "OPTIMIZE TABLES FROM db RECLUSTER",
+    ];
+
+    for case in cases {
+        let tokens = tokenize_sql(case).unwrap();
+        assert!(
+            parse_sql(&tokens, Dialect::PostgreSQL).is_err(),
+            "should fail to parse: {case}"
         );
     }
 }

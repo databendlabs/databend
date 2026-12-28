@@ -1792,6 +1792,9 @@ impl AstVisitorMut for SqlUdfParameterSubstitution<'_> {
                 if self.lambda_params.contains(&name) {
                     return Ok(VisitControl::SkipChildren);
                 }
+                // TODO: Substitution precedes name resolution. In an aggregating
+                // body like `sum(x) + (SELECT max(x) FROM u)`, decide whether u.x
+                // shadows the parameter: subquery_depth only exempts unknown names.
                 if let Some(argument) = self.arguments.get(&name) {
                     if !self.lenient {
                         self.reject_captured_argument(&name, argument)?;

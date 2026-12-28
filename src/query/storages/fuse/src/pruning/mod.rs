@@ -41,6 +41,7 @@ pub use expr_runtime_pruner::RuntimeFilterExprKind;
 pub use expr_runtime_pruner::RuntimeStatsPruner;
 pub use full_deletion_matcher::FullDeletionMatcher;
 pub use fuse_pruner::FusePruner;
+pub(crate) use fuse_pruner::PrunedRefreshSegment;
 pub use fuse_pruner::PruningContext;
 pub use fuse_pruner::table_sample;
 pub use inverted_index_pruner::InvertedIndexPruner;
