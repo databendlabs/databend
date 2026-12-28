@@ -951,6 +951,25 @@ select (x - u) is null from (select parse_json('[1,2,3]') x, u from t_variant_mi
 0
 
 statement ok
+insert into t_variant_minus values (0), (2)
+
+# Removing indices 2, 1, 0 yields [1,2], [1,3], [2,3]. If minus returns
+# NULL instead, the tie-breaker orders u ascending and all rows group together.
+query I
+select u from (select parse_json('[1,2,3]') x, u from t_variant_minus) order by x - u, u
+----
+2
+1
+0
+
+query TI rowsort
+select x - u, count(*) from (select parse_json('[1,2,3]') x, u from t_variant_minus) group by x - u
+----
+[1,2] 1
+[1,3] 1
+[2,3] 1
+
+statement ok
 drop table t_variant_minus
 
 
