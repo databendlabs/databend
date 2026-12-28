@@ -1358,7 +1358,7 @@ async fn test_user_apis() -> anyhow::Result<()> {
     let response = post_uri(
         &ep,
         "/v1/users",
-        &serde_json::to_value(req).unwrap(),
+        &serde_json::to_value(&req).unwrap(),
         HeaderMap::default(),
     )
     .await?;
