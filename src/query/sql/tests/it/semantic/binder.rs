@@ -920,9 +920,9 @@ async fn test_binder_named_window_paths() -> Result<()> {
 /// aggregate is computed, which side of the Aggregate a set-returning
 /// function or a subquery is on, and whether an expression reads a key output
 /// or is computed again. Results and errors are in sqllogictests, see
-/// `query/grouping_sets` (`ordinary`, `key_binding`, `null_injection` and
-/// `correlated`), `03_0003_select_group_by` and `03_0047_select_udaf`; name
-/// resolution is in the `group_by_alias` alias-resolution matrix.
+/// `query/grouping_sets/README.md`, `03_0003_select_group_by` and
+/// `03_0047_select_udaf`; name resolution is in the `group_by_alias`
+/// alias-resolution matrix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_binder_grouping_and_srf_paths() -> Result<()> {
     const T: &[&str] = &["CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)"];
@@ -1010,6 +1010,36 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             description: "An ORDER BY-only SRF cannot re-expand an input used inside a composite key.",
             setup_sqls: T,
             sql: "SELECT count(*) FROM t GROUP BY unnest([1, 2]) + 10 ORDER BY unnest([1, 2])",
+        },
+        SqlTestCase {
+            name: "srf_inside_key_with_subquery_cannot_expand_again",
+            description: "A key with a subquery has no identity, but the SRF inside it is still a part of it: written again, it cannot be expanded again after the aggregate, wherever the subquery is in the key.",
+            setup_sqls: T,
+            sql: "SELECT unnest([1, 2]) FROM t GROUP BY (SELECT 1) + unnest([1, 2])",
+        },
+        SqlTestCase {
+            name: "srf_inside_aliased_key_with_subquery_cannot_expand_again",
+            description: "The same for a key that GROUP BY names by the alias of its SELECT item.",
+            setup_sqls: T,
+            sql: "SELECT unnest([1, 2]) + (SELECT 1) AS k, unnest([1, 2]) FROM t GROUP BY k",
+        },
+        SqlTestCase {
+            name: "grouping_sets_item_with_subquery_rejects_srf",
+            description: "A subquery in a SELECT item that GROUP BY names is allowed in a key of grouping sets, but lets in no other node out of the domain, such as an SRF.",
+            setup_sqls: T,
+            sql: "SELECT (SELECT 1) + unnest([a]) AS k FROM t GROUP BY ROLLUP(k)",
+        },
+        SqlTestCase {
+            name: "srf_left_of_in_subquery_key_cannot_expand_again",
+            description: "The left operand of `x IN (SELECT ..)` is written in the SELECT of the key: the SRF in it is a part of the key, and cannot be expanded again after the aggregate.",
+            setup_sqls: T,
+            sql: "SELECT unnest([1, 2]) FROM t GROUP BY unnest([1, 2]) IN (SELECT 1)",
+        },
+        SqlTestCase {
+            name: "grouping_sets_item_rejects_srf_left_of_in_subquery",
+            description: "The SRF in the left operand of `x IN (SELECT ..)` is out of the domain of the keys of grouping sets, as anywhere in a SELECT item that GROUP BY names.",
+            setup_sqls: T,
+            sql: "SELECT unnest([a]) IN (SELECT 1) AS k FROM t GROUP BY ROLLUP(k)",
         },
         SqlTestCase {
             name: "composite_srf_key_by_alias_reads_key_output",
@@ -1119,6 +1149,12 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             description: "A key over another key, `a + 1` over `a`, is not a group item of its own and is computed above the aggregate.",
             setup_sqls: T,
             sql: "SELECT a, a + 1 AS k, sum(b) FROM t GROUP BY 1, 2",
+        },
+        SqlTestCase {
+            name: "folded_dependent_key_keeps_its_group_item",
+            description: "`(a + (1 + 1)) * 3` reads the key `a + 2` once folded, but not as written, so it is not pruned: the SELECT item written as it reads its own key output.",
+            setup_sqls: T,
+            sql: "SELECT (a + (1 + 1)) * 3 FROM t GROUP BY a + 2, (a + (1 + 1)) * 3",
         },
         SqlTestCase {
             name: "cast_over_tuple_access_key_allocates_no_extra_symbol",

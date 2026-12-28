@@ -370,8 +370,8 @@ pub(crate) enum ResolvedRef {
     /// their values are equal where the name is bound, and ambiguous
     /// otherwise.
     Items(SmallVec<[SelectItemId; 2]>),
-    /// The parameter, by normalized name, of a lambda around the name.
-    LambdaParam(String),
+    /// The parameter of a lambda around the name, by position.
+    LambdaParam(LambdaParamId),
     /// The parameter of the definition whose body the name is in, such as a
     /// masking policy. What it stands for is given where the definition is
     /// applied.
@@ -390,6 +390,17 @@ impl ParamId {
     pub(crate) fn position(self) -> usize {
         self.0
     }
+}
+
+/// A parameter of a lambda around a name: the lambda `depth` levels out
+/// from the name, 0 for the innermost, and the position `index` in its
+/// parameter list. It refers to the same parameter wherever the expression
+/// is bound, in lambdas of its own or not, and an inner parameter of the same
+/// name shadows an outer one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LambdaParamId {
+    pub(crate) depth: usize,
+    pub(crate) index: usize,
 }
 
 #[derive(Default)]
