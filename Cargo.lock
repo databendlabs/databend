@@ -3485,7 +3485,7 @@ dependencies = [
  "micromarshal",
  "proptest",
  "rand 0.8.5",
- "rmp-serde",
+ "rmp-serde 1.3.0",
  "roaring 0.10.12",
  "serde",
  "smallvec",
@@ -5130,7 +5130,7 @@ dependencies = [
  "log",
  "openraft",
  "raft-log",
- "rmp-serde",
+ "rmp-serde 1.3.0",
  "serde",
  "thiserror 1.0.69",
  "tokio",
@@ -5855,7 +5855,7 @@ dependencies = [
  "half",
  "log",
  "parquet",
- "rmp-serde",
+ "rmp-serde 1.3.1",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -12261,13 +12261,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmp"
+version = "0.8.15"
+source = "git+https://github.com/databendlabs/msgpack-rust?rev=14e421850676a3ac7cf02bc9cbc67f56dc573abe#14e421850676a3ac7cf02bc9cbc67f56dc573abe"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "rmp-serde"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52e599a477cf9840e92f2cde9a7189e67b42c57532749bf90aea6ec10facd4db"
 dependencies = [
  "byteorder",
- "rmp",
+ "rmp 0.8.14",
+ "serde",
+]
+
+[[package]]
+name = "rmp-serde"
+version = "1.3.1"
+source = "git+https://github.com/databendlabs/msgpack-rust?rev=14e421850676a3ac7cf02bc9cbc67f56dc573abe#14e421850676a3ac7cf02bc9cbc67f56dc573abe"
+dependencies = [
+ "rmp 0.8.15",
  "serde",
 ]
 

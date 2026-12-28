@@ -75,6 +75,10 @@ impl SegmentCache {
         self.segments.is_enabled()
     }
 
+    pub(crate) fn caches_block_metas(&self) -> bool {
+        self.block_metas.is_enabled()
+    }
+
     /// Block metas of the segment at `location`; `decode` runs only on a miss.
     pub fn block_metas(
         &self,
