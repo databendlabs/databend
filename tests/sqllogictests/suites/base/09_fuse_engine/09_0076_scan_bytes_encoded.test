@@ -95,5 +95,22 @@ select block_size, (select sum(octet_length(n)) + 16 * 10000 + 10000 / 8 from nu
 ----
 847116 847116
 
+# The bytes unloaded are those of the rows, not of the dictionary they were scanned with.
+statement ok
+create or replace stage stage_09_0076
+
+query II
+select count(*), sum(octet_length(s)) + 16 * count(*) from src join keys on a = k
+----
+100 11880
+
+query III
+settings (enable_encoded_columns = 1) copy into @stage_09_0076 from (select s from src join keys on a = k) file_format = (type = parquet)
+----
+100 11880 <slt:ignore>
+
+statement ok
+drop stage stage_09_0076
+
 statement ok
 drop database db_09_0076

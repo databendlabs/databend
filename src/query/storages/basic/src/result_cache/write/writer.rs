@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchemaRef;
 use databend_storages_common_blocks::blocks_to_parquet;
@@ -58,14 +57,7 @@ impl ResultCacheWriter {
 
     pub fn append_block(&mut self, block: DataBlock) {
         let block = block.maybe_gc();
-        self.current_bytes += block
-            .columns()
-            .iter()
-            .map(|entry| match entry {
-                BlockEntry::Const(scalar, _, _) => scalar.as_ref().memory_size(),
-                BlockEntry::Column(column) => column.stored_memory_size(),
-            })
-            .sum::<usize>();
+        self.current_bytes += block.stored_memory_size();
         self.num_rows += block.num_rows();
         self.blocks.push(block);
     }
