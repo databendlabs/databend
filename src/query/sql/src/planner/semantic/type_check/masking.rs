@@ -78,7 +78,7 @@ pub(crate) fn masking_policy_signature(
     DefinitionSignature::new(
         "masking policy",
         params.into_iter().collect(),
-        &MASKING_POLICY_NAMES,
+        MASKING_POLICY_NAMES.clone(),
     )
 }
 
@@ -285,9 +285,12 @@ where A: TypeCheckAdapter
         let tokens = tokenize_sql(&expr)?;
         let body = parse_expr(&tokens, self.dialect)?;
         let ast_pool = AstPool::new();
-        let signature =
-            DefinitionSignature::new("virtual computed column", Arc::from([]), &COMPUTED_NAMES)
-                .with_implicit_params(self.session_names.clone());
+        let signature = DefinitionSignature::new(
+            "virtual computed column",
+            Arc::from([]),
+            COMPUTED_NAMES.clone(),
+        )
+        .with_implicit_params(self.session_names.clone());
         let definition = self.lower_definition(&ast_pool, &body, signature)?;
         expanding.push(column_id);
         let mut arguments = Vec::with_capacity(definition.implicit_params().len());

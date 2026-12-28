@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Definitions: expressions written once with parameters, such as masking
-//! policies, and bound where they are applied with what the parameters stand
-//! for there.
+//! policies and SQL UDFs, and bound where they are applied with what the
+//! parameters stand for there.
 //!
 //! The body of a definition is lowered and its names resolved on their own,
 //! see `CoreExprArena::resolve_definition`: a name in it is a lambda
@@ -25,18 +25,18 @@
 //!
 //! A definition is a scalar expression with parameters referred to by
 //! position, applied with input columns as its arguments, which are read as
-//! they are, or with the expressions of virtual computed columns, see
-//! `DefinitionArgument`: masking policies, and the expressions of virtual
-//! computed columns that they read, are the only definitions. It does not
-//! evaluate arbitrary argument expressions, as a SQL UDF call would, nor
-//! cache a definition across applications.
+//! they are, or with values bound before it is applied, see
+//! `DefinitionArgument`: the expressions of virtual computed columns that a
+//! masking policy reads, and the arguments of a SQL UDF call. The definitions
+//! are masking policies, those expressions, and SQL UDFs that do not
+//! aggregate. A definition is not cached across applications.
 //!
 //! A definition is lowered the same way where it is created and where it is
-//! applied, see `CoreDefinition::lower`: where it is created, it is checked
-//! to read only its parameters, see `CoreDefinition::validate`. A body reads
-//! nothing but its parameters, no table either: a subquery in it is an error
-//! wherever it is lowered, so that a definition stored before it was checked
-//! is not applied.
+//! applied, see `CoreDefinition::lower`: where a masking policy is created,
+//! it is checked to read only its parameters, see `CoreDefinition::validate`.
+//! A body reads nothing but its parameters, no table either: a subquery in it
+//! is an error wherever it is lowered, so that a definition stored before it
+//! was checked is not applied.
 
 use std::sync::Arc;
 
@@ -65,14 +65,15 @@ use crate::plans::ScalarExpr;
 
 /// What a definition declares, which its body and every application of it
 /// share: its parameters, by normalized name and in order, and how it
-/// normalizes its names, the rule of its kind, such as
-/// `MASKING_POLICY_NAMES`, never that of the session that applies it.
+/// normalizes its names, the rule of its kind: that of a masking policy,
+/// `MASKING_POLICY_NAMES`, whatever the session that applies it, and that of
+/// the session for a SQL UDF, as where it is called.
 #[derive(Clone)]
 pub(crate) struct DefinitionSignature {
     /// What kind of definition it is, such as `masking policy`, for errors.
     kind: &'static str,
     params: Arc<[String]>,
-    names: &'static NameResolutionContext,
+    names: NameResolutionContext,
     /// For a compatible definition, how the names of its body that are no
     /// parameter are normalized, which stand for the columns of the table it
     /// is applied to, see `ImplicitParams`.
@@ -83,7 +84,7 @@ impl DefinitionSignature {
     pub(crate) fn new(
         kind: &'static str,
         params: Arc<[String]>,
-        names: &'static NameResolutionContext,
+        names: NameResolutionContext,
     ) -> Self {
         Self {
             kind,
@@ -110,8 +111,8 @@ impl DefinitionSignature {
         &self.params
     }
 
-    pub(super) fn names(&self) -> &'static NameResolutionContext {
-        self.names
+    pub(super) fn names(&self) -> &NameResolutionContext {
+        &self.names
     }
 }
 
@@ -139,7 +140,7 @@ impl<'a> CoreDefinition<'a> {
         week_start: u64,
         aggregate_function_registry: &'static AggregateRegistry,
     ) -> Result<Self> {
-        let names = signature.names;
+        let names = &signature.names;
         let mut arena = CoreExprArena::with_aggregate_function_registry(
             ast_pool,
             week_start,
@@ -182,6 +183,12 @@ impl<'a> CoreDefinition<'a> {
     /// the columns of the table it is applied to, after the declared ones.
     pub(crate) fn implicit_params(&self) -> &[ImplicitParam] {
         &self.implicit
+    }
+
+    /// Reject the nodes that a lambda body cannot hold, for a body applied
+    /// in one, see `CoreExprArena::reject_lambda_body_nodes`.
+    pub(super) fn reject_lambda_body_nodes(&self) -> Result<()> {
+        self.arena.reject_lambda_body_nodes(0)
     }
 
     /// Check that the body, of the definition `what`, reads only its
@@ -252,8 +259,9 @@ pub(super) struct DefinitionBinding {
 pub(super) enum DefinitionArgument {
     /// An input column, read as it is.
     Column(ColumnBinding),
-    /// A value no input column has as it is, such as a virtual computed
-    /// column, bound before the definition is applied.
+    /// A value no input column has as it is, bound before the definition is
+    /// applied, such as a virtual computed column or an argument of a SQL UDF
+    /// call.
     Expr(Box<(ScalarExpr, DataType)>),
 }
 

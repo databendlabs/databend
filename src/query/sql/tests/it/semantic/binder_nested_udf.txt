@@ -90,7 +90,7 @@ description: The body of a SQL UDF called in a lambda body is a part of it, so a
 sql: SELECT array_transform([a], x -> sql_add_subquery(x)) FROM t
 status: error
 code: 1065
-message: subqueries are not supported in the body of SQL UDF `sql_add_subquery`
+message: subqueries are not supported in the body of a SQL UDF: it reads only its parameters
 
 === sql_udf_with_long_in_list_inside_sql_lambda_body_keeps_the_list ===
 description: A long IN list in the body of a SQL UDF called in a lambda body is kept, as in the lambda body, rather than turned into a subquery.
@@ -153,7 +153,7 @@ description: A scalar SQL UDF binds its arguments before its body, so a lambda p
 sql: SELECT sql_scalar_capture(a) FROM t
 status: ok
 EvalScalar
-├── scalars: [sql_scalar_capture(get(array_transform(t.a (#0), [0], ["a"] -> x (#0)), 1)) AS (#2)]
+├── scalars: [sql_scalar_capture(get(array_transform(t.a (#0), [0], ["a"] -> t.a (#0)), 1)) AS (#2)]
 └── Scan
     ├── table: default.t (#0)
     ├── filters: []

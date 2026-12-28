@@ -101,7 +101,6 @@ where A: TypeCheckAdapter
             require_context_independent: false,
             pre_fold_expr_validator: None,
             binding_table_key: false,
-            binding_udf_body: false,
             scope: BindingScope::query(),
             allow_stored_column_rewrite,
             stored_rewrite_depth: 0,
@@ -218,7 +217,6 @@ where A: TypeCheckAdapter
         if !self.allow_stored_column_rewrite
             || matches!(self.scope.kind, ScopeKind::Definition(_))
             || self.binding_table_key
-            || self.binding_udf_body
             || self.forbid_virtual_computed_column
             || self.pre_fold_expr_validator.is_some()
         {
@@ -279,7 +277,7 @@ where A: TypeCheckAdapter
     /// what is being bound are normalized: as the session does for a query,
     /// as the definition does for its body, see `BindingScope`. A definition
     /// decides only the names in its own namespace, see `object_names`.
-    pub(super) fn column_names(&self) -> &'a NameResolutionContext {
+    pub(super) fn column_names(&self) -> &NameResolutionContext {
         match &self.scope.kind {
             ScopeKind::Query => self.session_names,
             ScopeKind::Definition(binding) => binding.signature.names(),

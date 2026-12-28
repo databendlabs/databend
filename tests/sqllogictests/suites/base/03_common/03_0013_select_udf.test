@@ -419,7 +419,7 @@ CREATE OR REPLACE FUNCTION udf_exists AS (x) -> EXISTS (SELECT 1 FROM udf_subque
 statement error 1065
 SELECT udf_exists(a) FROM udf_subquery_t
 
-## a long IN list in the body of a SQL UDF is kept rather than turned into a subquery
+## a long IN list in the body of a SQL UDF binds as in the query
 
 statement ok
 INSERT INTO udf_subquery_t VALUES (1, 10), (2, 20), (4, 40)
@@ -436,6 +436,34 @@ SETTINGS (inlist_to_join_threshold = 2) SELECT a, b, udf_in_list(a), udf_not_in_
 1 10 1 0
 2 20 1 0
 4 40 0 1
+
+## a SQL UDF with a lambda in its body reads its argument, also called in a lambda
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_add_each AS (x) -> array_transform([1, 2], z -> z + x)
+
+query IT
+SELECT a, udf_add_each(a) FROM udf_subquery_t ORDER BY a
+----
+1 [2,3]
+2 [3,4]
+4 [5,6]
+
+query T
+SELECT array_transform([10, 20], y -> udf_add_each(y))
+----
+[[11,12],[21,22]]
+
+query T
+SELECT array_transform([10, 20], z -> udf_add_each(z))
+----
+[[11,12],[21,22]]
+
+statement error 1065
+SELECT array_transform([1], y -> udf_exists(y))
+
+statement ok
+DROP FUNCTION udf_add_each
 
 statement ok
 DROP FUNCTION udf_not_in_list

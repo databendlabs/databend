@@ -636,8 +636,6 @@ pub struct TypeChecker<'a, A> {
     >,
     // Whether a persisted table key is being bound, see `set_binding_table_key`.
     binding_table_key: bool,
-    // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
-    binding_udf_body: bool,
     /// What is being bound, a query or the body of a definition, see
     /// `definition::BindingScope`.
     scope: definition::BindingScope,

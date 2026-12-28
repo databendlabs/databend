@@ -295,8 +295,8 @@ async fn test_type_check_udf_behaviors() -> Result<()> {
         },
         UdfGoldenCase {
             case: SqlTestCase {
-                name: "lambda_udf_definition_registers_parameter_metadata",
-                description: "Lambda UDF parameters should be present in the isolated metadata used while resolving the definition.",
+                name: "lambda_udf_definition_casts_tuple_argument",
+                description: "A Lambda UDF parameter stands for its argument as bound where the UDF is called, here a tuple cast to Variant.",
                 setup_sqls: &[],
                 sql: "variant_probe((number, delta))",
             },

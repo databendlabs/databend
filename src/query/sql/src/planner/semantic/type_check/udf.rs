@@ -68,7 +68,6 @@ use databend_common_storage::init_stage_operator;
 use databend_common_storage::presign_stage_object;
 use databend_common_users::UserApiProvider;
 use itertools::Itertools;
-use parking_lot::RwLock;
 use serde_json::json;
 use serde_json::to_string;
 use unicase::Ascii;
@@ -82,15 +81,12 @@ use super::FullTypeCheckAdapter;
 use super::TypeChecker;
 use super::UdafNames;
 use super::UdfAdapter;
+use super::definition::DefinitionArgument;
+use super::definition::DefinitionSignature;
 use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
-use crate::BindContext;
-use crate::ColumnBindingBuilder;
 use crate::DefinitionScope;
-use crate::Metadata;
 use crate::NameResolutionContext;
-use crate::Symbol;
-use crate::Visibility;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::binder::wrap_cast;
@@ -106,8 +102,6 @@ use crate::plans::UDFLambdaCall;
 use crate::plans::UDFLanguage;
 use crate::plans::UDFScriptCode;
 use crate::plans::UDFType;
-use crate::plans::VisitorMut;
-use crate::plans::walk_expr_mut;
 
 #[derive(Debug, Clone)]
 struct UdfAsset {
@@ -987,6 +981,12 @@ where A: super::TypeCheckAdapter
         Ok(udf)
     }
 
+    /// Resolve a call of a SQL UDF that does not aggregate: its body is a
+    /// definition whose parameters stand for `parameters`, the arguments
+    /// bound where the call is, see `TypeChecker::apply_definition`. The
+    /// names of the body are normalized as the session does, as where it is
+    /// called. A UDF that calls itself, also through others, is rejected
+    /// before, see [`sql_udf_aggregates`].
     fn resolve_udf_definition(
         &mut self,
         span: Span,
@@ -995,77 +995,31 @@ where A: super::TypeCheckAdapter
         parameters: Vec<(String, DataType, ScalarExpr)>,
         return_type: Option<DataType>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        // TODO: UDF definitions are not validated thoroughly before expansion.
-        // Recursive or mutually recursive UDFs can recurse during type checking and
-        // overflow the stack; other unchecked definition risks may exist as well.
         let sql_tokens = tokenize_sql(definition)?;
-        let expr = parse_expr(&sql_tokens, self.adapter.sql_dialect()?)?;
-
-        let mut bind_context = BindContext::new();
-        let mut metadata = Metadata::default();
-        let mut replacements = HashMap::new();
-        for (name, data_type, scalar) in parameters {
-            let column_index = metadata.add_derived_column(name.clone(), data_type.clone());
-            bind_context.add_column_binding(
-                ColumnBindingBuilder::new(
-                    name,
-                    column_index,
-                    Box::new(data_type),
-                    Visibility::Visible,
-                )
-                .build(),
-            );
-            replacements.insert(column_index, scalar);
-        }
-
-        let name_resolution_ctx = NameResolutionContext {
-            deny_column_reference: false,
-            ..self.object_names().clone()
-        };
-        let mut type_checker = TypeChecker::try_create_with_adapter(
-            &mut bind_context,
-            self.adapter.clone(),
-            &name_resolution_ctx,
-            RwLock::new(metadata).into(),
-            &[],
-        )?;
-        // The body is bound with a metadata of its own, which the query never
-        // sees, so the tables and columns of a subquery in it would be unknown
-        // to the plan. A subquery written in the body is rejected, and an IN
-        // list is kept rather than turned into one. A UDF called in the body is
-        // checked when it is bound.
-        type_checker.binding_udf_body = true;
+        let body = parse_expr(&sql_tokens, self.adapter.sql_dialect()?)?;
+        // The names of the body are parameters, whatever the session allows
+        // its expressions to name, see `CoreExprArena::resolve_definition`.
+        let names = self.object_names().clone();
+        let signature = DefinitionSignature::new(
+            "SQL UDF",
+            parameters.iter().map(|(name, ..)| name.clone()).collect(),
+            names,
+        );
         let ast_pool = AstPool::new();
-        let mut arena = type_checker.core_expr_arena(&ast_pool);
-        let root = arena.lower_ast_expr(&expr)?;
-        if arena.contains_subquery(root) {
-            return Err(ErrorCode::SemanticError(format!(
-                "subqueries are not supported in the body of SQL UDF `{func_name}`"
-            ))
-            .set_span(span));
-        }
+        let definition = self.lower_definition(&ast_pool, &body, signature)?;
         // The body of a UDF called in a lambda body is a part of that body,
-        // which must compile into the expression evaluated per element. The
-        // nodes it cannot hold are rejected as in the lambda body, and an
-        // empty frame of parameters tells the type checker of the UDF that it
-        // binds a lambda body, with none of the parameters in scope: an IN
-        // list is kept, an aggregate function is rejected, and the SQL UDFs
-        // that the body calls are checked in turn.
+        // which must compile into the expression evaluated per element: the
+        // nodes it cannot hold are rejected as in the lambda body.
         if !self.lambda_params.is_empty() {
-            arena.reject_lambda_body_nodes(0)?;
-            type_checker.lambda_params.push(Vec::new());
+            definition.reject_lambda_body_nodes()?;
         }
-        type_checker.resolve_names_here(&mut arena, root);
-        let deref!((scalar, data_type)) = type_checker.resolve_checked_core(&arena, root)?;
-
-        // The definition body is resolved with its own `BindContext`, so any runtime
-        // rewrite requirement discovered there (script/server UDF calls, async
-        // functions) is recorded on the inner context. Propagate it to the caller,
-        // otherwise `rewrite_udf` / async function rewrite is skipped and the nested
-        // call leaks into the plan as an unresolved dummy column reference.
-        self.bind_context.have_udf_script |= bind_context.have_udf_script;
-        self.bind_context.have_udf_server |= bind_context.have_udf_server;
-        self.bind_context.have_async_func |= bind_context.have_async_func;
+        let arguments = parameters
+            .into_iter()
+            .map(|(_, data_type, scalar)| {
+                Ok(DefinitionArgument::Expr(Box::new((scalar, data_type))))
+            })
+            .collect();
+        let deref!((scalar, data_type)) = self.apply_definition(&definition, arguments)?;
 
         let (scalar, data_type) = if let Some(return_type) = return_type {
             let expr = CastExpr {
@@ -1078,33 +1032,12 @@ where A: super::TypeCheckAdapter
         } else {
             (scalar, data_type)
         };
-        let mut scalar = UDFLambdaCall {
+        let scalar = UDFLambdaCall {
             span,
             func_name,
             scalar: Box::new(scalar),
         }
         .into();
-
-        impl VisitorMut<'_> for HashMap<Symbol, ScalarExpr> {
-            fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
-                if let ScalarExpr::BoundColumnRef(column) = expr {
-                    let Some(replacement) = self.get(&column.column.index) else {
-                        return Err(ErrorCode::SemanticError(format!(
-                            "UDF definition references unresolved column {}",
-                            column.column.column_name
-                        ))
-                        .set_span(column.span));
-                    };
-                    *expr = replacement.clone();
-                    Ok(())
-                } else {
-                    walk_expr_mut(self, expr)
-                }
-            }
-        }
-
-        let mut visitor = replacements;
-        visitor.visit(&mut scalar)?;
         Ok(Box::new((scalar, data_type)))
     }
 }
