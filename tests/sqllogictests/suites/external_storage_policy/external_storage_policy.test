@@ -29,6 +29,18 @@ statement ok
 create or replace stage esp_stage url = 's3://testbucket/external_storage_policy/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
+create connection esp_conn storage_type = 's3' endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin'
+
+statement ok
+create database esp_db
+
+statement ok
+create table esp_table(a int) 's3://testbucket/external_storage_policy/table/' connection = (connection_name = 'esp_conn')
+
+statement ok
+insert into esp_table values (42)
+
+statement ok
 set secondary roles none
 
 statement ok
@@ -46,6 +58,15 @@ create or replace table esp_external(a int) 's3://testbucket/external_storage_po
 statement error storage.inline_location_roles
 attach table esp_attached 's3://testbucket/external_storage_policy/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
+statement error storage.inline_location_roles
+create database esp_new options (default_storage_connection = 'esp_conn', default_storage_path = 's3://testbucket/external_storage_policy/new/')
+
+statement error storage.inline_location_roles
+alter database esp_db set options (default_storage_connection = 'esp_conn', default_storage_path = 's3://testbucket/external_storage_policy/db/')
+
+statement error storage.inline_location_roles
+alter table esp_table connection = (connection_name = 'esp_conn')
+
 ## A view reads its URI locations as the querying user.
 
 statement error (?s)storage.inline_location_roles.*view .*esp_inline_view
@@ -60,6 +81,20 @@ query T
 select $1 from 's3://testbucket/external_storage_policy/a.csv' (connection => (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin'), file_format => 'csv')
 ----
 1
+
+statement ok
+create database esp_new options (default_storage_connection = 'esp_conn', default_storage_path = 's3://testbucket/external_storage_policy/new/')
+
+statement ok
+alter database esp_db set options (default_storage_connection = 'esp_conn', default_storage_path = 's3://testbucket/external_storage_policy/db/')
+
+statement ok
+alter table esp_table connection = (connection_name = 'esp_conn')
+
+query I
+select a from esp_table
+----
+42
 
 statement ok
 set role account_admin
@@ -79,6 +114,18 @@ select $1 from 'https://example.com/a.csv' (file_format => 'csv')
 
 statement error storage.allowed_external_schemes
 create or replace stage esp_https_stage url = 'https://example.com/'
+
+statement ok
+drop table esp_table all
+
+statement ok
+drop database esp_new
+
+statement ok
+drop database esp_db
+
+statement ok
+drop connection esp_conn
 
 statement ok
 drop view esp_inline_view
