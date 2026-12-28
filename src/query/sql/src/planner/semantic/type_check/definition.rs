@@ -20,8 +20,8 @@
 //! see `CoreExprArena::resolve_definition`: a name in it is a lambda
 //! parameter or a parameter of the definition, `ResolvedRef::Parameter`,
 //! never a name of the query it is applied in. Applying it binds the body
-//! with the values of its parameters, see `TypeChecker::apply_definition`;
-//! nothing of the body is copied or rewritten.
+//! with its bound arguments, see `TypeChecker::apply_definition`, without
+//! substituting argument ASTs into the body.
 //!
 //! A definition is a scalar expression with parameters referred to by
 //! position, applied with input columns as its arguments, which are read as
@@ -29,10 +29,15 @@
 //! `DefinitionArgument`: the expressions of virtual computed columns that a
 //! masking policy reads, and the arguments of a SQL UDF call. The definitions
 //! are masking policies, those expressions, and SQL UDFs. SQL UDF arguments
-//! have a form for each evaluation phase. A reference selects the form for
-//! the phase where it is used, see
-//! `DefinitionArgument::Phased`. A definition is not cached across
-//! applications.
+//! have a form for each evaluation phase; each parameter can use only one
+//! form, see `DefinitionArgument::Phased`. The old AST expansion allowed
+//! `sum(x) + x` by binding the two occurrences in different phases.
+//!
+//! Like SELECT aliases, SQL UDF parameters still stand for expressions, not
+//! for values computed once and shared. Repeated references need not share
+//! the result of a non-deterministic or stateful expression. A value-reference
+//! model would need to define where and how often the value is computed.
+//! A definition is not cached across applications.
 //!
 //! A definition is lowered the same way where it is created and where it is
 //! applied, see `CoreDefinition::lower`: where a masking policy is created,
@@ -278,17 +283,16 @@ pub(super) struct DefinitionBinding {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ParameterUse {
+struct ParameterUse {
     param: ParamId,
     before_aggregate: bool,
 }
 
 /// One bound form of a SQL UDF argument and the caller's parameters it reads.
 /// Only the selected form contributes those reads to the caller's definition.
-#[derive(Clone)]
 pub(super) struct PhasedArgument {
-    pub(super) value: Result<Box<(ScalarExpr, DataType)>>,
-    pub(super) parameter_uses: Vec<ParameterUse>,
+    value: Result<Box<(ScalarExpr, DataType)>>,
+    parameter_uses: Vec<ParameterUse>,
 }
 
 /// What a parameter of a definition being applied stands for.
@@ -300,18 +304,23 @@ pub(super) enum DefinitionArgument {
     /// call.
     Expr(Box<(ScalarExpr, DataType)>),
     /// A SQL UDF argument bound at the call site. A use in a grouped
-    /// aggregate reads `before`; other uses read `after`. A binding error
-    /// is reported only if the body reads that form.
+    /// aggregate reads `before`; other uses read `current`. If the call
+    /// itself is already an aggregate argument, both read `current`.
+    /// A binding error is reported only if the body reads that form.
     Phased {
-        before: PhasedArgument,
-        after: PhasedArgument,
+        before: Option<PhasedArgument>,
+        current: PhasedArgument,
     },
 }
 
 impl DefinitionArgument {
     fn phased_value(&self, before_aggregate: bool) -> Option<&PhasedArgument> {
         match self {
-            Self::Phased { before, after } => Some(if before_aggregate { before } else { after }),
+            Self::Phased { before, current } => Some(if before_aggregate {
+                before.as_ref().unwrap_or(current)
+            } else {
+                current
+            }),
             _ => None,
         }
     }
@@ -350,6 +359,9 @@ impl DefinitionBinding {
     }
 
     fn selected_argument_uses(&self) -> Result<Vec<ParameterUse>> {
+        if self.parameter_uses.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut phases = vec![None; self.signature.params.len()];
         for usage in &self.parameter_uses {
             let position = usage.param.position();
@@ -434,36 +446,43 @@ where A: TypeCheckAdapter
         )
     }
 
-    pub(super) fn with_argument_parameter_uses<T>(
+    /// Keep reads made by this form separate until the callee selects it.
+    pub(super) fn bind_argument_form(
         &mut self,
-        bind: impl FnOnce(&mut Self) -> T,
-    ) -> (T, Vec<ParameterUse>) {
+        bind: impl FnOnce(&mut Self) -> Result<Box<(ScalarExpr, DataType)>>,
+    ) -> PhasedArgument {
         let ScopeKind::Definition(binding) = &mut self.scope.kind else {
             let scope = self.bind_context.definition_scope.clone();
             let Some(uses) = scope.udf_parameter_uses() else {
-                return (bind(self), Vec::new());
+                return PhasedArgument {
+                    value: bind(self),
+                    parameter_uses: Vec::new(),
+                };
             };
             let outer = std::mem::take(&mut *uses.lock());
             let value = bind(self);
             let selected = std::mem::replace(&mut *uses.lock(), outer);
-            return (
+            return PhasedArgument {
                 value,
-                selected
+                parameter_uses: selected
                     .into_iter()
                     .map(|position| ParameterUse {
                         param: ParamId::new(position),
                         before_aggregate: false,
                     })
                     .collect(),
-            );
+            };
         };
         let outer = std::mem::take(&mut binding.parameter_uses);
         let value = bind(self);
         let ScopeKind::Definition(binding) = &mut self.scope.kind else {
             unreachable!("binding an argument restores its caller's scope")
         };
-        let uses = std::mem::replace(&mut binding.parameter_uses, outer);
-        (value, uses)
+        let parameter_uses = std::mem::replace(&mut binding.parameter_uses, outer);
+        PhasedArgument {
+            value,
+            parameter_uses,
+        }
     }
 
     pub(super) fn record_query_parameter_uses(

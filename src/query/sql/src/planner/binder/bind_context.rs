@@ -202,9 +202,9 @@ pub(crate) enum VisibleAliases {
     },
 }
 
-/// Where the value of a SELECT item that a resolved name refers to comes
-/// from, by the position of the item. The name is resolved before; the item
-/// is not looked up by name.
+/// The bound expression for a resolved SELECT alias, by item position.
+/// Binding an alias this way does not guarantee that its expression is
+/// evaluated once and shared across references.
 #[derive(Clone, Copy)]
 pub(crate) enum ItemValues<'a> {
     /// The items as bound, by position.

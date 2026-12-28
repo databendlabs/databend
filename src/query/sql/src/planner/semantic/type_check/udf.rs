@@ -77,7 +77,6 @@ use super::UdafNames;
 use super::UdfAdapter;
 use super::definition::DefinitionArgument;
 use super::definition::DefinitionSignature;
-use super::definition::PhasedArgument;
 use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::DefinitionScope;
@@ -890,35 +889,20 @@ where A: super::TypeCheckAdapter
             .iter()
             .zip(args)
             .map(|((_, target), (_, id))| {
-                let cast = |bound: Result<Box<(ScalarExpr, DataType)>>| {
-                    bound.map(|bound| match target {
+                let bind = |this: &mut Self| {
+                    let bound = this.resolve_core(arena, *id)?;
+                    Ok(match target {
                         Some(ty) if bound.1 != *ty => {
                             Box::new((wrap_cast(&bound.0, ty), ty.clone()))
                         }
                         _ => bound,
                     })
                 };
-                let (current, parameter_uses) =
-                    self.with_argument_parameter_uses(|this| this.resolve_core(arena, *id));
-                let current = PhasedArgument {
-                    value: cast(current),
-                    parameter_uses,
-                };
-                let before = if self.in_aggregate_argument() {
-                    current.clone()
-                } else {
-                    let (value, parameter_uses) = self.with_argument_parameter_uses(|this| {
-                        this.as_sql_udf_aggregate_argument(|this| this.resolve_core(arena, *id))
-                    });
-                    PhasedArgument {
-                        value: cast(value),
-                        parameter_uses,
-                    }
-                };
-                Ok(DefinitionArgument::Phased {
-                    before,
-                    after: current,
-                })
+                let current = self.bind_argument_form(bind);
+                let before = (!self.in_aggregate_argument()).then(|| {
+                    self.bind_argument_form(|this| this.as_sql_udf_aggregate_argument(bind))
+                });
+                Ok(DefinitionArgument::Phased { before, current })
             })
             .collect();
         self.sql_udf_depth += 1;

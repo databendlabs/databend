@@ -182,6 +182,20 @@ SELECT grouping_ordinary_sum(a), grouping_ordinary_sum(b) FROM ab
 ----
 4 12
 
+# A nested scalar UDF already inside an aggregate reads the raw input.
+statement ok
+CREATE FUNCTION grouping_ordinary_inc AS (x) -> x + 1
+
+query II rowsort
+SELECT a, grouping_ordinary_sum(grouping_ordinary_inc(a)) FROM ab GROUP BY ROLLUP(a)
+----
+1 4
+2 3
+NULL 7
+
+statement ok
+DROP FUNCTION grouping_ordinary_inc
+
 statement error (?s)1065.*column "b" must appear in the GROUP BY clause
 SELECT grouping_ordinary_sum_plus(a, b) FROM ab GROUP BY a
 
