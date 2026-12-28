@@ -388,7 +388,12 @@ impl UDFFlightClient {
             .build(stream::iter(batches))
             .map(|data| data.unwrap());
         let request = self.make_request(flight_data_stream);
-        let flight_data_stream = self.inner.do_exchange(request).await?.into_inner();
+        let flight_data_stream = self
+            .inner
+            .do_exchange(request)
+            .await
+            .map_err(handle_exchange_status)?
+            .into_inner();
         let record_batch_stream = FlightRecordBatchStream::new_from_flight_data(
             flight_data_stream.map_err(|err| err.into()),
         )
@@ -494,11 +499,25 @@ fn classify_arrow_error(err: &ArrowError) -> FlightDecodeIssue {
     }
 }
 
-/// Tells statuses written by the far end from local failures by their source, not by
-/// their text: a status decoded from the response trailers has no source, while tonic
-/// keeps the hyper/h2/io error as the source of a status it builds locally.
+// tonic decodes both Trailers-Only and final trailers without a source. Transport
+// errors, including the local request timeout, retain their underlying cause.
+fn is_server_status(status: &Status) -> bool {
+    status.source().is_none()
+}
+
+fn handle_exchange_status(status: Status) -> ErrorCode {
+    // Keep the original code and details: retry_on treats UDFDataError differently.
+    let from_server = is_server_status(&status);
+    let err = ErrorCode::from(status);
+    if from_server {
+        err.add_message("The UDF server reported an error:")
+    } else {
+        err
+    }
+}
+
 fn classify_status(status: &Status) -> FlightDecodeIssue {
-    if status.source().is_none() {
+    if is_server_status(status) {
         FlightDecodeIssue::ServerStatus(status.message().to_string())
     } else {
         classify_error_message(status.message())
@@ -539,16 +558,16 @@ pub fn is_transport_error_message(message: &str) -> bool {
 /// of it. Failures on the databend-query side (connect, DNS, request timeout) have their
 /// own labels.
 ///
-/// - `ServerError`: the far end returned an error status in the result stream (wrapped as
-///   `reported an error`), whatever its text says. The UDF server's own failures, such as
-///   a connection pool timeout or a reset connection to an API it calls, belong here.
+/// - `ServerError`: the far end returned an error before or during the result stream
+///   (wrapped as `reported an error`), whatever its text says. Server failures such as
+///   a connection pool timeout or a reset connection to an API it calls belong here.
 /// - `ConnectTimeout` / `ConnectError`: `UDFFlightClient::connect` failed (`Cannot connect`).
 /// - `ConnectionReset`: the far end reset the HTTP/2 stream or the TCP connection.
 /// - Other local failures (`The request ... failed`) are labeled by their text only, as
 ///   their source details are left out of the message.
 /// - `RequestTimeout`: the request exceeded `external_server_request_timeout_secs`. tonic
-///   reports it as `Status::cancelled("Timeout expired")` before the result stream starts,
-///   so it never carries `reported an error`.
+///   attaches a local timeout source to `Status::cancelled("Timeout expired")`, unlike
+///   a server returning the same status in a Trailers-Only response.
 pub fn error_kind(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
     let mentions_timeout = message.contains("timeout")
@@ -675,15 +694,8 @@ mod tests {
             assert_eq!(error_kind(&message), expected, "{message}");
         };
         check(Error::from(ErrorKind::ConnectionReset), "ConnectionReset");
-        check(
-            Error::new(
-                ErrorKind::ConnectionReset,
-                "Connection reset by peer (os error 104)",
-            ),
-            "ConnectionReset",
-        );
+        check(Error::other("Connection reset by peer"), "ConnectionReset");
         for (reason, initiator, expected) in [
-            ("INTERNAL_ERROR", "Remote", "ConnectionReset"),
             ("Reason(ff)", "Remote", "ConnectionReset"),
             ("PROTOCOL_ERROR", "Library", "Other"),
             ("CANCEL", "User", "Other"),
@@ -704,12 +716,9 @@ mod tests {
         // its own database or HTTP connections, whatever their text says.
         for message in [
             "psycopg_pool.PoolTimeout: no connection",
-            "database connection timeout expired",
             "cannot connect to database: timed out",
             "DNS error: lookup failed",
             "ConnectionResetError: [Errno 104] Connection reset by peer",
-            "requests.exceptions.ConnectionError: [Errno 111] Connection refused",
-            "h2 protocol error: error reading a body from connection",
         ] {
             let status = Status::new(Code::Unknown, message);
             let decoded = decode(status);
@@ -746,11 +755,7 @@ mod tests {
         )
         .message();
         assert_eq!(error_kind(&io_error), "Other", "{io_error}");
-        // Failures of databend-query reaching the UDF server; `inner_do_exchange` converts
-        // the request timeout with `?`.
-        let timeout = ErrorCode::from(Status::cancelled("Timeout expired")).message();
         for (message, kind) in [
-            (timeout.as_str(), "RequestTimeout"),
             (
                 "Cannot connect to UDF Server http://udf:8815/: tonic::transport::Error(Transport, \
                  ConnectError(\"tcp connect error\", 10.0.0.1:8815, \

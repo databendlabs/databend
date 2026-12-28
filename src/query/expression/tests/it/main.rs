@@ -57,6 +57,7 @@ mod sort;
 mod stream_partition;
 mod topk;
 mod types;
+mod udf_transport;
 
 mod like_pattern_escape;
 

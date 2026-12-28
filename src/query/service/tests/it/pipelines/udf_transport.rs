@@ -50,6 +50,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::Symbol;
 use databend_common_expression::types::DataType;
 use databend_common_expression::udf_client::UDFFlightClient;
+use databend_common_expression::udf_client::error_kind;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::UDFDefinition;
 use databend_common_meta_app::principal::UserInfo;
@@ -81,8 +82,8 @@ use tonic::transport::Server;
 #[derive(Clone)]
 enum MockMode {
     EchoString,
-    ServerTransportText,
-    ServerStatus(String),
+    ImmediateStatus(Status),
+    ServerStatus(Status),
     MalformedData,
     SchemaMismatch,
 }
@@ -188,18 +189,8 @@ impl FlightService for MockFlightService {
         _request: Request<tonic::Streaming<FlightData>>,
     ) -> std::result::Result<Response<Self::DoExchangeStream>, Status> {
         let stream: FlightStream<FlightData> = match &self.mode {
-            // Text that looks like a transport failure, sent by the server in the trailers.
-            MockMode::ServerTransportText => Box::pin(stream::once(async {
-                Err(Status::internal(
-                    "h2 protocol error: error reading a body from connection",
-                ))
-            })),
-            MockMode::ServerStatus(message) => {
-                let message = message.clone();
-                Box::pin(stream::once(async move {
-                    Err(Status::invalid_argument(message))
-                }))
-            }
+            MockMode::ImmediateStatus(status) => return Err(status.clone()),
+            MockMode::ServerStatus(status) => Box::pin(stream::iter([Err(status.clone())])),
             MockMode::MalformedData => {
                 let invalid = FlightData::default();
                 Box::pin(stream::iter(vec![Ok(invalid)]))
@@ -246,31 +237,40 @@ impl FlightService for MockFlightService {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn server_status_with_transport_text_is_server_error() -> Result<()> {
-    let message = run_mock_exchange(MockMode::ServerTransportText).await?;
-    assert!(
-        message.contains("reported an error: h2 protocol error"),
-        "unexpected server status message: {message}"
-    );
+async fn trailers_only_status_is_server_error() -> Result<()> {
+    for status in [
+        Status::internal("psycopg_pool.PoolTimeout: no connection"),
+        Status::unavailable("Connection reset by peer"),
+        Status::cancelled("Timeout expired"),
+        ErrorCode::PermissionDenied("Access denied")
+            .add_detail("missing grant")
+            .into(),
+    ] {
+        let expected = ErrorCode::from(status.clone());
+        let err = run_mock_exchange(MockMode::ImmediateStatus(status)).await?;
+        assert_eq!(err.code(), expected.code());
+        assert!(err.message().ends_with(&expected.message()), "{err}");
+        assert_eq!(error_kind(&err.message()), "ServerError", "{err}");
+    }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn server_status_error_includes_message() -> Result<()> {
-    let message = run_mock_exchange(MockMode::ServerStatus(
-        "remote validation failed".to_string(),
-    ))
-    .await?;
-    assert!(
-        message.contains("reported an error: remote validation failed"),
-        "unexpected server status message: {message}"
-    );
+async fn streamed_status_is_server_error() -> Result<()> {
+    for status in [
+        Status::internal("h2 protocol error: error reading a body from connection"),
+        Status::invalid_argument("remote validation failed"),
+    ] {
+        let err = run_mock_exchange(MockMode::ServerStatus(status.clone())).await?;
+        assert!(err.message().contains(status.message()), "{err}");
+        assert_eq!(error_kind(&err.message()), "ServerError", "{err}");
+    }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_data_returns_parse_hint() -> Result<()> {
-    let message = run_mock_exchange(MockMode::MalformedData).await?;
+    let message = run_mock_exchange(MockMode::MalformedData).await?.message();
     assert!(
         message.contains("could not parse"),
         "unexpected malformed data message: {message}"
@@ -280,7 +280,7 @@ async fn malformed_data_returns_parse_hint() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn schema_mismatch_returns_schema_hint() -> Result<()> {
-    let message = run_mock_exchange(MockMode::SchemaMismatch).await?;
+    let message = run_mock_exchange(MockMode::SchemaMismatch).await?.message();
     assert!(
         message.contains("return incorrect type"),
         "unexpected schema mismatch message: {message}"
@@ -709,7 +709,7 @@ async fn external_access_rechecks_already_built_transform() -> Result<()> {
     Ok(())
 }
 
-async fn run_mock_exchange(mode: MockMode) -> Result<String> {
+async fn run_mock_exchange(mode: MockMode) -> Result<ErrorCode> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let incoming = TcpListenerStream::new(listener);
@@ -752,6 +752,5 @@ async fn run_mock_exchange(mode: MockMode) -> Result<String> {
         .await
         .expect("server shutdown timed out");
 
-    let err = result.expect_err("expected failure");
-    Ok(err.message().to_string())
+    Ok(result.expect_err("expected failure"))
 }
