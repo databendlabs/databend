@@ -81,14 +81,10 @@ impl TableHookTask {
         if names.is_empty() {
             return Ok(());
         }
+        let segments = ctx.written_segment_locations().get(desc.table_id);
         let mut pipeline = Pipeline::create();
         FuseTable::try_from_table(table.as_ref())?
-            .do_refresh_indexes(
-                ctx.clone(),
-                &names,
-                Some(ctx.written_segment_locations().list()),
-                &mut pipeline,
-            )
+            .do_refresh_indexes(ctx.clone(), &names, Some(segments), &mut pipeline)
             .await?;
         if pipeline.is_empty() {
             return Ok(());
