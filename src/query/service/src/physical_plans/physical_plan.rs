@@ -23,6 +23,7 @@ use std::sync::Arc;
 use databend_common_ast::ast::FormatTreeNode;
 use databend_common_base::runtime::profile::ProfileLabel;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -31,7 +32,6 @@ use databend_common_pipeline::core::PlanProfile;
 use databend_common_pipeline::core::PlanScope;
 use databend_common_sql::Metadata;
 use databend_common_storages_fuse::FuseBlockPartInfo;
-use databend_common_storages_fuse::FuseLazyPartInfo;
 use dyn_clone::DynClone;
 use serde::Deserializer;
 use serde::Serializer;
@@ -331,13 +331,9 @@ fn planned_stats(stats: &PartStatistics, lazy: bool) -> PartStatistics {
     }
 }
 
-pub(crate) fn publish_scan_stats(
-    ctx: &dyn TableContextPartitionStats,
-    id: u32,
-    source: &DataSourcePlan,
-) {
+fn publish_scan_stats(ctx: &dyn TableContextPartitionStats, id: u32, source: &DataSourcePlan) {
     let first = source.parts.partitions.first().map(|p| p.as_any());
-    let lazy = first.is_some_and(|p| p.is::<FuseLazyPartInfo>());
+    let lazy = source.parts.partitions_type() == PartInfoType::LazyLevel;
     if lazy || first.is_some_and(|p| p.is::<FuseBlockPartInfo>())
         || source.statistics.pruning_stats != Default::default()
         // A cached, fully pruned scan has neither parts nor pruning costs.
@@ -355,17 +351,26 @@ impl PhysicalPlan {
     }
 
     /// Publish once on the coordinator, not when building speculative plans.
-    #[recursive::recursive]
     pub(crate) fn publish_pruning_stats(&self, ctx: &dyn TableContextPartitionStats) {
-        // These operators schedule their own inputs per iteration or attempt.
-        if AdaptiveTopKCount::check_physical_plan(self)
-            || UnionAll::from_physical_plan(self).is_some_and(|u| !u.cte_scan_names.is_empty())
+        self.collect_pruning_stats(ctx, None);
+    }
+
+    // Plain EXPLAIN prunes the displayed inputs once, including dynamic subtrees.
+    #[recursive::recursive]
+    pub(crate) fn collect_pruning_stats<'a>(
+        &'a self,
+        ctx: &dyn TableContextPartitionStats,
+        mut explain_sources: Option<&mut Vec<(u32, &'a DataSourcePlan)>>,
+    ) {
+        // At runtime these operators schedule their own inputs per attempt.
+        if explain_sources.is_none()
+            && (AdaptiveTopKCount::check_physical_plan(self)
+                || UnionAll::from_physical_plan(self).is_some_and(|u| !u.cte_scan_names.is_empty()))
         {
             return;
         }
         if let Some(source) = MutationSource::from_physical_plan(self) {
-            let first = source.partitions.partitions.first();
-            let lazy = first.is_some_and(|p| p.as_any().is::<FuseLazyPartInfo>());
+            let lazy = source.partitions.partitions_type() == PartInfoType::LazyLevel;
             ctx.set_pruned_partitions_stats(self.get_id(), planned_stats(&source.statistics, lazy));
             return;
         }
@@ -375,9 +380,12 @@ impl PhysicalPlan {
             && let Some(source) = self.try_find_single_data_source()
         {
             publish_scan_stats(ctx, self.get_id(), source);
+            if let Some(sources) = explain_sources.as_deref_mut() {
+                sources.push((self.get_id(), source));
+            }
         }
         for child in children {
-            child.publish_pruning_stats(ctx);
+            child.collect_pruning_stats(ctx, explain_sources.as_deref_mut());
         }
     }
 
