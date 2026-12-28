@@ -45,13 +45,12 @@ pub(crate) async fn can_purge_user_stage(
     if user.stage_id.is_some() {
         return Ok(true);
     }
-    let user_mgr = UserApiProvider::instance();
-    // Before activation, new accounts can still reuse this name-based root.
-    if !StageInfo::is_valid_prefix_name(&user.name)
-        || !user_mgr.user_stage_instance_id_enabled(tenant).await?
-    {
+    if !StageInfo::is_valid_prefix_name(&user.name) {
         return Ok(false);
     }
+    // Legacy cleanup does not depend on the rollout setting. Until activation,
+    // serialize account maintenance with writes and other DDL for the same username.
+    let user_mgr = UserApiProvider::instance();
     // LegacyInternal named stage `user` can address every legacy user prefix.
     if user_mgr
         .get_stage(tenant, "user")

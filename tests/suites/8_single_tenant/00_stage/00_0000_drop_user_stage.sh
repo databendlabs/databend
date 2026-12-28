@@ -53,8 +53,16 @@ write_stage_file "$legacy_replaced" "$password"
 legacy_base="s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/stage/user"
 legacy_prefix="$legacy_base/$legacy/"
 legacy_replaced_prefix="$legacy_base/$legacy_replaced/"
-printf 'Legacy S3 objects before activation: '
+printf 'Legacy S3 objects before drop with rollout off: '
 count_s3_objects "$legacy_prefix"
+bendsql_connect_root_null --query="DROP USER $legacy;"
+printf 'Legacy S3 objects after drop with rollout off: '
+count_s3_objects "$legacy_prefix"
+
+bendsql_connect_root_null --query="CREATE USER $legacy IDENTIFIED BY '$password';"
+printf 'Recreated legacy stage with rollout off: '
+count_stage_files "$legacy" "$password"
+write_stage_file "$legacy" "$password"
 
 bendsql_connect_root_null --query="SET GLOBAL enable_stage_instance_id = 1;"
 printf 'Legacy stage after activation: '

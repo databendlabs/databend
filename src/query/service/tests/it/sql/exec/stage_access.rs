@@ -23,7 +23,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
-use databend_common_management::UserApi;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::principal::UDFDefinition;
@@ -219,9 +218,6 @@ async fn test_user_name_must_be_a_single_path_component() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
     let fixture = TestFixture::setup().await?;
-    fixture
-        .execute_command("SET GLOBAL enable_stage_instance_id = 1")
-        .await?;
     let tenant = fixture.default_tenant();
     let users = UserApiProvider::instance();
     // Current CREATE STAGE cannot produce a LegacyInternal stage.
@@ -233,13 +229,9 @@ async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
     users.add_stage(&tenant, stage, false, None).await?;
     op.write("legacy_stage_owner/keep.csv", "1\n").await?;
 
-    // Inject an existing account created before instance IDs were enabled.
-    users
-        .user_api(&tenant)
-        .create_user(UserInfo::new_no_auth("legacy_stage_owner", "%"), false)
-        .await
-        .unwrap()
-        .unwrap();
+    fixture
+        .execute_command("CREATE USER legacy_stage_owner IDENTIFIED BY 'password'")
+        .await?;
     fixture
         .execute_command("DROP USER legacy_stage_owner")
         .await?;
