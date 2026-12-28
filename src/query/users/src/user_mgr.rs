@@ -246,7 +246,24 @@ impl UserApiProvider {
         mut user_info: UserInfo,
         create_option: &CreateOption,
     ) -> Result<Option<UserInfo>> {
-        // The user name is the directory of the user stage `@~` under the storage root.
+        const MAX_USERNAME_CHARS: usize = 255;
+        if user_info.name.chars().nth(MAX_USERNAME_CHARS).is_some() {
+            // An existing account may predate the limit. IF NOT EXISTS is still a no-op.
+            if matches!(create_option, CreateOption::CreateIfNotExists)
+                && self
+                    .user_api(tenant)
+                    .get_user(&user_info.identity())
+                    .await
+                    .map_err(meta_service_error)?
+                    .is_some()
+            {
+                return Ok(None);
+            }
+            return Err(ErrorCode::IllegalUser(format!(
+                "User name must not exceed {MAX_USERNAME_CHARS} characters"
+            )));
+        }
+        // Legacy user stages use the user name as a directory component.
         if !StageInfo::is_valid_prefix_name(&user_info.name) {
             return Err(ErrorCode::IllegalUser(format!(
                 "Illegal Username: Illegal user name [{}], user name must not be empty, '.' or '..', and must not contain '/'",
