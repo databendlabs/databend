@@ -30,15 +30,15 @@ pub struct AggregateSortState {
     columns: Vec<ColumnBuilder>,
 }
 
-pub struct SortEval<I> {
-    nested: I,
+pub struct SortEval {
+    nested: Box<dyn AggregateEval>,
     input_types: Vec<DataType>,
     order_by: Vec<AggregateRuntimeOrderByItem>,
 }
 
-impl<I> SortEval<I> {
+impl SortEval {
     pub fn new(
-        nested: I,
+        nested: Box<dyn AggregateEval>,
         input_types: Vec<DataType>,
         order_by: Vec<AggregateRuntimeOrderByItem>,
     ) -> Self {
@@ -126,8 +126,7 @@ impl<I> SortEval<I> {
         }
     }
 
-    fn prepare_inner_state<'a>(&self, state: AggrState<'a>) -> Result<AggrState<'a>>
-    where I: AggregateEval {
+    fn prepare_inner_state<'a>(&self, state: AggrState<'a>) -> Result<AggrState<'a>> {
         let sort_state = Self::state(state);
         let inner_state = state.remove_first_loc();
         if sort_state.columns.is_empty() {
@@ -237,9 +236,7 @@ pub(crate) fn sort_state_description(
         .with_state_version(inner.state_version())
 }
 
-impl<I> AggregateEval for SortEval<I>
-where I: AggregateEval
-{
+impl AggregateEval for SortEval {
     fn init_state(&self, state: AggrState<'_>) {
         write_state_at(state, 0, AggregateSortState::default());
         self.nested.init_state(state.remove_first_loc());

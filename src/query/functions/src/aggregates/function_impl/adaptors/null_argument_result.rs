@@ -55,7 +55,7 @@ pub(super) fn create_with_combinator(
         signature,
         call_metadata,
         state.with_state_version(state_version),
-        FixedResultEval { result },
+        Box::new(FixedResultEval { result }),
     )
 }
 
