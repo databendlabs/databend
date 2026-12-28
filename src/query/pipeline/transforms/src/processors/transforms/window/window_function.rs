@@ -33,6 +33,10 @@ use databend_common_functions::aggregates::AGGR_REGISTRY;
 use databend_common_sql::executor::physical_plans::window::LagLeadDefault;
 use databend_common_sql::executor::physical_plans::window::WindowFunction;
 
+use super::sliding_rmq::BitmaskRmqWindow;
+use super::sliding_two_stack::TwoStackWindow;
+use super::sliding_two_stack::is_eligible_for_two_stack;
+
 #[derive(Clone)]
 pub enum WindowFunctionInfo {
     // (func instance, argument offsets)
@@ -61,6 +65,23 @@ pub struct WindowFuncAggImpl {
 unsafe impl Send for WindowFuncAggImpl {}
 
 impl WindowFuncAggImpl {
+    pub(super) fn try_create(agg: AggregateCallRef, args: Vec<usize>) -> Result<Self> {
+        let arena = Arena::new();
+        let mut states_layout = get_states_layout(std::slice::from_ref(&agg))?;
+        let addr = arena.alloc_layout(states_layout.layout).into();
+        let loc = states_layout.states_loc.pop().unwrap();
+        let agg = Self {
+            agg,
+            addr,
+            loc,
+            args,
+            _arena: arena,
+            initialized: Cell::new(false),
+        };
+        agg.reset();
+        Ok(agg)
+    }
+
     #[inline]
     pub fn reset(&self) {
         if self.initialized.replace(false) && self.agg.state().need_manual_drop() {
@@ -176,8 +197,59 @@ impl NtileBucket {
     }
 }
 
+pub(super) enum WindowAggregateImpl {
+    SingleState(WindowFuncAggImpl),
+    BitmaskRmq(BitmaskRmqWindow),
+    TwoStack(TwoStackWindow),
+}
+
+impl WindowAggregateImpl {
+    pub(super) fn try_create(
+        agg: AggregateCallRef,
+        args: Vec<usize>,
+        is_sliding: bool,
+    ) -> Result<Self> {
+        if is_sliding {
+            if let Some(rmq) = BitmaskRmqWindow::try_create(&agg, &args) {
+                return Ok(Self::BitmaskRmq(rmq));
+            }
+            if is_eligible_for_two_stack(&agg) {
+                return Ok(Self::TwoStack(TwoStackWindow::try_create(agg, args)?));
+            }
+        }
+        Ok(Self::SingleState(WindowFuncAggImpl::try_create(agg, args)?))
+    }
+
+    #[inline]
+    pub(super) fn return_type(&self) -> DataType {
+        match self {
+            Self::SingleState(agg) => agg.agg.signature().return_type.clone(),
+            Self::BitmaskRmq(rmq) => rmq.return_type(),
+            Self::TwoStack(two_stack) => two_stack.return_type(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        match self {
+            Self::SingleState(agg) => agg.reset(),
+            Self::BitmaskRmq(rmq) => rmq.reset(),
+            Self::TwoStack(two_stack) => two_stack.reset(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn merge_result(&mut self, builder: &mut ColumnBuilder) -> Result<()> {
+        match self {
+            Self::SingleState(agg) => agg.merge_result(builder),
+            Self::BitmaskRmq(rmq) => rmq.merge_result(builder),
+            Self::TwoStack(two_stack) => two_stack.merge_result(builder),
+        }
+    }
+}
+
 pub enum WindowFunctionImpl {
-    Aggregate(WindowFuncAggImpl),
+    Aggregate(WindowAggregateImpl),
     RowNumber,
     Rank,
     DenseRank,
@@ -245,23 +317,10 @@ impl WindowFunctionInfo {
 }
 
 impl WindowFunctionImpl {
-    pub(crate) fn try_create(window: WindowFunctionInfo) -> Result<Self> {
+    pub(crate) fn try_create(window: WindowFunctionInfo, is_sliding: bool) -> Result<Self> {
         Ok(match window {
             WindowFunctionInfo::Aggregate(agg, args) => {
-                let arena = Arena::new();
-                let mut states_layout = get_states_layout(std::slice::from_ref(&agg))?;
-                let addr = arena.alloc_layout(states_layout.layout).into();
-                let loc = states_layout.states_loc.pop().unwrap();
-                let agg = WindowFuncAggImpl {
-                    agg,
-                    addr,
-                    loc,
-                    args,
-                    _arena: arena,
-                    initialized: Cell::new(false),
-                };
-                agg.reset();
-                Self::Aggregate(agg)
+                Self::Aggregate(WindowAggregateImpl::try_create(agg, args, is_sliding)?)
             }
             WindowFunctionInfo::RowNumber => Self::RowNumber,
             WindowFunctionInfo::Rank => Self::Rank,
@@ -276,7 +335,7 @@ impl WindowFunctionImpl {
 
     pub fn return_type(&self) -> Result<DataType> {
         Ok(match self {
-            Self::Aggregate(agg) => agg.agg.signature().return_type.clone(),
+            Self::Aggregate(agg) => agg.return_type(),
             Self::RowNumber | Self::Rank | Self::DenseRank => {
                 DataType::Number(NumberDataType::UInt64)
             }
@@ -288,7 +347,7 @@ impl WindowFunctionImpl {
     }
 
     #[inline]
-    pub fn reset(&self) {
+    pub fn reset(&mut self) {
         if let Self::Aggregate(agg) = self {
             agg.reset();
         }

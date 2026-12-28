@@ -1,0 +1,267 @@
+statement ok
+DROP TABLE IF EXISTS t_sliding_win;
+
+statement ok
+CREATE TABLE t_sliding_win (
+    p INT,
+    k INT,
+    vi BIGINT NULL,
+    vf DOUBLE NULL,
+    vd64 DECIMAL(10, 2) NULL,
+    vd128 DECIMAL(30, 4) NULL,
+    vd256 DECIMAL(60, 6) NULL,
+    dt DATE NULL,
+    ts TIMESTAMP NULL,
+    b BOOLEAN NULL,
+    s VARCHAR NULL,
+    cond BOOLEAN
+);
+
+statement ok
+INSERT INTO t_sliding_win
+SELECT
+    CASE WHEN number < 200 THEN 1 WHEN number = 200 THEN 2 ELSE 3 END AS p,
+    CASE WHEN number < 200 THEN number::INT WHEN number = 200 THEN 0 ELSE (number - 201)::INT END AS k,
+    CASE WHEN number BETWEEN 70 AND 145 OR number % 7 = 0 THEN NULL ELSE ((number * 37) % 53)::BIGINT - 25 END AS vi,
+    CASE WHEN number % 11 = 0 THEN NULL ELSE (((number * 19) % 41)::DOUBLE - 20.0) / 4.0 END AS vf,
+    CASE WHEN number % 9 = 0 THEN NULL ELSE ((((number * 13) % 31)::INT - 15)::DECIMAL(10, 2)) / 10 END AS vd64,
+    CASE WHEN number % 9 = 0 THEN NULL ELSE ((((number * 17) % 37)::INT - 18)::DECIMAL(30, 4)) / 100 END AS vd128,
+    CASE WHEN number % 9 = 0 THEN NULL ELSE ((((number * 23) % 43)::INT - 21)::DECIMAL(60, 6)) / 1000 END AS vd256,
+    CASE WHEN number % 8 = 0 THEN NULL ELSE add_days('2024-01-01'::DATE, (number * 11) % 40) END AS dt,
+    CASE WHEN number % 8 = 0 THEN NULL ELSE add_seconds('2024-01-01 00:00:00'::TIMESTAMP, (number * 29) % 100) END AS ts,
+    CASE WHEN number % 5 = 0 THEN NULL ELSE (number % 6 = 1) END AS b,
+    CASE WHEN number % 6 = 0 THEN NULL ELSE concat('v_', lpad(((number * 17) % 29)::VARCHAR, 2, '0')) END AS s,
+    (number % 3 = 0) AS cond
+FROM numbers(240);
+
+# 1. Exact differential check across all 3 RMQ span regimes (<64, 64..128, >=128),
+#    all-NULL stretches, suffix (CURRENT ROW..UNBOUNDED FOLLOWING), and Two-Stack aggregates.
+query IIIIIIIIIIIII
+WITH w AS (
+    SELECT
+        p, k,
+        MIN(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 30 PRECEDING AND CURRENT ROW) AS min30,
+        MAX(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 95 PRECEDING AND CURRENT ROW) AS max95,
+        MIN(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 160 PRECEDING AND CURRENT ROW) AS min160,
+        MAX(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS max_suf,
+        SUM(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 95 PRECEDING AND CURRENT ROW) AS sum95,
+        SUM(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS sum_suf,
+        COUNT(*) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 95 PRECEDING AND CURRENT ROW) AS cnt_all95,
+        COUNT(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 95 PRECEDING AND CURRENT ROW) AS cnt_vi95,
+        SUM_IF(vi, cond) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 65 PRECEDING AND 10 FOLLOWING) AS sum_if_w,
+        COUNT_IF(cond) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 65 PRECEDING AND 10 FOLLOWING) AS cnt_if_w,
+        BOOL_AND(b) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS band5,
+        BOOL_OR(b) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS bor5,
+        MIN(s) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS min_s70
+    FROM t_sliding_win
+),
+ref AS (
+    SELECT
+        a.p, a.k,
+        MIN_IF(b.vi, b.k BETWEEN a.k - 30 AND a.k) AS min30,
+        MAX_IF(b.vi, b.k BETWEEN a.k - 95 AND a.k) AS max95,
+        MIN_IF(b.vi, b.k BETWEEN a.k - 160 AND a.k) AS min160,
+        MAX_IF(b.vi, b.k >= a.k) AS max_suf,
+        SUM_IF(b.vi, b.k BETWEEN a.k - 95 AND a.k) AS sum95,
+        SUM_IF(b.vi, b.k >= a.k) AS sum_suf,
+        COUNT_IF(b.k BETWEEN a.k - 95 AND a.k) AS cnt_all95,
+        COUNT_IF(b.vi IS NOT NULL AND b.k BETWEEN a.k - 95 AND a.k) AS cnt_vi95,
+        SUM_IF(b.vi, b.cond AND b.k BETWEEN a.k - 65 AND a.k + 10) AS sum_if_w,
+        COUNT_IF(b.cond AND b.k BETWEEN a.k - 65 AND a.k + 10) AS cnt_if_w,
+        BOOL_AND_IF(b.b, b.k BETWEEN a.k - 5 AND a.k) AS band5,
+        BOOL_OR_IF(b.b, b.k BETWEEN a.k - 5 AND a.k) AS bor5,
+        MIN_IF(b.s, b.k BETWEEN a.k - 70 AND a.k) AS min_s70
+    FROM t_sliding_win a
+    JOIN t_sliding_win b ON b.p = a.p
+    GROUP BY a.p, a.k
+)
+SELECT
+    COUNT_IF(w.min30 IS DISTINCT FROM ref.min30),
+    COUNT_IF(w.max95 IS DISTINCT FROM ref.max95),
+    COUNT_IF(w.min160 IS DISTINCT FROM ref.min160),
+    COUNT_IF(w.max_suf IS DISTINCT FROM ref.max_suf),
+    COUNT_IF(w.sum95 IS DISTINCT FROM ref.sum95),
+    COUNT_IF(w.sum_suf IS DISTINCT FROM ref.sum_suf),
+    COUNT_IF(w.cnt_all95 IS DISTINCT FROM ref.cnt_all95),
+    COUNT_IF(w.cnt_vi95 IS DISTINCT FROM ref.cnt_vi95),
+    COUNT_IF(w.sum_if_w IS DISTINCT FROM ref.sum_if_w),
+    COUNT_IF(w.cnt_if_w IS DISTINCT FROM ref.cnt_if_w),
+    COUNT_IF(w.band5 IS DISTINCT FROM ref.band5),
+    COUNT_IF(w.bor5 IS DISTINCT FROM ref.bor5),
+    COUNT_IF(w.min_s70 IS DISTINCT FROM ref.min_s70)
+FROM w JOIN ref ON w.p = ref.p AND w.k = ref.k;
+----
+0 0 0 0 0 0 0 0 0 0 0 0 0
+
+# 2. All RMQ fixed-width types: Decimal64, Decimal128, Decimal256, Date, Timestamp, Boolean, Float64.
+query IIIIIIIIII
+WITH w AS (
+    SELECT
+        p, k,
+        MIN(vd64) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS min_d64,
+        MAX(vd64) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS max_d64,
+        MIN(vd128) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS min_d128,
+        MAX(vd256) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS max_d256,
+        MIN(dt) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS min_dt,
+        MAX(ts) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS max_ts,
+        MIN(b) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS min_b,
+        MAX(b) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS max_b,
+        MIN(vf) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS min_vf,
+        MAX(vf) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 70 PRECEDING AND CURRENT ROW) AS max_vf
+    FROM t_sliding_win
+),
+ref AS (
+    SELECT
+        a.p, a.k,
+        MIN_IF(b.vd64, b.k BETWEEN a.k - 70 AND a.k) AS min_d64,
+        MAX_IF(b.vd64, b.k BETWEEN a.k - 70 AND a.k) AS max_d64,
+        MIN_IF(b.vd128, b.k BETWEEN a.k - 70 AND a.k) AS min_d128,
+        MAX_IF(b.vd256, b.k BETWEEN a.k - 70 AND a.k) AS max_d256,
+        MIN_IF(b.dt, b.k BETWEEN a.k - 70 AND a.k) AS min_dt,
+        MAX_IF(b.ts, b.k BETWEEN a.k - 70 AND a.k) AS max_ts,
+        MIN_IF(b.b, b.k BETWEEN a.k - 70 AND a.k) AS min_b,
+        MAX_IF(b.b, b.k BETWEEN a.k - 70 AND a.k) AS max_b,
+        MIN_IF(b.vf, b.k BETWEEN a.k - 70 AND a.k) AS min_vf,
+        MAX_IF(b.vf, b.k BETWEEN a.k - 70 AND a.k) AS max_vf
+    FROM t_sliding_win a
+    JOIN t_sliding_win b ON b.p = a.p
+    GROUP BY a.p, a.k
+)
+SELECT
+    COUNT_IF(w.min_d64 IS DISTINCT FROM ref.min_d64),
+    COUNT_IF(w.max_d64 IS DISTINCT FROM ref.max_d64),
+    COUNT_IF(w.min_d128 IS DISTINCT FROM ref.min_d128),
+    COUNT_IF(w.max_d256 IS DISTINCT FROM ref.max_d256),
+    COUNT_IF(w.min_dt IS DISTINCT FROM ref.min_dt),
+    COUNT_IF(w.max_ts IS DISTINCT FROM ref.max_ts),
+    COUNT_IF(w.min_b IS DISTINCT FROM ref.min_b),
+    COUNT_IF(w.max_b IS DISTINCT FROM ref.max_b),
+    COUNT_IF(w.min_vf IS DISTINCT FROM ref.min_vf),
+    COUNT_IF(w.max_vf IS DISTINCT FROM ref.max_vf)
+FROM w JOIN ref ON w.p = ref.p AND w.k = ref.k;
+----
+0 0 0 0 0 0 0 0 0 0
+
+# 3. Statistical Two-Stack aggregates (AVG, STDDEV, VAR, COVAR, SKEWNESS, KURTOSIS) within tolerance.
+query IIIIIII
+WITH sub AS (
+    SELECT p, k, vi FROM t_sliding_win WHERE p = 1 AND k < 60
+),
+w AS (
+    SELECT
+        p, k,
+        AVG(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS avg_w,
+        STDDEV_POP(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS stdp_w,
+        STDDEV_SAMP(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS stds_w,
+        VAR_POP(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS varp_w,
+        COVAR_POP(vi, k) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS covp_w,
+        SKEWNESS(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS skew_w,
+        KURTOSIS(vi) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS kurt_w
+    FROM sub
+),
+ref AS (
+    SELECT
+        a.p, a.k,
+        AVG_IF(b.vi, b.k BETWEEN a.k - 20 AND a.k) AS avg_w,
+        STDDEV_POP_IF(b.vi, b.k BETWEEN a.k - 20 AND a.k) AS stdp_w,
+        STDDEV_SAMP_IF(b.vi, b.k BETWEEN a.k - 20 AND a.k) AS stds_w,
+        VAR_POP_IF(b.vi, b.k BETWEEN a.k - 20 AND a.k) AS varp_w,
+        COVAR_POP_IF(b.vi, b.k, b.k BETWEEN a.k - 20 AND a.k) AS covp_w,
+        SKEWNESS_IF(b.vi, b.k BETWEEN a.k - 20 AND a.k) AS skew_w,
+        KURTOSIS_IF(b.vi, b.k BETWEEN a.k - 20 AND a.k) AS kurt_w
+    FROM sub a
+    JOIN sub b ON b.p = a.p
+    GROUP BY a.p, a.k
+)
+SELECT
+    COUNT_IF(coalesce(abs(w.avg_w - ref.avg_w) > 1e-9, w.avg_w IS DISTINCT FROM ref.avg_w)),
+    COUNT_IF(coalesce(abs(w.stdp_w - ref.stdp_w) > 1e-9, w.stdp_w IS DISTINCT FROM ref.stdp_w)),
+    COUNT_IF(coalesce(abs(w.stds_w - ref.stds_w) > 1e-9, w.stds_w IS DISTINCT FROM ref.stds_w)),
+    COUNT_IF(coalesce(abs(w.varp_w - ref.varp_w) > 1e-9, w.varp_w IS DISTINCT FROM ref.varp_w)),
+    COUNT_IF(coalesce(abs(w.covp_w - ref.covp_w) > 1e-9, w.covp_w IS DISTINCT FROM ref.covp_w)),
+    COUNT_IF(coalesce(abs(w.skew_w - ref.skew_w) > 1e-9, w.skew_w IS DISTINCT FROM ref.skew_w)),
+    COUNT_IF(coalesce(abs(w.kurt_w - ref.kurt_w) > 1e-9, w.kurt_w IS DISTINCT FROM ref.kurt_w))
+FROM w JOIN ref ON w.p = ref.p AND w.k = ref.k;
+----
+0 0 0 0 0 0 0
+
+# 4. Float cancellation safety: no subtraction when 1e20 leaves the sliding window.
+query IR
+SELECT
+    k,
+    SUM(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM (VALUES (1, 1e20::DOUBLE), (2, 1.0::DOUBLE), (3, 2.0::DOUBLE)) AS t(k, v)
+ORDER BY k;
+----
+1 1e+20
+2 1e+20
+3 3.0
+
+# 5. Float special values (-inf, +inf, NaN, NULL) in sliding MIN/MAX.
+query IRR
+SELECT
+    k,
+    MIN(v) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
+    MAX(v) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+FROM (VALUES
+    (1, 'inf'::DOUBLE),
+    (2, 'nan'::DOUBLE),
+    (3, '-inf'::DOUBLE),
+    (4, NULL::DOUBLE),
+    (5, 0.0::DOUBLE),
+    (6, NULL::DOUBLE),
+    (7, NULL::DOUBLE),
+    (8, NULL::DOUBLE)
+) AS t(k, v)
+ORDER BY k;
+----
+1 Infinity Infinity
+2 Infinity NaN
+3 -Infinity NaN
+4 -Infinity NaN
+5 -Infinity 0.0
+6 0.0 0.0
+7 0.0 0.0
+8 NULL NULL
+
+# 6. Empty frames, disjoint future/past frames, and RANGE frames with NULLS FIRST / NULLS LAST.
+query IIIIIII
+SELECT
+    k,
+    MIN(v) OVER (ORDER BY k ROWS BETWEEN 5 FOLLOWING AND 2 FOLLOWING) AS empty_min,
+    COUNT(*) OVER (ORDER BY k ROWS BETWEEN 5 FOLLOWING AND 2 FOLLOWING) AS empty_cnt,
+    SUM(v) OVER (ORDER BY k ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS fut_sum,
+    MIN(v) OVER (ORDER BY rk ASC NULLS FIRST RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS rng_nf_min,
+    SUM(v) OVER (ORDER BY rk ASC NULLS LAST RANGE BETWEEN 5 FOLLOWING AND 2 FOLLOWING) AS rng_nl_empty_sum,
+    MIN(NULL) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS null_type_min
+FROM (VALUES
+    (1, NULL::INT, 10),
+    (2, NULL::INT, 20),
+    (3, 0, 30),
+    (4, 1, 40),
+    (5, 10, 50),
+    (6, 11, 60)
+) AS t(k, rk, v)
+ORDER BY k;
+----
+1 NULL 0 70 10 30 NULL
+2 NULL 0 90 10 30 NULL
+3 NULL 0 110 30 NULL NULL
+4 NULL 0 60 30 NULL NULL
+5 NULL 0 NULL 50 NULL NULL
+6 NULL 0 NULL 50 NULL NULL
+
+# 7. Non-eligible fallback aggregates still work in sliding frames.
+query IT
+SELECT
+    k,
+    STRING_AGG(s, ',') OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(k, s)
+ORDER BY k;
+----
+1 a
+2 a,b
+3 b,c
+
+statement ok
+DROP TABLE IF EXISTS t_sliding_win;

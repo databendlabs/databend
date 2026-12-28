@@ -13,6 +13,8 @@
 // limitations under the License.
 
 mod frame_bound;
+mod sliding_rmq;
+mod sliding_two_stack;
 mod transform_window;
 mod window_function;
 

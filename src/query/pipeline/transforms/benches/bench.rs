@@ -317,3 +317,331 @@ mod window_partition {
             .bench_local_values(run);
     }
 }
+
+/// Sliding window aggregates over sorted blocks (`ROWS` and `RANGE` frames).
+#[divan::bench_group(max_time = 2)]
+mod window_sliding {
+    use databend_common_column::bitmap::MutableBitmap;
+    use databend_common_expression::DataBlock;
+    use databend_common_expression::FromData;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::Float64Type;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
+    use databend_common_expression::types::StringType;
+    use databend_common_expression::types::number::F64;
+    use databend_common_functions::aggregates::AGGR_REGISTRY;
+    use databend_common_pipeline::core::Event;
+    use databend_common_pipeline::core::InputPort;
+    use databend_common_pipeline::core::OutputPort;
+    use databend_common_pipeline::core::Processor;
+    use databend_common_pipeline::core::port::connect;
+    use databend_common_pipeline_transforms::window::FrameBound;
+    use databend_common_pipeline_transforms::window::TransformWindow;
+    use databend_common_pipeline_transforms::window::WindowFunctionInfo;
+    use databend_common_pipeline_transforms::window::WindowSortDesc;
+    use divan::counter::ItemsCount;
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    const BLOCKS: usize = 4;
+    const BLOCK_ROWS: usize = 8_192;
+    const TOTAL_ROWS: usize = BLOCKS * BLOCK_ROWS;
+    const SUFFIX_ROWS: usize = 8_192;
+    // Covers all three RMQ query regimes: span < 64, 64 <= span < 128, and span >= 128.
+    const WINDOWS: [i64; 3] = [31, 96, 1024];
+
+    fn int64_blocks(blocks: usize, block_rows: usize) -> Vec<DataBlock> {
+        let mut rng = StdRng::seed_from_u64(0x51a0);
+        (0..blocks)
+            .map(|b| {
+                let order = Int64Type::from_data(
+                    (0..block_rows)
+                        .map(|r| (b * block_rows + r) as i64)
+                        .collect::<Vec<_>>(),
+                );
+                let vals = Int64Type::from_data(
+                    (0..block_rows)
+                        .map(|_| rng.gen_range(-1_000_000..1_000_000))
+                        .collect::<Vec<_>>(),
+                );
+                DataBlock::new_from_columns(vec![order, vals])
+            })
+            .collect()
+    }
+
+    fn nullable_float64_blocks(blocks: usize, block_rows: usize) -> Vec<DataBlock> {
+        let mut rng = StdRng::seed_from_u64(0x51a1);
+        (0..blocks)
+            .map(|b| {
+                let order = Int64Type::from_data(
+                    (0..block_rows)
+                        .map(|r| (b * block_rows + r) as i64)
+                        .collect::<Vec<_>>(),
+                );
+                let mut vals = Vec::with_capacity(block_rows);
+                let mut validity = MutableBitmap::with_capacity(block_rows);
+                for _ in 0..block_rows {
+                    let is_valid = rng.gen_range(0..10) != 0;
+                    validity.push(is_valid);
+                    vals.push(F64::from(rng.gen_range(-1000.0..1000.0)));
+                }
+                let col = Float64Type::from_data(vals).wrap_nullable(Some(validity.into()));
+                DataBlock::new_from_columns(vec![order, col])
+            })
+            .collect()
+    }
+
+    fn string_blocks(blocks: usize, block_rows: usize) -> Vec<DataBlock> {
+        let mut rng = StdRng::seed_from_u64(0x51a2);
+        (0..blocks)
+            .map(|b| {
+                let order = Int64Type::from_data(
+                    (0..block_rows)
+                        .map(|r| (b * block_rows + r) as i64)
+                        .collect::<Vec<_>>(),
+                );
+                let vals = StringType::from_data(
+                    (0..block_rows)
+                        .map(|_| format!("val_{:08}", rng.gen_range(0..10_000_000u32)))
+                        .collect::<Vec<_>>(),
+                );
+                DataBlock::new_from_columns(vec![order, vals])
+            })
+            .collect()
+    }
+
+    fn run_window(
+        blocks: Vec<DataBlock>,
+        agg_name: &str,
+        arg_type: DataType,
+        is_range: bool,
+        bounds: (FrameBound, FrameBound),
+    ) -> usize {
+        let agg = AGGR_REGISTRY
+            .resolve(RawAggregateCall {
+                name: agg_name,
+                params: &[],
+                args_type: &[arg_type],
+                distinct: false,
+                order_by: &[],
+            })
+            .unwrap();
+        let func = WindowFunctionInfo::Aggregate(agg, vec![1]);
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        let order_by = vec![WindowSortDesc {
+            offset: 0,
+            asc: true,
+            nulls_first: false,
+            is_nullable: false,
+        }];
+        let mut transform = if is_range {
+            TransformWindow::try_create_range(
+                input.clone(),
+                output.clone(),
+                func,
+                vec![],
+                order_by,
+                bounds,
+                FunctionContext::default(),
+            )
+            .unwrap()
+        } else {
+            TransformWindow::try_create_rows(
+                input.clone(),
+                output.clone(),
+                func,
+                vec![],
+                order_by,
+                bounds,
+                FunctionContext::default(),
+            )
+            .unwrap()
+        };
+        let upstream = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+        downstream.set_need_data();
+
+        let mut blocks = blocks.into_iter();
+        let mut rows = 0;
+        loop {
+            match transform.event().unwrap() {
+                Event::NeedData => match blocks.next() {
+                    Some(block) => upstream.push_data(Ok(block)),
+                    None => upstream.finish(),
+                },
+                Event::Sync => transform.process().unwrap(),
+                Event::NeedConsume => {
+                    rows += downstream.pull_data().unwrap().unwrap().num_rows();
+                    downstream.set_need_data();
+                }
+                Event::Finished => return rows,
+                Event::Async => unreachable!(),
+            }
+        }
+    }
+
+    #[divan::bench(args = WINDOWS)]
+    fn min_int64_rows(bencher: divan::Bencher, w: i64) {
+        let blocks = int64_blocks(BLOCKS, BLOCK_ROWS);
+        bencher
+            .counter(ItemsCount::new(TOTAL_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "min",
+                    DataType::Number(NumberDataType::Int64),
+                    false,
+                    (
+                        FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(w)))),
+                        FrameBound::CurrentRow,
+                    ),
+                )
+            });
+    }
+
+    #[divan::bench(args = WINDOWS)]
+    fn max_nullable_f64_rows(bencher: divan::Bencher, w: i64) {
+        let blocks = nullable_float64_blocks(BLOCKS, BLOCK_ROWS);
+        bencher
+            .counter(ItemsCount::new(TOTAL_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "max",
+                    DataType::Number(NumberDataType::Float64).wrap_nullable(),
+                    false,
+                    (
+                        FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(w)))),
+                        FrameBound::CurrentRow,
+                    ),
+                )
+            });
+    }
+
+    #[divan::bench(args = WINDOWS)]
+    fn sum_int64_rows(bencher: divan::Bencher, w: i64) {
+        let blocks = int64_blocks(BLOCKS, BLOCK_ROWS);
+        bencher
+            .counter(ItemsCount::new(TOTAL_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "sum",
+                    DataType::Number(NumberDataType::Int64),
+                    false,
+                    (
+                        FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(w)))),
+                        FrameBound::CurrentRow,
+                    ),
+                )
+            });
+    }
+
+    #[divan::bench(args = WINDOWS)]
+    fn avg_nullable_f64_rows(bencher: divan::Bencher, w: i64) {
+        let blocks = nullable_float64_blocks(BLOCKS, BLOCK_ROWS);
+        bencher
+            .counter(ItemsCount::new(TOTAL_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "avg",
+                    DataType::Number(NumberDataType::Float64).wrap_nullable(),
+                    false,
+                    (
+                        FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(w)))),
+                        FrameBound::CurrentRow,
+                    ),
+                )
+            });
+    }
+
+    #[divan::bench(args = WINDOWS)]
+    fn min_string_rows(bencher: divan::Bencher, w: i64) {
+        let blocks = string_blocks(BLOCKS, BLOCK_ROWS);
+        bencher
+            .counter(ItemsCount::new(TOTAL_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "min",
+                    DataType::String,
+                    false,
+                    (
+                        FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(w)))),
+                        FrameBound::CurrentRow,
+                    ),
+                )
+            });
+    }
+
+    #[divan::bench]
+    fn min_int64_range_1000(bencher: divan::Bencher) {
+        let blocks = int64_blocks(BLOCKS, BLOCK_ROWS);
+        bencher
+            .counter(ItemsCount::new(TOTAL_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "min",
+                    DataType::Number(NumberDataType::Int64),
+                    true,
+                    (
+                        FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(500)))),
+                        FrameBound::Following(Some(Scalar::Number(NumberScalar::Int64(500)))),
+                    ),
+                )
+            });
+    }
+
+    #[divan::bench]
+    fn min_int64_unbounded_following(bencher: divan::Bencher) {
+        let blocks = int64_blocks(1, SUFFIX_ROWS);
+        bencher
+            .counter(ItemsCount::new(SUFFIX_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "min",
+                    DataType::Number(NumberDataType::Int64),
+                    false,
+                    (FrameBound::CurrentRow, FrameBound::Following(None)),
+                )
+            });
+    }
+
+    #[divan::bench]
+    fn sum_int64_unbounded_following(bencher: divan::Bencher) {
+        let blocks = int64_blocks(1, SUFFIX_ROWS);
+        bencher
+            .counter(ItemsCount::new(SUFFIX_ROWS))
+            .with_inputs(|| blocks.clone())
+            .bench_local_values(|b| {
+                run_window(
+                    b,
+                    "sum",
+                    DataType::Number(NumberDataType::Int64),
+                    false,
+                    (FrameBound::CurrentRow, FrameBound::Following(None)),
+                )
+            });
+    }
+}
