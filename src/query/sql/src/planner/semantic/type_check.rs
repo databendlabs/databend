@@ -606,6 +606,8 @@ pub struct TypeChecker<'a, A> {
     // This is used to check if there is nested aggregate function.
     in_aggregate_function: bool,
     sql_udf_depth: usize,
+    /// Binding a SQL UDF argument from HAVING in its pre-aggregate form.
+    sql_udf_having_argument: bool,
 
     // true if current expr is inside a window function.
     // This is used to allow aggregation function in window's aggregate function.

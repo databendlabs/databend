@@ -77,6 +77,7 @@ use super::UdafNames;
 use super::UdfAdapter;
 use super::definition::DefinitionArgument;
 use super::definition::DefinitionSignature;
+use super::definition::PhasedArgument;
 use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::DefinitionScope;
@@ -897,11 +898,22 @@ where A: super::TypeCheckAdapter
                         _ => bound,
                     })
                 };
-                let current = cast(self.resolve_core(arena, *id));
+                let (current, parameter_uses) =
+                    self.with_argument_parameter_uses(|this| this.resolve_core(arena, *id));
+                let current = PhasedArgument {
+                    value: cast(current),
+                    parameter_uses,
+                };
                 let before = if self.in_aggregate_argument() {
                     current.clone()
                 } else {
-                    cast(self.as_aggregate_argument(|this| this.resolve_core(arena, *id)))
+                    let (value, parameter_uses) = self.with_argument_parameter_uses(|this| {
+                        this.as_sql_udf_aggregate_argument(|this| this.resolve_core(arena, *id))
+                    });
+                    PhasedArgument {
+                        value: cast(value),
+                        parameter_uses,
+                    }
                 };
                 Ok(DefinitionArgument::Phased {
                     before,

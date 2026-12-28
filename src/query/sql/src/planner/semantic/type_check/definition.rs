@@ -274,6 +274,21 @@ pub(super) struct DefinitionBinding {
     /// What the parameters stand for, not masked again, or the error finding
     /// one, reported where the parameter is bound.
     arguments: Vec<Result<DefinitionArgument>>,
+    parameter_uses: Vec<ParameterUse>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ParameterUse {
+    param: ParamId,
+    before_aggregate: bool,
+}
+
+/// One bound form of a SQL UDF argument and the caller's parameters it reads.
+/// Only the selected form contributes those reads to the caller's definition.
+#[derive(Clone)]
+pub(super) struct PhasedArgument {
+    pub(super) value: Result<Box<(ScalarExpr, DataType)>>,
+    pub(super) parameter_uses: Vec<ParameterUse>,
 }
 
 /// What a parameter of a definition being applied stands for.
@@ -288,13 +303,13 @@ pub(super) enum DefinitionArgument {
     /// aggregate reads `before`; other uses read `after`. A binding error
     /// is reported only if the body reads that form.
     Phased {
-        before: Result<Box<(ScalarExpr, DataType)>>,
-        after: Result<Box<(ScalarExpr, DataType)>>,
+        before: PhasedArgument,
+        after: PhasedArgument,
     },
 }
 
 impl DefinitionArgument {
-    fn phased_value(&self, before_aggregate: bool) -> Option<&Result<Box<(ScalarExpr, DataType)>>> {
+    fn phased_value(&self, before_aggregate: bool) -> Option<&PhasedArgument> {
         match self {
             Self::Phased { before, after } => Some(if before_aggregate { before } else { after }),
             _ => None,
@@ -323,6 +338,7 @@ impl DefinitionBinding {
                     Ok(arg) => arg
                         .phased_value(before_aggregate)
                         .expect("SQL UDF uses phased arguments")
+                        .value
                         .clone()
                         .map(|value| *value),
                     Err(err) => Err(err.clone()),
@@ -331,6 +347,32 @@ impl DefinitionBinding {
             })
             .collect();
         Ok(DefinitionScope::udf_query(args, depth))
+    }
+
+    fn selected_argument_uses(&self) -> Result<Vec<ParameterUse>> {
+        let mut phases = vec![None; self.signature.params.len()];
+        for usage in &self.parameter_uses {
+            let position = usage.param.position();
+            if let Some(previous) = phases[position].replace(usage.before_aggregate)
+                && previous != usage.before_aggregate
+            {
+                let name = &self.signature.params[position];
+                return Err(ErrorCode::SemanticError(format!(
+                    "SQL UDF parameter `{name}` cannot be used both before and after aggregation"
+                )));
+            }
+        }
+        Ok(self
+            .arguments
+            .iter()
+            .zip(phases)
+            .flat_map(|(argument, phase)| {
+                phase
+                    .and_then(|before| argument.as_ref().ok()?.phased_value(before))
+                    .into_iter()
+                    .flat_map(|argument| argument.parameter_uses.iter().copied())
+            })
+            .collect())
     }
 }
 
@@ -350,6 +392,10 @@ impl BindingScope {
             ScopeKind::Definition(binding) => Some(binding.signature.kind),
             ScopeKind::Query => None,
         }
+    }
+
+    pub(super) fn is_sql_udf(&self) -> bool {
+        matches!(&self.kind, ScopeKind::Definition(binding) if binding.signature.sql_udf)
     }
 
     /// The kind of the definition being applied if its body may not
@@ -388,6 +434,56 @@ where A: TypeCheckAdapter
         )
     }
 
+    pub(super) fn with_argument_parameter_uses<T>(
+        &mut self,
+        bind: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<ParameterUse>) {
+        let ScopeKind::Definition(binding) = &mut self.scope.kind else {
+            let scope = self.bind_context.definition_scope.clone();
+            let Some(uses) = scope.udf_parameter_uses() else {
+                return (bind(self), Vec::new());
+            };
+            let outer = std::mem::take(&mut *uses.lock());
+            let value = bind(self);
+            let selected = std::mem::replace(&mut *uses.lock(), outer);
+            return (
+                value,
+                selected
+                    .into_iter()
+                    .map(|position| ParameterUse {
+                        param: ParamId::new(position),
+                        before_aggregate: false,
+                    })
+                    .collect(),
+            );
+        };
+        let outer = std::mem::take(&mut binding.parameter_uses);
+        let value = bind(self);
+        let ScopeKind::Definition(binding) = &mut self.scope.kind else {
+            unreachable!("binding an argument restores its caller's scope")
+        };
+        let uses = std::mem::replace(&mut binding.parameter_uses, outer);
+        (value, uses)
+    }
+
+    pub(super) fn record_query_parameter_uses(
+        &mut self,
+        query_scope: &DefinitionScope,
+        before_aggregate: bool,
+    ) {
+        if let ScopeKind::Definition(binding) = &mut self.scope.kind {
+            let uses = query_scope
+                .udf_parameter_uses()
+                .expect("SQL UDF subquery scope");
+            binding
+                .parameter_uses
+                .extend(uses.lock().iter().map(|&position| ParameterUse {
+                    param: ParamId::new(position),
+                    before_aggregate,
+                }));
+        }
+    }
+
     /// Bind `definition` with its parameters standing for `arguments`, by
     /// position.
     pub(super) fn apply_definition(
@@ -402,6 +498,7 @@ where A: TypeCheckAdapter
                 signature: definition.signature.clone(),
                 implicit: definition.implicit.clone(),
                 arguments,
+                parameter_uses: Vec::new(),
             }),
             row_definition: self
                 .scope
@@ -411,8 +508,23 @@ where A: TypeCheckAdapter
         };
         let outer = std::mem::replace(&mut self.scope, scope);
         let result = self.resolve_checked_core(&definition.arena, definition.root);
-        self.scope = outer;
-        result
+        let scope = std::mem::replace(&mut self.scope, outer);
+        let ScopeKind::Definition(binding) = scope.kind else {
+            unreachable!("applying a definition leaves its scope in place")
+        };
+        let uses = binding.selected_argument_uses()?;
+        let result = result?;
+        match &mut self.scope.kind {
+            ScopeKind::Definition(caller) => caller.parameter_uses.extend(uses),
+            ScopeKind::Query => {
+                if let Some(captures) = self.bind_context.definition_scope.udf_parameter_uses() {
+                    captures
+                        .lock()
+                        .extend(uses.into_iter().map(|usage| usage.param.position()));
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Bind `column_ref`, the parameter `param` of the definition being
@@ -423,8 +535,12 @@ where A: TypeCheckAdapter
         column_ref: &ColumnRef,
         param: ParamId,
     ) -> Result<(ScalarExpr, DataType)> {
-        let argument = match &self.scope.kind {
-            ScopeKind::Definition(binding) => binding.arguments.get(param.position()),
+        let before_aggregate = self.in_aggregate_argument();
+        let (argument, parameter_uses) = match &mut self.scope.kind {
+            ScopeKind::Definition(binding) => (
+                binding.arguments.get(param.position()),
+                &mut binding.parameter_uses,
+            ),
             ScopeKind::Query => {
                 return self
                     .bind_context
@@ -439,9 +555,13 @@ where A: TypeCheckAdapter
             Some(Ok(DefinitionArgument::Column(column))) => column.clone(),
             Some(Ok(DefinitionArgument::Expr(value))) => return Ok((**value).clone()),
             Some(Ok(arg @ DefinitionArgument::Phased { .. })) => {
+                let arg = arg.phased_value(before_aggregate).unwrap();
+                parameter_uses.push(ParameterUse {
+                    param,
+                    before_aggregate,
+                });
                 return arg
-                    .phased_value(self.in_aggregate_argument())
-                    .unwrap()
+                    .value
                     .clone()
                     .map(|value| *value)
                     .map_err(|err| err.set_span(span));

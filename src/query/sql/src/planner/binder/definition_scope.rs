@@ -28,6 +28,7 @@ use databend_common_expression::types::DataType;
 use databend_storages_common_table_meta::table::stored_query_namespace;
 use derive_visitor::DriveMut;
 use derive_visitor::VisitorMut;
+use parking_lot::Mutex;
 
 use crate::plans::ScalarExpr;
 
@@ -93,6 +94,7 @@ impl Eq for ScriptVarRefs {}
 #[derive(Clone, Debug)]
 struct UdfQueryScope {
     args: Arc<[(String, Result<(ScalarExpr, DataType)>)]>,
+    used_params: Arc<Mutex<Vec<usize>>>,
     depth: usize,
 }
 
@@ -151,6 +153,7 @@ impl DefinitionScope {
         Self {
             udf_query: Some(UdfQueryScope {
                 args: args.into(),
+                used_params: Default::default(),
                 depth,
             }),
             ..Self::session()
@@ -177,11 +180,16 @@ impl DefinitionScope {
         &self,
         position: usize,
     ) -> Option<&Result<(ScalarExpr, DataType)>> {
+        let scope = self.udf_query.as_ref()?;
+        let (_, value) = scope.args.get(position)?;
+        scope.used_params.lock().push(position);
+        Some(value)
+    }
+
+    pub(crate) fn udf_parameter_uses(&self) -> Option<&Mutex<Vec<usize>>> {
         self.udf_query
-            .as_ref()?
-            .args
-            .get(position)
-            .map(|(_, value)| value)
+            .as_ref()
+            .map(|scope| scope.used_params.as_ref())
     }
 
     /// The catalog and database for unqualified tables, if not the session's.

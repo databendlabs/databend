@@ -107,7 +107,7 @@ EvalScalar
 
 === aggregating_sql_udf_argument_is_not_captured_by_body_lambda ===
 description: The body of a SQL UDF that aggregates names only its parameters: the lambda parameter `a` of the body does not capture the argument `a`, which the body reads as bound where the call is.
-sql: SELECT a, sql_capture(a) FROM t GROUP BY a
+sql: SELECT a, sql_capture(a, a) FROM t GROUP BY a
 status: ok
 EvalScalar
 ├── scalars: [t.a (#0) AS (#0), sql_capture(plus(sum(x) (#2), get(array_transform(t.a (#0), [0], ["a"] -> t.a (#0)), 1))) AS (#3)]
@@ -125,7 +125,7 @@ EvalScalar
 
 === aggregating_sql_udf_argument_in_body_lambda_reads_key ===
 description: An argument read in a lambda of the body, after the aggregate, reads the key output, a capture of the lambda.
-sql: SELECT b, sql_capture(b) FROM t GROUP BY b
+sql: SELECT b, sql_capture(b, b) FROM t GROUP BY b
 status: ok
 EvalScalar
 ├── scalars: [t.b (#1) AS (#1), sql_capture(plus(sum(x) (#2), get(array_transform(t.b (#1), [0], ["a"] -> t.b (#1)), 1))) AS (#3)]
@@ -142,16 +142,16 @@ EvalScalar
 
 
 === aggregating_sql_udf_argument_with_its_own_lambda ===
-description: An argument with a lambda of its own is bound where the call is, in both forms.
-sql: SELECT b, sql_capture(array_sum(array_transform([b], a -> a + 1))) FROM t GROUP BY b
+description: An argument with a lambda of its own is bound where the call is.
+sql: SELECT b, sql_capture(b, array_sum(array_transform([b], a -> a + 1))) FROM t GROUP BY b
 status: ok
 EvalScalar
-├── scalars: [t.b (#1) AS (#1), sql_capture(plus(sum(x) (#3), get(array_transform(t.b (#1), [0], ["a"] -> array_sum(array_transform(array(t.b (#1)), ["a"] -> a + 1))), 1))) AS (#4)]
+├── scalars: [t.b (#1) AS (#1), sql_capture(plus(sum(x) (#2), get(array_transform(t.b (#1), [0], ["a"] -> array_sum(array_transform(array(t.b (#1)), ["a"] -> a + 1))), 1))) AS (#3)]
 └── Aggregate(Initial)
     ├── group items: [t.b (#1) AS (#1)]
-    ├── aggregate functions: [sum(sum_arg_0 (#2)) AS (#3)]
+    ├── aggregate functions: [sum(t.b (#1)) AS (#2)]
     └── EvalScalar
-        ├── scalars: [t.b (#1) AS (#1), array_sum(array_transform(array(t.b (#1)), ["a"] -> a + 1)) AS (#2)]
+        ├── scalars: [t.b (#1) AS (#1)]
         └── Scan
             ├── table: default.t (#0)
             ├── filters: []
@@ -159,48 +159,85 @@ EvalScalar
             └── limit: NONE
 
 
-=== aggregating_sql_udf_argument_before_and_after_aggregate ===
-description: The argument is read before the aggregate in `sum(x)` and after it in `+ x`, where it is the key.
+=== sql_udf_rejects_parameter_read_in_both_phases ===
+description: A parameter cannot be read in both phases, even when the argument is grouped.
 sql: SELECT a, sql_mix(a) FROM t GROUP BY a
-status: ok
-EvalScalar
-├── scalars: [t.a (#0) AS (#0), sql_mix(plus(sum(x) (#2), t.a (#0))) AS (#3)]
-└── Aggregate(Initial)
-    ├── group items: [t.a (#0) AS (#0)]
-    ├── aggregate functions: [sum(t.a (#0)) AS (#2)]
-    └── EvalScalar
-        ├── scalars: [t.a (#0) AS (#0)]
-        └── Scan
-            ├── table: default.t (#0)
-            ├── filters: []
-            ├── order by: []
-            └── limit: NONE
-
+status: error
+code: 1065
+message: SQL UDF parameter `x` cannot be used both before and after aggregation
 
 === aggregating_sql_udf_argument_after_aggregate_must_be_grouped ===
 description: Read after the aggregate, the argument must be grouped, as written where the call is.
-sql: SELECT sql_mix(b) FROM t GROUP BY a
+sql: SELECT sql_mix(a, b) FROM t GROUP BY a
 status: error
 code: 1065
 message: column "b" must appear in the GROUP BY clause or be used in an aggregate function
 
-=== nested_aggregating_sql_udf_reads_both_forms ===
-description: A SQL UDF that aggregates through another passes each form of its argument to the one it calls.
-sql: SELECT a, sql_mix_twice(a) FROM t GROUP BY a
+=== nested_sql_udf_reads_selected_phases ===
+description: Only the phases used by the nested call count as reads of the outer parameters.
+sql: SELECT a, sql_mix_twice(b, a) FROM t GROUP BY ROLLUP(a)
 status: ok
 EvalScalar
-├── scalars: [t.a (#0) AS (#0), sql_mix_twice(multiply(sql_mix(plus(sum(x) (#2), t.a (#0))), 2)) AS (#3)]
+├── scalars: [a (#2) AS (#2), sql_mix_twice(multiply(sql_mix(plus(sum(x) (#4), a (#2))), 2)) AS (#5)]
 └── Aggregate(Initial)
-    ├── group items: [t.a (#0) AS (#0)]
-    ├── aggregate functions: [sum(t.a (#0)) AS (#2)]
+    ├── group items: [a (#2) AS (#2), _grouping_id (#3) AS (#3)]
+    ├── aggregate functions: [sum(t.b (#1)) AS (#4)]
     └── EvalScalar
-        ├── scalars: [t.a (#0) AS (#0)]
+        ├── scalars: [t.b (#1) AS (#1), t.a (#0) AS (#2)]
         └── Scan
             ├── table: default.t (#0)
             ├── filters: []
             ├── order by: []
             └── limit: NONE
 
+
+=== nested_sql_udf_rejects_parameter_read_in_both_phases ===
+description: Passing one parameter for both phases of a nested call is also rejected.
+sql: SELECT sql_mix_twice(a) FROM t GROUP BY a
+status: error
+code: 1065
+message: SQL UDF parameter `z` cannot be used both before and after aggregation
+
+=== sql_udf_rejects_mixed_phase_through_subquery ===
+description: A parameter referenced in a body subquery is read at the phase of that subquery.
+sql: SELECT sql_mix(a) FROM t GROUP BY a
+status: error
+code: 1065
+message: SQL UDF parameter `x` cannot be used both before and after aggregation
+
+=== sql_udf_body_rejects_grouping ===
+description: A definition body cannot read the calling SELECT's grouping bits.
+sql: SELECT sql_grouping(a) FROM t GROUP BY ROLLUP(a)
+status: error
+code: 1065
+message: grouping() is not supported in a SQL UDF body
+
+=== sql_udf_having_uses_input_column_with_same_name_as_alias ===
+description: An argument consumed before aggregation in HAVING uses the input column, even if a different SELECT item has that alias.
+sql: SELECT b AS a FROM t GROUP BY b HAVING sql_sum(a + 1) > 0
+status: ok
+EvalScalar
+├── scalars: [t.b (#1) AS (#1)]
+└── Filter
+    ├── filters: [gt(sql_sum(sum(x) (#3)), 0)]
+    └── Aggregate(Initial)
+        ├── group items: [t.b (#1) AS (#1)]
+        ├── aggregate functions: [sum(sum_arg_0 (#2)) AS (#3)]
+        └── EvalScalar
+            ├── scalars: [t.b (#1) AS (#1), plus(t.a (#0), 1) AS (#2)]
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+
+=== sql_udf_having_rejects_alias_without_same_named_input ===
+description: A pre-aggregate argument in HAVING cannot read an alias without a same-named input column.
+sql: SELECT a AS k FROM t GROUP BY a HAVING sql_sum(k) > 0
+status: error
+code: 1065
+message: SELECT alias `k` cannot be used in a pre-aggregate SQL UDF argument in HAVING
 
 === sql_udf_body_cannot_read_a_table ===
 description: A subquery in a SQL UDF cannot bind a catalog table, including when the body aggregates.

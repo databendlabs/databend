@@ -27,8 +27,10 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use super::column_masking_policy;
 use crate::ColumnEntry;
+use crate::binder::AliasLookup;
 use crate::binder::InternalColumnBinding;
 use crate::binder::ItemValues;
+use crate::binder::NameOrder;
 use crate::binder::ResolvedRef;
 use crate::binder::SelectItemId;
 use crate::planner::semantic::normalize_identifier;
@@ -48,7 +50,7 @@ where A: TypeCheckAdapter
         span: Span,
         column_ref: &ColumnRef,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let reference = match arena.resolved_ref(id) {
+        let mut reference = match arena.resolved_ref(id) {
             Some(reference) => reference?.clone(),
             None => {
                 return Err(ErrorCode::Internal(format!(
@@ -56,6 +58,21 @@ where A: TypeCheckAdapter
                 )));
             }
         };
+        if self.sql_udf_having_argument
+            && matches!(reference, ResolvedRef::Items(_))
+            && let ColumnID::Name(name) = &column_ref.column
+        {
+            let names = self.column_names();
+            let name = normalize_identifier(name, names);
+            // HAVING normally prefers aliases. When the UDF reads this
+            // argument before grouping, allow only a same-named input column.
+            reference = self.bind_context.try_resolve_name_in(
+                NameOrder::ColumnsOnly, None, None, &name, AliasLookup::all(&[]), names,
+            )?.ok_or_else(|| ErrorCode::SemanticError(format!(
+                "SELECT alias `{name}` cannot be used in a pre-aggregate SQL UDF argument in HAVING",
+                name = name.name,
+            )).set_span(span))?;
+        }
         let values = self.item_values;
         self.bind_reference(span, column_ref, reference, values)
     }

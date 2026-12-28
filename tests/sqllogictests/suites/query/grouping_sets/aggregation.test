@@ -157,18 +157,21 @@ SELECT a FROM t GROUP BY ROLLUP(a) HAVING grouping_ordinary_sum(a) > 2
 ----
 NULL
 
-# One parameter can read the input in an aggregate and the key outside it.
+# Parameters can select different phases, but each parameter uses only one.
 statement ok
 CREATE FUNCTION grouping_ordinary_mix AS (x) -> sum(x) + x
 
-statement ok
-CREATE FUNCTION grouping_ordinary_mix_nested AS (y) -> grouping_ordinary_mix(y) * 2
+statement error (?s)1065.*cannot be used both before and after aggregation
+SELECT grouping_ordinary_mix(a) FROM ab GROUP BY a
 
 statement ok
-CREATE FUNCTION grouping_ordinary_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]
+CREATE FUNCTION grouping_ordinary_mix_nested AS (x, y) -> grouping_ordinary_sum_plus(x, y) * 2
+
+statement ok
+CREATE FUNCTION grouping_ordinary_capture AS (x, y) -> sum(x) + array_transform([0], a -> y)[1]
 
 query IIII rowsort
-SELECT a, grouping_ordinary_mix(a), grouping_ordinary_mix_nested(a), grouping_ordinary_capture(a) FROM ab GROUP BY ROLLUP(a)
+SELECT a, grouping_ordinary_sum_plus(a, a), grouping_ordinary_mix_nested(a, a), grouping_ordinary_capture(a, a) FROM ab GROUP BY ROLLUP(a)
 ----
 1 3 6 3
 2 4 8 4
@@ -180,15 +183,25 @@ SELECT grouping_ordinary_sum(a), grouping_ordinary_sum(b) FROM ab
 4 12
 
 statement error (?s)1065.*column "b" must appear in the GROUP BY clause
-SELECT grouping_ordinary_mix(b) FROM ab GROUP BY a
+SELECT grouping_ordinary_sum_plus(a, b) FROM ab GROUP BY a
+
+# HAVING aliases are only replaced by a same-named input column when the
+# parameter is consumed before aggregation.
+query I
+SELECT b AS a FROM ab GROUP BY b HAVING grouping_ordinary_sum(a) = 2
+----
+5
+
+statement error (?s)1065.*SELECT alias `k` cannot be used in a pre-aggregate SQL UDF argument in HAVING
+SELECT a AS k FROM ab GROUP BY a HAVING grouping_ordinary_sum(k) > 0
 
 # A subquery in the body captures the already bound parameter. It does not
 # inherit the caller's tables, columns, or CTEs.
 statement ok
-CREATE FUNCTION grouping_ordinary_sub AS (x) -> sum(x) + (SELECT x FROM (SELECT 1 AS y))
+CREATE FUNCTION grouping_ordinary_sub AS (x, y) -> sum(x) + (SELECT y FROM (SELECT 1 AS z))
 
 query II rowsort
-SELECT a, grouping_ordinary_sub(a) FROM ab GROUP BY a
+SELECT a, grouping_ordinary_sub(a, a) FROM ab GROUP BY a
 ----
 1 3
 2 4
@@ -218,6 +231,15 @@ statement ok
 DROP FUNCTION grouping_ordinary_mix
 
 ## grouping()
+
+statement ok
+CREATE FUNCTION grouping_ordinary_body_bits AS (x) -> grouping(x)
+
+statement error (?s)1065.*grouping\(\) is not supported in a SQL UDF body
+SELECT grouping_ordinary_body_bits(a) FROM ab GROUP BY ROLLUP(a)
+
+statement ok
+DROP FUNCTION grouping_ordinary_body_bits
 
 # Only grouping sets have the bits that grouping() reads.
 statement error (?s)1065.*grouping can only be called in GROUP BY GROUPING SETS clauses

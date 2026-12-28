@@ -634,31 +634,31 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             description: "The body of a SQL UDF that aggregates names only its parameters: the lambda parameter `a` of the body does not capture the argument `a`, which the body reads as bound where the call is.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
-                "CREATE OR REPLACE FUNCTION sql_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]",
+                "CREATE OR REPLACE FUNCTION sql_capture AS (x, y) -> sum(x) + array_transform([0], a -> y)[1]",
             ],
-            sql: "SELECT a, sql_capture(a) FROM t GROUP BY a",
+            sql: "SELECT a, sql_capture(a, a) FROM t GROUP BY a",
         },
         SqlTestCase {
             name: "aggregating_sql_udf_argument_in_body_lambda_reads_key",
             description: "An argument read in a lambda of the body, after the aggregate, reads the key output, a capture of the lambda.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
-                "CREATE OR REPLACE FUNCTION sql_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]",
+                "CREATE OR REPLACE FUNCTION sql_capture AS (x, y) -> sum(x) + array_transform([0], a -> y)[1]",
             ],
-            sql: "SELECT b, sql_capture(b) FROM t GROUP BY b",
+            sql: "SELECT b, sql_capture(b, b) FROM t GROUP BY b",
         },
         SqlTestCase {
             name: "aggregating_sql_udf_argument_with_its_own_lambda",
-            description: "An argument with a lambda of its own is bound where the call is, in both forms.",
+            description: "An argument with a lambda of its own is bound where the call is.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
-                "CREATE OR REPLACE FUNCTION sql_capture AS (x) -> sum(x) + array_transform([0], a -> x)[1]",
+                "CREATE OR REPLACE FUNCTION sql_capture AS (x, y) -> sum(x) + array_transform([0], a -> y)[1]",
             ],
-            sql: "SELECT b, sql_capture(array_sum(array_transform([b], a -> a + 1))) FROM t GROUP BY b",
+            sql: "SELECT b, sql_capture(b, array_sum(array_transform([b], a -> a + 1))) FROM t GROUP BY b",
         },
         SqlTestCase {
-            name: "aggregating_sql_udf_argument_before_and_after_aggregate",
-            description: "The argument is read before the aggregate in `sum(x)` and after it in `+ x`, where it is the key.",
+            name: "sql_udf_rejects_parameter_read_in_both_phases",
+            description: "A parameter cannot be read in both phases, even when the argument is grouped.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
                 "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + x",
@@ -670,19 +670,65 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             description: "Read after the aggregate, the argument must be grouped, as written where the call is.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
-                "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + x",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x, y) -> sum(x) + y",
             ],
-            sql: "SELECT sql_mix(b) FROM t GROUP BY a",
+            sql: "SELECT sql_mix(a, b) FROM t GROUP BY a",
         },
         SqlTestCase {
-            name: "nested_aggregating_sql_udf_reads_both_forms",
-            description: "A SQL UDF that aggregates through another passes each form of its argument to the one it calls.",
+            name: "nested_sql_udf_reads_selected_phases",
+            description: "Only the phases used by the nested call count as reads of the outer parameters.",
             setup_sqls: &[
                 "CREATE TABLE t(a INT, b INT)",
-                "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + x",
-                "CREATE OR REPLACE FUNCTION sql_mix_twice AS (y) -> sql_mix(y) * 2",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x, y) -> sum(x) + y",
+                "CREATE OR REPLACE FUNCTION sql_mix_twice AS (x, y) -> sql_mix(x, y) * 2",
             ],
-            sql: "SELECT a, sql_mix_twice(a) FROM t GROUP BY a",
+            sql: "SELECT a, sql_mix_twice(b, a) FROM t GROUP BY ROLLUP(a)",
+        },
+        SqlTestCase {
+            name: "nested_sql_udf_rejects_parameter_read_in_both_phases",
+            description: "Passing one parameter for both phases of a nested call is also rejected.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x, y) -> sum(x) + y",
+                "CREATE OR REPLACE FUNCTION sql_mix_twice AS (z) -> sql_mix(z, z)",
+            ],
+            sql: "SELECT sql_mix_twice(a) FROM t GROUP BY a",
+        },
+        SqlTestCase {
+            name: "sql_udf_rejects_mixed_phase_through_subquery",
+            description: "A parameter referenced in a body subquery is read at the phase of that subquery.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x) -> sum(x) + (SELECT x)",
+            ],
+            sql: "SELECT sql_mix(a) FROM t GROUP BY a",
+        },
+        SqlTestCase {
+            name: "sql_udf_body_rejects_grouping",
+            description: "A definition body cannot read the calling SELECT's grouping bits.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_grouping AS (x) -> grouping(x)",
+            ],
+            sql: "SELECT sql_grouping(a) FROM t GROUP BY ROLLUP(a)",
+        },
+        SqlTestCase {
+            name: "sql_udf_having_uses_input_column_with_same_name_as_alias",
+            description: "An argument consumed before aggregation in HAVING uses the input column, even if a different SELECT item has that alias.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_sum AS (x) -> sum(x)",
+            ],
+            sql: "SELECT b AS a FROM t GROUP BY b HAVING sql_sum(a + 1) > 0",
+        },
+        SqlTestCase {
+            name: "sql_udf_having_rejects_alias_without_same_named_input",
+            description: "A pre-aggregate argument in HAVING cannot read an alias without a same-named input column.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_sum AS (x) -> sum(x)",
+            ],
+            sql: "SELECT a AS k FROM t GROUP BY a HAVING sql_sum(k) > 0",
         },
         SqlTestCase {
             name: "sql_udf_body_cannot_read_a_table",

@@ -299,6 +299,12 @@ where A: TypeCheckAdapter
         func_name: &str,
         args: &[CoreExprId],
     ) -> Result<BoundScalar> {
+        if self.scope.is_sql_udf() || self.bind_context.definition_scope.is_udf_query() {
+            return Err(
+                ErrorCode::SemanticError("grouping() is not supported in a SQL UDF body")
+                    .set_span(span),
+            );
+        }
         if self.scope.definition_kind().is_none() && active_scope(self.bind_context) {
             let positions = self
                 .with_grouping_argument_values(|this| this.grouping_key_positions(arena, args))?;

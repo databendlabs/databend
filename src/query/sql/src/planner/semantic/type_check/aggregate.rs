@@ -310,7 +310,9 @@ where A: TypeCheckAdapter
     /// aggregate function written where the expression is, as
     /// `resolve_aggregate_call` binds the arguments: evaluated before the
     /// aggregate, where another aggregate function is nested.
-    pub(super) fn as_aggregate_argument<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn as_sql_udf_aggregate_argument<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let having = self.sql_udf_having_argument;
+        self.sql_udf_having_argument |= self.bind_context.expr_context == ExprContext::HavingClause;
         let in_window = std::mem::replace(&mut self.in_window_function, false);
         let in_aggregate = std::mem::replace(&mut self.in_aggregate_function, true);
         let suspended = self.suspend_grouping_key_scope();
@@ -318,6 +320,7 @@ where A: TypeCheckAdapter
         self.resume_grouping_key_scope(suspended);
         self.in_aggregate_function = in_aggregate;
         self.in_window_function = in_window;
+        self.sql_udf_having_argument = having;
         result
     }
 

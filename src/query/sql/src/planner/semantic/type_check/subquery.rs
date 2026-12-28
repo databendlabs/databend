@@ -398,15 +398,18 @@ where A: super::TypeCheckAdapter
                 let mut parent = BindContext::new();
                 parent.binding_depth = self.bind_context.depth();
                 parent.udf_cache = self.bind_context.udf_cache.clone();
+                let before_aggregate = self.in_aggregate_argument();
                 parent.definition_scope =
-                    binding.query_scope(self.in_aggregate_argument(), self.sql_udf_depth)?;
-                self.adapter.bind_subquery(
+                    binding.query_scope(before_aggregate, self.sql_udf_depth)?;
+                let result = self.adapter.bind_subquery(
                     ast_pool,
                     &parent,
                     self.column_names(),
                     self.metadata.clone(),
                     subquery,
-                )?
+                );
+                self.record_query_parameter_uses(&parent.definition_scope, before_aggregate);
+                result?
             }
         };
         if matches!(self.scope.kind, ScopeKind::Query) {
