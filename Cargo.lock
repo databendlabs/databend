@@ -2816,19 +2816,18 @@ dependencies = [
  "bytes",
  "clap",
  "databend-common-base",
- "databend-common-catalog",
  "databend-common-config",
  "databend-common-license",
  "databend-common-meta-control",
+ "databend-common-settings",
  "databend-common-storage",
  "databend-common-users",
  "databend-common-version",
- "databend-enterprise-query",
+ "databend-enterprise-license",
  "databend-meta",
  "databend-meta-cli-config",
  "databend-meta-client",
  "databend-meta-runtime",
- "databend-query",
  "form_urlencoded",
  "futures",
  "http 1.6.0",
@@ -3487,7 +3486,6 @@ dependencies = [
  "databend-common-base",
  "databend-common-exception",
  "databend-common-expression",
- "databend-common-functions",
  "databend-common-meta-api",
  "databend-common-meta-app",
  "databend-common-meta-store",
@@ -4526,15 +4524,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "databend-enterprise-license"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "dashmap 6.1.0",
+ "databend-common-base",
+ "databend-common-exception",
+ "databend-common-license",
+ "jsonwebtoken",
+ "jwt-simple",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "databend-enterprise-query"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-backtrace",
  "async-trait",
- "base64 0.22.1",
  "chrono",
- "dashmap 6.1.0",
  "databend-common-ast",
  "databend-common-base",
  "databend-common-catalog",
@@ -4555,6 +4566,7 @@ dependencies = [
  "databend-common-users",
  "databend-common-version",
  "databend-enterprise-features",
+ "databend-enterprise-license",
  "databend-enterprise-query",
  "databend-meta-client",
  "databend-meta-runtime",
@@ -4567,7 +4579,6 @@ dependencies = [
  "futures",
  "futures-util",
  "http 1.6.0",
- "jsonwebtoken",
  "jwt-simple",
  "log",
  "opendal 0.55.0",

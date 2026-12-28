@@ -71,6 +71,26 @@ runs:
         target=${{ inputs.target }}
         echo "BUILD_ARCH=${target/-unknown-linux-*}" >> $GITHUB_ENV
 
+    # Objects of the ThinLTO link, named by a hash of all that they are made from. Only modules
+    # that changed since the last build on main are optimized again. PR builds only read them.
+    - name: Restore ThinLTO cache
+      if: env.RUNNER_PROVIDER == 'aws' && env.BUILD_PROFILE == 'release' && endsWith(inputs.target, '-linux-gnu')
+      shell: bash
+      run: |
+        uri="s3://databend-ci/cache/thinlto/${{ inputs.target }}-${{ inputs.features }}.tar.zst"
+        echo "THINLTO_CACHE_URI=${uri}" >> $GITHUB_ENV
+        mkdir -p target/thinlto-cache
+        # A partial download may leave a truncated object, so start empty instead.
+        if ! aws s3 cp --no-progress "${uri}" - | tar --use-compress-program=unzstd -xf - -C target/thinlto-cache; then
+          echo "no ThinLTO cache restored"
+          find target/thinlto-cache -type f -delete
+        fi
+        # Saving picks the objects that this build reads, by access time. With `relatime`, a read
+        # updates that time only if it is over a day old. After each link, lld deletes objects not
+        # read for a week, so an older time would drop what the links still to come need.
+        find target/thinlto-cache -type f -exec touch -a -d '2 days ago' {} +
+        touch target/thinlto-cache.stamp
+
     - name: Build Release
       if: inputs.artifacts == 'all'
       shell: bash
@@ -99,6 +119,18 @@ runs:
         for artifact in ${artifacts//,/ }; do
           ls -lh ./target/${{ inputs.target }}/${{ env.BUILD_PROFILE }}/databend-$artifact
         done
+
+    - name: Save ThinLTO cache
+      if: env.THINLTO_CACHE_URI != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request_target' && (inputs.artifacts == 'all' || contains(format(',{0},', inputs.artifacts), ',query,'))
+      shell: bash
+      continue-on-error: true
+      run: |
+        cd target/thinlto-cache
+        echo "ThinLTO objects: $(find . -name 'llvmcache-*' -newer ../thinlto-cache.stamp | wc -l) new, $(find . -name 'llvmcache-*' -anewer ../thinlto-cache.stamp | wc -l) used"
+        find . -name 'llvmcache-*' -anewer ../thinlto-cache.stamp -print0 \
+          | tar --null --files-from=- --use-compress-program=zstdmt -cf ../thinlto-cache.tar.zst
+        aws s3 cp --no-progress ../thinlto-cache.tar.zst "${THINLTO_CACHE_URI}"
+        rm -f ../thinlto-cache.tar.zst
 
     - name: Check Binary Info
       shell: bash

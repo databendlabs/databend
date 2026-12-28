@@ -18,10 +18,10 @@ use databend_common_base::base::GlobalInstance;
 use databend_common_config::InnerConfig;
 use databend_common_exception::Result;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_enterprise_license::RealLicenseManager;
 
 use crate::data_mask::RealDatamaskHandler;
 use crate::data_sharing::RealDataSharingHandler;
-use crate::license::RealLicenseManager;
 use crate::materialized_view::RealMaterializedViewHandler;
 use crate::row_access_policy::row_access_policy_handler::RealRowAccessPolicyHandler;
 use crate::storages::fuse::operations::RealVacuumHandler;

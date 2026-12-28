@@ -41,7 +41,7 @@ impl UserApiProvider {
         }
 
         let udf_api = self.udf_api(tenant);
-        Ok(udf_api.add_udf_with_owner(info, replace, owner).await??)
+        Ok(udf_api.add_udf_with_owner(info, replace, owner).await?)
     }
 
     // Update a UDF.

@@ -27,7 +27,6 @@ use databend_common_license::license::LicenseClaims;
 use databend_common_license::license::VerifyResult;
 use databend_common_license::license_manager::LicenseManager;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_common_version::DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY;
 use jsonwebtoken::Algorithm;
 use jsonwebtoken::DecodingKey;
 use jsonwebtoken::Validation;
@@ -54,6 +53,35 @@ pub struct RealLicenseManager {
 }
 
 impl RealLicenseManager {
+    /// `embedded_public_keys` are the PEM keys built into the binary, encoded as base64. The
+    /// caller passes them, as a crate that depends on `databend-common-version` is never cached.
+    pub fn init(tenant: String, embedded_public_keys: &str) -> Result<()> {
+        let public_key_str = decode_public_keys(embedded_public_keys)?;
+
+        let mut public_keys = Vec::new();
+        let mut remain_str = public_key_str.as_str();
+
+        let len = "-----END PUBLIC KEY-----".len();
+        while let Some(r_pos) = remain_str.find("-----END PUBLIC KEY-----") {
+            let key_str = &remain_str[..r_pos + len];
+            public_keys.push(key_str.to_string());
+            remain_str = remain_str[r_pos + len..].trim();
+        }
+
+        public_keys.push(LICENSE_PUBLIC_KEY.to_string());
+
+        let rm = RealLicenseManager {
+            tenant,
+            public_keys,
+            cache: DashMap::new(),
+        };
+
+        let license_manager_switch = Arc::new(LicenseManagerSwitch::create(Box::new(rm)));
+
+        GlobalInstance::set(license_manager_switch);
+        Ok(())
+    }
+
     fn current_unix_time() -> Result<Duration> {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -158,33 +186,6 @@ impl RealLicenseManager {
 }
 
 impl LicenseManager for RealLicenseManager {
-    fn init(tenant: String) -> Result<()> {
-        let public_key_str = embedded_public_keys()?;
-
-        let mut public_keys = Vec::new();
-        let mut remain_str = public_key_str.as_str();
-
-        let len = "-----END PUBLIC KEY-----".len();
-        while let Some(r_pos) = remain_str.find("-----END PUBLIC KEY-----") {
-            let key_str = &remain_str[..r_pos + len];
-            public_keys.push(key_str.to_string());
-            remain_str = remain_str[r_pos + len..].trim();
-        }
-
-        public_keys.push(LICENSE_PUBLIC_KEY.to_string());
-
-        let rm = RealLicenseManager {
-            tenant,
-            public_keys,
-            cache: DashMap::new(),
-        };
-
-        let license_manager_switch = Arc::new(LicenseManagerSwitch::create(Box::new(rm)));
-
-        GlobalInstance::set(license_manager_switch);
-        Ok(())
-    }
-
     fn instance() -> Arc<Box<dyn LicenseManager>> {
         GlobalInstance::get()
     }
@@ -305,10 +306,9 @@ impl RealLicenseManager {
     }
 }
 
-fn embedded_public_keys() -> Result<String> {
-    let pub_key = DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY.to_string();
+fn decode_public_keys(pub_key: &str) -> Result<String> {
     if pub_key.is_empty() {
-        return Ok(pub_key);
+        return Ok(String::new());
     }
 
     let decode_res = base64::Engine::decode(
