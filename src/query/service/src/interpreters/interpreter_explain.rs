@@ -168,6 +168,7 @@ impl Interpreter for ExplainInterpreter {
                         )?
                         .build_physical_plan(true)
                         .await?;
+                        physical_plan.publish_explain_stats(self.ctx.as_ref());
                         self.explain_physical_plan(&physical_plan, &plan.meta_data, &None)
                             .await?
                     }
@@ -196,6 +197,7 @@ impl Interpreter for ExplainInterpreter {
                         )?;
                         match interpreter.explain_physical_plan().await? {
                             Some((physical_plan, metadata)) => {
+                                physical_plan.publish_explain_stats(self.ctx.as_ref());
                                 self.explain_physical_plan(&physical_plan, &metadata, &None)
                                     .await?
                             }
@@ -219,6 +221,7 @@ impl Interpreter for ExplainInterpreter {
                         let plan = builder
                             .build_query(s_expr.planned()?, bind_context.column_set())
                             .await?;
+                        plan.publish_explain_stats(self.ctx.as_ref());
 
                         let metadata = metadata.read();
                         let mut context = FormatContext {
@@ -495,14 +498,10 @@ impl ExplainInterpreter {
         metadata: MetadataRef,
         required: ColumnSet,
     ) -> Result<Vec<DataBlock>> {
-        let ctx = self.ctx.clone();
         let plan = PhysicalPlanBuilder::new(metadata.clone(), self.ctx.clone(), true)
             .build_query(&query, required)
             .await?;
-
-        let fragments = Fragmenter::try_create(ctx.clone())?.build_fragment(&plan)?;
-
-        self.format_fragments(ctx, fragments, metadata)
+        self.explain_physical_fragments(plan, metadata).await
     }
 
     async fn explain_physical_fragments(
@@ -510,18 +509,9 @@ impl ExplainInterpreter {
         plan: PhysicalPlan,
         metadata: MetadataRef,
     ) -> Result<Vec<DataBlock>> {
+        plan.publish_explain_stats(self.ctx.as_ref());
         let ctx = self.ctx.clone();
         let fragments = Fragmenter::try_create(ctx.clone())?.build_fragment(&plan)?;
-
-        self.format_fragments(ctx, fragments, metadata)
-    }
-
-    fn format_fragments(
-        &self,
-        ctx: Arc<QueryContext>,
-        fragments: Vec<crate::schedulers::PlanFragment>,
-        metadata: MetadataRef,
-    ) -> Result<Vec<DataBlock>> {
         let mut fragments_actions = QueryFragmentsActions::create(ctx.clone());
 
         for fragment in fragments {
@@ -700,21 +690,8 @@ impl ExplainInterpreter {
             mutation.metadata.clone(),
         )?;
         let plan = interpreter.build_physical_plan(&mutation, true).await?;
-        let fragments = Fragmenter::try_create(self.ctx.clone())?.build_fragment(&plan)?;
-
-        let mut fragments_actions = QueryFragmentsActions::create(self.ctx.clone());
-
-        for fragment in fragments {
-            fragment.get_actions(self.ctx.clone(), &mut fragments_actions)?;
-        }
-
-        let display_string = fragments_actions
-            .display_indent(&mutation.metadata)
-            .to_string();
-
-        let line_split_result = display_string.lines().collect::<Vec<_>>();
-        let formatted_plan = StringType::from_data(line_split_result);
-        Ok(vec![DataBlock::new_from_columns(vec![formatted_plan])])
+        self.explain_physical_fragments(plan, mutation.metadata)
+            .await
     }
 
     async fn inject_pruned_partitions_stats(
@@ -722,8 +699,7 @@ impl ExplainInterpreter {
         plan: &mut PhysicalPlan,
         metadata: &MetadataRef,
     ) -> Result<()> {
-        let mut sources = vec![];
-        plan.collect_pruning_stats(self.ctx.as_ref(), Some(&mut sources));
+        let sources = plan.publish_explain_stats(self.ctx.as_ref());
         let mut pipelines = vec![];
         let max_threads = self.ctx.get_settings().get_max_threads()? as usize;
         for (id, source) in sources {

@@ -355,9 +355,19 @@ impl PhysicalPlan {
         self.collect_pruning_stats(ctx, None);
     }
 
-    // Plain EXPLAIN prunes the displayed inputs once, including dynamic subtrees.
+    // Physical EXPLAIN variants inspect dynamic subtrees once. Only plain
+    // EXPLAIN additionally runs pruning pipelines for the returned scans.
+    pub(crate) fn publish_explain_stats(
+        &self,
+        ctx: &dyn TableContextPartitionStats,
+    ) -> Vec<(u32, &DataSourcePlan)> {
+        let mut sources = vec![];
+        self.collect_pruning_stats(ctx, Some(&mut sources));
+        sources
+    }
+
     #[recursive::recursive]
-    pub(crate) fn collect_pruning_stats<'a>(
+    fn collect_pruning_stats<'a>(
         &'a self,
         ctx: &dyn TableContextPartitionStats,
         mut explain_sources: Option<&mut Vec<(u32, &'a DataSourcePlan)>>,
