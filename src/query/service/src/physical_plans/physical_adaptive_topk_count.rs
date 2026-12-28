@@ -193,6 +193,7 @@ impl AdaptiveCountSource {
         let ctx = QueryContext::create_from(&self.ctx);
         let builder =
             PipelineBuilder::create(ctx.get_function_context()?, ctx.get_settings(), ctx.clone());
+        plan.publish_pruning_stats(ctx.as_ref());
         let mut pipelines = builder.finalize(plan)?;
         if bounded {
             let capacity = topk_count_capacity(self.limit);

@@ -958,14 +958,12 @@ impl FuseTable {
         })?;
 
         prune_pipeline.set_on_finished(move |info: &ExecutionInfo| {
-            if let Ok(()) = info.res {
-                // only populating cache when the pipeline is finished successfully
-                let pruned_part_stats = send_part_state.get_pruned_stats();
-                ctx.set_pruned_partitions_stats(plan_id, pruned_part_stats);
-                if enable_prune_cache {
-                    info!("Prune cache enabled");
-                    send_part_state.populating_cache();
-                }
+            // An adaptive consumer may cancel its executor after pruning has
+            // finished. Count completed sinks but never cache a failed attempt.
+            ctx.set_pruned_partitions_stats(plan_id, send_part_state.get_pruned_stats());
+            if info.res.is_ok() && enable_prune_cache {
+                info!("Prune cache enabled");
+                send_part_state.populating_cache();
             }
             Ok(())
         });
@@ -1154,12 +1152,10 @@ impl FuseTable {
                 stats.clone(),
             )
         })?;
-        prune_pipeline.set_on_finished(move |info: &ExecutionInfo| {
-            if info.res.is_ok() {
-                let mut stats = stats.lock().clone();
-                stats.pruning_stats = pruner.pruning_stats();
-                ctx.set_pruned_partitions_stats(plan_id, stats);
-            }
+        prune_pipeline.set_on_finished(move |_: &ExecutionInfo| {
+            let mut stats = stats.lock().clone();
+            stats.pruning_stats = pruner.pruning_stats();
+            ctx.set_pruned_partitions_stats(plan_id, stats);
             Ok(())
         });
         // TODO(Sky): populate prune cache , deal with topn prune

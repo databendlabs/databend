@@ -84,9 +84,6 @@ pub async fn build_query_pipeline_without_render_result_set(
     ctx: &Arc<QueryContext>,
     plan: &PhysicalPlan,
 ) -> Result<PipelineBuildResult> {
-    // Plans rejected by the folding budget or served from the result cache
-    // never reach this point. Publish before fragments split across workers.
-    plan.publish_pruning_stats(ctx.as_ref());
     let mut build_res = if !plan.is_distributed_plan() {
         build_local_pipeline(ctx, plan).await
     } else {
@@ -106,6 +103,7 @@ pub async fn build_local_pipeline(
     ctx: &Arc<QueryContext>,
     plan: &PhysicalPlan,
 ) -> Result<PipelineBuildResult> {
+    plan.publish_pruning_stats(ctx.as_ref());
     let pipeline =
         PipelineBuilder::create(ctx.get_function_context()?, ctx.get_settings(), ctx.clone());
     let mut build_res = pipeline.finalize(plan)?;
@@ -122,6 +120,8 @@ pub async fn build_distributed_pipeline(
     ctx: &Arc<QueryContext>,
     plan: &PhysicalPlan,
 ) -> Result<PipelineBuildResult> {
+    // Count once on the coordinator, before splitting the plan across workers.
+    plan.publish_pruning_stats(ctx.as_ref());
     let mut fragments_actions = QueryFragmentsActions::create(ctx.clone());
     for plan in build_broadcast_plans(ctx.as_ref())?
         .iter()

@@ -41,6 +41,7 @@ use crate::physical_plans::UnionAll;
 use crate::physical_plans::format::FormatContext;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::format::SimplePhysicalFormat;
+use crate::physical_plans::physical_adaptive_topk_count::AdaptiveTopKCount;
 use crate::pipelines::PipelineBuilder;
 use crate::sessions::TableContextPartitionStats;
 
@@ -356,8 +357,10 @@ impl PhysicalPlan {
     /// Publish once on the coordinator, not when building speculative plans.
     #[recursive::recursive]
     pub(crate) fn publish_pruning_stats(&self, ctx: &dyn TableContextPartitionStats) {
-        // Recursive CTEs schedule each branch separately on every iteration.
-        if UnionAll::from_physical_plan(self).is_some_and(|u| !u.cte_scan_names.is_empty()) {
+        // These operators schedule their own inputs per iteration or attempt.
+        if AdaptiveTopKCount::check_physical_plan(self)
+            || UnionAll::from_physical_plan(self).is_some_and(|u| !u.cte_scan_names.is_empty())
+        {
             return;
         }
         if let Some(source) = MutationSource::from_physical_plan(self) {
