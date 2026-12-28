@@ -292,7 +292,7 @@ async fn test_partial_compact_refreshes_untouched_blocks() -> anyhow::Result<()>
     assert_eq!(before.segments.len(), 3);
     // Model accumulated write hints, as when async hooks coalesce writes.
     ctx.written_segment_locations()
-        .extend(before.segments.iter().cloned());
+        .extend(table.get_id(), before.segments.iter().cloned());
     // A threshold of 1 gives a two-block hint. Compact includes one boundary
     // segment, rewriting three of the four segments and leaving one untouched.
     TestFixture::execute_query_with_ctx(

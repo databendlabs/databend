@@ -977,9 +977,10 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         if let Some(files) = &self.copied_files {
                             metrics_inc_commit_copied_files(files.file_info.len() as u64);
                         }
-                        for segment_loc in std::mem::take(&mut self.new_segment_locs).into_iter() {
-                            self.ctx.written_segment_locations().add(segment_loc);
-                        }
+                        self.ctx.written_segment_locations().extend(
+                            self.table.get_id(),
+                            std::mem::take(&mut self.new_segment_locs),
+                        );
 
                         if enable_auto_analyze {
                             self.ctx.set_enable_auto_analyze(true);
