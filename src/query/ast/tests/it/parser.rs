@@ -206,6 +206,54 @@ fn test_external_access_sql() {
 }
 
 #[test]
+fn test_parameterize_for_hash() {
+    fn template(sql: &str) -> String {
+        let tokens = tokenize_sql(sql).unwrap();
+        let (mut stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        stmt.parameterize_for_hash();
+        stmt.to_string()
+    }
+
+    assert_eq!(template("SELECT 42"), "SELECT NULL");
+    assert_eq!(
+        template("COPY INTO t FROM @s/a FILES = ('a.csv')"),
+        template("COPY INTO t FROM @s/b FILES = ('b.csv', 'c.csv')"),
+    );
+    assert_eq!(
+        template("COPY INTO t FROM (SELECT $1 FROM @s/a) PATTERN = 'a.*'"),
+        template("COPY INTO t FROM (SELECT $1 FROM @s/b) PATTERN = 'b.*'"),
+    );
+    assert_eq!(
+        template("COPY INTO @s/day/1 FROM t"),
+        template("COPY INTO @s/day/2 FROM t")
+    );
+    assert_eq!(
+        template("COPY INTO t FROM 's3://bucket/a'"),
+        template("COPY INTO t FROM 's3://bucket/b'")
+    );
+    assert_eq!(
+        template("PRESIGN UPLOAD @s/a"),
+        template("PRESIGN UPLOAD @s/b")
+    );
+    assert_eq!(
+        template("PRESIGN DOWNLOAD @s/a"),
+        template("PRESIGN DOWNLOAD @s/b")
+    );
+    assert_ne!(
+        template("PRESIGN UPLOAD @s/a"),
+        template("PRESIGN DOWNLOAD @s/a")
+    );
+    assert_ne!(
+        template("COPY INTO t FROM @s/a"),
+        template("COPY INTO t FROM @other/a")
+    );
+    assert_ne!(
+        template("COPY INTO t FROM @s/a"),
+        template("COPY INTO u FROM @s/a")
+    );
+}
+
+#[test]
 fn test_set_ttl_and_modify_column_are_distinct() {
     use databend_common_ast::ast::AlterTableAction;
     use databend_common_ast::ast::Statement;

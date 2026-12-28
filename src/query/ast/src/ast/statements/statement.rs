@@ -28,6 +28,7 @@ use crate::Span;
 use crate::ast::CreateOption;
 use crate::ast::ExternalAccessStmt;
 use crate::ast::Identifier;
+use crate::ast::Literal;
 use crate::ast::Query;
 use crate::ast::quote::QuotedString;
 use crate::ast::statements::connection::CreateConnectionStmt;
@@ -761,7 +762,63 @@ impl SecretMasker {
     }
 }
 
+#[derive(VisitorMut)]
+#[visitor(
+    Literal(enter),
+    CopyIntoTableStmt(enter),
+    CopyIntoLocationStmt(enter),
+    PresignStmt(enter)
+)]
+struct ParameterizeQuery;
+
+impl ParameterizeQuery {
+    fn enter_literal(&mut self, literal: &mut Literal) {
+        *literal = Literal::Null;
+    }
+
+    // Stage names identify the data source; the path identifies a batch.
+    fn stage_path(location: &mut String) {
+        if let Some(slash) = location.find('/') {
+            location.replace_range(slash + 1.., "?");
+        }
+    }
+
+    fn location(location: &mut FileLocation) {
+        match location {
+            FileLocation::Stage(stage) => Self::stage_path(stage),
+            FileLocation::Uri(uri) => uri.path = "/?".into(),
+        }
+    }
+
+    fn enter_copy_into_table_stmt(&mut self, stmt: &mut CopyIntoTableStmt) {
+        let (CopyIntoTableSource::Location(from) | CopyIntoTableSource::Query { from, .. }) =
+            &mut stmt.src;
+        Self::location(from);
+        // Treat the whole file list as one argument, independent of batch size.
+        if let Some(files) = &mut stmt.files {
+            *files = vec!["?".into()];
+        }
+        if let Some(LiteralStringOrVariable::Literal(pattern)) = &mut stmt.pattern {
+            *pattern = "?".into();
+        }
+    }
+
+    fn enter_copy_into_location_stmt(&mut self, stmt: &mut CopyIntoLocationStmt) {
+        Self::location(&mut stmt.dst);
+    }
+
+    fn enter_presign_stmt(&mut self, stmt: &mut PresignStmt) {
+        let PresignLocation::StageLocation(stage) = &mut stmt.location;
+        Self::stage_path(stage);
+    }
+}
+
 impl Statement {
+    /// Normalize a disposable statement for query_parameterized_hash, not execution.
+    pub fn parameterize_for_hash(&mut self) {
+        self.drive_mut(&mut ParameterizeQuery);
+    }
+
     pub fn to_mask_sql(&self) -> String {
         self.to_mask_sql_with_secrets().0
     }
