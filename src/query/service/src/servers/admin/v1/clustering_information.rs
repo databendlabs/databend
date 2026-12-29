@@ -79,7 +79,7 @@ async fn load_clustering_information(
     let session = SessionManager::instance().register_session(dummy_session)?;
 
     let ctx: Arc<dyn TableContext> = session
-        .create_query_context(&databend_common_version::BUILD_INFO)
+        .create_query_context(GlobalConfig::version())
         .await?;
     let tbl = ctx.get_table("default", database, table).await?;
     let tbl = FuseTable::try_from_table(tbl.as_ref())?;

@@ -64,7 +64,6 @@ use databend_common_script::compile_block;
 use databend_common_sql::Planner;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::UserApiProvider;
-use databend_common_version::BUILD_INFO;
 use databend_meta_client::kvapi::StructKey;
 use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::SeqV;
@@ -913,7 +912,7 @@ impl TaskService {
         };
 
         let session = create_session(user, role).await?;
-        session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
+        session.create_query_context_with_cluster(dummy_cluster, GlobalConfig::version(), None)
     }
 
     /// A context that can only SELECT from `system_task.task_run`.
@@ -928,7 +927,7 @@ impl TaskService {
         let user =
             get_task_run_reader_user(self.tenant.tenant_name(), &dummy_cluster.get_cluster_id()?);
         let session = create_session(user, None).await?;
-        session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
+        session.create_query_context_with_cluster(dummy_cluster, GlobalConfig::version(), None)
     }
 
     async fn create_task_context(&self, user: UserInfo, task: &Task) -> Result<Arc<QueryContext>> {

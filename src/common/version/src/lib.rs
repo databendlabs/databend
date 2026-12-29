@@ -92,6 +92,17 @@ pub static BUILD_INFO: LazyLock<BuildInfo> = LazyLock::new(|| BuildInfo {
     semantic: DATABEND_SEMVER.clone(),
     commit_detail: DATABEND_COMMIT_VERSION.clone(),
     embedded_license: DATABEND_ENTERPRISE_LICENSE_EMBEDDED.to_string(),
+    license_public_key: DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,
+    commit_authors: DATABEND_COMMIT_AUTHORS,
+    credits_names: DATABEND_CREDITS_NAMES,
+    credits_versions: DATABEND_CREDITS_VERSIONS,
+    credits_licenses: DATABEND_CREDITS_LICENSES,
+    target_features: DATABEND_CARGO_CFG_TARGET_FEATURE,
+    build_profile: DATABEND_BUILD_PROFILE,
+    opt_level: DATABEND_OPT_LEVEL,
+    telemetry_endpoint: DATABEND_TELEMETRY_ENDPOINT,
+    telemetry_api_key: DATABEND_TELEMETRY_API_KEY,
+    telemetry_source: DATABEND_TELEMETRY_SOURCE,
 });
 
 #[cfg(test)]

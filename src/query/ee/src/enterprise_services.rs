@@ -14,7 +14,6 @@
 
 use databend_common_config::InnerConfig;
 use databend_common_exception::Result;
-use databend_common_version::DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY;
 use databend_enterprise_license::RealLicenseManager;
 use databend_query::sessions::BuildInfoRef;
 
@@ -36,7 +35,7 @@ impl EnterpriseServices {
     pub async fn init(cfg: InnerConfig, version: BuildInfoRef) -> Result<()> {
         RealLicenseManager::init(
             cfg.query.tenant_id.tenant_name().to_string(),
-            DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,
+            version.license_public_key,
         )?;
         RealStorageEncryptionHandler::init(&cfg, version)?;
         RealVacuumHandler::init()?;

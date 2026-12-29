@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_base::base::BuildInfoRef;
 use databend_common_config::InnerConfig;
 use databend_common_meta_app::schema::DatabaseId;
 use databend_common_meta_app::schema::DatabaseInfo;
@@ -70,13 +71,6 @@ use databend_common_storages_system::ViewsTableWithHistory;
 use databend_common_storages_system::ViewsTableWithoutHistory;
 use databend_common_storages_system::VirtualColumnsTable;
 use databend_common_storages_system::ZeroTable;
-use databend_common_version::DATABEND_BUILD_PROFILE;
-use databend_common_version::DATABEND_CARGO_CFG_TARGET_FEATURE;
-use databend_common_version::DATABEND_COMMIT_AUTHORS;
-use databend_common_version::DATABEND_CREDITS_LICENSES;
-use databend_common_version::DATABEND_CREDITS_NAMES;
-use databend_common_version::DATABEND_CREDITS_VERSIONS;
-use databend_common_version::DATABEND_OPT_LEVEL;
 use databend_meta_client::types::SeqV;
 #[cfg(feature = "task-support")]
 use databend_query_task_support::system_tables::PrivateTaskHistoryTable;
@@ -114,17 +108,18 @@ impl SystemDatabase {
         sys_db_meta: &mut InMemoryMetas,
         config: Option<&InnerConfig>,
         ctl_name: &str,
+        build_info: BuildInfoRef,
     ) -> Self {
         let mut table_list = vec![
             OneTable::create(sys_db_meta.next_table_id()),
             ZeroTable::create(sys_db_meta.next_table_id()),
             FunctionsTable::create(sys_db_meta.next_table_id()),
-            ContributorsTable::create(sys_db_meta.next_table_id(), DATABEND_COMMIT_AUTHORS),
+            ContributorsTable::create(sys_db_meta.next_table_id(), build_info.commit_authors),
             CreditsTable::create(
                 sys_db_meta.next_table_id(),
-                DATABEND_CREDITS_NAMES,
-                DATABEND_CREDITS_VERSIONS,
-                DATABEND_CREDITS_LICENSES,
+                build_info.credits_names,
+                build_info.credits_versions,
+                build_info.credits_licenses,
             ),
             SettingsTable::create(sys_db_meta.next_table_id()),
             TablesTableWithoutHistory::create(sys_db_meta.next_table_id(), ctl_name),
@@ -164,9 +159,9 @@ impl SystemDatabase {
                 BuildOptionsTable::create(
                     sys_db_meta.next_table_id(),
                     DATABEND_QUERY_CARGO_FEATURES,
-                    DATABEND_CARGO_CFG_TARGET_FEATURE,
-                    DATABEND_BUILD_PROFILE,
-                    DATABEND_OPT_LEVEL,
+                    build_info.target_features,
+                    build_info.build_profile,
+                    build_info.opt_level,
                 ),
                 QueryCacheTable::create(sys_db_meta.next_table_id()),
                 HistoryEtlTable::create(sys_db_meta.next_table_id()),

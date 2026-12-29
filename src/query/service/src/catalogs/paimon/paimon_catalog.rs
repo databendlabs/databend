@@ -24,6 +24,7 @@ use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table_args::TableArgs;
 use databend_common_catalog::table_function::TableFunction;
+use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCodeResultExt;
 use databend_common_exception::Result;
 use databend_common_meta_app::KeyWithTenant;
@@ -103,6 +104,7 @@ impl CatalogCreator for PaimonCreator {
             immutable_catalog: Arc::new(ImmutableCatalog::try_create_with_config(
                 None,
                 Some(catalog_name),
+                GlobalConfig::version(),
             )?),
             paimon_catalog: Arc::new(PaimonStorageCatalog::try_create(info)?),
         };

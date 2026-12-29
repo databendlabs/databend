@@ -52,9 +52,6 @@ use databend_common_meta_store::MetaStoreProvider;
 use databend_common_metrics::cluster::*;
 use databend_common_settings::FlightKeepAliveParams;
 use databend_common_settings::Settings;
-use databend_common_version::DATABEND_TELEMETRY_API_KEY;
-use databend_common_version::DATABEND_TELEMETRY_ENDPOINT;
-use databend_common_version::DATABEND_TELEMETRY_SOURCE;
 use databend_meta_client::types::NodeInfo;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_cache::CacheManager;
@@ -826,6 +823,7 @@ impl ClusterDiscovery {
             "node_startup"
         };
 
+        let build_info = GlobalConfig::version();
         let payload = serde_json::json!({
             "timestamp": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -911,15 +909,15 @@ impl ClusterDiscovery {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0),
-                "source": DATABEND_TELEMETRY_SOURCE,
+                "source": build_info.telemetry_source,
                 "schema_version": "1.1"
             }
         });
 
         let _ = report_node_telemetry(
             payload,
-            DATABEND_TELEMETRY_ENDPOINT,
-            DATABEND_TELEMETRY_API_KEY,
+            build_info.telemetry_endpoint,
+            build_info.telemetry_api_key,
         )
         .await;
     }

@@ -24,7 +24,7 @@ storage-stage = [
 mock-s3 = ["dep:s3s", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/http1"]
 jemalloc = ["databend-common-storages-system/jemalloc"]
 memory-profiling = ["databend-common-base/memory-profiling", "databend-common-http/memory-profiling"]
-test-util = ["mock-s3"]
+test-util = ["mock-s3", "dep:databend-common-version"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -95,7 +95,7 @@ databend-common-storages-stream = { workspace = true }
 databend-common-storages-system = { workspace = true }
 databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
-databend-common-version = { workspace = true }
+databend-common-version = { workspace = true, optional = true }
 databend-enterprise-features = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-meta-plugin-semaphore = { workspace = true }
@@ -170,6 +170,7 @@ zstd = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 databend-common-sql-test-support = { workspace = true }
+databend-common-version = { workspace = true }
 databend-enterprise-query = { workspace = true, features = ["test-util"] }
 databend-query = { workspace = true, features = ["test-util", "mock-s3"] }
 databend-storages-common-pruner = { workspace = true }

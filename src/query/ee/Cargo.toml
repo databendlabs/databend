@@ -9,7 +9,7 @@ version = { workspace = true }
 
 [features]
 default = []
-test-util = ["databend-query/test-util"]
+test-util = ["databend-query/test-util", "dep:databend-common-version"]
 
 [dependencies]
 async-backtrace = { workspace = true }
@@ -32,7 +32,7 @@ databend-common-storages-fuse = { workspace = true }
 databend-common-storages-stream = { workspace = true }
 databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
-databend-common-version = { workspace = true }
+databend-common-version = { workspace = true, optional = true }
 databend-enterprise-features = { workspace = true }
 databend-enterprise-license = { workspace = true }
 databend-meta-client = { workspace = true }
@@ -52,6 +52,7 @@ tempfile = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 databend-common-settings = { workspace = true }
+databend-common-version = { workspace = true }
 databend-enterprise-query = { workspace = true, features = ["test-util"] }
 databend-meta-runtime = { workspace = true }
 databend-query = { workspace = true, features = ["test-util", "mock-s3"] }

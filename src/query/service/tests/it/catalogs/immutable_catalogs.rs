@@ -17,6 +17,7 @@ use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_version::BUILD_INFO;
 use databend_query::catalogs::Catalog;
 use databend_query::catalogs::default::ImmutableCatalog;
 
@@ -28,7 +29,7 @@ async fn test_immutable_catalogs_database() -> anyhow::Result<()> {
     let tenant = Tenant::new_literal(tenant_name);
 
     let conf = databend_query::test_kits::ConfigBuilder::create().config();
-    let catalog = ImmutableCatalog::try_create_with_config(Some(&conf), None)?;
+    let catalog = ImmutableCatalog::try_create_with_config(Some(&conf), None, &BUILD_INFO)?;
 
     // get system database
     let database = catalog.get_database(&tenant, "system").await?;
