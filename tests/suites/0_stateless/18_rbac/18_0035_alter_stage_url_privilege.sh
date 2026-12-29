@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Moving a stage to another location needs ownership of the stage or SUPER:
-# READ and WRITE only grant the current location.
+# A stage owner can change the URL. A non-owner needs READ, WRITE and SUPER.
 
 set -euo pipefail
 
@@ -51,9 +50,19 @@ GRANT READ, WRITE ON STAGE $stage TO ROLE $role;
 expect_error 1063 "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/b/' $connection"
 as_user "ALTER STAGE $stage SET COMMENT = 'moved'"
 
-# SUPER and OWNERSHIP each permit a new URL.
-bendsql_connect_root_null --query="ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/b/' $connection"
-bendsql_connect_root_null --query="GRANT OWNERSHIP ON STAGE $stage TO ROLE $role"
+# The role still does not own the stage. SUPER now permits the same change.
+bendsql_connect_root_null --query="GRANT SUPER ON *.* TO ROLE $role"
+as_user "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/b/' $connection"
+
+# SUPER alone does not replace the stage's READ and WRITE checks.
+bendsql_connect_root_null --query="REVOKE READ, WRITE ON STAGE $stage FROM ROLE $role"
+expect_error 1063 "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/c/' $connection"
+
+# Ownership alone suffices, without SUPER or explicit stage grants.
+bendsql_connect_root_null --query="
+REVOKE SUPER ON *.* FROM ROLE $role;
+GRANT OWNERSHIP ON STAGE $stage TO ROLE $role;
+"
 as_user "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/c/' $connection"
 
 echo "ok"
