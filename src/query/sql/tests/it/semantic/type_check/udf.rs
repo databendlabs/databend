@@ -133,7 +133,6 @@ async fn run_udf_golden_cases(cases: &[UdfGoldenCase]) -> Result<()> {
         if let Some(udf) = &golden_case.cached_udf {
             bind_context
                 .udf_cache
-                .write()
                 .insert(udf.name.clone(), Some(udf.clone()));
         }
         let aliases = aliases_from_columns(&bind_context, golden_case.aliases);
@@ -403,7 +402,6 @@ async fn test_udf_definition_cache_is_used_before_adapter_lookup() -> Result<()>
     let mut bind_context = test_bind_context(ExprContext::Unknown);
     bind_context
         .udf_cache
-        .write()
         .insert("cached_udf".to_string(), Some(cached_udf()));
 
     resolve_type_check_sql("cached_udf(number)", adapter, &mut bind_context)?;

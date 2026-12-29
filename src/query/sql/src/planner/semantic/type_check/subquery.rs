@@ -398,9 +398,8 @@ where A: super::TypeCheckAdapter
                 let mut parent = BindContext::new();
                 parent.binding_depth = self.bind_context.depth();
                 parent.udf_cache = self.bind_context.udf_cache.clone();
-                let before_aggregate = self.in_aggregate_argument();
-                parent.definition_scope =
-                    binding.query_scope(before_aggregate, self.sql_udf_depth)?;
+                let phase = self.argument_phase();
+                parent.definition_scope = binding.query_scope(phase, self.sql_udf_depth)?;
                 let result = self.adapter.bind_subquery(
                     ast_pool,
                     &parent,
@@ -408,7 +407,7 @@ where A: super::TypeCheckAdapter
                     self.metadata.clone(),
                     subquery,
                 );
-                self.record_query_parameter_uses(&parent.definition_scope, before_aggregate);
+                self.record_query_parameter_uses(&parent.definition_scope, phase);
                 result?
             }
         };

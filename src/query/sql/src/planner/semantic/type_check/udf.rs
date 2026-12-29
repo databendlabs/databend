@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,21 +65,19 @@ use serde_json::json;
 use serde_json::to_string;
 use unicase::Ascii;
 
-use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::CoreUdfCallArgs;
 use super::FullTypeCheckAdapter;
 use super::TypeChecker;
-use super::UdafNames;
 use super::UdfAdapter;
 use super::definition::DefinitionArgument;
+use super::definition::DefinitionKind;
 use super::definition::DefinitionSignature;
 use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::DefinitionScope;
-use crate::NameResolutionContext;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::binder::wrap_cast;
@@ -763,7 +760,7 @@ where A: super::TypeCheckAdapter
             UDFDefinition::LambdaUDF(_) | UDFDefinition::ScalarUDF(_)
         );
         if sql_udf {
-            return self.resolve_sql_udf(arena, span, udf, args);
+            return self.resolve_sql_udf(arena, span, &udf_name, udf, args);
         }
         if udf.definition.is_aggregate()
             && let Some(kind) = self.scope.row_definition()
@@ -817,16 +814,9 @@ where A: super::TypeCheckAdapter
     ) -> Result<Option<UserDefinedFunction>> {
         // A shared binding cache must not grant a capability the adapter lacks.
         let adapter = self.adapter.udf_adapter()?;
-        if let Some(udf) = self.bind_context.udf_cache.read().get(udf_name).cloned() {
-            return Ok(udf);
-        }
-
-        let udf = adapter.load_definition(udf_name)?;
         self.bind_context
             .udf_cache
-            .write()
-            .insert(udf_name.to_string(), udf.clone());
-        Ok(udf)
+            .get_or_load(udf_name, &mut |name| adapter.load_definition(name))
     }
 
     /// SQL UDFs share one definition scope. A reference to an argument
@@ -835,6 +825,7 @@ where A: super::TypeCheckAdapter
         &mut self,
         arena: &CoreExprArena<'_>,
         span: Span,
+        udf_name: &str,
         udf: UserDefinedFunction,
         args: &CoreUdfCallArgs,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
@@ -876,12 +867,12 @@ where A: super::TypeCheckAdapter
             )).set_span(span));
         }
         let body = parse_sql_udf_body(&text, self.dialect)?;
-        let signature = DefinitionSignature::sql_udf(
+        let signature = DefinitionSignature::new(
+            DefinitionKind::SqlUdf,
             params.iter().map(|(name, _)| name.clone()).collect(),
             self.object_names().clone(),
         );
-        let ast_pool = AstPool::new();
-        let definition = self.lower_definition(&ast_pool, &body, signature)?;
+        let definition = self.lower_definition(arena.ast_pool(), &body, signature)?;
         if !self.lambda_params.is_empty() {
             definition.reject_lambda_body_nodes()?;
         }
@@ -889,8 +880,12 @@ where A: super::TypeCheckAdapter
         // UDF) can change the phase at which an argument is read.
         let needs_before = !args.is_empty()
             && !self.in_aggregate_argument()
-            && definition
-                .aggregates(self.dialect, &mut |name| self.resolve_udf_from_cache(name))?;
+            && definition.aggregates(
+                &self.bind_context.udf_cache,
+                udf_name,
+                self.dialect,
+                &mut |name| self.adapter.udf_adapter()?.load_definition(name),
+            )?;
         let arguments = params
             .iter()
             .zip(args)
@@ -1212,77 +1207,14 @@ where A: UdfAdapter
     }
 }
 
-/// The body of `udf` if it is a SQL UDF, i.e. defined by an expression.
-pub(crate) fn sql_udf_body(udf: &UserDefinedFunction, dialect: Dialect) -> Result<Option<Expr>> {
-    let definition = match &udf.definition {
-        UDFDefinition::LambdaUDF(LambdaUDF { definition, .. })
-        | UDFDefinition::ScalarUDF(ScalarUDF { definition, .. }) => definition,
-        _ => return Ok(None),
-    };
-    parse_sql_udf_body(definition, dialect).map(Some)
-}
-
-fn parse_sql_udf_body(definition: &str, dialect: Dialect) -> Result<Expr> {
+pub(super) fn parse_sql_udf_body(definition: &str, dialect: Dialect) -> Result<Expr> {
     let tokens = tokenize_sql(definition)?;
     Ok(parse_expr(&tokens, dialect)?)
 }
 
 /// Limit both definition binding and the SELECT's aggregate analysis
 /// when SQL UDFs call each other.
-const MAX_SQL_UDF_DEPTH: usize = 16;
-
-/// Whether the body of a SQL UDF calls an aggregate function, as
-/// [`CoreExprArena::contains_grouping_aggregate`] tells, also through the UDFs
-/// it calls. `load` loads a UDF by normalized name. SQL UDFs nested deeper
-/// than [`MAX_SQL_UDF_DEPTH`] are an error.
-pub(crate) fn sql_udf_aggregates(
-    body: &Expr,
-    name_resolution_ctx: &NameResolutionContext,
-    dialect: Dialect,
-    load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
-    depth: usize,
-) -> Result<bool> {
-    let ast_pool = AstPool::new();
-    let mut arena = CoreExprArena::new(&ast_pool, 0, name_resolution_ctx);
-    let root = arena.lower_ast_expr(body)?;
-    lowered_udf_aggregates(&arena, root, name_resolution_ctx, dialect, load, depth)
-}
-
-pub(super) fn lowered_udf_aggregates(
-    arena: &CoreExprArena<'_>,
-    root: CoreExprId,
-    name_resolution_ctx: &NameResolutionContext,
-    dialect: Dialect,
-    load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
-    depth: usize,
-) -> Result<bool> {
-    let mut aggregating = HashSet::new();
-    for name in arena.udf_call_names(root) {
-        let name = normalize_identifier(name, name_resolution_ctx).name;
-        let Some(udf) = load(&name)? else {
-            continue;
-        };
-        let aggregates = match sql_udf_body(&udf, dialect)? {
-            _ if udf.definition.is_aggregate() => true,
-            Some(_) if depth >= MAX_SQL_UDF_DEPTH => {
-                return Err(ErrorCode::SemanticError(format!(
-                    "SQL UDF nesting exceeds the maximum depth of {MAX_SQL_UDF_DEPTH} at `{name}`, the UDFs may call each other recursively"
-                )));
-            }
-            Some(nested) => {
-                sql_udf_aggregates(&nested, name_resolution_ctx, dialect, load, depth + 1)?
-            }
-            None => false,
-        };
-        if aggregates {
-            aggregating.insert(name);
-        }
-    }
-    Ok(arena.contains_grouping_aggregate(root, &UdafNames {
-        names: &aggregating,
-        name_resolution_ctx,
-    }))
-}
+pub(super) const MAX_SQL_UDF_DEPTH: usize = 16;
 
 impl CoreExprArena<'_> {
     /// `expr` with the script variable references it lowers to column references
@@ -1370,6 +1302,7 @@ mod tests {
     use databend_common_expression::types::NumberDataType;
 
     use super::*;
+    use crate::AstPool;
 
     fn lambda_udf(name: &str, parameters: &[&str], body: &str) -> UserDefinedFunction {
         UserDefinedFunction::create_lambda_udf(
@@ -1381,15 +1314,13 @@ mod tests {
     }
 
     fn aggregates(body: &str, udfs: &[UserDefinedFunction]) -> Result<bool> {
-        let body = parse_expr(&tokenize_sql(body)?, Dialect::PostgreSQL)?;
-        let mut load = |name: &str| Ok(udfs.iter().find(|udf| udf.name == name).cloned());
-        sql_udf_aggregates(
-            &body,
-            &NameResolutionContext::default(),
-            Dialect::PostgreSQL,
-            &mut load,
-            0,
-        )
+        let pool = AstPool::new();
+        let arena = CoreExprArena::new(&pool, 0, &crate::NameResolutionContext::default());
+        let cache = super::super::UdfCache::default();
+        cache.insert("root".into(), Some(lambda_udf("root", &["x"], body)));
+        cache.aggregates("root", &arena, None, Dialect::PostgreSQL, &mut |name| {
+            Ok(udfs.iter().find(|udf| udf.name == name).cloned())
+        })
     }
 
     #[test]

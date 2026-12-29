@@ -42,6 +42,7 @@ use super::CoreExprArena;
 use super::CoreExprId;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::definition::DefinitionKind;
 use super::scalar_fold::BoundScalar;
 use crate::BindContext;
 use crate::ColumnBinding;
@@ -299,7 +300,9 @@ where A: TypeCheckAdapter
         func_name: &str,
         args: &[CoreExprId],
     ) -> Result<BoundScalar> {
-        if self.scope.is_sql_udf() || self.bind_context.definition_scope.is_udf_query() {
+        if self.scope.definition_kind() == Some(DefinitionKind::SqlUdf)
+            || self.bind_context.definition_scope.is_udf_query()
+        {
             return Err(
                 ErrorCode::SemanticError("grouping() is not supported in a SQL UDF body")
                     .set_span(span),

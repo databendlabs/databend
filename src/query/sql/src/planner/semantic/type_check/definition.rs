@@ -45,6 +45,7 @@
 //! A SQL UDF subquery has a query scope of its own and captures only the
 //! definition's parameters. It cannot read a catalog table.
 
+use std::fmt;
 use std::sync::Arc;
 
 use databend_common_ast::Span;
@@ -73,6 +74,33 @@ use crate::binder::ParamId;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DefinitionKind {
+    SqlUdf,
+    MaskingPolicy,
+    VirtualComputedColumn,
+}
+
+impl DefinitionKind {
+    /// Row definitions cannot aggregate or contain subqueries, even through a SQL UDF.
+    fn is_row(self) -> bool {
+        match self {
+            Self::SqlUdf => false,
+            Self::MaskingPolicy | Self::VirtualComputedColumn => true,
+        }
+    }
+}
+
+impl fmt::Display for DefinitionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SqlUdf => "SQL UDF",
+            Self::MaskingPolicy => "masking policy",
+            Self::VirtualComputedColumn => "virtual computed column",
+        })
+    }
+}
+
 /// What a definition declares, which its body and every application of it
 /// share: its parameters, by normalized name and in order, and how it
 /// normalizes its names, the rule of its kind: that of a masking policy,
@@ -80,22 +108,18 @@ use crate::plans::ScalarExpr;
 /// the session for a SQL UDF, as where it is called.
 #[derive(Clone)]
 pub(crate) struct DefinitionSignature {
-    /// What kind of definition it is, such as `masking policy`, for errors.
-    kind: &'static str,
+    kind: DefinitionKind,
     params: Arc<[String]>,
     names: NameResolutionContext,
     /// For a compatible definition, how the names of its body that are no
     /// parameter are normalized, which stand for the columns of the table it
     /// is applied to, see `ImplicitParams`.
     implicit_names: Option<NameResolutionContext>,
-    /// SQL UDFs may aggregate and contain table-free subqueries; other
-    /// definitions in this module are evaluated per row.
-    sql_udf: bool,
 }
 
 impl DefinitionSignature {
-    pub(crate) fn new(
-        kind: &'static str,
+    pub(super) fn new(
+        kind: DefinitionKind,
         params: Arc<[String]>,
         names: NameResolutionContext,
     ) -> Self {
@@ -104,14 +128,6 @@ impl DefinitionSignature {
             params,
             names,
             implicit_names: None,
-            sql_udf: false,
-        }
-    }
-
-    pub(super) fn sql_udf(params: Arc<[String]>, names: NameResolutionContext) -> Self {
-        Self {
-            sql_udf: true,
-            ..Self::new("SQL UDF", params, names)
         }
     }
 
@@ -170,7 +186,7 @@ impl<'a> CoreDefinition<'a> {
             names,
         );
         let root = arena.lower_ast_expr(body)?;
-        if !signature.sql_udf
+        if signature.kind.is_row()
             && let Some(span) = arena.nodes.iter().find_map(|node| match node {
                 CoreExpr::Subquery { span, .. } => Some(*span),
                 _ => None,
@@ -182,7 +198,7 @@ impl<'a> CoreDefinition<'a> {
             ))
             .set_span(span));
         }
-        if !signature.sql_udf
+        if signature.kind.is_row()
             && let Some(span) = arena.nodes.iter().find_map(|node| match node {
                 CoreExpr::AggregateFunction { span, .. } => Some(*span),
                 _ => None,
@@ -207,17 +223,12 @@ impl<'a> CoreDefinition<'a> {
 
     pub(super) fn aggregates(
         &self,
+        cache: &super::UdfCache,
+        name: &str,
         dialect: Dialect,
         load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
     ) -> Result<bool> {
-        super::udf::lowered_udf_aggregates(
-            &self.arena,
-            self.root,
-            self.signature.names(),
-            dialect,
-            load,
-            0,
-        )
+        cache.aggregates(name, &self.arena, Some(self.root), dialect, load)
     }
 
     /// The implicit parameters of a compatible definition, which stand for
@@ -272,7 +283,7 @@ impl<'a> CoreDefinition<'a> {
 pub(super) struct BindingScope {
     pub(super) kind: ScopeKind,
     /// A row definition's restrictions also apply inside the SQL UDFs it calls.
-    row_definition: Option<&'static str>,
+    row_definition: Option<DefinitionKind>,
     /// Where the node being bound is written, for the names of the
     /// expressions built while binding it, see `TypeChecker::with_name_env`.
     pub(super) written_at: Option<Arc<NameEnv>>,
@@ -299,10 +310,17 @@ pub(super) struct DefinitionBinding {
     parameter_uses: Vec<ParameterUse>,
 }
 
+/// Relative to the call site, which may itself be inside an aggregate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArgumentPhase {
+    Current,
+    BeforeAggregate,
+}
+
 #[derive(Clone, Copy)]
 struct ParameterUse {
     param: ParamId,
-    before_aggregate: bool,
+    phase: ArgumentPhase,
 }
 
 /// One bound form of a SQL UDF argument and the caller's parameters it reads.
@@ -331,12 +349,11 @@ pub(super) enum DefinitionArgument {
 }
 
 impl DefinitionArgument {
-    fn phased_value(&self, before_aggregate: bool) -> Option<&PhasedArgument> {
+    fn phased_value(&self, phase: ArgumentPhase) -> Option<&PhasedArgument> {
         match self {
-            Self::Phased { before, current } => Some(if before_aggregate {
-                before.as_ref().unwrap_or(current)
-            } else {
-                current
+            Self::Phased { before, current } => Some(match phase {
+                ArgumentPhase::Current => current,
+                ArgumentPhase::BeforeAggregate => before.as_ref().unwrap_or(current),
             }),
             _ => None,
         }
@@ -347,10 +364,10 @@ impl DefinitionBinding {
     /// The query can correlate on parameters, not on names of the caller.
     pub(super) fn query_scope(
         &self,
-        before_aggregate: bool,
+        phase: ArgumentPhase,
         depth: usize,
     ) -> Result<DefinitionScope> {
-        if !self.signature.sql_udf {
+        if self.signature.kind.is_row() {
             return Err(ErrorCode::Internal("subquery in a row definition"));
         }
         let args = self
@@ -362,7 +379,7 @@ impl DefinitionBinding {
             .map(|(name, arg)| {
                 let value = match arg {
                     Ok(arg) => arg
-                        .phased_value(before_aggregate)
+                        .phased_value(phase)
                         .expect("SQL UDF uses phased arguments")
                         .value
                         .clone()
@@ -376,14 +393,14 @@ impl DefinitionBinding {
     }
 
     fn selected_argument_uses(&self) -> Result<Vec<ParameterUse>> {
-        if !self.signature.sql_udf {
+        if self.signature.kind != DefinitionKind::SqlUdf {
             return Ok(Vec::new());
         }
         let mut phases = vec![None; self.signature.params.len()];
         for usage in &self.parameter_uses {
             let position = usage.param.position();
-            if let Some(previous) = phases[position].replace(usage.before_aggregate)
-                && previous != usage.before_aggregate
+            if let Some(previous) = phases[position].replace(usage.phase)
+                && previous != usage.phase
             {
                 let name = &self.signature.params[position];
                 return Err(ErrorCode::SemanticError(format!(
@@ -396,7 +413,7 @@ impl DefinitionBinding {
             let argument = argument
                 .as_ref()
                 .map_err(Clone::clone)?
-                .phased_value(phase.unwrap_or(false))
+                .phased_value(phase.unwrap_or(ArgumentPhase::Current))
                 .expect("SQL UDF uses phased arguments");
             if phase.is_some() {
                 uses.extend_from_slice(&argument.parameter_uses);
@@ -421,20 +438,15 @@ impl BindingScope {
 
     /// The kind of the definition being applied, such as `masking policy`, if
     /// the scope is the body of one.
-    pub(super) fn definition_kind(&self) -> Option<&'static str> {
+    pub(super) fn definition_kind(&self) -> Option<DefinitionKind> {
         match &self.kind {
             ScopeKind::Definition(binding) => Some(binding.signature.kind),
             ScopeKind::Query => None,
         }
     }
 
-    pub(super) fn is_sql_udf(&self) -> bool {
-        matches!(&self.kind, ScopeKind::Definition(binding) if binding.signature.sql_udf)
-    }
-
-    /// The kind of the definition being applied if its body may not
-    /// aggregate.
-    pub(super) fn row_definition(&self) -> Option<&'static str> {
+    /// The enclosing row definition, including when inside a SQL UDF it calls.
+    pub(super) fn row_definition(&self) -> Option<DefinitionKind> {
         self.row_definition
     }
 }
@@ -442,7 +454,7 @@ impl BindingScope {
 /// An aggregate in the body of a definition of `kind`, which is evaluated for
 /// each row where it is applied. An aggregating UDF called in the body is
 /// found where the call is bound, see `TypeChecker::resolve_udf_call`.
-pub(super) fn aggregate_in_definition(kind: &str) -> ErrorCode {
+pub(super) fn aggregate_in_definition(kind: DefinitionKind) -> ErrorCode {
     ErrorCode::SemanticError(format!(
         "aggregate functions are not supported in the body of a {kind}: it is evaluated for each row"
     ))
@@ -468,6 +480,14 @@ where A: TypeCheckAdapter
         )
     }
 
+    pub(super) fn argument_phase(&self) -> ArgumentPhase {
+        if self.in_aggregate_argument() {
+            ArgumentPhase::BeforeAggregate
+        } else {
+            ArgumentPhase::Current
+        }
+    }
+
     /// Keep reads made by this form separate until the callee selects it.
     pub(super) fn bind_argument_form(
         &mut self,
@@ -490,7 +510,7 @@ where A: TypeCheckAdapter
                     .into_iter()
                     .map(|position| ParameterUse {
                         param: ParamId::new(position),
-                        before_aggregate: false,
+                        phase: ArgumentPhase::Current,
                     })
                     .collect(),
             };
@@ -510,7 +530,7 @@ where A: TypeCheckAdapter
     pub(super) fn record_query_parameter_uses(
         &mut self,
         query_scope: &DefinitionScope,
-        before_aggregate: bool,
+        phase: ArgumentPhase,
     ) {
         if let ScopeKind::Definition(binding) = &mut self.scope.kind {
             let uses = query_scope
@@ -520,7 +540,7 @@ where A: TypeCheckAdapter
                 .parameter_uses
                 .extend(uses.lock().iter().map(|&position| ParameterUse {
                     param: ParamId::new(position),
-                    before_aggregate,
+                    phase,
                 }));
         }
     }
@@ -534,6 +554,7 @@ where A: TypeCheckAdapter
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         // The body, and the expressions built while binding it, are in the
         // definition, not where it is applied.
+        let kind = definition.signature.kind;
         let scope = BindingScope {
             kind: ScopeKind::Definition(DefinitionBinding {
                 signature: definition.signature.clone(),
@@ -541,10 +562,7 @@ where A: TypeCheckAdapter
                 arguments,
                 parameter_uses: Vec::new(),
             }),
-            row_definition: self
-                .scope
-                .row_definition
-                .or_else(|| (!definition.signature.sql_udf).then_some(definition.signature.kind)),
+            row_definition: self.scope.row_definition.or(kind.is_row().then_some(kind)),
             written_at: None,
         };
         let outer = std::mem::replace(&mut self.scope, scope);
@@ -576,7 +594,7 @@ where A: TypeCheckAdapter
         column_ref: &ColumnRef,
         param: ParamId,
     ) -> Result<(ScalarExpr, DataType)> {
-        let before_aggregate = self.in_aggregate_argument();
+        let phase = self.argument_phase();
         let (argument, parameter_uses) = match &mut self.scope.kind {
             ScopeKind::Definition(binding) => (
                 binding.arguments.get(param.position()),
@@ -596,11 +614,8 @@ where A: TypeCheckAdapter
             Some(Ok(DefinitionArgument::Column(column))) => column.clone(),
             Some(Ok(DefinitionArgument::Expr(value))) => return Ok((**value).clone()),
             Some(Ok(arg @ DefinitionArgument::Phased { .. })) => {
-                let arg = arg.phased_value(before_aggregate).unwrap();
-                parameter_uses.push(ParameterUse {
-                    param,
-                    before_aggregate,
-                });
+                let arg = arg.phased_value(phase).unwrap();
+                parameter_uses.push(ParameterUse { param, phase });
                 return arg
                     .value
                     .clone()
