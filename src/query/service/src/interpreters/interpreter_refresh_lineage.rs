@@ -170,19 +170,6 @@ impl ViewEntry {
         )
     }
 
-    fn skipped_for_unknown_definition(
-        &self,
-        skipped_kinds: Option<&BTreeSet<String>>,
-    ) -> Option<RefreshResult> {
-        let skipped_kinds = skipped_kinds?;
-        skipped_kinds.contains(self.kind.lineage_kind()).then(|| {
-            self.skipped_result(
-                "existing definition lineage uses an unsupported format; existing lineage kept"
-                    .to_string(),
-            )
-        })
-    }
-
     fn skipped_result(&self, reason: String) -> RefreshResult {
         RefreshResult {
             object_domain: self.kind.object_type(),
@@ -196,6 +183,16 @@ impl ViewEntry {
             error: Some(reason),
         }
     }
+}
+
+fn has_unknown_definition(
+    kind: ViewKind,
+    target_key: &str,
+    skipped_kinds_by_key: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    skipped_kinds_by_key
+        .get(target_key)
+        .is_some_and(|kinds| kinds.contains(kind.lineage_kind()))
 }
 
 struct RefreshResult {
@@ -695,10 +692,11 @@ impl Interpreter for RefreshLineageInterpreter {
                 let target_key = view.target_key();
                 // Reconciliation treats missing edges as absent, so it needs a complete set of
                 // this object's definition edges. Unrelated lineage kinds are not reconciled.
-                if let Some(result) = view
-                    .skipped_for_unknown_definition(existing.skipped_kinds_by_key.get(&target_key))
-                {
-                    results.push(result);
+                if has_unknown_definition(view.kind, &target_key, &existing.skipped_kinds_by_key) {
+                    results.push(view.skipped_result(
+                        "existing definition lineage uses an unsupported format; existing lineage kept"
+                            .to_string(),
+                    ));
                     continue;
                 }
 
@@ -793,37 +791,21 @@ mod tests {
 
     #[test]
     fn test_refresh_skips_only_targets_with_unknown_definition_edges() {
-        let view = |table_id, name: &str| ViewEntry {
-            kind: ViewKind::View,
-            database: "db".to_string(),
-            name: name.to_string(),
-            table_id,
-            created_on: 0,
-            query: None,
-            definition_scope: DefinitionScope::from_stored_options(&Default::default()),
-            logical_schema: None,
-            source_table_id: None,
-        };
-        let unsupported = view(42, "unsupported");
-        let unrelated = view(43, "unrelated");
-        let readable = view(44, "readable");
         let skipped_kinds_by_key = BTreeMap::from([
             (
-                unsupported.target_key(),
+                "VIEW::ID::42".to_string(),
                 BTreeSet::from(["CREATE_VIEW".to_string()]),
             ),
-            (unrelated.target_key(), BTreeSet::from(["DML".to_string()])),
+            (
+                "VIEW::ID::43".to_string(),
+                BTreeSet::from(["DML".to_string()]),
+            ),
         ]);
-        let skipped = |view: &ViewEntry| {
-            view.skipped_for_unknown_definition(skipped_kinds_by_key.get(&view.target_key()))
-        };
+        let skipped = |key| has_unknown_definition(ViewKind::View, key, &skipped_kinds_by_key);
 
-        let result = skipped(&unsupported).expect("cannot reconcile an incomplete definition");
-        assert_eq!(result.object_name, "unsupported");
-        assert_eq!(result.status, "SKIPPED");
-        assert_eq!((result.upsert_count, result.delete_count), (0, 0));
-        assert!(skipped(&unrelated).is_none());
-        assert!(skipped(&readable).is_none());
+        assert!(skipped("VIEW::ID::42"));
+        assert!(!skipped("VIEW::ID::43"));
+        assert!(!skipped("VIEW::ID::44"));
     }
 
     #[test]

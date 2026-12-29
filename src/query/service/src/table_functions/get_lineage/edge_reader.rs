@@ -891,12 +891,9 @@ mod tests {
                         "source_catalog_type" | "target_catalog_type" => "DEFAULT".to_string(),
                         _ => "x".to_string(),
                     };
-                    (
-                        string_type(),
-                        StringType::from_opt_data(
-                            rows.iter().map(|row| Some(value(row))).collect(),
-                        ),
-                    )
+                    let values: Vec<Option<String>> =
+                        rows.iter().map(|row| Some(value(row))).collect();
+                    (string_type(), StringType::from_opt_data(values))
                 }
             };
             fields.push(TableField::new(name, data_type));
