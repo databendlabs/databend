@@ -107,7 +107,12 @@ impl Merge {
         let mut builder = Builder::default();
         let mut seqs = Vec::new();
         let mut approximate = false;
+        let mut processed = 0usize;
         while let Some(Reverse((key, i))) = heap.pop() {
+            if processed.is_multiple_of(super::MERGE_CHECK_INTERVAL) {
+                check_index_worker(ctx.as_ref())?;
+            }
+            processed += 1;
             if key >= self.hi {
                 break;
             }

@@ -42,6 +42,7 @@ use uuid::Uuid;
 
 use super::IndexObject;
 use super::IndexWrite;
+use super::catch_index_panic;
 use super::index_version;
 use super::run_index_task;
 use super::until_aborted;
@@ -360,19 +361,17 @@ impl SecondaryIndexRefresh {
         let generator = self.base().meta_location_generator();
         let segments_location =
             generator.gen_secondary_index_location(self.write(), IndexObject::Segments);
-        write_segments(&operator, segments_location.clone(), &new_segments).await?;
         created.push(segments_location.0.clone());
-        let mut writer = BlocksWriter::create(
-            &operator,
-            generator.gen_secondary_index_location(self.write(), IndexObject::Blocks),
-        )
-        .await?;
+        write_segments(&operator, segments_location.clone(), &new_segments).await?;
+        let blocks_location =
+            generator.gen_secondary_index_location(self.write(), IndexObject::Blocks);
+        created.push(blocks_location.0.clone());
+        let mut writer = BlocksWriter::create(&operator, blocks_location).await?;
         if let Err(e) = writer.push(&merged.rows).await {
             writer.abort().await;
             return Err(e);
         }
         let (blocks_location, blocks_footer_offset) = writer.finish().await?;
-        created.push(blocks_location.0.clone());
         let blocks = merged
             .added
             .into_iter()
@@ -477,10 +476,11 @@ impl SecondaryIndexRefresh {
         run_index_task(async move {
             let mut created = Vec::new();
             let mut submitted = false;
-            let result = until_aborted(
+            // A coordinator allocation failure must also reach the cleanup below.
+            let result = catch_index_panic(until_aborted(
                 ctx.as_ref(),
                 self.execute_inner(ctx.clone(), workers.as_ref(), &mut submitted, &mut created),
-            )
+            ))
             .await;
             if let Err(e) = &result
                 && (!submitted || is_definite_meta_rejection(e))

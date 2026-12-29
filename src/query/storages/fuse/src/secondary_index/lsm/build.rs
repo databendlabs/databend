@@ -53,6 +53,7 @@ use super::manifest::SstMeta;
 use super::sst::Builder;
 use super::sst::SST_BYTES;
 use crate::FuseTable;
+use crate::operations::RayonContext;
 use crate::secondary_index::IndexObject;
 use crate::secondary_index::IndexWrite;
 use crate::secondary_index::check_index_worker;
@@ -334,7 +335,7 @@ pub(super) async fn flush(
     let location = table
         .meta_location_generator()
         .gen_secondary_index_location(write, IndexObject::Posting);
-    let (file, data) = std::mem::take(builder).finish(location)?;
+    let (file, data) = std::mem::take(builder).finish(location, || check_index_worker(ctx))?;
     // Encoding can outlive the request. Check again before issuing the PUT.
     check_index_worker(ctx)?;
     table.get_operator().write(&file.location.0, data).await?;
@@ -409,7 +410,12 @@ pub(crate) struct BuildStats {
 
 /// Merge keys in `[lo, hi)` directly from `columns` without copying bytes.
 /// `columns` must be sorted in strictly ascending `seq` order.
-fn merge_range_into_builders(columns: &[Keys], lo: &[u8], hi: &[u8]) -> Vec<Builder> {
+fn merge_range_into_builders(
+    ctx: &dyn TableContext,
+    columns: &[Keys],
+    lo: &[u8],
+    hi: &[u8],
+) -> Result<Vec<Builder>> {
     let mut heap = BinaryHeap::new();
     let mut ends = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
@@ -422,7 +428,12 @@ fn merge_range_into_builders(columns: &[Keys], lo: &[u8], hi: &[u8]) -> Vec<Buil
     let mut finished = Vec::new();
     let mut builder = Builder::default();
     let mut seqs = Vec::new();
+    let mut processed = 0usize;
     while let Some(Reverse((key, i, row))) = heap.pop() {
+        if processed.is_multiple_of(super::MERGE_CHECK_INTERVAL) {
+            check_index_worker(ctx)?;
+        }
+        processed += 1;
         let col = &columns[i];
         seqs.push(col.seq);
         if row + 1 < ends[i] {
@@ -439,7 +450,7 @@ fn merge_range_into_builders(columns: &[Keys], lo: &[u8], hi: &[u8]) -> Vec<Buil
     if !builder.is_empty() {
         finished.push(builder);
     }
-    finished
+    Ok(finished)
 }
 
 fn partitions_bounded(mut samples: Vec<Key>, lo: Key, hi: Key, parts: usize) -> Vec<(Key, Key)> {
@@ -547,20 +558,23 @@ async fn build_blocks_local(
                 } else {
                     vec![(lo, hi)]
                 };
-                let builders: Vec<Builder> = if sub_ranges.len() > 1 {
+                let merge = |(lo, hi): &(Key, Key)| {
+                    merge_range_into_builders(ctx.as_ref(), &columns, lo, hi)
+                };
+                let builders = if sub_ranges.len() > 1 {
+                    let worker = RayonContext::capture();
                     sub_ranges
-                        .into_par_iter()
-                        .flat_map(|(slo, shi)| merge_range_into_builders(&columns, &slo, &shi))
-                        .collect()
+                        .par_iter()
+                        .map(|range| worker.run(|| merge(range)))
+                        .collect::<Result<Vec<_>>>()?
                 } else {
-                    let (slo, shi) = &sub_ranges[0];
-                    merge_range_into_builders(&columns, slo, shi)
+                    vec![merge(&sub_ranges[0])?]
                 };
                 // Pack ordered disjoint sub-builders into full SSTs without
                 // exceeding `2 * SST_BYTES` per SST.
                 let mut packed = Vec::new();
                 let mut cur = Builder::default();
-                for b in builders {
+                for b in builders.into_iter().flatten() {
                     if !cur.is_empty()
                         && cur.estimated_bytes() + b.estimated_bytes() >= 2 * SST_BYTES
                     {

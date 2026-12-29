@@ -30,6 +30,9 @@ use databend_common_exception::Result;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+// Bound the work between cancellation and memory checks in both posting merges.
+const MERGE_CHECK_INTERVAL: usize = 8192;
+
 fn invalid(reason: impl std::fmt::Display) -> ErrorCode {
     ErrorCode::StorageOther(format!("invalid secondary index: {reason}"))
 }

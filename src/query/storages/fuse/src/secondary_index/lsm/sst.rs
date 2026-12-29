@@ -52,6 +52,7 @@ use super::query::Query;
 use super::serialize;
 use super::verify;
 use crate::io::SecondaryIndexCache;
+use crate::operations::RayonContext;
 
 pub const SST_BYTES: usize = 64 << 20;
 const BLOCK_BYTES: usize = 48 << 10;
@@ -109,21 +110,29 @@ struct Index {
 }
 
 impl Index {
+    fn page_keys(&self) -> impl Iterator<Item = &Key> {
+        let blocks = if self.blocks.len() > PAGE_BLOCKS {
+            self.blocks.as_slice()
+        } else {
+            &[]
+        };
+        blocks
+            .chunks(PAGE_BLOCKS)
+            .map(|page| &page.last().unwrap().last)
+    }
+
     // All probe and merge paths rely on a nonempty fence index and one
     // filter per group of data blocks, including the final partial group.
     fn decode(bytes: &[u8], meta: &SstMeta) -> Result<Self> {
         let index: Self = deserialize(bytes)?;
         let blocks = &index.blocks;
-        let page_count = if blocks.len() > PAGE_BLOCKS {
-            blocks.len().div_ceil(PAGE_BLOCKS)
-        } else {
-            0
-        };
         if blocks.last().is_none_or(|f| f.last != meta.max_key)
-            || index.pages.len() != page_count
             || index.filters.len() != blocks.len().div_ceil(FILTER_BLOCKS)
         {
             return Err(invalid("inconsistent SST fence or filter count"));
+        }
+        if !index.pages.iter().eq(index.page_keys()) {
+            return Err(invalid("inconsistent SST page index"));
         }
         let overflow_len = meta
             .filter_offset
@@ -153,27 +162,12 @@ impl Index {
     }
 }
 
-fn compress_with(
-    data: &[u8],
-    zstd: bool,
-    compressor: &mut Option<zstd::bulk::Compressor<'_>>,
-) -> Result<Vec<u8>> {
-    Ok(checked(if zstd {
-        let comp = match compressor {
-            Some(c) => c,
-            None => compressor.insert(zstd::bulk::Compressor::new(1)?),
-        };
-        comp.compress(data)?
-    } else {
-        lz4_flex::compress_prepend_size(data)
-    }))
-}
-
 fn decompress(bytes: &[u8], zstd: bool) -> Result<Vec<u8>> {
     let bytes = verify(bytes)?;
     if zstd {
         Ok(zstd::stream::decode_all(bytes)?)
     } else {
+        // Earlier level-0 and level-1 SSTs used size-prefixed LZ4.
         lz4_flex::decompress_size_prepended(bytes).map_err(invalid)
     }
 }
@@ -352,12 +346,15 @@ impl Builder {
         self.associated.merge_from(&other.associated);
     }
 
-    pub fn finish(self, location: Location) -> Result<(SstMeta, Vec<u8>)> {
+    pub fn finish(
+        self,
+        location: Location,
+        check: impl Fn() -> Result<()> + Sync,
+    ) -> Result<(SstMeta, Vec<u8>)> {
         if self.associated.is_empty() {
             return Err(invalid("empty SST"));
         }
         let base = self.associated.min;
-        let zstd = true;
         let mut meta = SstMeta {
             location,
             base_block_seq: base,
@@ -365,7 +362,7 @@ impl Builder {
             max_block_seq: self.associated.max,
             num_keys: self.ends.len() as u64,
             num_postings: self.postings.len() as u64,
-            zstd,
+            zstd: true,
             ..Default::default()
         };
         let n = self.postings.len();
@@ -431,7 +428,11 @@ impl Builder {
                 base,
                 saturate_associated,
                 |body| {
-                    let compressed = compress_with(&body, zstd, &mut overflow_comp)?;
+                    let compressor = match &mut overflow_comp {
+                        Some(c) => c,
+                        None => overflow_comp.insert(zstd::bulk::Compressor::new(1)?),
+                    };
+                    let compressed = checked(compressor.compress(&body)?);
                     let handle = Handle::append(&mut overflow, &compressed)?;
                     Ok((handle.offset, handle.len))
                 },
@@ -439,6 +440,7 @@ impl Builder {
             (k, p) = (end, count);
             let last = end == self.keys.len();
             if block.bytes.len() >= BLOCK_BYTES || last {
+                check()?;
                 let (raw, last_key) = std::mem::take(&mut block).into_raw();
                 raw_blocks.push((raw, last_key, overflow.len() as u64));
                 if raw_blocks.len().is_multiple_of(FILTER_BLOCKS) || last {
@@ -447,57 +449,50 @@ impl Builder {
             }
         }
 
-        let (compressed_blocks, encoded_filters): (Result<Vec<BlockParts>>, Result<Vec<Vec<u8>>>) =
-            if raw_blocks.len() >= 16 {
-                let chunk_size = raw_blocks
-                    .len()
-                    .div_ceil(rayon::current_num_threads().max(1))
-                    .max(4);
-                rayon::join(
-                    || {
-                        let chunks: Result<Vec<Vec<BlockParts>>> = raw_blocks
-                            .par_chunks(chunk_size)
-                            .map(|chunk| {
-                                let mut comp = None;
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for (raw, last_key, overflow_end) in chunk {
-                                    let c = compress_with(raw, zstd, &mut comp)?;
-                                    out.push((c, last_key.clone(), *overflow_end));
-                                }
-                                Ok(out)
-                            })
-                            .collect();
-                        Ok(chunks?.into_iter().flatten().collect())
-                    },
-                    || {
-                        filter_hashes
-                            .into_par_iter()
-                            .map(|h| Partition::build(h, true).encode())
-                            .collect()
-                    },
-                )
-            } else {
-                let mut comp = None;
-                let blocks = raw_blocks
-                    .into_iter()
-                    .map(|(raw, last_key, overflow_end)| {
-                        Ok((
-                            compress_with(&raw, zstd, &mut comp)?,
-                            last_key,
-                            overflow_end,
-                        ))
-                    })
-                    .collect();
-                let filters = filter_hashes
-                    .into_iter()
-                    .map(|h| Partition::build(h, true).encode())
-                    .collect();
-                (blocks, filters)
-            };
+        let compress = |chunk: &mut [BlockParts]| -> Result<()> {
+            let mut compressor = zstd::bulk::Compressor::new(1)?;
+            for (data, _, _) in chunk {
+                check()?;
+                *data = checked(compressor.compress(data)?);
+            }
+            Ok(())
+        };
+        let encode_filter = |hashes| {
+            check()?;
+            Partition::build(hashes, true).encode()
+        };
+        let encoded_filters = if raw_blocks.len() >= 16 {
+            let chunk_size = raw_blocks
+                .len()
+                .div_ceil(rayon::current_num_threads().max(1))
+                .max(4);
+            let worker = RayonContext::capture();
+            let (blocks, filters) = rayon::join(
+                || {
+                    raw_blocks
+                        .par_chunks_mut(chunk_size)
+                        .try_for_each(|chunk| worker.run(|| compress(chunk)))
+                },
+                || {
+                    filter_hashes
+                        .into_par_iter()
+                        .map(|hashes| worker.run(|| encode_filter(hashes)))
+                        .collect::<Result<Vec<_>>>()
+                },
+            );
+            blocks?;
+            filters?
+        } else {
+            compress(&mut raw_blocks)?;
+            filter_hashes
+                .into_iter()
+                .map(encode_filter)
+                .collect::<Result<Vec<_>>>()?
+        };
 
         let mut index = Index::default();
         let mut data = Vec::new();
-        for (compressed, last_key, overflow_end) in compressed_blocks? {
+        for (compressed, last_key, overflow_end) in raw_blocks {
             let handle = Handle::append(&mut data, &compressed)?;
             index.blocks.push(Fence {
                 last: last_key,
@@ -506,16 +501,10 @@ impl Builder {
             });
         }
         let mut filters = Vec::new();
-        for encoded in encoded_filters? {
+        for encoded in encoded_filters {
             index.filters.push(Handle::append(&mut filters, &encoded)?);
         }
-        if index.blocks.len() > PAGE_BLOCKS {
-            index.pages = index
-                .blocks
-                .chunks(PAGE_BLOCKS)
-                .map(|page| page.last().unwrap().last.clone())
-                .collect();
-        }
+        index.pages = index.page_keys().cloned().collect();
         meta.overflow_offset = data.len() as u64;
         data.extend(overflow);
         meta.filter_offset = data.len() as u64;
@@ -1102,6 +1091,9 @@ impl Cursor {
 mod tests {
     use std::sync::Arc;
 
+    use databend_common_base::runtime::MemStat;
+    use databend_common_base::runtime::ThreadTracker;
+    use databend_common_exception::ErrorCode;
     use databend_common_expression::ColumnRef;
     use databend_common_expression::Constant;
     use databend_common_expression::Expr;
@@ -1160,7 +1152,7 @@ mod tests {
     fn reject_incomplete_fence_and_filter_indexes() -> Result<()> {
         let mut builder = Builder::default();
         builder.push(&key("k"), &[1], false);
-        let (meta, data) = builder.finish(("bad".into(), 1))?;
+        let (meta, data) = builder.finish(("bad".into(), 1), || Ok(()))?;
         let mut index = Index::decode(
             &data[meta.index_offset as usize..data.len() - FOOTER],
             &meta,
@@ -1175,6 +1167,67 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reject_inconsistent_page_fences() -> Result<()> {
+        let count = PAGE_BLOCKS + 1;
+        let mut index = Index {
+            blocks: (0..count)
+                .map(|i| Fence {
+                    last: (i as u32).to_be_bytes().to_vec(),
+                    overflow_end: 0,
+                    handle: Handle {
+                        offset: i as u64,
+                        len: 1,
+                    },
+                })
+                .collect(),
+            filters: (0..count.div_ceil(FILTER_BLOCKS))
+                .map(|i| Handle {
+                    offset: i as u64,
+                    len: 1,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        index.pages = index.page_keys().cloned().collect();
+        let meta = SstMeta {
+            max_key: index.blocks.last().unwrap().last.clone(),
+            overflow_offset: count as u64,
+            filter_offset: count as u64,
+            filter_len: index.filters.len() as u64,
+            index_offset: (count + index.filters.len()) as u64,
+            ..Default::default()
+        };
+        Index::decode(&serialize(&index)?, &meta)?;
+        index.pages.swap(0, 1);
+        assert!(Index::decode(&serialize(&index)?, &meta).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_encode_checks_cancellation_under_the_query_tracker() {
+        let mut builder = Builder::default();
+        for i in 0..24_000u32 {
+            let mut key = [i as u8; MAX_KEY];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            builder.push(&key, &[1], false);
+        }
+        let stat = MemStat::create("encode".into());
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.mem_stat = Some(stat.clone());
+        let _guard = ThreadTracker::tracking(payload);
+        let err = builder
+            .finish(("parallel".into(), 1), || {
+                if rayon::current_thread_index().is_some() {
+                    assert!(Arc::ptr_eq(ThreadTracker::mem_stat().unwrap(), &stat));
+                    return Err(ErrorCode::aborting());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ABORTED_QUERY);
+    }
+
     #[tokio::test]
     async fn cold_bypass_and_warm_data() -> Result<()> {
         let op = Operator::new(Memory::default())?.finish();
@@ -1182,7 +1235,7 @@ mod tests {
         for i in 0..15 {
             builder.push(&key(&format!("{i:02}")), &[i], false);
         }
-        let (meta, bytes) = builder.finish(("tiny".into(), 1))?;
+        let (meta, bytes) = builder.finish(("tiny".into(), 1), || Ok(()))?;
         assert!(meta.filter_len >= meta.overflow_offset);
         op.write("tiny", bytes).await?;
         let probe = Probe {
@@ -1214,7 +1267,7 @@ mod tests {
         builder.push(&key("b"), &(0..900).collect::<Vec<_>>(), false);
         let long = "z".repeat(33);
         builder.push(&key(&long), &[7], false);
-        let (meta, mut bytes) = builder.finish(("base".into(), 1))?;
+        let (meta, mut bytes) = builder.finish(("base".into(), 1), || Ok(()))?;
         assert_eq!(meta.block_sample.len(), SAMPLE);
         assert!(meta.filter_offset > meta.overflow_offset);
         assert_eq!(footer(&meta).len(), FOOTER);
@@ -1273,7 +1326,7 @@ mod tests {
         for (i, &seq) in sparse_seqs.iter().enumerate() {
             builder.push(&key(&format!("k{i:03}")), &[seq], false);
         }
-        let (meta, bytes) = builder.finish(("sparse".into(), 1))?;
+        let (meta, bytes) = builder.finish(("sparse".into(), 1), || Ok(()))?;
         op.write("sparse", bytes).await?;
         let live: RoaringTreemap = (0..=10_000).collect();
         let probe = Probe {
@@ -1301,7 +1354,7 @@ mod tests {
         right.push(&key("c"), &[2, 4], false);
         right.push(&key("d"), &[5], false);
         left.append_sorted(right);
-        let (meta, bytes) = left.finish(("combined".into(), 1))?;
+        let (meta, bytes) = left.finish(("combined".into(), 1), || Ok(()))?;
         assert_eq!(meta.num_keys, 4);
         assert_eq!(meta.num_postings, 6);
         assert_eq!(meta.min_block_seq, 1);

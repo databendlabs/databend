@@ -20,11 +20,13 @@ mod predicate;
 mod prune;
 mod refresh;
 mod vacuum;
+use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_base::runtime::defer;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_exception::ResultExt;
 use databend_common_expression::ColumnId;
 use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_common_pipeline_transforms::MemorySettings;
@@ -44,12 +46,23 @@ pub use refresh::maintain_index;
 use uuid::Uuid;
 pub use vacuum::protected_secondary_index_files;
 
+// The allocator records limit failures in thread-local state. Convert the
+// panic where the future is polled, before Tokio turns it into a JoinError.
+async fn catch_index_panic<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
+    CatchUnwindFuture::create(task)
+        .await
+        .with_context(|| "maintaining a SECONDARY index")
+        .flatten()
+}
+
 /// Dropping a shard, including one discarded by a failed sibling, must
 /// abort its children instead of detaching them on the global runtime.
 async fn run_index_task<T: Send + 'static>(
     task: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    let handle = GlobalQueryRuntime::instance().runtime().spawn(task);
+    let handle = GlobalQueryRuntime::instance()
+        .runtime()
+        .spawn(catch_index_panic(task));
     let abort = handle.abort_handle();
     let _abort_on_drop = defer(move || abort.abort());
     handle.await?

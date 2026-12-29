@@ -21,8 +21,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use databend_common_base::runtime::ThreadTracker;
-use databend_common_base::runtime::catch_unwind;
-use databend_common_base::runtime::take_alloc_error_panic;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::split_prefix;
@@ -58,6 +56,7 @@ use super::parquet_rows_fetcher::decoded_block_cache_bytes_for_memory_limit;
 use super::parquet_rows_fetcher::segment_cache_bytes_for_memory_limit;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
+use crate::operations::RayonContext;
 
 type RowFetcher = Box<dyn Fn(Arc<InputPort>, Arc<OutputPort>) -> Result<ProcessorPtr>>;
 
@@ -134,32 +133,12 @@ impl RowFetchSemaphores {
             return items.into_iter().map(op).collect();
         }
         let pool = self.get_or_init_decode_pool()?;
-        let payload = Arc::new(ThreadTracker::new_tracking_payload());
+        let worker = RayonContext::capture();
         pool.install(|| {
             items
                 .into_par_iter()
                 .with_max_len(1)
-                .map(|item| {
-                    let guard = ThreadTracker::tracking_inner(payload.clone());
-                    if ThreadTracker::is_interrupted() {
-                        drop(guard);
-                        ThreadTracker::flush_worker_memory();
-                        return Err(ErrorCode::AbortedQuery(
-                            "Aborted query, because the processor is interrupted",
-                        ));
-                    }
-                    let res = catch_unwind(|| op(item)).flatten();
-                    let flush_res = guard.flush();
-                    ThreadTracker::replace_error_message(None);
-                    take_alloc_error_panic();
-                    drop(guard);
-                    ThreadTracker::flush_worker_memory();
-                    let out = res?;
-                    if let Err(out_of_limit) = flush_res {
-                        return Err(ErrorCode::MemoryExceedsLimit(format!("{out_of_limit:?}")));
-                    }
-                    Ok(out)
-                })
+                .map(|item| worker.run(|| op(item)))
                 .collect()
         })
     }

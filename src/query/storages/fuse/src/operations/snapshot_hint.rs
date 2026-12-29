@@ -54,6 +54,14 @@ pub struct SnapshotHint {
 }
 
 impl SnapshotHint {
+    // ATTACH shares the snapshot, but secondary index heads belong to the
+    // source table ID. Omit them on write and discard them in older hints.
+    fn for_attachment(mut self) -> Self {
+        self.indexes
+            .retain(|_, index| index.index_type != TableIndexType::Secondary);
+        self
+    }
+
     fn marshall<W: Write>(&self, writer: W) -> Result<()> {
         serde_json::to_writer(writer, self)?;
         Ok(())
@@ -95,14 +103,9 @@ pub async fn load_last_snapshot_hint(
             }
         }
 
-        Ok(buf) => {
-            let mut hint = SnapshotHint::unmarshall(buf.to_bytes().reader())?;
-            // ATTACH shares the snapshot, but the secondary index head belongs to
-            // the source table ID. This also applies when reloading an attachment.
-            hint.indexes
-                .retain(|_, index| index.index_type != TableIndexType::Secondary);
-            Ok(Some(hint))
-        }
+        Ok(buf) => Ok(Some(
+            SnapshotHint::unmarshall(buf.to_bytes().reader())?.for_attachment(),
+        )),
     }
 }
 
@@ -187,7 +190,8 @@ impl SnapshotHintWriter<'_> {
             snapshot_full_path: last_snapshot_path,
             entity_comments: EntityComments::from(table_meta),
             indexes: table_meta.indexes.clone(),
-        };
+        }
+        .for_attachment();
 
         let mut bytes = vec![];
         if let Err(e) = hint.marshall(&mut bytes) {
