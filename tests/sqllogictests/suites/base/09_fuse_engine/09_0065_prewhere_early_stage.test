@@ -313,5 +313,25 @@ select count(*), sum(a) from t where a % 4200 = 7 and a + length(s) > 9
 ----
 4 42028
 
+# Keep early columns aligned as later selections narrow the rows, including NULLs.
+statement ok
+set prewhere_selectivity_threshold = 100
+
+query IIII
+select count(*), sum(a), sum(b), sum(n) from t where s <> 'x1' and b < 4 and n <> 3 and length(p) > 20
+----
+3333 33947080 5003 19250
+
+statement ok
+set prewhere_selectivity_threshold = 1
+
+query IIII
+select count(*), sum(a), sum(b), sum(n) from t where n <> 3 and s <> 'x1' and b < 4 and length(p) > 20
+----
+3333 33947080 5003 19250
+
+statement ok
+unset prewhere_selectivity_threshold
+
 statement ok
 drop database db_09_0065

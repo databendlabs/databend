@@ -162,6 +162,37 @@ pub struct SelectivityEstimator {
 }
 
 impl SelectivityEstimator {
+    /// Estimate the non-null match fraction using PostgreSQL's LIKE heuristic.
+    pub fn like_selectivity(patt: &str) -> f64 {
+        let mut sel = 1.0_f64;
+
+        // Skip any leading %; it's already factored into initial sel
+        let mut chars = patt.chars().peekable();
+        if matches!(chars.peek(), Some(&'%') | Some(&'_')) {
+            chars.next(); // consume the leading %
+        }
+
+        while let Some(c) = chars.next() {
+            match c {
+                '%' => sel *= FULL_WILDCARD_SEL,
+                '_' => sel *= ANY_CHAR_SEL,
+                '\\' => {
+                    if chars.peek().is_some() {
+                        chars.next();
+                    }
+                    sel *= FIXED_CHAR_SEL;
+                }
+                _ => sel *= FIXED_CHAR_SEL,
+            }
+        }
+
+        // Could get sel > 1 if multiple wildcards
+        if sel > 1.0 {
+            sel = 1.0;
+        }
+        sel
+    }
+
     pub fn new(input_stat: ColumnStatSet, cardinality: StatCardinality) -> Self {
         Self {
             cardinality,
@@ -1385,8 +1416,6 @@ impl SelectivityVisitor<'_> {
         Selectivity::checked_estimate(distr.true_count.expected / self.cardinality.value())
     }
 
-    // The method uses probability predication to compute like selectivity.
-    // The core idea is from postgresql.
     fn compute_like(&mut self, func: &ExprCall) -> Result<Selectivity> {
         let Expr::Constant(Constant {
             scalar: Scalar::String(patt),
@@ -1395,33 +1424,7 @@ impl SelectivityVisitor<'_> {
         else {
             return Ok(Selectivity::Unknown);
         };
-        let mut sel = 1.0_f64;
-
-        // Skip any leading %; it's already factored into initial sel
-        let mut chars = patt.chars().peekable();
-        if matches!(chars.peek(), Some(&'%') | Some(&'_')) {
-            chars.next(); // consume the leading %
-        }
-
-        while let Some(c) = chars.next() {
-            match c {
-                '%' => sel *= FULL_WILDCARD_SEL,
-                '_' => sel *= ANY_CHAR_SEL,
-                '\\' => {
-                    if chars.peek().is_some() {
-                        chars.next();
-                    }
-                    sel *= FIXED_CHAR_SEL;
-                }
-                _ => sel *= FIXED_CHAR_SEL,
-            }
-        }
-
-        // Could get sel > 1 if multiple wildcards
-        if sel > 1.0 {
-            sel = 1.0;
-        }
-        Ok(Selectivity::N(sel))
+        Ok(Selectivity::N(SelectivityEstimator::like_selectivity(patt)))
     }
 
     fn compute_is_not_null(&mut self, expr: &Expr<ColumnBinding>) -> Result<Selectivity> {

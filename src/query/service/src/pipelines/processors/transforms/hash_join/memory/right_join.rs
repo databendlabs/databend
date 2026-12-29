@@ -172,7 +172,7 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
             };
 
             if !data_block.is_empty() {
-                let res_rows = filter_executor.select(&data_block)?;
+                let res_rows = filter_executor.select(&data_block, None)?;
                 if res_rows == 0 {
                     continue;
                 }

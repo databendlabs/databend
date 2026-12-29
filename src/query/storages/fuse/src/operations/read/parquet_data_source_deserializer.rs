@@ -197,7 +197,7 @@ impl DeserializeDataTransform {
         let part = FuseBlockPartInfo::from_part(&part_info)?;
 
         let all_true = self.all_true_reader.is_some() && part.prewhere_all_true();
-        self.init_read_state(all_true)?;
+        self.init_read_state(all_true, part)?;
 
         let no_output_columns =
             self.output_schema.fields().is_empty() && self.virtual_reader.is_none();
@@ -360,7 +360,7 @@ impl DeserializeDataTransform {
 
     /// Creates the read state of the blocks where the prewhere filter is true for every row, or
     /// of the others, if not yet.
-    fn init_read_state(&mut self, all_true: bool) -> Result<()> {
+    fn init_read_state(&mut self, all_true: bool, part: &FuseBlockPartInfo) -> Result<()> {
         if all_true {
             if self.all_true_state.is_none() {
                 let reader = self.all_true_reader.clone().unwrap();
@@ -378,6 +378,7 @@ impl DeserializeDataTransform {
                 self.prewhere_info.as_ref(),
                 self.condition_cache,
                 self.block_reader.clone(),
+                part,
             )?;
             // The read state leaves out the columns only its early stage reads.
             self.src_schema = with_virtual_fields(

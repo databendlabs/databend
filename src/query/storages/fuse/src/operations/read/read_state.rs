@@ -60,6 +60,7 @@ use crate::io::RowSelection;
 use crate::pruning::ExprBloomFilter;
 
 type BatchChunks = HashMap<ColumnId, Buffer>;
+type EarlyPlan = (Vec<EarlyStagePlan>, Option<Expr<String>>);
 
 /// Fewest rows per block of [`ReadState::start_batches`]. A Parquet data page holds
 /// about 1 MiB, so smaller batches would share their pages anyway, while each batch costs
@@ -156,16 +157,26 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     function.call(conjuncts)
 }
 
-/// The first stage of a prewhere: the leading conjuncts are evaluated on their columns first,
-/// and the other prewhere columns are then decoded for the rows that pass only. The early
-/// columns that the later stages or the output read are kept for those rows, not decoded again.
+mod early;
+use early::filter_early_stages;
+use early::split_early;
+
+/// Each early stage owns a disjoint set of columns.
 struct EarlyStage {
     reader: Arc<BlockReader>,
     field_levels: FieldLevelsCache,
     column_ids: HashSet<ColumnId>,
+    /// Refreshed for each block with missing stored-column dependencies.
+    override_ids: Option<HashSet<ColumnId>>,
     /// Offsets in the early reader's block, in its column order.
     retained_indices: BTreeSet<FieldIndex>,
     filter: FilterExecutor,
+}
+
+impl EarlyStage {
+    fn read_ids(&self) -> &HashSet<ColumnId> {
+        self.override_ids.as_ref().unwrap_or(&self.column_ids)
+    }
 }
 
 struct EarlyStagePlan {
@@ -174,10 +185,7 @@ struct EarlyStagePlan {
     /// Offsets in `projection` of the early columns that are kept after the early stage.
     retained_indices: BTreeSet<FieldIndex>,
     filter: Expr<String>,
-    /// The number of conjuncts in `filter`.
     conjuncts: usize,
-    /// The conjuncts left to the later stage, if any.
-    late_filter: Option<Expr<String>>,
 }
 
 /// The early stage of a prewhere, if it has one: the longest prefix of the conjuncts that
@@ -188,7 +196,8 @@ fn plan_early_stage(
     schema: &databend_common_expression::TableSchema,
     runtime_filter_columns: &[&String],
     preread_projection: &Projection,
-) -> Result<Option<EarlyStagePlan>> {
+    part: Option<&FuseBlockPartInfo>,
+) -> Result<Option<EarlyPlan>> {
     let (
         Projection::Columns(pre_columns),
         Projection::Columns(output_columns),
@@ -244,34 +253,52 @@ fn plan_early_stage(
         return Ok(None);
     }
 
-    let late_conjuncts = conjuncts.split_off(prefix);
+    let mut late_conjuncts = conjuncts.split_off(prefix);
+    let stats = |ids: &[ColumnId]| {
+        let [id] = ids else { return None };
+        part?.columns_stat.as_ref()?.get(id)
+    };
+    // Sample the first block once per reader. Only sort within the eligible prefix.
+    if let Some(part) = part
+        && prefix > 1
+    {
+        early::sort_predicates(&mut conjuncts, part.nums_rows as u64, |name| {
+            let ids = schema.field(column_index(name)?).leaf_column_ids();
+            let bytes = ids
+                .iter()
+                .map(|id| Some(part.columns_meta.get(id)?.offset_length().1))
+                .sum::<Option<u64>>()?;
+            Some((bytes, stats(&ids)))
+        });
+    }
+    let late_columns: HashSet<_> = late_conjuncts
+        .iter()
+        .flat_map(|expr| expr.column_refs().into_keys())
+        .collect();
+    // `remain_columns` can contain physical sources of virtual output columns.
+    let stages = split_early(
+        conjuncts,
+        column_index,
+        |index| {
+            let name = schema.field(index).name();
+            output_columns.contains(&index)
+                || remain_columns.contains(&index)
+                || late_columns.contains(name)
+                || runtime_filter_columns.contains(&name)
+        },
+        |filter| {
+            part.is_some_and(|part| {
+                early::halves_input(filter, part.nums_rows as u64, &|name| {
+                    stats(&schema.field(column_index(name)?).leaf_column_ids())
+                })
+            })
+        },
+        &mut late_conjuncts,
+    )?;
     let late_filter = (!late_conjuncts.is_empty())
         .then(|| conjunction(late_conjuncts))
         .transpose()?;
-    let late_columns = late_filter
-        .as_ref()
-        .map(|filter| filter.column_refs())
-        .unwrap_or_default();
-    // `remain_columns` can contain physical sources of virtual output columns.
-    let retained_indices = early_columns
-        .iter()
-        .enumerate()
-        .filter(|(_, index)| {
-            let name = schema.field(**index).name();
-            output_columns.contains(index)
-                || remain_columns.contains(index)
-                || late_columns.contains_key(name)
-                || runtime_filter_columns.contains(&name)
-        })
-        .map(|(offset, _)| offset)
-        .collect();
-    Ok(Some(EarlyStagePlan {
-        projection: Projection::Columns(early_columns.into_iter().collect()),
-        retained_indices,
-        filter: conjunction(conjuncts)?,
-        conjuncts: prefix,
-        late_filter,
-    }))
+    Ok(Some((stages, late_filter)))
 }
 
 /// Scan workload of one block, measured before prewhere and runtime filters
@@ -325,7 +352,7 @@ pub(crate) struct ReadStateBatch {
 
 pub struct ReadState {
     /// See [`EarlyStage`]; `pre_reader` and `filters` are then the later prewhere stage.
-    early: Option<EarlyStage>,
+    early: Vec<EarlyStage>,
     pub pre_reader: Arc<BlockReader>,
     pub remain_reader: Arc<BlockReader>,
     /// Field levels of the blocks read by `pre_reader` and `remain_reader`. Each processor
@@ -377,6 +404,7 @@ impl ReadState {
         prewhere_info: Option<&PrewhereInfo>,
         condition_cache: bool,
         block_reader: Arc<BlockReader>,
+        part: &FuseBlockPartInfo,
     ) -> Result<Self> {
         Self::new(
             ctx,
@@ -384,7 +412,7 @@ impl ReadState {
             prewhere_info,
             condition_cache,
             block_reader,
-            false,
+            Some(part),
         )
     }
 
@@ -398,7 +426,7 @@ impl ReadState {
         scan_id: usize,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, None, false, block_reader, true)
+        Self::new(ctx, scan_id, None, false, block_reader, None)
     }
 
     fn new(
@@ -407,8 +435,9 @@ impl ReadState {
         prewhere_info: Option<&PrewhereInfo>,
         condition_cache: bool,
         block_reader: Arc<BlockReader>,
-        runtime_filters_on_read_columns: bool,
+        first_part: Option<&FuseBlockPartInfo>,
     ) -> Result<Self> {
+        let runtime_filters_on_read_columns = first_part.is_none();
         let prewhere_selectivity_threshold =
             ctx.get_settings().get_prewhere_selectivity_threshold()?;
         let use_single_prewhere_reader =
@@ -507,11 +536,16 @@ impl ReadState {
                     original_schema,
                     &runtime_filter_column_names,
                     &preread_projection,
+                    first_part,
                 )?
             }
             _ => None,
         };
-        if let Some(plan) = staged.as_ref() {
+        let (plans, late_filter) = match staged {
+            Some((plans, filter)) => (plans, Some(filter)),
+            None => (vec![], None),
+        };
+        for plan in &plans {
             preread_projection = preread_projection.difference(&plan.projection);
         }
         let prewhere_reader = if use_single_prewhere_reader {
@@ -527,8 +561,24 @@ impl ReadState {
         let max_block_size = (ctx.get_settings().get_max_block_size()? as usize).max(1);
         let mut output_schema = block_reader.data_schema();
         let mut prewhere_fields = prewhere_reader.data_fields();
-        let early_conjuncts = staged.as_ref().map(|plan| plan.conjuncts);
-        let (early, late_filter) = if let Some(plan) = staged {
+        let condition_keys = match prewhere_info {
+            Some(prewhere_info) if condition_cache => {
+                condition_cache::condition_keys(prewhere_info, original_schema, &func_ctx)
+            }
+            _ => None,
+        };
+        let condition_key = condition_keys.as_ref().map(|keys| keys.whole);
+        // A single remaining early predicate may not be the original leading
+        // predicate after sorting. Never cache its rows under a different key.
+        let leading_conjunct = condition_keys
+            .and_then(|keys| keys.leading)
+            .filter(|leading| match plans.as_slice() {
+                [] => true,
+                [plan] => plan.conjuncts == 1 && plan.filter == leading.conjunct,
+                _ => false,
+            });
+        let mut early = Vec::with_capacity(plans.len());
+        for plan in plans {
             let reader = block_reader.change_projection(plan.projection)?;
             let schema = reader.data_schema();
             let filter = plan
@@ -551,17 +601,15 @@ impl ReadState {
                     .cloned()
                     .collect(),
             );
-            let early = EarlyStage {
+            early.push(EarlyStage {
+                override_ids: None,
                 field_levels: reader.field_levels_cache(),
                 column_ids: reader.projected_schema.to_leaf_column_id_set(),
                 retained_indices: plan.retained_indices,
                 filter: prewhere_executor(&filter, &func_ctx, max_block_size),
                 reader,
-            };
-            (Some(early), Some(plan.late_filter))
-        } else {
-            (None, None)
-        };
+            });
+        }
         // Order matches the block: newly decoded late columns, followed by retained early columns.
         let prewhere_schema = DataSchema::new(prewhere_fields);
 
@@ -583,22 +631,9 @@ impl ReadState {
         let filters_deterministic = prewhere_filter
             .as_ref()
             .is_some_and(|filter| filter.is_deterministic(&BUILTIN_FUNCTIONS));
-        let condition_keys = match prewhere_info {
-            Some(prewhere_info) if condition_cache => {
-                condition_cache::condition_keys(prewhere_info, original_schema, &func_ctx)
-            }
-            _ => None,
-        };
-        let condition_key = condition_keys.as_ref().map(|keys| keys.whole);
-        let leading_conjunct = condition_keys.and_then(|keys| keys.leading);
-        // The early stage evaluates the first conjuncts on the block: their rows are those of
-        // the leading conjunct when it is the only one.
-        let leading_key = leading_conjunct
-            .as_ref()
-            .filter(|_| early_conjuncts.is_none_or(|conjuncts| conjuncts == 1))
-            .map(|leading| leading.key);
+        let leading_key = leading_conjunct.as_ref().map(|leading| leading.key);
         let leading = leading_conjunct
-            .filter(|_| early_conjuncts.is_none())
+            .filter(|_| early.is_empty())
             .map(|leading| -> Result<LeadingFilter> {
                 let project = |expr: Expr<String>| {
                     expr.project_column_ref(|name| prewhere_schema.index_of(name))
@@ -623,7 +658,7 @@ impl ReadState {
         let shared_column_ids = shared_column_ids(
             [&pre_column_ids, &remain_column_ids]
                 .into_iter()
-                .chain(early.as_ref().map(|early| &early.column_ids)),
+                .chain(early.iter().map(|early| &early.column_ids)),
         );
         Ok(Self {
             early,
@@ -651,30 +686,20 @@ impl ReadState {
 
     /// The rows `filters` selects, and those its leading conjunct selects: the conjunct is
     /// evaluated on the block, and the others on the rows it selects.
-    fn filter_with_leading(
-        &mut self,
-        block: &DataBlock,
-        num_rows: usize,
-    ) -> Result<(Bitmap, Bitmap)> {
+    fn filter_with_leading(&mut self, block: &DataBlock) -> Result<(Bitmap, Bitmap)> {
         let leading = self.leading.as_mut().unwrap();
-        let conjunct: Bitmap = leading.conjunct.select_to_bitmap(block)?.into();
-        let selected = num_rows - conjunct.null_count();
-        if selected == 0 {
-            return Ok((Bitmap::new_zeroed(num_rows), conjunct));
+        let conjunct: Bitmap = leading.conjunct.select_to_bitmap(block, None)?.into();
+        if conjunct.true_count() == 0 {
+            return Ok((conjunct.clone(), conjunct));
         }
-        let rows = if selected == num_rows {
-            block.clone()
-        } else {
-            block.clone().filter_with_bitmap(&conjunct)?
-        };
-        let rest: Bitmap = leading.rest.select_to_bitmap(&rows)?.into();
-        Ok((expand(&conjunct, &rest), conjunct))
+        let rest = leading.rest.select_to_bitmap(block, Some(&conjunct))?;
+        Ok((rest.into(), conjunct))
     }
 
     pub fn filter(&mut self, block: &DataBlock) -> Result<Option<MutableBitmap>> {
         self.prewhere_executor
             .as_mut()
-            .map(|filter| filter.select_to_bitmap(block))
+            .map(|filter| filter.select_to_bitmap(block, None))
             .transpose()
     }
 
@@ -723,14 +748,14 @@ impl ReadState {
                 },
             });
         }
-        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
+        let [ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
         let mut pre_columns_chunks = take_chunks(
             &mut columns_chunks,
             ov_pre.as_ref().unwrap_or(&self.pre_column_ids),
             ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
         );
         if no_output_columns
-            && self.early.is_none()
+            && self.early.is_empty()
             && condition.is_none()
             && self.filters_deterministic
             && self.runtime_filters.is_empty()
@@ -756,8 +781,7 @@ impl ReadState {
                         let batch = batch?;
                         bytes += block_logical_bytes(&batch);
                         let bitmap = if record_leading.is_some() {
-                            let (bitmap, leading) =
-                                self.filter_with_leading(&batch, batch.num_rows())?;
+                            let (bitmap, leading) = self.filter_with_leading(&batch)?;
                             leading_bits.extend_from_bitmap(&leading);
                             bitmap
                         } else {
@@ -794,28 +818,28 @@ impl ReadState {
         // The rows the later prewhere stage decodes and filters: those the early stage selects,
         // with the pruner's selection, or the cached rows. `num_rows` is then the number of
         // these rows.
-        let (candidates, retained_early) = match self.early.as_mut() {
-            Some(early) => {
-                let chunks = take_chunks(
-                    &mut columns_chunks,
-                    ov_early.as_ref().unwrap_or(&early.column_ids),
-                    ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
-                );
-                let EarlyStageOutput {
-                    selection,
-                    retained,
-                    bytes,
-                } = filter_early_stage(early, part, chunks, cached_rows.as_ref(), exact)?;
-                scan_stats.bytes += bytes;
-                (Some(selection), retained)
-            }
-            None => (cached_rows, None),
-        };
+        let output = filter_early_stages(
+            &mut self.early,
+            part,
+            &mut columns_chunks,
+            ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
+            cached_rows,
+            exact,
+            self.prewhere_selectivity_threshold,
+            None,
+        )?;
+        scan_stats.bytes += output.bytes;
+        let candidates = output.selection;
+        let retained_early = output
+            .retained
+            .map(BlockQueue::into_concat_block)
+            .transpose()?
+            .flatten();
         // Without the pruner's selection, the early selection holds the rows the early
         // conjuncts select, so the filter's rows can be recorded.
         let unpruned = selected_rows(part).is_none();
         if let (Some(key), Some(selection), true) = (record_leading, &candidates, unpruned)
-            && self.early.is_some()
+            && !self.early.is_empty()
         {
             condition_cache::insert(key, part, selection);
         }
@@ -847,7 +871,7 @@ impl ReadState {
                 scan_stats,
             });
         }
-        let mut preread_block = deserialize_selected(
+        let (mut preread_block, pending) = deserialize_selected(
             &self.pre_reader,
             part,
             pre_columns_chunks,
@@ -856,6 +880,9 @@ impl ReadState {
             &mut scan_stats.bytes,
             &mut self.pre_field_levels,
         )?;
+        if let Some(mask) = pending {
+            preread_block = preread_block.filter_with_bitmap(mask)?;
+        }
 
         if let Some(retained) = retained_early {
             // Both sides are already in early-selection row order.
@@ -864,15 +891,17 @@ impl ReadState {
         // The rows of an exact entry all pass the filter.
         let filter_bitmap = if exact {
             None
-        } else if let (Some(key), None) = (record_leading, &self.early) {
-            let (bitmap, leading) = self.filter_with_leading(&preread_block, num_rows)?;
+        } else if let Some(key) = record_leading
+            && self.early.is_empty()
+        {
+            let (bitmap, leading) = self.filter_with_leading(&preread_block)?;
             condition_cache::insert(key, part, &leading);
             Some(bitmap)
         } else {
             self.filter(&preread_block)?.map(Bitmap::from)
         };
         if let Some(key) = record
-            && (self.early.is_none() || unpruned)
+            && (self.early.is_empty() || unpruned)
         {
             // In the rows of the block.
             let bitmap = filter_bitmap
@@ -901,7 +930,7 @@ impl ReadState {
 
         let mut bitmap_selection = and_selection(filter_bitmap, runtime_filter_bitmap);
         // The early stage applied the pruner's selection.
-        if self.early.is_none()
+        if self.early.is_empty()
             && let Some(rows) = selected_rows(part)
         {
             let rows = match &candidates {
@@ -934,7 +963,7 @@ impl ReadState {
             ov_remain.as_ref().unwrap_or(&self.remain_column_ids),
             ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
         );
-        let remain_block = deserialize_selected(
+        let (mut remain_block, pending) = deserialize_selected(
             &self.remain_reader,
             part,
             remain_columns_chunks,
@@ -943,6 +972,9 @@ impl ReadState {
             &mut scan_stats.bytes,
             &mut self.remain_field_levels,
         )?;
+        if let Some(mask) = pending {
+            remain_block = remain_block.filter_with_bitmap(mask)?;
+        }
         let data_block = match &self.plan {
             ReadPlan::Empty => DataBlock::empty_with_rows(remain_block.num_rows()),
             ReadPlan::RemainOnly { output_indices } => {
@@ -980,12 +1012,12 @@ impl ReadState {
     /// checked for every reader before Pass 1 so runtime filter stats are never mutated for it.
     pub(crate) fn start_batches<'a>(
         &mut self,
-        columns_chunks: HashMap<ColumnId, DataItem<'a>>,
+        mut columns_chunks: HashMap<ColumnId, DataItem<'a>>,
         part: &FuseBlockPartInfo,
         no_output_columns: bool,
         need_row_offsets: bool,
     ) -> Result<std::result::Result<BlockBatches, HashMap<ColumnId, DataItem<'a>>>> {
-        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
+        let [ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
         let pre_ids = ov_pre.as_ref().unwrap_or(&self.pre_column_ids);
         let remain_ids = ov_remain.as_ref().unwrap_or(&self.remain_column_ids);
         let shared_ids = ov_shared.as_ref().unwrap_or(&self.shared_column_ids);
@@ -995,8 +1027,8 @@ impl ReadState {
         };
         let can_pre = || {
             self.early
-                .as_ref()
-                .is_none_or(|e| can_batch(&e.reader, ov_early.as_ref().unwrap_or(&e.column_ids)))
+                .iter()
+                .all(|e| can_batch(&e.reader, e.read_ids()))
                 && can_batch(&self.pre_reader, pre_ids)
         };
         let can_remain = || can_batch(&self.remain_reader, remain_ids);
@@ -1004,7 +1036,7 @@ impl ReadState {
         let can_start = self.condition_key.is_none()
             && part.nums_rows > self.batch_rows
             && (self.prewhere_executor.is_none() || self.filters_deterministic)
-            && !(no_output_columns && self.early.is_none() && self.runtime_filters.is_empty())
+            && !(no_output_columns && self.early.is_empty() && self.runtime_filters.is_empty())
             && !(pre_ids.is_empty()
                 && (self.prewhere_executor.is_some() || !self.runtime_filters.is_empty()))
             && match self.plan {
@@ -1013,27 +1045,27 @@ impl ReadState {
                 ReadPlan::PreOnly { .. } => can_pre(),
                 ReadPlan::TwoStage { .. } => can_pre() && can_remain(),
             };
-        if !can_start {
+        // Check before consuming early chunks: fallback needs the complete block.
+        if !can_start
+            || (!self.early.is_empty() && columns_chunks.values().any(DataItem::is_column_array))
+        {
             return Ok(Err(columns_chunks));
         }
+        let early = filter_early_stages(
+            &mut self.early,
+            part,
+            &mut columns_chunks,
+            shared_ids,
+            None,
+            false,
+            self.prewhere_selectivity_threshold,
+            Some(self.batch_rows),
+        )?;
         let mut chunks = match into_raw_chunks(columns_chunks) {
             Ok(chunks) => chunks,
-            Err(columns_chunks) => return Ok(Err(columns_chunks)),
+            Err(chunks) => return Ok(Err(chunks)),
         };
         let index_selection = selected_rows(part);
-
-        let take_pre = |chunks: &mut BatchChunks| {
-            (
-                self.early.as_ref().map(|e| {
-                    take_chunks(
-                        chunks,
-                        ov_early.as_ref().unwrap_or(&e.column_ids),
-                        shared_ids,
-                    )
-                }),
-                take_chunks(chunks, pre_ids, shared_ids),
-            )
-        };
 
         let (stage, bytes) = match &self.plan {
             ReadPlan::Empty => unreachable!("a plan of no column is decoded whole"),
@@ -1049,14 +1081,13 @@ impl ReadState {
                 )?
             }
             ReadPlan::PreOnly { .. } => {
-                let (early_chunks, pre_chunks) = take_pre(&mut chunks);
+                let pre_chunks = take_chunks(&mut chunks, pre_ids, shared_ids);
                 match start_pre_stage(
-                    self.early.as_mut(),
+                    early,
                     &self.pre_reader,
                     self.prewhere_selectivity_threshold,
                     self.batch_rows,
                     part,
-                    early_chunks,
                     pre_chunks,
                     index_selection,
                     &mut self.pre_field_levels,
@@ -1079,19 +1110,18 @@ impl ReadState {
                 pre_output_indices,
                 merge_sources,
             } => {
-                let (early_chunks, pre_chunks) = take_pre(&mut chunks);
+                let pre_chunks = take_chunks(&mut chunks, pre_ids, shared_ids);
                 let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
 
                 // Pass 1 runs over the whole block: reading the remaining columns with a pushed
                 // down `RowSelection` needs the selection of every row up front. Only the
                 // selection and the surviving rows of the output prewhere columns are kept.
                 match start_pre_stage(
-                    self.early.as_mut(),
+                    early,
                     &self.pre_reader,
                     self.prewhere_selectivity_threshold,
                     self.batch_rows,
                     part,
-                    early_chunks,
                     pre_chunks,
                     index_selection,
                     &mut self.pre_field_levels,
@@ -1219,43 +1249,34 @@ impl ReadState {
         Ok((BatchStage::Remain(stage), 0))
     }
 
-    fn stage_overrides(&self, part: &FuseBlockPartInfo) -> [Option<HashSet<ColumnId>>; 4] {
+    fn stage_overrides(&mut self, part: &FuseBlockPartInfo) -> [Option<HashSet<ColumnId>>; 3] {
         let ext = |r: &BlockReader, base: &HashSet<ColumnId>| {
             let ex = r.missing_stored_dep_column_ids(part);
             (!ex.is_empty()).then(|| base.union(&ex).copied().collect())
         };
-        let early = self
-            .early
-            .as_ref()
-            .and_then(|e| ext(&e.reader, &e.column_ids));
+        let mut early_changed = false;
+        for stage in &mut self.early {
+            stage.override_ids = ext(&stage.reader, &stage.column_ids);
+            early_changed |= stage.override_ids.is_some();
+        }
         let pre = ext(&self.pre_reader, &self.pre_column_ids);
         let remain = ext(&self.remain_reader, &self.remain_column_ids);
-        let shared = (early.is_some() || pre.is_some() || remain.is_some()).then(|| {
+        let shared = (early_changed || pre.is_some() || remain.is_some()).then(|| {
             shared_column_ids(
                 [
                     pre.as_ref().unwrap_or(&self.pre_column_ids),
                     remain.as_ref().unwrap_or(&self.remain_column_ids),
                 ]
                 .into_iter()
-                .chain(
-                    self.early
-                        .as_ref()
-                        .map(|e| early.as_ref().unwrap_or(&e.column_ids)),
-                ),
+                .chain(self.early.iter().map(EarlyStage::read_ids)),
             )
         });
-        [early, pre, remain, shared]
+        [pre, remain, shared]
     }
 }
 
-struct EarlyStageOutput {
-    selection: Bitmap,
-    retained: Option<DataBlock>,
-    bytes: usize,
-}
-
 struct EarlyBatchesOutput {
-    selection: Bitmap,
+    selection: Option<Bitmap>,
     retained: Option<BlockQueue>,
     bytes: usize,
 }
@@ -1272,7 +1293,8 @@ fn run_early_stage_batches(
     pruned: Option<&Bitmap>,
     decode_batch_rows: usize,
     coalesce_rows: Option<usize>,
-) -> Result<EarlyBatchesOutput> {
+    output: &mut EarlyBatchesOutput,
+) -> Result<()> {
     let chunk_bytes = ChunkBytes::of_buffers(part, &chunks);
     let mut batches = early.reader.parquet_batches(
         part,
@@ -1288,7 +1310,7 @@ fn run_early_stage_batches(
     while let Some(batch) = batches.next_block() {
         let batch = batch?;
         bytes += block_logical_bytes(&batch);
-        let bitmap: Bitmap = early.filter.select_to_bitmap(&batch)?.into();
+        let bitmap: Bitmap = early.filter.select_to_bitmap(&batch, None)?.into();
         let bitmap = match pruned {
             Some(rows) => &bitmap & &rows.clone().sliced(bits.len(), bitmap.len()),
             None => bitmap,
@@ -1301,110 +1323,96 @@ fn run_early_stage_batches(
         }
         bits.extend_from_bitmap(&bitmap);
     }
-    Ok(EarlyBatchesOutput {
-        selection: bits.into(),
-        retained: retained.map(BlockCoalescer::finish).transpose()?,
-        bytes: chunk_bytes.decoded(bytes),
-    })
+    output.selection = Some(bits.into());
+    output.retained = retained.map(BlockCoalescer::finish).transpose()?;
+    output.bytes += chunk_bytes.decoded(bytes);
+    Ok(())
 }
 
-/// The rows of the block that the early stage selects, with the pruner's selection, the
-/// retained early columns of these rows, and the bytes it decoded. The early columns are
-/// decoded in batches when possible, see [`BlockReader::parquet_batches`].
-///
-/// With `candidates`, the condition cache rows, the early columns are decoded for these rows
-/// only, and the early filter is not evaluated when they are `exact`.
+/// Apply the local filter to retained rows before expanding it to the original block.
+#[allow(clippy::too_many_arguments)]
 fn filter_early_stage(
     early: &mut EarlyStage,
     part: &FuseBlockPartInfo,
     mut chunks: HashMap<ColumnId, DataItem>,
-    candidates: Option<&Bitmap>,
+    output: &mut EarlyBatchesOutput,
     exact: bool,
-) -> Result<EarlyStageOutput> {
-    if let Some(candidates) = candidates {
-        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
-        let block = early.reader.deserialize_part(
-            part,
-            chunks,
-            Some(&RowSelection::from(candidates)),
-            Some(&mut early.field_levels),
-        )?;
-        let block = block.maybe_gc();
-        let bytes = estimate_block_bytes(
-            block_logical_bytes(&block),
-            block.num_rows(),
-            part.nums_rows,
-            chunk_bytes,
-        );
-        let bitmap: Bitmap = if exact {
-            MutableBitmap::from_len_set(block.num_rows()).into()
-        } else {
-            early.filter.select_to_bitmap(&block)?.into()
-        };
-        let bitmap = and_selection(
-            Some(bitmap),
-            selected_rows(part).map(|rows| compress(candidates, &rows)),
-        )
-        .unwrap();
-        let retained = (!early.retained_indices.is_empty() && bitmap.null_count() < bitmap.len())
-            .then(|| {
-                block
-                    .project(&early.retained_indices)
-                    .filter_with_bitmap(&bitmap)
-            })
-            .transpose()?;
-        return Ok(EarlyStageOutput {
-            selection: expand(candidates, &bitmap),
-            retained,
-            bytes,
-        });
-    }
-    let pruned = selected_rows(part);
-    if part.nums_rows > MIN_BATCH_ROWS && early.reader.can_parquet_batches() && !chunks.is_empty() {
+    threshold: u64,
+    batch_rows: Option<usize>,
+    pruned: Option<Bitmap>,
+) -> Result<()> {
+    let candidates = output.selection.as_ref();
+    if candidates.is_none()
+        && !exact
+        && part.nums_rows > MIN_BATCH_ROWS
+        && early.reader.can_parquet_batches()
+        && !chunks.is_empty()
+    {
         match into_raw_chunks(chunks) {
             Ok(raw) => {
-                let EarlyBatchesOutput {
-                    selection,
-                    retained,
-                    bytes,
-                } = run_early_stage_batches(
+                let rows = if early.retained_indices.is_empty() {
+                    MIN_BATCH_ROWS
+                } else {
+                    batch_rows.unwrap_or(MIN_BATCH_ROWS)
+                };
+                return run_early_stage_batches(
                     early,
                     part,
                     raw,
                     pruned.as_ref(),
-                    MIN_BATCH_ROWS,
-                    None,
-                )?;
-                let retained = retained
-                    .map(BlockQueue::into_concat_block)
-                    .transpose()?
-                    .flatten();
-                return Ok(EarlyStageOutput {
-                    selection,
-                    retained,
-                    bytes,
-                });
+                    rows,
+                    batch_rows,
+                    output,
+                );
             }
             Err(whole) => chunks = whole,
         }
     }
-    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
-    let block = early
-        .reader
-        .deserialize_part(part, chunks, None, Some(&mut early.field_levels))?;
-    let bytes = chunk_bytes.decoded(block.memory_size());
-    let bitmap: Bitmap = early.filter.select_to_bitmap(&block)?.into();
-    let bitmap = and_selection(Some(bitmap), pruned).unwrap();
+    let (block, pending) = deserialize_selected(
+        &early.reader,
+        part,
+        chunks,
+        candidates,
+        threshold,
+        &mut output.bytes,
+        &mut early.field_levels,
+    )?;
+    let mut selection: Bitmap = if exact {
+        pending
+            .cloned()
+            .unwrap_or_else(|| Bitmap::new_trued(block.num_rows()))
+    } else {
+        early.filter.select_to_bitmap(&block, pending)?.into()
+    };
+    // `selection` indexes the decoded columns; the next reader needs block offsets.
+    let block_selection = match (candidates, pending) {
+        (Some(mask), None) => {
+            if let Some(rows) = pruned {
+                selection = &selection & &compress(mask, &rows);
+            }
+            expand(mask, &selection)
+        }
+        _ => {
+            if let Some(rows) = pruned {
+                selection = &selection & &rows;
+            }
+            selection.clone()
+        }
+    };
     let retained = if early.retained_indices.is_empty() {
         None
     } else {
-        filter_surviving(block.project(&early.retained_indices), Some(&bitmap))?
+        filter_surviving(block.project(&early.retained_indices), Some(&selection))?
     };
-    Ok(EarlyStageOutput {
-        selection: bitmap,
-        retained,
-        bytes,
-    })
+    if let Some(queue) = &mut output.retained {
+        // The queue always uses the previous stage's compact row offsets.
+        let local = pending.map(|mask| compress(mask, &selection));
+        queue.filter_and_merge(local.as_ref().unwrap_or(&selection), retained)?;
+    } else {
+        output.retained = retained.map(BlockQueue::single);
+    }
+    output.selection = Some(block_selection);
+    Ok(())
 }
 
 fn runtime_filter_column_is_projectable(
@@ -1432,22 +1440,21 @@ fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
     part.block_meta_index()?.selected_rows(part.nums_rows)
 }
 
-/// Decodes `chunks` for the rows `selection` sets and adds the bytes of the whole block to
-/// `bytes`. A selective enough selection is pushed down to the decoder; otherwise the block is
-/// decoded and then filtered.
-fn deserialize_selected(
+/// Decode the columns and return the selection still to apply after decoding.
+/// Scan bytes account for the whole block regardless of pushdown.
+fn deserialize_selected<'a>(
     reader: &BlockReader,
     part: &FuseBlockPartInfo,
     chunks: HashMap<ColumnId, DataItem>,
-    selection: Option<&Bitmap>,
+    selection: Option<&'a Bitmap>,
     threshold: u64,
     bytes: &mut usize,
     field_levels: &mut FieldLevelsCache,
-) -> Result<DataBlock> {
+) -> Result<(DataBlock, Option<&'a Bitmap>)> {
+    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
     if let Some(selection) =
         selection.filter(|selection| should_push_down_row_selection(selection, threshold))
     {
-        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
         let block = reader.deserialize_part(
             part,
             chunks,
@@ -1461,15 +1468,11 @@ fn deserialize_selected(
             part.nums_rows,
             chunk_bytes,
         );
-        return Ok(block);
+        return Ok((block, None));
     }
-    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
     let block = reader.deserialize_part(part, chunks, None, Some(field_levels))?;
     *bytes += chunk_bytes.decoded(block.memory_size());
-    match selection {
-        Some(selection) => block.filter_with_bitmap(selection),
-        None => Ok(block),
-    }
+    Ok((block, selection))
 }
 
 /// The rows both selections set, where `None` sets every row.
@@ -1652,38 +1655,22 @@ enum PreStageStart {
 
 #[allow(clippy::too_many_arguments)]
 fn start_pre_stage(
-    early: Option<&mut EarlyStage>,
+    early: EarlyBatchesOutput,
     pre_reader: &Arc<BlockReader>,
     selectivity_threshold: u64,
     batch_rows: usize,
     part: &FuseBlockPartInfo,
-    early_chunks: Option<BatchChunks>,
     pre_chunks: BatchChunks,
     index_selection: Option<Bitmap>,
     field_levels: &mut FieldLevelsCache,
 ) -> Result<PreStageStart> {
     let chunk_bytes = ChunkBytes::of_buffers(part, &pre_chunks);
-    if let Some(early) = early {
-        // Keep filter-only early passes at `MIN_BATCH_ROWS`; when early columns are retained
-        // for later stages, decode and coalesce them to `batch_rows` so late batches are not
-        // fragmented into tiny slices.
-        let decode_batch_rows = if early.retained_indices.is_empty() {
-            MIN_BATCH_ROWS
-        } else {
-            batch_rows
-        };
-        let EarlyBatchesOutput {
-            selection,
-            retained,
-            bytes: early_bytes,
-        } = run_early_stage_batches(
-            early,
-            part,
-            early_chunks.expect("early chunks must exist when early stage is present"),
-            index_selection.as_ref(),
-            decode_batch_rows,
-            Some(batch_rows),
-        )?;
+    let EarlyBatchesOutput {
+        selection,
+        retained,
+        bytes: early_bytes,
+    } = early;
+    if let Some(selection) = selection {
         if selection.null_count() == selection.len() {
             return Ok(PreStageStart::Empty {
                 bytes: early_bytes + chunk_bytes.undecoded(),
@@ -2131,7 +2118,7 @@ impl FilterEvaluator<'_> {
     fn eval_prewhere(&mut self, block: &DataBlock) -> Result<Option<MutableBitmap>> {
         self.filter
             .as_deref_mut()
-            .map(|filter| filter.select_to_bitmap(block))
+            .map(|filter| filter.select_to_bitmap(block, None))
             .transpose()
     }
 
@@ -2391,6 +2378,13 @@ struct BlockQueue {
 }
 
 impl BlockQueue {
+    fn single(block: DataBlock) -> Self {
+        Self {
+            blocks: VecDeque::from([block]),
+            offset: 0,
+        }
+    }
+
     fn push(&mut self, block: DataBlock) {
         self.blocks.push_back(block);
     }
@@ -2418,6 +2412,34 @@ impl BlockQueue {
             self.offset = end;
         }
         piece
+    }
+
+    /// `selection` addresses the input rows; `columns` already contains only survivors.
+    /// Preserve batch boundaries without concatenating the previous stages' columns.
+    fn filter_and_merge(&mut self, selection: &Bitmap, columns: Option<DataBlock>) -> Result<()> {
+        debug_assert_eq!(self.offset, 0);
+        if selection.null_count() == 0 && columns.is_none() {
+            return Ok(());
+        }
+        let mut input = 0;
+        let mut output = 0;
+        for _ in 0..self.blocks.len() {
+            let block = self.pop_front(usize::MAX);
+            let rows = block.num_rows();
+            let mask = selection.clone().sliced(input, rows);
+            input += rows;
+            if let Some(mut block) = filter_surviving(block, Some(&mask))? {
+                let end = output + block.num_rows();
+                if let Some(columns) = &columns {
+                    block.merge_block(columns.slice(output..end));
+                }
+                output = end;
+                self.push(block);
+            }
+        }
+        debug_assert_eq!(input, selection.len());
+        debug_assert_eq!(output, selection.len() - selection.null_count());
+        Ok(())
     }
 
     fn into_concat_block(mut self) -> Result<Option<DataBlock>> {
@@ -2705,6 +2727,25 @@ mod tests {
     }
 
     #[test]
+    fn test_early_queue_filter_and_merge() {
+        let mut queue = BlockQueue::single(int64_block(vec![0, 1, 2]));
+        queue.push(int64_block(vec![3, 4]));
+        queue.push(int64_block(vec![5, 6, 7]));
+        // The middle batch disappears; the new column contains only surviving rows.
+        let mask = Bitmap::from_iter([true, false, true, false, false, false, true, true]);
+        queue
+            .filter_and_merge(&mask, Some(int64_block(vec![10, 12, 16, 17])))
+            .unwrap();
+        assert_eq!(queue.blocks.len(), 2);
+        queue
+            .filter_and_merge(&Bitmap::from_iter([false, true, true, false]), None)
+            .unwrap();
+        let block = queue.into_concat_block().unwrap().unwrap();
+        assert_eq!(int64_values(&block), vec![2, 6]);
+        assert_eq!(int64_column_values(&block, 1), vec![12, 16]);
+    }
+
+    #[test]
     fn test_block_coalescer() {
         let mut coalescer = BlockCoalescer::new(Some(4));
         // Two small blocks coalesce into one block of 4 rows.
@@ -2849,20 +2890,166 @@ mod tests {
         };
         let mut preread = Projection::from_column_names(&schema, runtime_filter_columns).unwrap();
         preread.merge(&info.prewhere_columns);
-        let plan = plan_early_stage(&info, &schema, runtime_filter_columns, &preread).unwrap()?;
-        let schema = plan.projection.project_schema(&schema);
-        let names = schema.fields().iter().map(|f| f.name().clone()).collect();
-        let retained = plan
-            .retained_indices
-            .iter()
-            .map(|&index| schema.field(index).name().clone())
-            .collect();
-        let mut late: Vec<String> = plan
-            .late_filter
+        let (plans, late_filter) =
+            plan_early_stage(&info, &schema, runtime_filter_columns, &preread, None).unwrap()?;
+        let mut names = Vec::new();
+        let mut retained = Vec::new();
+        for plan in plans {
+            let schema = plan.projection.project_schema(&schema);
+            names.extend(schema.fields().iter().map(|f| f.name().clone()));
+            retained.extend(
+                plan.retained_indices
+                    .iter()
+                    .map(|&index| schema.field(index).name().clone()),
+            );
+        }
+        let mut late: Vec<String> = late_filter
             .map(|filter| filter.column_refs().into_keys().collect())
             .unwrap_or_default();
         late.sort();
         Some((names, retained, late))
+    }
+
+    #[test]
+    fn test_early_groups() {
+        let predicate = |name: &str| {
+            call("eq", &[
+                column(name, DataType::Number(NumberDataType::Int32)),
+                int(1),
+            ])
+        };
+        let index = |name: &String| "abcdefg".find(name);
+        let widths = |names: &[&str]| {
+            super::early::split_early(
+                names.iter().map(|name| predicate(name)).collect(),
+                index,
+                |_| false,
+                |_| true,
+                &mut Vec::new(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|stage| stage.conjuncts)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(widths(&["a", "b", "c", "d", "e"]), [1, 2, 2]);
+        assert_eq!(widths(&["a", "b", "c", "d", "e", "f", "g"]), [1, 2, 4]);
+        // A shared column extends the cut through its last use.
+        assert_eq!(widths(&["a", "b", "a", "c"]), [3, 1]);
+        let guard = call("gt", &[
+            call("plus", &[
+                column("c", DataType::Number(NumberDataType::Int32)),
+                int(1),
+            ]),
+            int(0),
+        ]);
+        let mut predicates = [
+            predicate("e"),
+            predicate("d"),
+            guard,
+            predicate("b"),
+            predicate("a"),
+        ];
+        super::early::sort_predicates(&mut predicates, 100, |name| {
+            index(name).map(|i| (i as u64 + 1, None))
+        });
+        let names: Vec<_> = predicates
+            .iter()
+            .map(|p| p.column_refs().into_keys().next().unwrap())
+            .collect();
+        assert_eq!(names, ["d", "e", "c", "a", "b"]);
+
+        // A wider equality column can win on selectivity, but not for inequality.
+        let mut predicates = [
+            predicate("a"),
+            predicate("b"),
+            call("noteq", &[
+                column("c", DataType::Number(NumberDataType::Int32)),
+                int(1),
+            ]),
+        ];
+        use databend_common_expression::Scalar;
+        use databend_storages_common_table_meta::meta::ColumnStatistics;
+        let num = |v: i32| Scalar::Number(v.into());
+        let flag = ColumnStatistics::new(num(0), num(1), 0, 0, Some(2));
+        let wide = ColumnStatistics::new(num(0), num(99), 0, 0, Some(100));
+        super::early::sort_predicates(&mut predicates, 100, |name| match name.as_str() {
+            "a" => Some((10, Some(&flag))),
+            "b" => Some((15, Some(&wide))),
+            "c" => Some((5, Some(&wide))),
+            _ => None,
+        });
+        let names: Vec<_> = predicates
+            .iter()
+            .map(|p| p.column_refs().into_keys().next().unwrap())
+            .collect();
+        assert_eq!(names, ["b", "a", "c"]);
+
+        // With an exact sum, a rare 1 outweighs the higher byte cost.
+        let rare = flag.with_sum(Some(Scalar::Number(1_i64.into())));
+        // [a] [b,c] [d,e,f,g] | h: weak groups join the next strong group or Late.
+        let grouped = |ones: i64, strong_tail: bool| {
+            let common = ColumnStatistics::new(num(0), num(1), 0, 0, Some(2))
+                .with_sum(Some(Scalar::Number(ones.into())));
+            let mut late = vec![predicate("h")];
+            let stages = super::early::split_early(
+                ["a", "b", "c", "d", "e", "f", "g"].map(predicate).to_vec(),
+                index,
+                |i| i == 2,
+                |filter| {
+                    super::early::halves_input(filter, 100, &|name| match name.as_str() {
+                        "b" => Some(&common),
+                        "d" if strong_tail => Some(&rare),
+                        _ => None,
+                    })
+                },
+                &mut late,
+            )
+            .unwrap();
+            if stages.len() > 1 {
+                assert_eq!(stages[1].retained_indices, BTreeSet::from([1]));
+            }
+            (stages.iter().map(|s| s.conjuncts).collect::<Vec<_>>(), late)
+        };
+        assert_eq!(grouped(99, true), (vec![1, 6], vec![predicate("h")]));
+        assert_eq!(
+            grouped(51, false),
+            (
+                vec![1],
+                ["b", "c", "d", "e", "f", "g", "h"].map(predicate).to_vec()
+            )
+        );
+        assert_eq!(grouped(50, false).0, [1, 2]);
+        assert_eq!(grouped(1, true).0, [1, 2, 4]);
+        super::early::sort_predicates(&mut predicates, 100, |name| match name.as_str() {
+            "a" => Some((10, Some(&rare))),
+            "b" => Some((15, Some(&wide))),
+            "c" => Some((5, Some(&rare))),
+            _ => None,
+        });
+        assert_eq!(predicates[0], predicate("a"));
+        assert_eq!(predicates[1], predicate("b"));
+
+        let like = |name: &str| {
+            call("like", &[
+                column(name, DataType::String),
+                Expr::Constant(databend_common_expression::Constant {
+                    span: None,
+                    scalar: databend_common_expression::Scalar::String("%needle%".into()),
+                    data_type: DataType::String,
+                }),
+            ])
+        };
+        let mut predicates = [call("not", &[like("a")]), like("b")];
+        super::early::sort_predicates(&mut predicates, 100, |name| {
+            Some((if name == "a" { 10 } else { 20 }, None))
+        });
+        assert_eq!(predicates[0], like("b"));
+        let all_null = ColumnStatistics::new(Scalar::Null, Scalar::Null, 100, 0, None);
+        super::early::sort_predicates(&mut predicates, 100, |name| {
+            Some((10, (name == "a").then_some(&all_null)))
+        });
+        assert_eq!(predicates[0], call("not", &[like("a")]));
     }
 
     #[test]
@@ -2877,29 +3064,36 @@ mod tests {
         let filter = |conjuncts: &[Expr<String>]| call("and_filters", conjuncts);
 
         let ab = vec!["a".to_string(), "b".to_string()];
-        let only_s = vec!["s".to_string()];
+        let only_a = vec!["a".to_string()];
+        let bs = vec!["b".to_string(), "s".to_string()];
         let clauses = filter(&[a_eq.clone(), b_gt.clone(), s_lt.clone()]);
         assert_eq!(
             plan(clauses.clone(), &[2], &[]),
-            Some((ab.clone(), vec![], only_s.clone()))
+            Some((only_a.clone(), vec![], bs.clone()))
         );
         let nested = filter(&[filter(&[a_eq.clone(), b_gt.clone()]), s_lt.clone()]);
         assert_eq!(
             plan(nested, &[2], &[]),
-            Some((ab.clone(), vec![], only_s.clone()))
+            Some((only_a.clone(), vec![], bs.clone()))
         );
 
-        // Output and runtime filter dependencies keep early columns, without moving the split.
-        let retained_b = Some((ab.clone(), vec!["b".to_string()], only_s));
-        assert_eq!(plan(clauses.clone(), &[1, 2], &[]), retained_b);
-        assert_eq!(plan(clauses, &[2], &[&"b".to_string()]), retained_b);
+        // Only the surviving early stage needs to retain output or runtime filter columns.
+        let retained_a = Some((only_a.clone(), only_a.clone(), bs));
+        assert_eq!(plan(clauses.clone(), &[0, 1, 2], &[]), retained_a);
+        assert_eq!(plan(clauses, &[2], &[&"a".to_string()]), retained_a);
+        // With only one early stage, preserve the original split.
+        assert_eq!(
+            plan(filter(&[a_eq.clone(), b_gt.clone()]), &[], &[]),
+            Some((only_a.clone(), vec![], vec!["b".to_string()]))
+        );
 
         // Also keep columns shared with a late conjunct.
         let a_plus_s = call("gt", &[call("plus", &[a.clone(), s.clone()]), int(0)]);
         assert_eq!(
             plan(filter(&[a_eq.clone(), b_gt.clone(), a_plus_s]), &[2], &[]),
-            Some((ab.clone(), vec!["a".to_string()], vec![
+            Some((only_a.clone(), only_a, vec![
                 "a".to_string(),
+                "b".to_string(),
                 "s".to_string()
             ]))
         );

@@ -335,7 +335,7 @@ fn test_selector_take_runs() {
                 &BUILTIN_FUNCTIONS,
                 keep_order,
             );
-            let count = executor.select(&block).unwrap();
+            let count = executor.select(&block, None).unwrap();
             let selection = executor.true_selection()[..count].to_vec();
             let selection_runs = 1 + selection.windows(2).filter(|w| w[0] + 1 != w[1]).count();
             assert_eq!(selection.len() >= 32 * selection_runs, runs, "{text}");
@@ -587,6 +587,39 @@ fn test_select_string_comparisons() {
     }
 }
 
+#[test]
+fn test_select_to_bitmap_candidates() {
+    let block = DataBlock::new(vec![Int32Type::from_data(0..13).into()], 13);
+    let columns = [("x", DataType::Number(NumberDataType::Int32))];
+    // Includes an empty slice, a full slice and a one-row tail.
+    let mask: Bitmap = (0..13)
+        .map(|i| matches!(i, 1 | 2 | 6..=9 | 11 | 12))
+        .collect();
+    for enabled in [false, true] {
+        let ctx = FunctionContext {
+            enable_selector_executor: enabled,
+            ..Default::default()
+        };
+        for text in ["x > 1", "x > 1 AND x < 9", "x < 2 OR x > 8", "12 % x = 0"] {
+            let raw = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
+            let expr = type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
+            let mut executor =
+                FilterExecutor::new(expr, ctx.clone(), 3, None, &BUILTIN_FUNCTIONS, false);
+            let compact = block.clone().filter_with_bitmap(&mask).unwrap();
+            let expected: Bitmap = executor.select_to_bitmap(&compact, None).unwrap().into();
+            let actual: Bitmap = executor
+                .select_to_bitmap(&block, Some(&mask))
+                .unwrap()
+                .into();
+            assert_eq!(
+                actual,
+                databend_common_column::bitmap::expand(&mask, &expected),
+                "{text}, selector={enabled}"
+            );
+        }
+    }
+}
+
 /// An error of a whole call, e.g. of a call on scalars, belongs to every row that the selector
 /// evaluates the call for, and not to row 0 alone.
 #[test]
@@ -597,7 +630,7 @@ fn test_select_scalar_call_error() {
         let raw_expr = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
         let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
         let func_ctx = FunctionContext::default();
-        FilterExecutor::new(expr, func_ctx, 4, None, &BUILTIN_FUNCTIONS, true).select(&block)
+        FilterExecutor::new(expr, func_ctx, 4, None, &BUILTIN_FUNCTIONS, true).select(&block, None)
     };
 
     // The rows that reach the failing call do not include row 0. The call fails as a whole, for

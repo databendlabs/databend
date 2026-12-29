@@ -14,11 +14,13 @@
 
 use core::ops::Range;
 
+use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
 use databend_common_exception::Result;
 
 use crate::ColumnSet;
 use crate::DataBlock;
+use crate::EvaluateOptions;
 use crate::Evaluator;
 use crate::Expr;
 use crate::FunctionContext;
@@ -96,12 +98,12 @@ impl FilterExecutor {
     // Filter a DataBlock, return the filtered DataBlock.
     pub fn filter(&mut self, data_block: DataBlock) -> Result<DataBlock> {
         let origin_count = data_block.num_rows();
-        let result_count = self.select(&data_block)?;
+        let result_count = self.select(&data_block, None)?;
         self.take(data_block, origin_count, result_count)
     }
 
     // Store the filtered indices of data_block in `true_selection` and return the number of filtered indices.
-    pub fn select(&mut self, data_block: &DataBlock) -> Result<usize> {
+    pub fn select(&mut self, data_block: &DataBlock, candidates: Option<&Bitmap>) -> Result<usize> {
         let num_rows = data_block.num_rows();
         if self.max_block_size < num_rows {
             self.incr_max_block_size(num_rows);
@@ -112,7 +114,7 @@ impl FilterExecutor {
             ..
         } = &mut self.strategy
         else {
-            let bitmap = self.evaluate(data_block)?;
+            let bitmap = self.evaluate(data_block, candidates)?;
             return Ok(self.from_bitmap(bitmap));
         };
         let evaluator = Evaluator::new(data_block, &self.func_ctx, self.fn_registry);
@@ -120,21 +122,26 @@ impl FilterExecutor {
             select_expr,
             &mut self.true_selection,
             false_selection,
+            candidates,
         )
     }
 
-    /// The rows of `data_block` that the predicate selects, as a bitmap.
-    pub fn select_to_bitmap(&mut self, data_block: &DataBlock) -> Result<MutableBitmap> {
-        // A single comparison has nothing to short-circuit, and the evaluator yields the
-        // bitmap directly.
+    /// Refine the candidate rows without changing the row offsets of `data_block`.
+    pub fn select_to_bitmap(
+        &mut self,
+        data_block: &DataBlock,
+        candidates: Option<&Bitmap>,
+    ) -> Result<MutableBitmap> {
+        let candidates = candidates.filter(|mask| mask.null_count() != 0);
+        // With no candidates to narrow, a single comparison yields the bitmap directly.
         let evaluate = match &self.strategy {
             Strategy::Evaluator => true,
             Strategy::Selector { select_expr, .. } => {
-                matches!(**select_expr, SelectExpr::Compare(_))
+                candidates.is_none() && matches!(**select_expr, SelectExpr::Compare(_))
             }
         };
         if evaluate {
-            return self.evaluate(data_block);
+            return self.evaluate(data_block, candidates);
         }
         // The block is selected in slices of `max_block_size` rows, as the `Filter` operator
         // does. The selected indexes are not sorted when the predicate contains OR.
@@ -142,7 +149,8 @@ impl FilterExecutor {
         let mut bitmap = MutableBitmap::from_len_zeroed(num_rows);
         for offset in (0..num_rows).step_by(self.max_block_size.max(1)) {
             let end = (offset + self.max_block_size).min(num_rows);
-            let selected = self.select(&data_block.slice(offset..end))?;
+            let mask = candidates.map(|m| m.clone().sliced(offset, end - offset));
+            let selected = self.select(&data_block.slice(offset..end), mask.as_ref())?;
             for index in &self.true_selection[..selected] {
                 bitmap.set(offset + *index as usize, true);
             }
@@ -150,16 +158,27 @@ impl FilterExecutor {
         Ok(bitmap)
     }
 
-    fn evaluate(&self, data_block: &DataBlock) -> Result<MutableBitmap> {
+    fn evaluate(
+        &self,
+        data_block: &DataBlock,
+        candidates: Option<&Bitmap>,
+    ) -> Result<MutableBitmap> {
         let evaluator = Evaluator::new(data_block, &self.func_ctx, self.fn_registry);
         let predicate = evaluator
-            .run(&self.expr)?
+            .partial_run(
+                &self.expr,
+                candidates.cloned(),
+                &mut EvaluateOptions::default(),
+                false,
+            )
+            .map_err(|err| Evaluator::map_err(err, &self.expr))?
             .try_downcast::<BooleanType>()
             .unwrap();
-        Ok(FilterHelpers::filter_to_bitmap(
-            predicate,
-            data_block.num_rows(),
-        ))
+        let bitmap = FilterHelpers::filter_to_bitmap(predicate, data_block.num_rows());
+        Ok(match candidates {
+            Some(mask) => bitmap & mask,
+            None => bitmap,
+        })
     }
 
     fn has_or(&self) -> bool {
