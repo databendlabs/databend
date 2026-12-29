@@ -63,7 +63,6 @@ jobs:
           - { dirs: "tpcds", runner: "4c" }
           - { dirs: "tpch", runner: "2c" }
           - { dirs: "standalone", runner: "2c" }
-          - { dirs: "external_storage_policy", runner: "2c" }
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/test_sqllogic_standalone_linux
@@ -89,6 +88,12 @@ jobs:
             --parallel 1
           python3 scripts/ci/ci-check-query-log-duplicates.py \
             .databend/logs_1/query-details
+      # Run last: the policy changes Query startup flags, but Meta and S3 can stay up.
+      - name: Run external storage policy sqllogic tests
+        if: ${{ !cancelled() && matrix.tests.dirs == 'standalone' }}
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/ci/ci-run-sqllogic-tests.sh external_storage_policy --restart-query
       - name: Upload native UDF failure
         if: failure() && steps.udf_native.outcome == 'failure'
         uses: ./.github/actions/artifact_failure

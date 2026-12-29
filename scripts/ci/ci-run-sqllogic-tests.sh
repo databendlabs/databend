@@ -24,7 +24,7 @@ secret_access_key = "minioadmin"
 allow_insecure = true
 EOF
 elif [ "${1:-}" = "external_storage_policy" ]; then
-	query_args=(--storage-allowed-external-schemes s3 --storage-inline-location-roles inline_location_user)
+	query_args=("${@:2}" --storage-allowed-external-schemes s3 --storage-inline-location-roles inline_location_user)
 elif [ "${1:-}" = "tpch" ]; then
 	# Spill to a local directory, the only local storage left. The tpch suite has the
 	# spill tests that do not pin whether spill is local or remote.

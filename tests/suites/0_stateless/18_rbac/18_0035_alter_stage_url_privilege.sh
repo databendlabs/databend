@@ -13,13 +13,19 @@ stage=alter_stage_0035
 # The checks run before any request is sent, so the location is never contacted.
 connection="CONNECTION = (ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'k' SECRET_ACCESS_KEY = 'k' REGION = 'us-east-1')"
 
-# Prints ok, or the error code of the statement.
-check() {
-	local output
-	if output=$(printf '%s\n' "$1" | bendsql_connect_user "$user" password --output null 2>&1); then
-		echo "ok"
-	else
-		echo "error $(sed -n 's/.*QueryFailed: \[\([0-9]*\)\].*/\1/p' <<<"$output" | head -1)"
+as_user() {
+	bendsql_connect_user "$user" password --output null --query="$1"
+}
+
+expect_error() {
+	local code=$1 sql=$2 output
+	if output=$(as_user "$sql" 2>&1); then
+		echo "Expected error $code, but succeeded: $sql" >&2
+		return 1
+	fi
+	if [[ $output != *"QueryFailed: [$code]"* ]]; then
+		printf 'Expected error %s for %s, got:\n%s\n' "$code" "$sql" "$output" >&2
+		return 1
 	fi
 }
 
@@ -41,14 +47,13 @@ CREATE STAGE $stage URL = 's3://testbucket/18_0035/a/' $connection;
 GRANT READ, WRITE ON STAGE $stage TO ROLE $role;
 "
 
-echo "== READ and WRITE"
-check "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/b/' $connection"
-check "ALTER STAGE $stage SET COMMENT = 'moved'"
+# READ + WRITE permit metadata edits, but not a new URL.
+expect_error 1063 "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/b/' $connection"
+as_user "ALTER STAGE $stage SET COMMENT = 'moved'"
 
-echo "== SUPER"
+# SUPER and OWNERSHIP each permit a new URL.
 bendsql_connect_root_null --query="ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/b/' $connection"
-echo "ok"
-
-echo "== OWNERSHIP"
 bendsql_connect_root_null --query="GRANT OWNERSHIP ON STAGE $stage TO ROLE $role"
-check "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/c/' $connection"
+as_user "ALTER STAGE $stage SET URL = 's3://testbucket/18_0035/c/' $connection"
+
+echo "ok"
