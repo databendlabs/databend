@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggregatePayload;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::BlockPartitionStream;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::PayloadFlushState;
@@ -28,8 +30,8 @@ use databend_common_expression::group_hash_route_index;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline_transforms::Transform;
-use databend_common_pipeline_transforms::Transformer;
+use databend_common_pipeline_transforms::processors::AccumulatingTransform;
+use databend_common_pipeline_transforms::processors::AccumulatingTransformer;
 
 use crate::pipelines::processors::transforms::aggregator::AggregateMeta;
 use crate::pipelines::processors::transforms::aggregator::AggregateStatesMeta;
@@ -37,9 +39,21 @@ use crate::pipelines::processors::transforms::aggregator::AggregatorParams;
 use crate::servers::flight::v1::exchange::ExchangeShuffleMeta;
 use crate::servers::flight::v1::scatter::FlightScatter;
 
+/// Raw rows a stream buffers before it scatters them.
+const MAX_BUFFERED_ROWS: usize = 64 * 1024;
+
+/// Bytes of raw rows a stream buffers before it scatters them, whatever their number.
+const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+
 /// Scatters the output of a partial aggregate to the final aggregates of this node.
+///
+/// All streams go through one shuffle processor, which handles a block per stream and partition
+/// at a time: raw rows are buffered per partition, so that small input blocks do not make it the
+/// bottleneck.
 pub struct LocalScatterTransform {
     scatter: Arc<AggregateScatter>,
+    stream: BlockPartitionStream,
+    buffered_rows: usize,
 }
 
 impl LocalScatterTransform {
@@ -48,24 +62,67 @@ impl LocalScatterTransform {
         output: Arc<OutputPort>,
         scatter: Arc<AggregateScatter>,
     ) -> ProcessorPtr {
-        ProcessorPtr::create(Transformer::create(input, output, LocalScatterTransform {
+        ProcessorPtr::create(AccumulatingTransformer::create(
+            input,
+            output,
+            Self::new(scatter),
+        ))
+    }
+
+    fn new(scatter: Arc<AggregateScatter>) -> Self {
+        LocalScatterTransform {
+            stream: BlockPartitionStream::create(0, 0, scatter.partitions),
             scatter,
-        }))
+            buffered_rows: 0,
+        }
+    }
+
+    fn flush(&mut self) -> Vec<DataBlock> {
+        if self.buffered_rows == 0 {
+            return vec![];
+        }
+        self.buffered_rows = 0;
+        let blocks = self.stream.take_partitions(&HashSet::new());
+        vec![shuffle_block(
+            blocks.into_iter().map(|(_, block)| block).collect(),
+        )]
     }
 }
 
-impl Transform for LocalScatterTransform {
+fn shuffle_block(blocks: Vec<DataBlock>) -> DataBlock {
+    DataBlock::empty_with_meta(ExchangeShuffleMeta::create(blocks))
+}
+
+impl AccumulatingTransform for LocalScatterTransform {
     const NAME: &'static str = "LocalScatterTransform";
 
-    fn transform(&mut self, data: DataBlock) -> Result<DataBlock> {
-        let blocks = self.scatter.execute_local(data)?;
-        Ok(DataBlock::empty_with_meta(ExchangeShuffleMeta::create(
-            blocks,
-        )))
+    fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
+        let rows = data.num_rows();
+        if data.get_meta().is_some() || (self.buffered_rows == 0 && rows >= MAX_BUFFERED_ROWS) {
+            return Ok(vec![shuffle_block(self.scatter.execute_local(data)?)]);
+        }
+        if rows == 0 {
+            return Ok(vec![]);
+        }
+
+        let indices = self.scatter.raw_partitions(&data);
+        self.stream.partition(indices, data, false)?;
+        self.buffered_rows += rows;
+        if self.buffered_rows >= MAX_BUFFERED_ROWS
+            || self.stream.memory_size() >= MAX_BUFFERED_BYTES
+        {
+            return Ok(self.flush());
+        }
+        Ok(vec![])
     }
 
-    fn name(&self) -> String {
-        "LocalScatterTransform(Aggregate)".to_string()
+    fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
+        let blocks = match output {
+            true => self.flush(),
+            false => vec![],
+        };
+        self.stream.reset();
+        Ok(blocks)
     }
 }
 
@@ -391,6 +448,50 @@ mod tests {
                 .collect::<Result<_>>()?;
             assert_eq!(partition_of_keys(states), raw, "{partitions} partitions");
         }
+        Ok(())
+    }
+
+    /// Raw rows of small blocks are sent together, each once and to the final aggregate that a
+    /// block sent alone reaches; states are never held back.
+    #[test]
+    fn test_small_raw_blocks_are_buffered() -> Result<()> {
+        const ROWS: usize = 10_000;
+        const BLOCKS: usize = 20;
+        let params = params()?;
+        let partitions = 8;
+        let scatter = Arc::new(AggregateScatter::local(partitions, params.clone()));
+        let mut transform = LocalScatterTransform::new(scatter.clone());
+
+        let block = DataBlock::new_from_columns(vec![UInt64Type::from_data(
+            (0..(BLOCKS * ROWS) as u64).collect::<Vec<_>>(),
+        )]);
+        let mut outputs = vec![];
+        for start in (0..block.num_rows()).step_by(ROWS) {
+            outputs.extend(transform.transform(block.slice(start..start + ROWS))?);
+        }
+        // 7 blocks reach `MAX_BUFFERED_ROWS`: 2 rounds, and 6 blocks left for the end of the input.
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(transform.transform(states_block(&params)?)?.len(), 1);
+        assert_eq!(transform.buffered_rows, 6 * ROWS);
+        outputs.extend(transform.on_finish(true)?);
+        assert_eq!(outputs.len(), 3);
+
+        let mut sent = vec![vec![]; partitions];
+        for mut output in outputs {
+            let meta = ExchangeShuffleMeta::downcast_from(output.take_meta().unwrap()).unwrap();
+            assert_eq!(meta.blocks.len(), partitions);
+            for (partition, block) in meta.blocks.iter().enumerate() {
+                if !block.is_empty() {
+                    sent[partition].extend(keys(block, 0));
+                }
+            }
+        }
+        let alone = scatter
+            .execute_local(block)?
+            .iter()
+            .map(|block| keys(block, 0))
+            .collect::<Vec<_>>();
+        assert_eq!(sent, alone);
         Ok(())
     }
 
