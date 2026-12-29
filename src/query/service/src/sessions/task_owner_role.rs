@@ -230,6 +230,7 @@ mod tests {
         ("ctl\u{1}\u{7f}\u{85}", "ctl%01%7F%C2%85"),
         ("nul\u{0}x", "nul%00x"),
         ("zw\u{200b}x", "zw%E2%80%8Bx"),
+        // typos:ignore-next-line
         ("caf\u{e9}", "caf%C3%A9"),
         ("cafe\u{301}", "cafe%CC%81"),
         (" edge ", "%20edge%20"),
@@ -247,6 +248,7 @@ mod tests {
         }
         // The two forms of é are two roles.
         assert_ne!(
+            // typos:ignore-next-line
             decode_role_name("caf%C3%A9")?,
             decode_role_name("cafe%CC%81")?
         );
