@@ -1,0 +1,190 @@
+# 1) Global vector RECLUSTER FINAL gathers distant vector groups from all source blocks
+#    into separate output blocks (both in-memory and spilled). Small tables fit in one
+#    node's memory and run `vector_global` on a cluster too.
+# 2) `enable_vector_block_pruning` (default 1) skips far blocks whose sphere excludes the
+#    query, while keeping blocks whose sphere contains it. `enable_distributed_pruning = 0`
+#    keeps all 9 blocks ranked together on one node in cluster mode.
+statement ok
+set vector_index_build_threshold = 0
+
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+create or replace database vector_global_recluster_and_pruning
+
+statement ok
+use vector_global_recluster_and_pruning
+
+# --- Part 1: global vector recluster (in-memory & spilled) ---
+statement ok
+create or replace table t(id int, tag string, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100
+
+statement ok
+insert into t values (0, 'r0', [0, 0]), (1, 'r1', [1000, 0]), (2, 'r2', [0, 0]), (3, 'r3', [1000, 0])
+
+statement ok
+insert into t values (4, 'r4', [0, 0]), (5, 'r5', [1000, 0]), (6, 'r6', [0, 0]), (7, 'r7', [1000, 0])
+
+statement ok
+alter table t recluster final
+
+query IIII
+select count(), count(distinct id), sum(id), count_if(tag = concat('r', to_string(id)) and l2_distance(embedding, [1000 * (id % 2), 0]::vector(2)) = 0) from t
+----
+8 8 28 8
+
+query IIIB
+select count(), min(row_count), max(row_count), count_if(vector_index_size > 0) = count() from fuse_block('vector_global_recluster_and_pruning', 't')
+----
+2 4 4 1
+
+query IB
+select count(), max(vector_statistics:radius::DOUBLE) = 0 from fuse_block_statistics('vector_global_recluster_and_pruning', 't') where column_name = 'embedding' and vector_statistics is not null
+----
+2 1
+
+statement ok
+set force_sort_data_spill = 1
+
+statement ok
+create or replace table t(id int, tag string, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100
+
+statement ok
+insert into t values (0, 'r0', [0, 0]), (1, 'r1', [1000, 0]), (2, 'r2', [0, 0]), (3, 'r3', [1000, 0])
+
+statement ok
+insert into t values (4, 'r4', [0, 0]), (5, 'r5', [1000, 0]), (6, 'r6', [0, 0]), (7, 'r7', [1000, 0])
+
+statement ok
+alter table t recluster final
+
+query IIII
+select count(), count(distinct id), sum(id), count_if(tag = concat('r', to_string(id)) and l2_distance(embedding, [1000 * (id % 2), 0]::vector(2)) = 0) from t
+----
+8 8 28 8
+
+query IIIB
+select count(), min(row_count), max(row_count), count_if(vector_index_size > 0) = count() from fuse_block('vector_global_recluster_and_pruning', 't')
+----
+2 4 4 1
+
+query IB
+select count(), max(vector_statistics:radius::DOUBLE) = 0 from fuse_block_statistics('vector_global_recluster_and_pruning', 't') where column_name = 'embedding' and vector_statistics is not null
+----
+2 1
+
+statement ok
+unset force_sort_data_spill
+
+# --- Part 2: query-side vector block pruning (cosine & l2) ---
+# 9 blocks of 10 rows (> 6 candidates for LIMIT 3): 7 near (<100), block 100..109
+# (far centroid, query outside sphere -> skipped), block 200..209 (farthest centroid,
+# query inside sphere -> searched). Toggling the setting also checks the prune cache key.
+statement ok
+set enable_distributed_pruning = 0
+
+statement ok
+create table t_cosine(id int, embedding vector(2), vector index idx(embedding) distance='cosine' refine=true) cluster by(embedding)
+
+statement ok
+insert into t_cosine select 0 + number, [cos(0.50 + number * 0.001), sin(0.50 + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 10 + number, [cos(0.52 + number * 0.001), sin(0.52 + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 20 + number, [cos(0.54 + number * 0.001), sin(0.54 + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 30 + number, [cos(0.56 + number * 0.001), sin(0.56 + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 40 + number, [cos(0.58 + number * 0.001), sin(0.58 + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 50 + number, [cos(0.60 + number * 0.001), sin(0.60 + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 60 + number, [cos(0.62 + number * 0.001), sin(0.62 + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 100 + number, [cos(if(number < 5, 0.4, 1.4) + number * 0.001), sin(if(number < 5, 0.4, 1.4) + number * 0.001)]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_cosine select 200 + number, [cos(if(number < 5, -0.1, 2.5) + number * 0.001), sin(if(number < 5, -0.1, 2.5) + number * 0.001)]::vector(2) from numbers_local(10)
+
+query I
+select count() from fuse_block('vector_global_recluster_and_pruning', 't_cosine')
+----
+9
+
+query III
+settings (enable_vector_block_pruning = 0) select count_if(id < 100), count_if(id between 100 and 199), count_if(id >= 200) from (select id from t_cosine order by cosine_distance(embedding, [1, 0]::vector(2)) limit 3)
+----
+0 1 2
+
+query III
+select count_if(id < 100), count_if(id between 100 and 199), count_if(id >= 200) from (select id from t_cosine order by cosine_distance(embedding, [1, 0]::vector(2)) limit 3)
+----
+1 0 2
+
+statement ok
+create table t_l2(id int, embedding vector(2), vector index idx(embedding) distance='l2' refine=true) cluster by(embedding)
+
+statement ok
+insert into t_l2 select 0 + number, [50 + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 10 + number, [52 + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 20 + number, [54 + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 30 + number, [56 + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 40 + number, [58 + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 50 + number, [60 + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 60 + number, [62 + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 100 + number, [if(number < 5, 40, 140) + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+statement ok
+insert into t_l2 select 200 + number, [if(number < 5, -10, 250) + number * 0.1, 0]::vector(2) from numbers_local(10)
+
+query I
+select count() from fuse_block('vector_global_recluster_and_pruning', 't_l2')
+----
+9
+
+query III
+settings (enable_vector_block_pruning = 0) select count_if(id < 100), count_if(id between 100 and 199), count_if(id >= 200) from (select id from t_l2 order by l2_distance(embedding, [0, 0]::vector(2)) limit 3)
+----
+0 1 2
+
+query III
+select count_if(id < 100), count_if(id between 100 and 199), count_if(id >= 200) from (select id from t_l2 order by l2_distance(embedding, [0, 0]::vector(2)) limit 3)
+----
+1 0 2
+
+statement error 2803
+set enable_vector_block_pruning = 2
+
+statement ok
+unset enable_distributed_pruning
+
+statement ok
+unset enable_compact_after_write
+
+statement ok
+unset vector_index_build_threshold
+
+statement ok
+drop database vector_global_recluster_and_pruning

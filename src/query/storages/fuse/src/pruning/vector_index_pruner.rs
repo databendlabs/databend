@@ -261,17 +261,35 @@ const MIN_NEAR_BLOCKS: usize = 4;
 const NEAR_BLOCK_PERCENT: usize = 25;
 /// Percent of the candidates and of the ef that far blocks search with.
 const FAR_PERCENT: usize = 25;
+/// At least this many of the nearest large blocks are not skipped.
+const MIN_SEARCHED_BLOCKS: usize = 3;
+/// A skipped block is farther than the nearest one by more than this fraction of the
+/// largest radius.
+const SKIP_RADIUS_FRACTION: f32 = 0.2;
 /// The HNSW ef of a block grows up to this many times with its rows.
 const MAX_EF_FACTOR: f64 = 4.0;
 
-/// `(limit, ef)` of each block.
+/// `(limit, ef)` of each block; a limit of 0 skips the block.
 type BlockSearchBudgets = Arc<Vec<(usize, usize)>>;
+
+/// The distance from the query to the centroid of a block, and the radius of the block.
+type CentroidSphere = (f32, f32);
+
+#[derive(Clone, Copy)]
+struct RankedBlock {
+    block_idx: usize,
+    distance: f32,
+    radius: f32,
+    rows: usize,
+}
 
 /// HNSW search budget of each block of a vector TopN:
 /// - the ef grows by `1 + log2(rows / base_rows)`, up to [`MAX_EF_FACTOR`];
 /// - above [`MAX_BLOCKS_WITHOUT_BUDGET`] blocks, the [`NEAR_BLOCK_PERCENT`] with the
 ///   nearest centroids (at least [`MIN_NEAR_BLOCKS`]) search fully, the others with
-///   [`FAR_PERCENT`] of the candidates and of the ef.
+///   [`FAR_PERCENT`] of the candidates and of the ef;
+/// - with `enable_pruning`, blocks far from the query are skipped, see
+///   [`Self::skipped_blocks`].
 ///
 /// Only for the vector cluster key column, and only the blocks written under that
 /// cluster key (one region of the layout model each) with packed vector statistics
@@ -282,6 +300,8 @@ struct CentroidSearchBudget {
     base_rows: usize,
     /// The table's cluster key: blocks written under another, or none, are not ranked.
     cluster_key_id: u32,
+    /// Whether far blocks may be skipped.
+    enable_pruning: bool,
 }
 
 impl CentroidSearchBudget {
@@ -311,23 +331,59 @@ impl CentroidSearchBudget {
         (limit, Self::scale(ef, FAR_PERCENT).max(limit))
     }
 
-    /// `(limit, ef)` of each block from its rank (`None` without statistics) and
+    /// The blocks that likely hold no TopN row, of `ranked` ones by distance. The query
+    /// is outside their sphere, and their centroid farther than the nearest one by more
+    /// than [`SKIP_RADIUS_FRACTION`] of the largest radius. A centroid alone does not tell:
+    /// a block that mixes distant groups has it between them, far from the rows of both.
+    ///
+    /// Only blocks with more rows than the candidates are skipped or compared with. The
+    /// others are cheap to search, and near ones, such as single inserted rows, would make
+    /// every other block look far.
+    fn skipped_blocks(ranked: &[RankedBlock], candidate_limit: usize) -> Vec<usize> {
+        let large: Vec<_> = ranked
+            .iter()
+            .copied()
+            .filter(|block| block.rows > candidate_limit)
+            .collect();
+        let Some(nearest) = large.first().map(|block| block.distance) else {
+            return Vec::new();
+        };
+        let max_radius = large.iter().map(|block| block.radius).fold(0.0, f32::max);
+        large
+            .into_iter()
+            .skip(MIN_SEARCHED_BLOCKS)
+            .filter(|block| {
+                block.distance > block.radius
+                    && block.distance - nearest > max_radius * SKIP_RADIUS_FRACTION
+            })
+            .map(|block| block.block_idx)
+            .collect()
+    }
+
+    /// `(limit, ef)` of each block from its sphere (`None` without statistics) and
     /// rows; `None` when all blocks search alike.
     fn block_budgets(
         &self,
-        blocks: &[(Option<f32>, usize)],
+        blocks: &[(Option<CentroidSphere>, usize)],
         candidate_limit: usize,
         ef: usize,
     ) -> Option<Vec<(usize, usize)>> {
         let mut ranked = blocks
             .iter()
             .enumerate()
-            .filter_map(|(block_idx, (rank, _))| rank.map(|rank| (rank, block_idx)))
+            .filter_map(|(block_idx, &(sphere, rows))| {
+                sphere.map(|(distance, radius)| RankedBlock {
+                    block_idx,
+                    distance,
+                    radius,
+                    rows,
+                })
+            })
             .collect::<Vec<_>>();
         if ranked.len() <= MAX_BLOCKS_WITHOUT_BUDGET {
             return None;
         }
-        ranked.sort_by(|left, right| left.0.total_cmp(&right.0));
+        ranked.sort_by(|left, right| left.distance.total_cmp(&right.distance));
         let near_blocks = Self::near_blocks(ranked.len());
         let mut budgets = blocks
             .iter()
@@ -336,9 +392,14 @@ impl CentroidSearchBudget {
                 (candidate_limit, ef)
             })
             .collect::<Vec<_>>();
-        for &(_, block_idx) in ranked.iter().skip(near_blocks) {
-            let (limit, ef) = budgets[block_idx];
-            budgets[block_idx] = Self::far(limit, ef);
+        for block in ranked.iter().skip(near_blocks) {
+            let (limit, ef) = budgets[block.block_idx];
+            budgets[block.block_idx] = Self::far(limit, ef);
+        }
+        if self.enable_pruning {
+            for block_idx in Self::skipped_blocks(&ranked, candidate_limit) {
+                budgets[block_idx] = (0, 0);
+            }
         }
         Some(budgets)
     }
@@ -370,12 +431,14 @@ impl VectorIndexPruner {
         let vector_distance_type = distance_type.vector_distance_type();
 
         let query_settings = pruning_ctx.ctx.get_settings();
+        let enable_pruning = query_settings.get_enable_vector_block_pruning()?;
         // See `CentroidSearchBudget` for why only the vector cluster key column.
         let centroid_budget = cluster_column
             .filter(|(column_id, _)| *column_id == vector_index.column_id)
             .map(|(_, cluster_key_id)| CentroidSearchBudget {
                 base_rows: BlockThresholds::default_vector_min_rows(query_values.len()),
                 cluster_key_id,
+                enable_pruning,
             });
         let build_threshold = query_settings.get_vector_index_build_threshold()? as usize;
         let refine_options = VectorIndexSearchOptions::new(
@@ -530,8 +593,8 @@ impl VectorIndexPruner {
             None => (self.prune_by_vector_stats(metas, param.limit)?, None),
         };
 
-        // Far blocks return fewer candidates. Column filters break the budget's
-        // assumption that passing rows are near the centroid.
+        // Far blocks return fewer candidates, or are skipped. Column filters break the
+        // budget's assumption that passing rows are near the centroid.
         let mut budgets = match columns {
             Some(_) => None,
             None => self.block_search_budgets(&metas, candidate_limit)?,
@@ -550,8 +613,8 @@ impl VectorIndexPruner {
             if budgets.is_none() || !short_of_limit(&results, param.limit) {
                 break results;
             }
-            // Far blocks may hold the rows that are missing: search again without a
-            // budget, so that short of the limit every valid row is scored.
+            // Far or skipped blocks may hold the rows that are missing: search again
+            // without a budget, so that short of the limit every valid row is scored.
             debug!(
                 "Vector centroid budget left fewer than {} candidates, searching without it",
                 param.limit
@@ -594,6 +657,10 @@ impl VectorIndexPruner {
             let block_modes = block_modes.clone();
             let budgets = budgets.clone();
             async move {
+                let budget = budgets.as_ref().map(|budgets| budgets[block_idx]);
+                if matches!(budget, Some((0, _))) {
+                    return Ok(Vec::new());
+                }
                 let mode = block_modes
                     .as_ref()
                     .map(|block_modes| &block_modes[block_idx]);
@@ -602,7 +669,6 @@ impl VectorIndexPruner {
                 if let BlockVectors::Index(location) = &source
                     && !matches!(mode, Some(BlockSearchMode::BruteForce(_)))
                 {
-                    let budget = budgets.as_ref().map(|budgets| budgets[block_idx]);
                     let limit = budget.map_or(candidate_limit, |(limit, _)| limit);
                     let ef = budget.map(|(_, ef)| ef);
                     let found = reader
@@ -932,7 +998,7 @@ impl VectorIndexPruner {
                 };
                 let distance =
                     stats.centroid_distance(&self.query_values, self.vector_distance_type)?;
-                Ok((Some(distance), rows))
+                Ok((Some((distance, stats.radius.0)), rows))
             })
             .collect::<Result<Vec<_>>>()?;
         // As the HNSW search without an ef.
@@ -944,19 +1010,20 @@ impl VectorIndexPruner {
         let Some(budgets) = budget.block_budgets(&blocks, candidate_limit, ef) else {
             return Ok(None);
         };
+        let skipped = budgets.iter().filter(|(limit, _)| *limit == 0).count();
         let far = budgets
             .iter()
-            .filter(|(limit, _)| *limit < candidate_limit)
+            .filter(|(limit, _)| (1..candidate_limit).contains(limit))
             .count();
         let max_ef = budgets.iter().map(|(_, ef)| *ef).max().unwrap_or(ef);
         info!(
-            "Vector centroid budget {budget:?}: blocks={}, far={far}, without_stats={}, candidates={candidate_limit}, ef={ef}, max ef={max_ef}, far limit={:?}",
+            "Vector centroid budget {budget:?}: blocks={}, far={far}, skipped={skipped}, without_stats={}, candidates={candidate_limit}, ef={ef}, max ef={max_ef}, far limit={:?}",
             metas.len(),
-            blocks.iter().filter(|(rank, _)| rank.is_none()).count(),
+            blocks.iter().filter(|(sphere, _)| sphere.is_none()).count(),
             budgets
                 .iter()
                 .map(|(limit, _)| *limit)
-                .filter(|limit| *limit < candidate_limit)
+                .filter(|limit| (1..candidate_limit).contains(limit))
                 .min(),
         );
         Ok(Some(Arc::new(budgets)))
@@ -1853,6 +1920,7 @@ mod tests {
         let budget = CentroidSearchBudget {
             base_rows: 1000,
             cluster_key_id: 0,
+            enable_pruning: false,
         };
         // The ef grows with the log of the rows beyond 1000, up to 4 times.
         assert_eq!(budget.block_ef(40, 500), 40);
@@ -1870,7 +1938,7 @@ mod tests {
 
         // Up to 8 blocks with statistics all search alike.
         let blocks = (0..8)
-            .map(|rank| (Some(rank as f32), 1000))
+            .map(|distance| (Some((distance as f32, 0.0)), 1000))
             .chain([(None, 1000)])
             .collect::<Vec<_>>();
         assert_eq!(budget.block_budgets(&blocks, 10, 40), None);
@@ -1878,7 +1946,7 @@ mod tests {
         // 40 blocks, ranked by their index in reverse: blocks 30 to 39 are near.
         // Block 39 has 4000 rows and block 0 64000; block 40 has no statistics.
         let mut blocks = (0..40)
-            .map(|block_idx| (Some((40 - block_idx) as f32), 1000))
+            .map(|block_idx| (Some(((40 - block_idx) as f32, 0.0)), 1000))
             .chain([(None, 1000)])
             .collect::<Vec<_>>();
         blocks[39].1 = 4000;
@@ -1894,6 +1962,83 @@ mod tests {
         let budgets = budget.block_budgets(&blocks, 100, 100).unwrap();
         assert_eq!(budgets[1], (25, 25));
         assert_eq!(budgets[30], (100, 100));
+    }
+
+    #[test]
+    fn test_centroid_block_pruning() {
+        let budgets = |enable_pruning, blocks: &[(f32, f32, usize)]| {
+            let input: Vec<_> = blocks
+                .iter()
+                .map(|&(d, r, rows)| (Some((d, r)), rows))
+                .chain([(None, 1000)])
+                .collect();
+            CentroidSearchBudget {
+                base_rows: 1000,
+                cluster_key_id: 0,
+                enable_pruning,
+            }
+            .block_budgets(&input, 100, 400)
+        };
+        let (full, far, skip) = ((100, 400), (25, 100), (0, 0));
+
+        // max_radius=1.3 -> skip when distance > radius and distance - 0.5 > 0.26;
+        // keeps inside-sphere (1.2, 1.3), small (1.6, 0.0, 100), and no-stats blocks.
+        let blocks = [
+            (0.5, 0.8, 1000),
+            (0.52, 0.8, 1000),
+            (1.5, 0.8, 1000),
+            (0.6, 0.8, 1000),
+            (0.9, 0.8, 1000),
+            (0.68, 0.6, 1000),
+            (1.2, 1.3, 1000),
+            (1.4, 0.5, 1000),
+            (0.62, 0.8, 1000),
+            (1.6, 0.0, 100),
+        ];
+        assert_eq!(
+            budgets(true, &blocks),
+            Some(vec![
+                full, full, skip, full, skip, far, far, skip, full, far, full
+            ])
+        );
+        assert_eq!(
+            budgets(false, &blocks),
+            Some(vec![
+                full, full, far, full, far, far, far, far, full, far, full
+            ])
+        );
+
+        // Small near blocks do not skew `nearest` (0.5) for large blocks.
+        let mut small_near = vec![(0.1, 0.0, 100); 4];
+        small_near.extend([
+            (0.5, 0.8, 1000),
+            (0.55, 0.8, 1000),
+            (0.6, 0.8, 1000),
+            (0.65, 0.3, 1000),
+            (1.5, 0.8, 1000),
+        ]);
+        assert_eq!(
+            budgets(true, &small_near),
+            Some(vec![full, full, full, full, far, far, far, far, skip, full])
+        );
+
+        // Keeps >= 3 nearest large blocks (+ 1 unranked), <= 8 ranked returns None, NaN never skips.
+        let chain: Vec<_> = (1..=9).map(|i| (i as f32, 0.1, 1000)).collect();
+        assert_eq!(
+            budgets(true, &chain)
+                .unwrap()
+                .iter()
+                .filter(|b| **b != skip)
+                .count(),
+            4
+        );
+        assert_eq!(budgets(true, &chain[..8]), None);
+        assert!(
+            budgets(true, &[(f32::NAN, 0.1, 1000); 9])
+                .unwrap()
+                .iter()
+                .all(|b| *b != skip)
+        );
     }
 
     #[test]
