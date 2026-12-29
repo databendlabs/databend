@@ -531,12 +531,13 @@ impl TransformWindow {
         true
     }
 
-    /// The last partition's blocks are only released when a new partition
-    /// starts, and the processor is kept until the query ends, so release them
-    /// once the processor finishes.
+    /// The last partition's blocks and sliding aggregate buffers are only
+    /// released when a new partition starts, and the processor is kept until
+    /// the query ends, so release them once the processor finishes.
     fn release_blocks(&mut self) {
         self.blocks = VecDeque::new();
         self.outputs = VecDeque::new();
+        self.func.release();
     }
 
     fn check_outputs(&mut self) {
@@ -3488,6 +3489,98 @@ mod tests {
                     expected_range,
                     "RANGE 5 PRECEDING..5 FOLLOWING agg={agg} block_rows={block_rows}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliding_transform_releases_buffers_on_finish() -> Result<()> {
+        use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::StringType;
+        use databend_common_functions::aggregates::AGGR_REGISTRY;
+
+        use crate::processors::transforms::window::window_function::WindowAggregateImpl;
+
+        let rows = 256usize;
+        let make_block = || {
+            DataBlock::new_from_columns(vec![
+                Int64Type::from_data((0..rows as i64).collect::<Vec<_>>()),
+                StringType::from_data((0..rows).map(|i| format!("v_{i}")).collect::<Vec<_>>()),
+            ])
+        };
+
+        for (agg_name, arg_type, arg_offset, early_finish) in [
+            ("min", DataType::Number(NumberDataType::Int64), 0, false),
+            ("min", DataType::Number(NumberDataType::Int64), 0, true),
+            ("sum", DataType::Number(NumberDataType::Int64), 0, false),
+            ("sum", DataType::Number(NumberDataType::Int64), 0, true),
+            ("min", DataType::String, 1, false),
+        ] {
+            let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+                name: agg_name,
+                params: &[],
+                args_type: &[arg_type],
+                distinct: false,
+                order_by: &[],
+            })?;
+            let input = InputPort::create();
+            let output = OutputPort::create();
+            let mut transform = TransformWindow::try_create_rows(
+                input.clone(),
+                output.clone(),
+                WindowFunctionInfo::Aggregate(agg, vec![arg_offset]),
+                vec![],
+                vec![],
+                (FrameBound::CurrentRow, FrameBound::Following(None)),
+                FunctionContext::default(),
+            )?;
+
+            let upstream = OutputPort::create();
+            let downstream = InputPort::create();
+            unsafe {
+                connect(&input, &upstream);
+                connect(&downstream, &output);
+            }
+            downstream.set_need_data();
+
+            let mut sent = false;
+            loop {
+                match transform.event()? {
+                    Event::NeedData => {
+                        if !sent {
+                            upstream.push_data(Ok(make_block()));
+                            sent = true;
+                        } else {
+                            upstream.finish();
+                        }
+                    }
+                    Event::Sync => {
+                        transform.process()?;
+                        if early_finish && sent {
+                            downstream.finish();
+                        }
+                    }
+                    Event::NeedConsume => {
+                        let _ = downstream.pull_data();
+                        downstream.set_need_data();
+                    }
+                    Event::Finished => break,
+                    Event::Async => unreachable!(),
+                }
+            }
+
+            assert!(transform.blocks.is_empty());
+            assert!(transform.outputs.is_empty());
+            match &transform.func {
+                WindowFunctionImpl::Aggregate(WindowAggregateImpl::BitmaskRmq(rmq)) => {
+                    assert_eq!(rmq.heap_capacities(), (0, 0, 0));
+                }
+                WindowFunctionImpl::Aggregate(WindowAggregateImpl::TwoStack(ts)) => {
+                    assert_eq!(ts.heap_capacities(), (0, 0));
+                }
+                _ => panic!("expected sliding aggregate implementation for {agg_name}"),
             }
         }
         Ok(())

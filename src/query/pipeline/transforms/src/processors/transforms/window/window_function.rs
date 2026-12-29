@@ -239,6 +239,15 @@ impl WindowAggregateImpl {
     }
 
     #[inline]
+    pub(super) fn release(&mut self) {
+        match self {
+            Self::SingleState(agg) => agg.reset(),
+            Self::BitmaskRmq(rmq) => rmq.release(),
+            Self::TwoStack(two_stack) => two_stack.release(),
+        }
+    }
+
+    #[inline]
     pub(super) fn merge_result(&mut self, builder: &mut ColumnBuilder) -> Result<()> {
         match self {
             Self::SingleState(agg) => agg.merge_result(builder),
@@ -350,6 +359,13 @@ impl WindowFunctionImpl {
     pub fn reset(&mut self) {
         if let Self::Aggregate(agg) = self {
             agg.reset();
+        }
+    }
+
+    #[inline]
+    pub fn release(&mut self) {
+        if let Self::Aggregate(agg) = self {
+            agg.release();
         }
     }
 }

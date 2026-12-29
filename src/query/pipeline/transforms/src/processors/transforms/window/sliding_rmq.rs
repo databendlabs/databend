@@ -196,6 +196,24 @@ impl<T: RmqValue, const IS_MAX: bool> BitmaskRmqCore<T, IS_MAX> {
     }
 
     #[inline]
+    fn release(&mut self) {
+        self.reset();
+        self.values = Vec::new();
+        self.masks = Vec::new();
+        self.cap_mask = 0;
+        self.chunk_deque = VecDeque::new();
+    }
+
+    #[cfg(test)]
+    fn heap_capacities(&self) -> (usize, usize, usize) {
+        (
+            self.values.capacity(),
+            self.masks.capacity(),
+            self.chunk_deque.capacity(),
+        )
+    }
+
+    #[inline]
     fn reset_at(&mut self, new_origin: usize) {
         self.origin = new_origin;
         self.evicted_until = 0;
@@ -744,6 +762,45 @@ enum RmqEngine {
     MaxBoolean(BitmaskRmqCore<bool, true>),
 }
 
+macro_rules! dispatch_rmq_core {
+    ($engine:expr, |$core:ident| $body:expr) => {
+        match $engine {
+            RmqEngine::MinInt8($core) => $body,
+            RmqEngine::MaxInt8($core) => $body,
+            RmqEngine::MinInt16($core) => $body,
+            RmqEngine::MaxInt16($core) => $body,
+            RmqEngine::MinInt32($core) => $body,
+            RmqEngine::MaxInt32($core) => $body,
+            RmqEngine::MinInt64($core) => $body,
+            RmqEngine::MaxInt64($core) => $body,
+            RmqEngine::MinUInt8($core) => $body,
+            RmqEngine::MaxUInt8($core) => $body,
+            RmqEngine::MinUInt16($core) => $body,
+            RmqEngine::MaxUInt16($core) => $body,
+            RmqEngine::MinUInt32($core) => $body,
+            RmqEngine::MaxUInt32($core) => $body,
+            RmqEngine::MinUInt64($core) => $body,
+            RmqEngine::MaxUInt64($core) => $body,
+            RmqEngine::MinFloat32($core) => $body,
+            RmqEngine::MaxFloat32($core) => $body,
+            RmqEngine::MinFloat64($core) => $body,
+            RmqEngine::MaxFloat64($core) => $body,
+            RmqEngine::MinDate($core) => $body,
+            RmqEngine::MaxDate($core) => $body,
+            RmqEngine::MinTimestamp($core) => $body,
+            RmqEngine::MaxTimestamp($core) => $body,
+            RmqEngine::MinDecimal64($core) => $body,
+            RmqEngine::MaxDecimal64($core) => $body,
+            RmqEngine::MinDecimal128($core) => $body,
+            RmqEngine::MaxDecimal128($core) => $body,
+            RmqEngine::MinDecimal256($core) => $body,
+            RmqEngine::MaxDecimal256($core) => $body,
+            RmqEngine::MinBoolean($core) => $body,
+            RmqEngine::MaxBoolean($core) => $body,
+        }
+    };
+}
+
 /// Sliding-window `MIN`/`MAX` evaluator specialized for ordered fixed-width types.
 pub(super) struct BitmaskRmqWindow {
     arg: usize,
@@ -858,47 +915,17 @@ impl BitmaskRmqWindow {
 
     #[inline]
     pub(super) fn reset(&mut self) {
-        macro_rules! reset_engine {
-            ($($variant:ident),* $(,)?) => {
-                match &mut self.engine {
-                    $(RmqEngine::$variant(core) => core.reset(),)*
-                }
-            };
-        }
-        reset_engine!(
-            MinInt8,
-            MaxInt8,
-            MinInt16,
-            MaxInt16,
-            MinInt32,
-            MaxInt32,
-            MinInt64,
-            MaxInt64,
-            MinUInt8,
-            MaxUInt8,
-            MinUInt16,
-            MaxUInt16,
-            MinUInt32,
-            MaxUInt32,
-            MinUInt64,
-            MaxUInt64,
-            MinFloat32,
-            MaxFloat32,
-            MinFloat64,
-            MaxFloat64,
-            MinDate,
-            MaxDate,
-            MinTimestamp,
-            MaxTimestamp,
-            MinDecimal64,
-            MaxDecimal64,
-            MinDecimal128,
-            MaxDecimal128,
-            MinDecimal256,
-            MaxDecimal256,
-            MinBoolean,
-            MaxBoolean,
-        );
+        dispatch_rmq_core!(&mut self.engine, |core| core.reset());
+    }
+
+    #[inline]
+    pub(super) fn release(&mut self) {
+        dispatch_rmq_core!(&mut self.engine, |core| core.release());
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_capacities(&self) -> (usize, usize, usize) {
+        dispatch_rmq_core!(&self.engine, |core| core.heap_capacities())
     }
 
     pub(super) fn sync_frame(

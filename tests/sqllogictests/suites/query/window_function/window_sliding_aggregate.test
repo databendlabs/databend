@@ -263,5 +263,117 @@ ORDER BY k;
 2 a,b
 3 b,c
 
+# 8. Checked Decimal/Interval sliding SUM/AVG must not overflow on reverse suffixes
+#    when every left-to-right frame scan stays within bounds.
+query IT
+SELECT
+    k,
+    to_string(SUM(v) OVER (ORDER BY k ROWS BETWEEN 3 PRECEDING AND CURRENT ROW))
+FROM (VALUES
+    (1, 0::DECIMAL(18, 0)),
+    (2, (-999999999999999999)::DECIMAL(18, 0)),
+    (3, 999999999999999999::DECIMAL(18, 0)),
+    (4, 999999999999999999::DECIMAL(18, 0)),
+    (5, (-999999999999999999)::DECIMAL(18, 0))
+) AS t(k, v)
+ORDER BY k;
+----
+1 0
+2 -999999999999999999
+3 0
+4 999999999999999999
+5 0
+
+query IT
+SELECT
+    k,
+    to_string(AVG(v) OVER (ORDER BY k ROWS BETWEEN 3 PRECEDING AND CURRENT ROW))
+FROM (VALUES
+    (1, 0.0000::DECIMAL(18, 4)),
+    (2, (-99999999999999.9999)::DECIMAL(18, 4)),
+    (3, 99999999999999.9999::DECIMAL(18, 4)),
+    (4, 99999999999999.9999::DECIMAL(18, 4)),
+    (5, (-99999999999999.9999)::DECIMAL(18, 4))
+) AS t(k, v)
+ORDER BY k;
+----
+1 0.0000
+2 -49999999999999.9999
+3 0.0000
+4 24999999999999.9999
+5 0.0000
+
+query IT
+SELECT
+    k,
+    to_string(SUM(v) OVER (ORDER BY k ROWS BETWEEN 3 PRECEDING AND CURRENT ROW))
+FROM (VALUES
+    (1, to_interval('0 day')),
+    (2, to_interval('-2147483647 day')),
+    (3, to_interval('2147483647 day')),
+    (4, to_interval('2147483647 day')),
+    (5, to_interval('-2147483647 day'))
+) AS t(k, v)
+ORDER BY k;
+----
+1 00:00:00
+2 -2147483647 days
+3 00:00:00
+4 2147483647 days
+5 00:00:00
+
+# 9. Sliding COVAR_POP with large means and empty/NULL back side must not produce NaN.
+query IR
+SELECT
+    k,
+    COVAR_POP(v, v) OVER (ORDER BY k ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)
+FROM (VALUES
+    (1, NULL::DOUBLE),
+    (2, NULL::DOUBLE),
+    (3, 1e200::DOUBLE),
+    (4, 1e200::DOUBLE),
+    (5, NULL::DOUBLE)
+) AS t(k, v)
+ORDER BY k;
+----
+1 NULL
+2 NULL
+3 0.0
+4 0.0
+5 0.0
+
+# 10. Leftmost tie-breaking for POD MIN/MAX (TIMESTAMP_TZ offsets and MIN_IF/MAX_IF signed zero).
+query ITT
+SELECT
+    k,
+    to_string(MIN(z) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)),
+    to_string(MAX(z) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING))
+FROM (VALUES
+    (1, '2024-01-01 00:00:00 +00:00'::TIMESTAMP_TZ),
+    (2, '2024-01-01 01:00:00 +01:00'::TIMESTAMP_TZ),
+    (3, '2024-01-01 02:00:00 +02:00'::TIMESTAMP_TZ)
+) AS t(k, z)
+ORDER BY k;
+----
+1 2024-01-01 00:00:00.000000 +0000 2024-01-01 00:00:00.000000 +0000
+2 2024-01-01 01:00:00.000000 +0100 2024-01-01 01:00:00.000000 +0100
+3 2024-01-01 02:00:00.000000 +0200 2024-01-01 02:00:00.000000 +0200
+
+query ITT
+SELECT
+    k,
+    to_string(MIN_IF(v, true) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)),
+    to_string(MAX_IF(v, true) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING))
+FROM (VALUES
+    (1, '-0.0'::DOUBLE),
+    (2, '0.0'::DOUBLE),
+    (3, '-0.0'::DOUBLE)
+) AS t(k, v)
+ORDER BY k;
+----
+1 -0 -0
+2 0 0
+3 -0 -0
+
 statement ok
 DROP TABLE IF EXISTS t_sliding_win;

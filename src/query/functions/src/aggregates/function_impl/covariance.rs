@@ -144,10 +144,18 @@ impl<const TYPE: u8> CovarianceState<TYPE> {
     }
 
     fn merge_state(&mut self, rhs: &Self) {
-        let total = self.count + rhs.count;
-        if total == 0 {
+        if rhs.count == 0 {
             return;
         }
+        if self.count == 0 {
+            self.count = rhs.count;
+            self.co_moments = rhs.co_moments;
+            self.left_mean = rhs.left_mean;
+            self.right_mean = rhs.right_mean;
+            return;
+        }
+
+        let total = self.count + rhs.count;
 
         let factor = self.count as f64 * rhs.count as f64 / total as f64;
         let left_delta = self.left_mean - rhs.left_mean;
@@ -383,4 +391,27 @@ fn add_batch<const TYPE: u8, L, R>(
             R::to_owned_scalar(right).as_(),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_empty_state_is_identity_for_large_means() {
+        let mut populated = CovarianceState::<COVAR_POP>::default();
+        populated.add_value(1e200, 1e200);
+        populated.add_value(1e200, 1e200);
+
+        let empty = CovarianceState::<COVAR_POP>::default();
+
+        let mut lhs = CovarianceState::<COVAR_POP>::default();
+        lhs.merge_state(&populated);
+        assert_eq!(lhs.count, 2);
+        assert_eq!(lhs.result_value(), 0.0);
+
+        lhs.merge_state(&empty);
+        assert_eq!(lhs.count, 2);
+        assert_eq!(lhs.result_value(), 0.0);
+    }
 }

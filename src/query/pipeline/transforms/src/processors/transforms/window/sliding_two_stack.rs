@@ -58,6 +58,19 @@ pub(super) fn is_eligible_for_two_stack(agg: &AggregateCallRef) -> bool {
     }
     let name = sig.name.to_ascii_lowercase();
     let base = name.strip_suffix("_if").unwrap_or(&name);
+    // Checked Decimal/Interval sum/avg accumulators validate every intermediate
+    // sum, so reversing accumulation order during SWAG rebalance can overflow on
+    // inputs whose left-to-right scan succeeds.
+    if matches!(base, "sum" | "avg")
+        && sig.args_type.first().is_some_and(|dt| {
+            matches!(
+                dt.remove_nullable(),
+                DataType::Decimal(_) | DataType::Interval
+            )
+        })
+    {
+        return false;
+    }
     matches!(
         base,
         "count"
@@ -86,6 +99,12 @@ pub(super) fn is_eligible_for_two_stack(agg: &AggregateCallRef) -> bool {
             | "skew"
             | "kurtosis"
     )
+}
+
+fn requires_left_first_merge(agg: &AggregateCallRef) -> bool {
+    let name = agg.signature().name.to_ascii_lowercase();
+    let base = name.strip_suffix("_if").unwrap_or(&name);
+    matches!(base, "min" | "max")
 }
 
 /// Contiguous, properly-aligned buffer of aggregate states supporting zero-sized
@@ -180,6 +199,19 @@ impl AlignedStateVec {
     fn clear(&mut self, agg: &AggregateCallRef, loc: &[AggrStateLoc], manual_drop: bool) {
         let len = self.len;
         self.pop_n(len, agg, loc, manual_drop);
+    }
+
+    fn release(&mut self, agg: &AggregateCallRef, loc: &[AggrStateLoc], manual_drop: bool) {
+        self.clear(agg, loc, manual_drop);
+        if self.stride > 0 && self.cap > 0 {
+            let layout =
+                Layout::from_size_align(self.cap * self.stride, self.align).expect("valid layout");
+            unsafe {
+                dealloc(self.ptr.as_ptr(), layout);
+            }
+            self.ptr = NonNull::dangling();
+            self.cap = 0;
+        }
     }
 
     /// Copies the bytes of slot `src_idx` into slot `dst_idx`.
@@ -283,6 +315,7 @@ pub(super) struct TwoStackWindow {
     loc: Box<[AggrStateLoc]>,
     args: Vec<usize>,
     manual_drop: bool,
+    preserve_left_first: bool,
 
     front: AlignedStateVec,
     back_rows: Vec<RowPtr>,
@@ -307,6 +340,7 @@ impl TwoStackWindow {
         let layout = states_layout.layout;
         let loc = states_layout.states_loc.pop().unwrap();
         let manual_drop = agg.state().need_manual_drop();
+        let preserve_left_first = requires_left_first_merge(&agg);
 
         let fixed = FixedStates::new(layout);
         let front = AlignedStateVec::new(layout);
@@ -316,6 +350,7 @@ impl TwoStackWindow {
             loc,
             args,
             manual_drop,
+            preserve_left_first,
             front,
             back_rows: Vec::new(),
             fixed,
@@ -370,7 +405,7 @@ impl TwoStackWindow {
     #[inline]
     pub(super) fn reset(&mut self) {
         self.front.clear(&self.agg, &self.loc, self.manual_drop);
-        if !self.back_rows.is_empty() {
+        if !self.back_rows.is_empty() || !self.back_initialized {
             self.back_rows.clear();
             self.reset_back_state();
         }
@@ -380,12 +415,57 @@ impl TwoStackWindow {
         self.window_end = 0;
     }
 
+    pub(super) fn release(&mut self) {
+        self.front.release(&self.agg, &self.loc, self.manual_drop);
+        self.back_rows = Vec::new();
+        if self.manual_drop {
+            if self.back_initialized {
+                self.back_initialized = false;
+                unsafe {
+                    self.agg.drop_state(AggrState::new(
+                        self.fixed.addr(FixedStates::BACK),
+                        &self.loc,
+                    ));
+                }
+            }
+            if self.scratch_initialized {
+                self.scratch_initialized = false;
+                unsafe {
+                    self.agg.drop_state(AggrState::new(
+                        self.fixed.addr(FixedStates::SCRATCH),
+                        &self.loc,
+                    ));
+                }
+            }
+        } else {
+            self.back_initialized = false;
+            self.scratch_initialized = false;
+        }
+        self.scratch_valid = false;
+        self.window_start = 0;
+        self.split = 0;
+        self.window_end = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_capacities(&self) -> (usize, usize) {
+        let front_cap = if self.front.stride == 0 {
+            0
+        } else {
+            self.front.cap
+        };
+        (front_cap, self.back_rows.capacity())
+    }
+
     fn push_back_range(
         &mut self,
         blocks: &WindowBlockView<'_>,
         start: RowPtr,
         end: RowPtr,
     ) -> Result<()> {
+        if !self.back_initialized {
+            self.reset_back_state();
+        }
         let back_addr = self.fixed.addr(FixedStates::BACK);
         let agg = &self.agg;
         let loc = &self.loc;
@@ -435,8 +515,9 @@ impl TwoStackWindow {
                 self.front.len = 1;
                 self.agg
                     .accumulate_row(AggrState::new(slot_addr, &self.loc), cols, ptr.row)?;
-            } else if !self.manual_drop {
-                // POD fast path: copy previous suffix state and accumulate this row.
+            } else if !self.manual_drop && !self.preserve_left_first {
+                // POD fast path for order-independent states: copy previous suffix
+                // state and accumulate this row.
                 unsafe {
                     self.front.copy_pod_slot(slot_idx - 1, slot_idx);
                 }
@@ -444,9 +525,10 @@ impl TwoStackWindow {
                 self.agg
                     .accumulate_row(AggrState::new(slot_addr, &self.loc), cols, ptr.row)?;
             } else {
-                // Non-POD path: initialize fresh slot, accumulate leftmost row first,
-                // then merge right-hand suffix so left-to-right tie-breaking is preserved
-                // and `slot_idx - 1` is never moved/consumed.
+                // Non-POD or tie-preserving (MIN/MAX) path: initialize fresh slot,
+                // accumulate leftmost row first, then merge right-hand suffix so
+                // left-to-right tie-breaking (e.g. TimestampTz offsets, signed zero
+                // in MIN_IF/MAX_IF) is preserved and `slot_idx - 1` is never consumed.
                 self.agg.init_state(AggrState::new(slot_addr, &self.loc));
                 self.front.len = slot_idx + 1;
                 self.agg
@@ -1138,6 +1220,200 @@ mod tests {
             inits.load(Ordering::SeqCst),
             drops.load(Ordering::SeqCst),
             "every initialized manual-drop state must be dropped exactly once"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_two_stack_excludes_checked_overflow_decimal_and_interval() -> Result<()> {
+        use databend_common_expression::types::DecimalSize;
+
+        let dec18 = DataType::Decimal(DecimalSize::new_unchecked(18, 0));
+        let dec18_null = dec18.wrap_nullable();
+        let interval = DataType::Interval;
+        let interval_null = interval.wrap_nullable();
+
+        for (name, args_type, expected) in [
+            ("sum", vec![dec18.clone()], false),
+            ("sum", vec![dec18_null.clone()], false),
+            ("sum_if", vec![dec18.clone(), DataType::Boolean], false),
+            ("avg", vec![dec18.clone()], false),
+            ("avg", vec![dec18_null.clone()], false),
+            ("avg_if", vec![dec18.clone(), DataType::Boolean], false),
+            ("sum", vec![interval.clone()], false),
+            ("sum", vec![interval_null.clone()], false),
+            ("sum_if", vec![interval, DataType::Boolean], false),
+            ("sum", vec![DataType::Number(NumberDataType::Int64)], true),
+            ("avg", vec![DataType::Number(NumberDataType::Float64)], true),
+            ("min", vec![dec18.clone()], true),
+            ("count", vec![dec18], true),
+        ] {
+            let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+                name,
+                params: &[],
+                args_type: &args_type,
+                distinct: false,
+                order_by: &[],
+            })?;
+            assert_eq!(
+                is_eligible_for_two_stack(&agg),
+                expected,
+                "eligibility mismatch for {name}({args_type:?})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_two_stack_covar_empty_back_large_means() -> Result<()> {
+        let mut validity = MutableBitmap::with_capacity(5);
+        for v in [false, false, true, true, false] {
+            validity.push(v);
+        }
+        let col = Float64Type::from_data(vec![
+            F64::from(0.0),
+            F64::from(0.0),
+            F64::from(1e200),
+            F64::from(1e200),
+            F64::from(0.0),
+        ])
+        .wrap_nullable(Some(validity.into()));
+        let block = DataBlock::new_from_columns(vec![col]);
+        let nullable_f64 = DataType::Number(NumberDataType::Float64).wrap_nullable();
+        let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "covar_pop",
+            params: &[],
+            args_type: &[nullable_f64.clone(), nullable_f64],
+            distinct: false,
+            order_by: &[],
+        })?;
+        // ROWS BETWEEN 3 PRECEDING AND CURRENT ROW across 5 rows:
+        // At row 4 ([1, 5)), front holds rows 1..4 (two 1e200 samples) and back holds row 4 (NULL).
+        let frames = [(0, 1), (0, 2), (0, 3), (0, 4), (1, 5)];
+        let out = run_differential(agg, vec![0, 0], vec![block], &frames)?;
+        let last = out.index(4).unwrap();
+        let val = last.as_number().unwrap().as_float64().unwrap();
+        assert_eq!(*val, F64::from(0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_two_stack_preserves_leftmost_ties_for_pod_min_max() -> Result<()> {
+        use databend_common_column::types::months_days_micros;
+        use databend_common_column::types::timestamp_tz;
+        use databend_common_expression::types::IntervalType;
+        use databend_common_expression::types::TimestampTzType;
+
+        // 1. TIMESTAMP_TZ: same UTC instant with offsets +0000, +0100, +0200.
+        let tz0 = timestamp_tz::new(1_704_067_200_000_000, 0);
+        let tz1 = timestamp_tz::new(1_704_067_200_000_000, 3600);
+        let tz2 = timestamp_tz::new(1_704_067_200_000_000, 7200);
+        let tz_block =
+            DataBlock::new_from_columns(vec![TimestampTzType::from_data(vec![tz0, tz1, tz2])]);
+        let suffix_frames = [(0, 3), (1, 3), (2, 3)];
+        for name in ["min", "max"] {
+            let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+                name,
+                params: &[],
+                args_type: &[DataType::TimestampTz],
+                distinct: false,
+                order_by: &[],
+            })?;
+            let out = run_differential(agg, vec![0], vec![tz_block.clone()], &suffix_frames)?;
+            let expected = TimestampTzType::from_data(vec![tz0, tz1, tz2]).wrap_nullable(None);
+            assert!(
+                out.same_stored_values(&expected).iter().all(|eq| eq),
+                "{name}(TIMESTAMP_TZ) must preserve leftmost offset representation"
+            );
+        }
+
+        // 2. INTERVAL: equal duration (1 month == 30 days) with distinct representations.
+        let one_month = months_days_micros::new(1, 0, 0);
+        let thirty_days = months_days_micros::new(0, 30, 0);
+        let iv_block = DataBlock::new_from_columns(vec![IntervalType::from_data(vec![
+            one_month,
+            thirty_days,
+            one_month,
+        ])]);
+        for name in ["min", "max"] {
+            let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+                name,
+                params: &[],
+                args_type: &[DataType::Interval],
+                distinct: false,
+                order_by: &[],
+            })?;
+            let out = run_differential(agg, vec![0], vec![iv_block.clone()], &suffix_frames)?;
+            let expected = IntervalType::from_data(vec![one_month, thirty_days, one_month])
+                .wrap_nullable(None);
+            assert!(
+                out.same_stored_values(&expected).iter().all(|eq| eq),
+                "{name}(INTERVAL) must preserve leftmost representation"
+            );
+        }
+
+        // 3. MIN_IF / MAX_IF on Float64 signed zeros (-0.0 vs +0.0).
+        let f_block = DataBlock::new_from_columns(vec![
+            Float64Type::from_data(vec![F64::from(-0.0), F64::from(0.0), F64::from(-0.0)]),
+            BooleanType::from_data(vec![true, true, true]),
+        ]);
+        for name in ["min_if", "max_if"] {
+            let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+                name,
+                params: &[],
+                args_type: &[DataType::Number(NumberDataType::Float64), DataType::Boolean],
+                distinct: false,
+                order_by: &[],
+            })?;
+            let out = run_differential(agg, vec![0, 1], vec![f_block.clone()], &suffix_frames)?;
+            let expected =
+                Float64Type::from_data(vec![F64::from(-0.0), F64::from(0.0), F64::from(-0.0)])
+                    .wrap_nullable(None);
+            assert!(
+                out.same_stored_values(&expected).iter().all(|eq| eq),
+                "{name}(F64) must preserve leftmost signed zero"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_two_stack_release_frees_buffers_and_drops_states() -> Result<()> {
+        let inits = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let agg: AggregateCallRef = Arc::new(CountingManualDropAgg {
+            inits: inits.clone(),
+            drops: drops.clone(),
+        });
+        let block =
+            DataBlock::new_from_columns(vec![Int64Type::from_data((1..=32).collect::<Vec<_>>())]);
+        let (wb_queue, total_rows) =
+            make_window_blocks(vec![block], &DataType::Number(NumberDataType::Int64));
+        let view = WindowBlockView::new(&wb_queue, 0, total_rows);
+
+        {
+            let mut two_stack = TwoStackWindow::try_create(agg, vec![0])?;
+            let mut builder =
+                ColumnBuilder::with_capacity(&DataType::Number(NumberDataType::Int64), 32);
+            let mut prev_end = RowPtr::new(0, 0);
+            for i in 0usize..32 {
+                let start = row_ptr_of(&wb_queue, i);
+                let end = row_ptr_of(&wb_queue, total_rows);
+                two_stack.sync_frame(&view, start, end, prev_end)?;
+                two_stack.merge_result(&mut builder)?;
+                prev_end = end;
+            }
+            let (front_cap, back_cap) = two_stack.heap_capacities();
+            assert!(front_cap > 0 || back_cap > 0);
+
+            two_stack.release();
+            assert_eq!(two_stack.heap_capacities(), (0, 0));
+        }
+
+        assert_eq!(
+            inits.load(Ordering::SeqCst),
+            drops.load(Ordering::SeqCst),
+            "release + drop must drop every initialized state exactly once"
         );
         Ok(())
     }
