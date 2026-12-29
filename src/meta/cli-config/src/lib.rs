@@ -27,6 +27,9 @@ use std::sync::LazyLock;
 use clap::ArgAction;
 use clap::Args;
 use clap::Parser;
+use databend_common_base::tls::DEFAULT_KEY_EXCHANGE_GROUPS;
+use databend_common_base::tls::DEFAULT_MIN_PROTOCOL_VERSION;
+use databend_common_base::tls::TlsPolicy;
 use databend_common_config::StorageConfig;
 use databend_common_storage::StorageConfig as InnerStorageConfig;
 use databend_common_tracing::CONFIG_DEFAULT_LOG_LEVEL;
@@ -197,13 +200,33 @@ pub struct Config {
     #[clap(skip)]
     pub grpc_auth: Option<GrpcAuthConfig>,
 
+    /// TLS key exchange groups, in client preference order. On a server this
+    /// only limits which groups are accepted.
+    ///
+    /// Supported: X25519MLKEM768, secp256r1MLKEM768, MLKEM768, MLKEM1024, X25519,
+    /// secp256r1 (P-256), secp384r1 (P-384).
+    #[clap(long, value_delimiter = ',')]
+    pub tls_key_exchange_groups: Option<Vec<String>>,
+
+    /// Minimum TLS protocol version: "1.2" (default) or "1.3".
+    #[clap(long)]
+    pub tls_min_protocol_version: Option<String>,
+
     #[clap(flatten)]
     pub raft_config: RaftConfig,
 }
 
+// The defaults come from the effective MetaConfig, rather than Rust's empty defaults.
+#[allow(clippy::derivable_impls)]
 impl Default for Config {
     fn default() -> Self {
-        MetaConfig::default().into()
+        // Keep unset options distinct from explicit overrides equal to the
+        // effective defaults: serfig skips values equal to Config::default().
+        Self {
+            tls_key_exchange_groups: None,
+            tls_min_protocol_version: None,
+            ..MetaConfig::default().into()
+        }
     }
 }
 
@@ -220,6 +243,8 @@ pub struct MetaConfig {
     pub config_file: String,
     /// Logging configuration
     pub log: InnerLogConfig,
+    pub tls_key_exchange_groups: Vec<String>,
+    pub tls_min_protocol_version: String,
     /// Admin HTTP API configuration
     pub admin: AdminConfig,
     /// Core service configuration (grpc + raft)
@@ -232,6 +257,8 @@ impl Default for MetaConfig {
             cmd: "".to_string(),
             config_file: "".to_string(),
             log: InnerLogConfig::default(),
+            tls_key_exchange_groups: DEFAULT_KEY_EXCHANGE_GROUPS.map(String::from).into(),
+            tls_min_protocol_version: DEFAULT_MIN_PROTOCOL_VERSION.to_string(),
             admin: AdminConfig {
                 api_address: "127.0.0.1:28002".to_string(),
                 tls: TlsConfig::default(),
@@ -251,6 +278,15 @@ impl MetaConfig {
     pub fn validate(&self) -> Result<(), MetaStartupError> {
         self.service.validate()?;
         self.admin.validate(&self.service)
+    }
+
+    /// Builds the process-wide TLS policy from the effective configuration.
+    pub fn tls_policy(&self) -> Result<TlsPolicy, MetaStartupError> {
+        TlsPolicy::try_create(
+            &self.tls_key_exchange_groups,
+            &self.tls_min_protocol_version,
+        )
+        .map_err(|e| MetaStartupError::InvalidConfig(e.to_string()))
     }
 }
 
@@ -363,6 +399,12 @@ impl TryFrom<Config> for MetaConfig {
             cmd: outer.cmd,
             config_file: outer.config_file,
             log,
+            tls_key_exchange_groups: outer
+                .tls_key_exchange_groups
+                .unwrap_or_else(|| DEFAULT_KEY_EXCHANGE_GROUPS.map(String::from).into()),
+            tls_min_protocol_version: outer
+                .tls_min_protocol_version
+                .unwrap_or_else(|| DEFAULT_MIN_PROTOCOL_VERSION.to_string()),
             admin: AdminConfig {
                 api_address: outer.admin_api_address,
                 tls: TlsConfig {
@@ -405,6 +447,8 @@ impl From<MetaConfig> for Config {
             log_level: inner.log.file.level.clone(),
             log_dir: inner.log.file.dir.clone(),
             log: inner.log.into(),
+            tls_key_exchange_groups: Some(inner.tls_key_exchange_groups),
+            tls_min_protocol_version: Some(inner.tls_min_protocol_version),
             admin_api_address: inner.admin.api_address,
             admin_tls_server_cert: inner.admin.tls.cert,
             admin_tls_server_key: inner.admin.tls.key,
@@ -438,51 +482,45 @@ impl MetaConfig {
 }
 
 impl Config {
-    /// Load will load config from file, env and args.
-    ///
-    /// - Load from file as default.
-    /// - Load from env, will override config from file.
-    /// - Load from args as finally override
-    ///
-    /// # Notes
-    ///
-    /// with_args is to control whether we need to load from args or not.
-    /// We should set this to false during tests because we don't want
-    /// our test binary to parse cargo's args.
+    /// Loads the config file, then TLS environment variables, then CLI arguments.
+    /// Set `with_args` to false to skip parsing the test binary's arguments.
     pub fn load(with_args: bool) -> Result<Self, MetaStartupError> {
-        let mut arg_conf = Self::default();
+        let args = if with_args {
+            Self::parse()
+        } else {
+            Self::default()
+        };
+        args.merge()
+    }
 
-        if with_args {
-            arg_conf = Self::parse();
-        }
-
+    fn merge(self) -> Result<Self, MetaStartupError> {
         let mut builder: serfig::Builder<Self> = serfig::Builder::default();
-
-        // Load from config file first.
-        {
-            let config_file = if !arg_conf.config_file.is_empty() {
-                // TODO: remove this `allow(clippy::redundant_clone)`
-                // as soon as this issue is fixed:
-                // https://github.com/rust-lang/rust-clippy/issues/10940
-                #[allow(clippy::redundant_clone)]
-                arg_conf.config_file.clone()
-            } else if let Ok(path) = env::var("METASRV_CONFIG_FILE") {
-                path
-            } else {
-                "".to_string()
-            };
-
-            if !config_file.is_empty() {
-                builder = builder.collect(from_file(Toml, &config_file));
-            }
+        let config_file = if self.config_file.is_empty() {
+            env::var("METASRV_CONFIG_FILE").unwrap_or_default()
+        } else {
+            self.config_file.clone()
+        };
+        if !config_file.is_empty() {
+            builder = builder.collect(from_file(Toml, &config_file));
         }
 
-        // Finally, load from args.
-        if with_args {
-            builder = builder.collect(from_self(arg_conf));
-        }
+        let tls_env = |name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(env::VarError::NotUnicode(_)) => Err(MetaStartupError::InvalidConfig(format!(
+                "{name} must contain valid UTF-8"
+            ))),
+        };
+        let env_conf = Self {
+            tls_key_exchange_groups: tls_env("METASRV_TLS_KEY_EXCHANGE_GROUPS")?
+                .map(|groups| groups.split(',').map(String::from).collect()),
+            tls_min_protocol_version: tls_env("METASRV_TLS_MIN_PROTOCOL_VERSION")?,
+            ..Self::default()
+        };
 
         builder
+            .collect(from_self(env_conf))
+            .collect(from_self(self))
             .build()
             .map_err(|e| MetaStartupError::InvalidConfig(e.to_string()))
     }
@@ -1060,9 +1098,11 @@ impl From<InnerLogHistoryConfig> for StorageLogConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::fs::File;
     use std::io::Write;
 
+    use clap::Parser;
     use databend_meta::Secret;
     use databend_meta::configs::AdminAuthConfig as InnerAdminAuthConfig;
     use databend_meta::configs::AdminToken as InnerAdminToken;
@@ -1078,6 +1118,126 @@ mod tests {
     use crate::GrpcCredential;
     use crate::MetaConfig;
     use crate::RaftConfig;
+
+    #[test]
+    fn test_tls_policy_config_precedence() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("meta.toml");
+        fs::write(
+            &path,
+            "tls_key_exchange_groups = ['MLKEM768']\ntls_min_protocol_version = '1.3'\n",
+        )?;
+
+        let path = path.to_str().unwrap();
+        let config_file = "METASRV_CONFIG_FILE";
+        let groups = "METASRV_TLS_KEY_EXCHANGE_GROUPS";
+        let version = "METASRV_TLS_MIN_PROTOCOL_VERSION";
+        let load = || MetaConfig::try_from(Config::load(false)?).map_err(anyhow::Error::msg);
+
+        temp_env::with_vars(
+            [(config_file, None::<&str>), (groups, None), (version, None)],
+            || {
+                let config = load()?;
+                assert_eq!(config.tls_key_exchange_groups, [
+                    "X25519MLKEM768",
+                    "X25519",
+                    "secp256r1",
+                    "secp384r1"
+                ]);
+                assert_eq!(config.tls_min_protocol_version, "1.2");
+                config.tls_policy()?;
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+
+        temp_env::with_vars(
+            [(config_file, Some(path)), (groups, None), (version, None)],
+            || {
+                let config = load()?;
+                assert_eq!(config.tls_key_exchange_groups, ["MLKEM768"]);
+                assert_eq!(config.tls_min_protocol_version, "1.3");
+                config.tls_policy()?;
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+
+        temp_env::with_vars(
+            [
+                (config_file, Some(path)),
+                (groups, Some("P-256,P-384")),
+                (version, Some("1.2")),
+            ],
+            || {
+                let config = load()?;
+                assert_eq!(config.tls_key_exchange_groups, ["P-256", "P-384"]);
+                assert_eq!(config.tls_min_protocol_version, "1.2");
+                config.tls_policy()?;
+
+                let config: MetaConfig = Config::try_parse_from([
+                    "databend-meta",
+                    "--tls-key-exchange-groups",
+                    "X25519MLKEM768,X25519,secp256r1,secp384r1",
+                    "--tls-min-protocol-version",
+                    "1.3",
+                ])?
+                .merge()?
+                .try_into()
+                .map_err(anyhow::Error::msg)?;
+                assert_eq!(config.tls_key_exchange_groups, [
+                    "X25519MLKEM768",
+                    "X25519",
+                    "secp256r1",
+                    "secp384r1"
+                ]);
+                assert_eq!(config.tls_min_protocol_version, "1.3");
+                config.tls_policy()?;
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_tls_policy_rejects_invalid_file_settings() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("meta.toml");
+        temp_env::with_vars(
+            [
+                ("METASRV_TLS_KEY_EXCHANGE_GROUPS", None::<&str>),
+                ("METASRV_TLS_MIN_PROTOCOL_VERSION", None),
+            ],
+            || {
+                for (settings, expected) in [
+                    (
+                        "tls_key_exchange_groups = []",
+                        "key exchange groups is empty",
+                    ),
+                    (
+                        "tls_key_exchange_groups = ['MLKEM768']",
+                        "can be used with TLS 1.2",
+                    ),
+                    (
+                        "tls_min_protocol_version = '1.1'",
+                        "invalid TLS minimum protocol version",
+                    ),
+                ] {
+                    fs::write(&path, settings)?;
+                    let config: MetaConfig = Config::try_parse_from([
+                        "databend-meta",
+                        "--config-file",
+                        path.to_str().unwrap(),
+                    ])?
+                    .merge()?
+                    .try_into()
+                    .map_err(anyhow::Error::msg)?;
+                    let error = config.tls_policy().unwrap_err().to_string();
+                    assert!(error.contains(expected), "unexpected error: {error}");
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn test_load_config() -> anyhow::Result<()> {
