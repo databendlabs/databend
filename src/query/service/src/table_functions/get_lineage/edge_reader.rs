@@ -554,6 +554,9 @@ fn decode_endpoint(
 ) -> Result<Option<CapturedObject>> {
     let offset = |name: &str| schema.index_of(name);
     let string = |name: &str| optional_string(block, offset(name)?, row);
+    // Required persisted keys are corruption when missing, even if another field in the same
+    // endpoint is an enum value this reader does not know.
+    let lineage_key = required_string(block, offset(columns.lineage_key)?, row)?;
     let address_kind = unknown.parse(
         columns.address_kind,
         string(columns.address_kind)?,
@@ -568,7 +571,7 @@ fn decode_endpoint(
         return Ok(None);
     };
     Ok(Some(CapturedObject {
-        lineage_key: required_string(block, offset(columns.lineage_key)?, row)?,
+        lineage_key,
         address_kind,
         catalog_type: string(columns.catalog_type)?.unwrap_or_default(),
         object_type,
@@ -715,7 +718,7 @@ fn persisted_column_address(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::str::FromStr;
 
     use databend_common_expression::FromData;
@@ -790,24 +793,32 @@ mod tests {
             );
             Some(OwnedJsonb::from_str(&json).expect("valid JSON").to_vec())
         };
-        // Each row is (target_object_type, target_address_kind, column_lineage).
         let rows = [
-            ("TABLE", "ID", None),
-            ("FUTURE_OBJECT", "ID", None),
-            ("TABLE", "FUTURE_ADDRESS", None),
-            ("TABLE", "ID", column_lineage("FUTURE_ADDRESS")),
-            ("VIEW", "ID", column_lineage("NAME")),
+            TestEdge {
+                target_object_type: "TABLE",
+                ..Default::default()
+            },
+            TestEdge {
+                target_object_type: "FUTURE_OBJECT",
+                ..Default::default()
+            },
+            TestEdge {
+                target_address_kind: "FUTURE_ADDRESS",
+                ..Default::default()
+            },
+            TestEdge {
+                column_lineage: column_lineage("FUTURE_ADDRESS"),
+                ..Default::default()
+            },
+            TestEdge {
+                column_lineage: column_lineage("NAME"),
+                ..Default::default()
+            },
         ];
-        let (schema, block) = edge_block(&rows);
-        let frontier = BTreeSet::from(["TABLE::ID::1".to_string()]);
-
-        let mut decoded = DecodedEdges::default();
-        decode_edges(
-            &block,
-            &schema,
+        let decoded = decode_test_edges(
+            &rows,
             "source_lineage_key",
-            &frontier,
-            &mut decoded,
+            &BTreeSet::from(["TABLE::ID::1".to_string()]),
         )?;
         let kept = decoded
             .edges
@@ -828,14 +839,11 @@ mod tests {
 
         // REFRESH scans by target key. A skipped row is still visible to that caller as
         // an existing definition kind, not an absent edge.
-        let mut decoded = DecodedEdges::default();
         let target = "VIEW::ID::2".to_string();
-        decode_edges(
-            &block,
-            &schema,
+        let decoded = decode_test_edges(
+            &rows,
             "target_lineage_key",
             &BTreeSet::from([target.clone()]),
-            &mut decoded,
         )?;
         assert_eq!(decoded.edges.len(), 2);
         assert_eq!(
@@ -852,7 +860,53 @@ mod tests {
         assert!(result.is_err());
     }
 
-    fn edge_block(rows: &[(&str, &str, Option<Vec<u8>>)]) -> (TableSchema, DataBlock) {
+    #[test]
+    fn test_unknown_enum_does_not_hide_missing_endpoint_key() {
+        let result = decode_test_edges(
+            &[TestEdge {
+                target_lineage_key: None,
+                target_object_type: "FUTURE_OBJECT",
+                ..Default::default()
+            }],
+            "source_lineage_key",
+            &BTreeSet::from(["TABLE::ID::1".to_string()]),
+        );
+        let error = result.err().expect("missing endpoint key is corrupt");
+        assert_eq!(error.message(), "required lineage string is NULL");
+    }
+
+    pub(crate) struct TestEdge<'a> {
+        pub target_lineage_key: Option<&'a str>,
+        pub target_object_type: &'a str,
+        pub target_address_kind: &'a str,
+        pub lineage_kind: &'a str,
+        pub column_lineage: Option<Vec<u8>>,
+    }
+
+    impl Default for TestEdge<'_> {
+        fn default() -> Self {
+            Self {
+                target_lineage_key: Some("VIEW::ID::2"),
+                target_object_type: "VIEW",
+                target_address_kind: "ID",
+                lineage_kind: "CREATE_VIEW",
+                column_lineage: None,
+            }
+        }
+    }
+
+    pub(crate) fn decode_test_edges(
+        rows: &[TestEdge<'_>],
+        match_column: &str,
+        frontier: &BTreeSet<String>,
+    ) -> Result<DecodedEdges> {
+        let (schema, block) = edge_block(rows);
+        let mut decoded = DecodedEdges::default();
+        decode_edges(&block, &schema, match_column, frontier, &mut decoded)?;
+        Ok(decoded)
+    }
+
+    fn edge_block(rows: &[TestEdge<'_>]) -> (TableSchema, DataBlock) {
         let string_type = || TableDataType::Nullable(Box::new(TableDataType::String));
         let mut fields = Vec::new();
         let mut columns = Vec::new();
@@ -870,7 +924,7 @@ mod tests {
                 ),
                 "query_info" | "column_lineage" => {
                     let values = if *name == "column_lineage" {
-                        rows.iter().map(|row| row.2.clone()).collect()
+                        rows.iter().map(|row| row.column_lineage.clone()).collect()
                     } else {
                         vec![None; rows.len()]
                     };
@@ -880,19 +934,20 @@ mod tests {
                     )
                 }
                 name => {
-                    let value = |row: &(&str, &str, Option<Vec<u8>>)| match name {
-                        "source_lineage_key" => "TABLE::ID::1".to_string(),
-                        "target_lineage_key" => "VIEW::ID::2".to_string(),
-                        "lineage_kind" => "CREATE_VIEW".to_string(),
-                        "source_object_type" => "TABLE".to_string(),
-                        "target_object_type" => row.0.to_string(),
-                        "source_address_kind" => "ID".to_string(),
-                        "target_address_kind" => row.1.to_string(),
-                        "source_catalog_type" | "target_catalog_type" => "DEFAULT".to_string(),
-                        _ => "x".to_string(),
-                    };
-                    let values: Vec<Option<String>> =
-                        rows.iter().map(|row| Some(value(row))).collect();
+                    let values: Vec<_> = rows
+                        .iter()
+                        .map(|row| match name {
+                            "source_lineage_key" => Some("TABLE::ID::1"),
+                            "target_lineage_key" => row.target_lineage_key,
+                            "lineage_kind" => Some(row.lineage_kind),
+                            "source_object_type" => Some("TABLE"),
+                            "target_object_type" => Some(row.target_object_type),
+                            "source_address_kind" => Some("ID"),
+                            "target_address_kind" => Some(row.target_address_kind),
+                            "source_catalog_type" | "target_catalog_type" => Some("DEFAULT"),
+                            _ => Some("x"),
+                        })
+                        .collect();
                     (string_type(), StringType::from_opt_data(values))
                 }
             };
