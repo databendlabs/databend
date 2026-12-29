@@ -22,7 +22,6 @@ use super::SortSpill;
 use super::SortSpillParams;
 use super::core::algorithm::SortAlgorithm;
 use super::create_memory_merger;
-use crate::traits::SortSpiller;
 
 /// Work required after consuming any pending output. Only Collecting accepts input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,19 +48,19 @@ enum State<A: SortAlgorithm> {
 /// sorter owns buffered runs and the transition from ingestion to merged output;
 /// it neither modifies the block schema nor interprets SQL partition semantics.
 /// `base.limit` prunes run candidates; callers still enforce the final output limit.
-pub struct MergeSorter<A: SortAlgorithm, S: SortSpiller> {
-    base: Base<S>,
+pub struct MergeSorter<A: SortAlgorithm> {
+    base: Base,
     output_rows: usize,
     state: State<A>,
     blocks: Vec<DataBlock>,
     pub buffered_rows: usize,
     pub buffered_bytes: usize,
-    spill: Option<SortSpill<A, S>>,
+    spill: Option<SortSpill<A>>,
     output: Option<DataBlock>,
 }
 
-impl<A: SortAlgorithm, S: SortSpiller> MergeSorter<A, S> {
-    pub fn new(base: Base<S>, output_rows: usize) -> Self {
+impl<A: SortAlgorithm> MergeSorter<A> {
+    pub fn new(base: Base, output_rows: usize) -> Self {
         assert!(output_rows > 0);
         Self {
             base,
@@ -188,7 +187,7 @@ impl<A: SortAlgorithm, S: SortSpiller> MergeSorter<A, S> {
                     .spill
                     .as_mut()
                     .unwrap()
-                    .on_restore(self.base.spiller.memory_settings())?;
+                    .on_restore(&self.base.memory_settings)?;
                 self.output = output.block;
                 if output.finish {
                     self.spill = None;

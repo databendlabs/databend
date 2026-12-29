@@ -25,6 +25,9 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_expression::hash_util::hash_by_method;
 use databend_common_pipeline::core::check_interrupt;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
+use databend_common_spill::SpillsDataReader;
 
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::grace::grace_state::GraceHashJoinState;
@@ -36,9 +39,6 @@ use crate::pipelines::processors::transforms::hash_join_table::hash_bits;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::SpilledBlock;
-use crate::spillers::Spiller;
-use crate::spillers::SpillsDataReader;
 
 pub struct GraceHashJoin {
     pub(crate) desc: Arc<HashJoinDesc>,
@@ -220,7 +220,7 @@ impl GraceHashJoin {
 
     fn restore_build_data(&mut self) -> Result<()> {
         while let Some(data) = self.steal_restore_build_task() {
-            let mut reader = self.spiller.read(self.desc.build_schema.clone(), data)?;
+            let mut reader = self.spiller.read(data)?;
 
             loop {
                 check_interrupt()?;
@@ -400,8 +400,7 @@ impl RestoreProbeStream<'_> {
             check_interrupt()?;
             if self.spills_reader.is_none() {
                 if let Some(data) = self.steal_restore_probe_task() {
-                    let schema = self.join.desc.probe_schema.clone();
-                    self.spills_reader = Some(self.join.spiller.read(schema, data)?);
+                    self.spills_reader = Some(self.join.spiller.read(data)?);
                 }
 
                 if self.spills_reader.is_none() {

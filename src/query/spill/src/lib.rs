@@ -12,17 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Moves blocks out of memory to spill storage and back.
+//!
+//! An operator decides which blocks to write and when, and holds the [`SpilledBlock`]s it reads
+//! back. [`Spiller`] turns blocks into files. [`SpillStore`] uploads and reads the bytes of the
+//! files of all queries.
+
 mod profile;
-mod serialize;
-mod sort;
 mod spiller;
 mod store;
 
 pub use profile::record_read_profile;
 pub use profile::record_write_profile;
-pub use serialize::read_file;
-pub use serialize::write_file;
-pub use sort::SortSpillerImpl;
+pub use spiller::SpillQuery;
 pub use spiller::SpilledBlock;
 pub use spiller::Spiller;
 pub use spiller::SpillsDataReader;

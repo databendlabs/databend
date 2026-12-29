@@ -23,14 +23,14 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline::sources::SyncSource;
 use databend_common_pipeline::sources::SyncSourcer;
+use databend_common_spill::Spiller;
+use databend_common_spill::SpillsDataReader;
 use databend_common_sql::IndexType;
 
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::HybridLevelStates;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
-use crate::spillers::Spiller;
-use crate::spillers::SpillsDataReader;
 
 pub struct HashJoinCacheState {
     states: HybridLevelStates,
@@ -104,7 +104,7 @@ impl HashJoinCacheState {
             let Some(file) = self.states.hybrid.spilled_build_file(index) else {
                 return Ok(None);
             };
-            self.reader = Some(self.spiller.read(self.desc.build_schema.clone(), file)?);
+            self.reader = Some(self.spiller.read(file)?);
         }
     }
 }

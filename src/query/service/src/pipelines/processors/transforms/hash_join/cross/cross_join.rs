@@ -18,13 +18,14 @@ use std::sync::Arc;
 use databend_common_base::base::ProgressValues;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchema;
-use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
+use databend_common_spill::SpillsDataReader;
 
 use super::probe::CrossJoinProbe;
 use super::replay::CrossReplayState;
@@ -39,9 +40,6 @@ use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinSt
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::SpilledBlock;
-use crate::spillers::Spiller;
-use crate::spillers::SpillsDataReader;
 
 /// The build bytes a processor holds even under memory pressure. Every round reads the whole probe
 /// side again, so small rounds would cost more than they save.
@@ -80,8 +78,6 @@ pub struct CrossJoin {
     spilled: Vec<SpilledBlock>,
     /// The build file being loaded. It stays open across rounds, as it reads ahead.
     build_reader: Option<SpillsDataReader>,
-    build_schema: DataSchemaRef,
-    probe_schema: DataSchemaRef,
     /// Probe rows without columns to replay.
     probe_rows: usize,
 
@@ -129,8 +125,6 @@ impl CrossJoin {
             spiller: Spiller::create(ctx).with_progress(progress),
             spilled: vec![],
             build_reader: None,
-            build_schema: project_schema(&desc.build_schema, &desc.build_projection),
-            probe_schema: project_schema(&desc.probe_schema, &desc.probe_projection),
             probe_rows: 0,
             stage: ReplayStage::FlushProbe,
             round: 0,
@@ -192,7 +186,7 @@ impl CrossJoin {
             let Some(file) = self.replay_state.steal_build_file() else {
                 return Ok(None);
             };
-            self.build_reader = Some(self.spiller.read(self.build_schema.clone(), file)?);
+            self.build_reader = Some(self.spiller.read(file)?);
         }
     }
 
@@ -308,7 +302,6 @@ impl Join for CrossJoin {
                 self.stage = ReplayStage::RestoreBuild;
                 Ok(Some(Box::new(ReplayProbeStream {
                     replay_state: self.replay_state.clone(),
-                    probe_schema: self.probe_schema.clone(),
                     spiller: self.spiller.clone(),
                     reader: None,
                     stream: self.stream(),
@@ -316,15 +309,6 @@ impl Join for CrossJoin {
             }
         }
     }
-}
-
-fn project_schema(schema: &DataSchemaRef, projection: &BTreeSet<usize>) -> DataSchemaRef {
-    Arc::new(DataSchema::new(
-        projection
-            .iter()
-            .map(|index| schema.field(*index).clone())
-            .collect(),
-    ))
 }
 
 /// Joins one probe block with the build chunks in memory.
@@ -372,7 +356,6 @@ impl JoinStream for CrossJoinStream<'_> {
 /// Joins the spilled probe side with the build chunks of one round.
 struct ReplayProbeStream<'a> {
     replay_state: Arc<CrossReplayState>,
-    probe_schema: DataSchemaRef,
     spiller: Spiller,
     reader: Option<SpillsDataReader>,
     stream: CrossJoinStream<'a>,
@@ -393,7 +376,7 @@ impl ReplayProbeStream<'_> {
                 None => return Ok(None),
                 Some(ProbeSource::Rows(rows)) => return Ok(Some(DataBlock::new(vec![], rows))),
                 Some(ProbeSource::File(file)) => {
-                    let reader = self.spiller.read(self.probe_schema.clone(), file)?;
+                    let reader = self.spiller.read(file)?;
                     self.reader = Some(reader);
                 }
             }

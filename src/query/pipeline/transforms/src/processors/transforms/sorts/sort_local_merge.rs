@@ -24,6 +24,7 @@ use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
+use databend_common_spill::Spiller;
 
 use super::Base;
 use super::MergeSort;
@@ -36,16 +37,16 @@ use super::TransformSortMergeLimit;
 use super::core::RowConverter;
 use super::core::Rows;
 use super::core::algorithm::SortAlgorithm;
-use crate::traits::SortSpiller;
+use crate::MemorySettings;
 
 #[allow(clippy::large_enum_variant)]
-enum Inner<A: SortAlgorithm, S: SortSpiller> {
+enum Inner<A: SortAlgorithm> {
     Limit(TransformSortMergeLimit<A::Rows>),
-    Merge(MergeSorter<A, S>),
+    Merge(MergeSorter<A>),
     Finished,
 }
 
-pub struct TransformSort<A: SortAlgorithm, S: SortSpiller> {
+pub struct TransformSort<A: SortAlgorithm> {
     name: &'static str,
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
@@ -57,18 +58,16 @@ pub struct TransformSort<A: SortAlgorithm, S: SortSpiller> {
     // Exchange inputs may already carry the encoded comparison column.
     input_has_order_col: bool,
 
-    base: Base<S>,
-    inner: Inner<A, S>,
+    base: Base,
+    inner: Inner<A>,
     spill_params: Option<SortSpillParams>,
     max_block_size: usize,
     enable_restore_prefetch: bool,
     enable_sort_spill_stream_regroup: bool,
 }
 
-impl<A, S> TransformSort<A, S>
-where
-    A: SortAlgorithm,
-    S: SortSpiller,
+impl<A> TransformSort<A>
+where A: SortAlgorithm
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -78,7 +77,8 @@ where
         row_converter: <A::Rows as Rows>::Converter,
         max_block_size: usize,
         limit: Option<(usize, bool)>,
-        spiller: S,
+        spiller: Spiller,
+        memory_settings: MemorySettings,
         remove_order_col: bool,
         input_has_order_col: bool,
         enable_restore_prefetch: bool,
@@ -88,6 +88,7 @@ where
         assert!(max_block_size > 0);
         let base = Base {
             spiller,
+            memory_settings,
             sort_row_offset,
             limit: limit.map(|(limit, _)| limit),
             order_col_rebuilder,
@@ -128,7 +129,7 @@ where
         SortSpillParams::determine(
             bytes,
             rows,
-            ByteSize(self.base.spiller.memory_settings().spill_unit_size as u64),
+            ByteSize(self.base.memory_settings.spill_unit_size as u64),
             self.enable_restore_prefetch,
             self.enable_sort_spill_stream_regroup,
         )
@@ -166,7 +167,7 @@ where
     }
 
     fn check_spill(&self) -> bool {
-        let memory_settings = self.base.spiller.memory_settings();
+        let memory_settings = &self.base.memory_settings;
         match &self.inner {
             Inner::Limit(limit_sort) => {
                 memory_settings.check_spill()
@@ -189,12 +190,11 @@ where
     }
 }
 
-impl<A, S> Processor for TransformSort<A, S>
+impl<A> Processor for TransformSort<A>
 where
     A: SortAlgorithm + 'static,
     A::Rows: 'static,
     <A::Rows as Rows>::Converter: Send + 'static,
-    S: SortSpiller,
 {
     fn name(&self) -> String {
         self.name.to_string()

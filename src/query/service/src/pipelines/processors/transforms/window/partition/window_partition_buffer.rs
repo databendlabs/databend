@@ -16,15 +16,14 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::sorts::SortedBlockIterator;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
 
 use crate::pipelines::processors::transforms::DataProcessorStrategy;
 use crate::sessions::QueryContext;
-use crate::spillers::SpilledBlock;
-use crate::spillers::Spiller;
 
 const MAX_CONCAT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -62,39 +61,18 @@ fn written_size(blocks: &[DataBlock]) -> usize {
         .sum()
 }
 
-/// One sorted run, stored in a file of its own.
-struct SpilledRun {
-    schema: DataSchemaRef,
-    pages: Vec<SpilledBlock>,
-}
-
-impl SpilledRun {
-    /// `None` if the run has no rows.
-    fn write(spiller: &Spiller, run: SortedBlockIterator) -> Result<Option<Self>> {
-        let mut schema = None;
-        let pages = spiller.write(run.inspect(|page| {
-            if let Ok(page) = page {
-                schema.get_or_insert_with(|| Arc::new(page.infer_schema()));
-            }
-        }))?;
-        Ok(match schema {
-            Some(schema) if !pages.is_empty() => Some(SpilledRun { schema, pages }),
-            _ => None,
-        })
-    }
-
-    /// The reader fetches the pages in order and holds at most one ahead of the page being merged.
-    fn open(self, spiller: &Spiller) -> Result<SortedBlockIterator> {
-        let mut reader = spiller.read(self.schema, self.pages)?;
-        Ok(Box::new(std::iter::from_fn(move || {
-            check_interrupt().and_then(|_| reader.read()).transpose()
-        })))
-    }
+/// Reads a sorted run back, holding at most one page ahead of the page being merged.
+fn open_run(spiller: &Spiller, run: Vec<SpilledBlock>) -> Result<SortedBlockIterator> {
+    let mut reader = spiller.read(run)?;
+    Ok(Box::new(std::iter::from_fn(move || {
+        check_interrupt().and_then(|_| reader.read()).transpose()
+    })))
 }
 
 struct PartitionSlot {
     id: usize,
-    spilled_runs: Vec<SpilledRun>,
+    /// The pages of each sorted run.
+    spilled_runs: Vec<Vec<SpilledBlock>>,
     buffered_blocks: Vec<DataBlock>,
     buffered_size: usize,
     spilled_size: usize,
@@ -129,7 +107,10 @@ impl PartitionSlot {
     fn spill_blocks(&mut self, spiller: &Spiller, run: SortedBlockIterator) -> Result<()> {
         log::debug!(id = self.id; "spill new run");
 
-        self.spilled_runs.extend(SpilledRun::write(spiller, run)?);
+        let pages = spiller.write(run)?;
+        if !pages.is_empty() {
+            self.spilled_runs.push(pages);
+        }
         Ok(())
     }
 }
@@ -259,7 +240,7 @@ impl WindowPartitionBuffer {
         let p = &mut self.partitions[index];
         let mut runs = Vec::new();
         for run in std::mem::take(&mut p.spilled_runs) {
-            runs.push(run.open(&self.spiller)?);
+            runs.push(open_run(&self.spiller, run)?);
         }
         if let Some(bs) = p.take_blocks(None)
             && !bs.is_empty()
@@ -356,7 +337,7 @@ mod tests {
 
         let runs = &buffer.partitions[0].spilled_runs;
         assert!(runs.len() >= 3, "{}", runs.len());
-        assert!(runs.iter().any(|run| run.pages.len() > 1));
+        assert!(runs.iter().any(|run| run.len() > 1));
 
         let mut merged = buffer.restore(&strategy)?.unwrap();
         let mut output = Vec::new();
@@ -423,7 +404,7 @@ mod tests {
         // The partition is small: each 4 MiB run stays in one page.
         let runs = &partition.spilled_runs;
         assert!(runs.len() >= 2, "{}", runs.len());
-        assert!(runs.iter().all(|run| run.pages.len() == 1));
+        assert!(runs.iter().all(|run| run.len() == 1));
 
         // Once the partition is large, the same run is split into pages of
         // the 1 MiB lower bound.

@@ -24,19 +24,19 @@ use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_pipeline_transforms::sorts::add_k_way_merge_sort;
 use databend_common_pipeline_transforms::sorts::add_k_way_merge_sort_without_combiner;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::try_add_multi_sort_merge;
+use databend_common_spill::Spiller;
 
+use crate::pipelines::memory_settings::MemorySettingsExt;
+use crate::pipelines::processors::transforms::TransformSortBuilder;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
-use crate::spillers::SortSpillerImpl;
-
-type TransformSortBuilder =
-    crate::pipelines::processors::transforms::TransformSortBuilder<SortSpillerImpl>;
 
 pub struct SortPipelineBuilder {
     ctx: Arc<QueryContext>,
@@ -145,7 +145,8 @@ impl SortPipelineBuilder {
         let settings = self.ctx.get_settings();
         let enable_loser_tree = settings.get_enable_loser_tree_merge_sort()?;
 
-        let spiller = SortSpillerImpl::new(self.ctx.clone())?;
+        let spiller = Spiller::create(self.ctx.clone());
+        let memory_settings = MemorySettings::from_sort_settings(&self.ctx)?;
 
         pipeline.add_transform(|input, output| {
             let builder = TransformSortBuilder::new(
@@ -153,7 +154,7 @@ impl SortPipelineBuilder {
                 self.block_size,
                 self.enable_fixed_rows,
             )
-            .with_spiller(spiller.clone())
+            .with_spiller(spiller.clone(), memory_settings.clone())
             .with_limit(self.limit)
             .with_order_column(input_has_order_col, keep_order_col)
             .with_enable_restore_prefetch(self.enable_sort_spill_prefetch)
@@ -250,7 +251,8 @@ impl SortPipelineBuilder {
             )
         });
 
-        let spiller = SortSpillerImpl::new(self.ctx.clone())?;
+        let spiller = Spiller::create(self.ctx.clone());
+        let memory_settings = MemorySettings::from_sort_settings(&self.ctx)?;
 
         let enable_loser_tree = settings.get_enable_loser_tree_merge_sort()?;
 
@@ -259,7 +261,7 @@ impl SortPipelineBuilder {
             max_block_size,
             self.enable_fixed_rows,
         )
-        .with_spiller(spiller)
+        .with_spiller(spiller, memory_settings)
         .with_limit(self.limit)
         .with_order_column(false, true)
         .with_enable_restore_prefetch(self.enable_sort_spill_prefetch)

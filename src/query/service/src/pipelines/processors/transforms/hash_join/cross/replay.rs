@@ -19,8 +19,9 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use databend_common_spill::SpilledBlock;
+
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
-use crate::spillers::SpilledBlock;
 
 /// Probe data that every round reads again.
 #[derive(Clone)]

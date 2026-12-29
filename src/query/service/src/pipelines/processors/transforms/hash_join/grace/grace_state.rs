@@ -18,9 +18,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use databend_common_spill::SpilledBlock;
+
 use crate::pipelines::processors::transforms::hash_join::common::CStyleCell;
 use crate::sessions::QueryContext;
-use crate::spillers::SpilledBlock;
 
 pub struct GraceHashJoinState {
     pub mutex: Mutex<()>,

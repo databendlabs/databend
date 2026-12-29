@@ -1601,15 +1601,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "buf-list"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f56bd1685d994a3e2a3ed802eb1ecee8cb500b0ad4df48cb4d5d1a2f04749c3a"
-dependencies = [
- "bytes",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3739,6 +3730,7 @@ dependencies = [
  "databend-common-functions",
  "databend-common-license",
  "databend-common-pipeline",
+ "databend-common-spill",
  "databend-common-sql",
  "databend-common-tracing",
  "divan",
@@ -3748,6 +3740,7 @@ dependencies = [
  "jsonb",
  "log",
  "match-template",
+ "opendal 0.55.0",
  "proptest",
  "rand 0.8.5",
  "serde",
@@ -3824,6 +3817,35 @@ dependencies = [
  "num_cpus",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "databend-common-spill"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "async-backtrace",
+ "async-channel",
+ "bytes",
+ "databend-base",
+ "databend-common-base",
+ "databend-common-exception",
+ "databend-common-expression",
+ "databend-common-meta-app",
+ "databend-common-pipeline",
+ "databend-common-storage",
+ "databend-common-storages-parquet",
+ "databend-storages-common-blocks",
+ "fastrace",
+ "futures",
+ "jsonb",
+ "log",
+ "num_cpus",
+ "opendal 0.55.0",
+ "parking_lot 0.12.3",
+ "parquet",
  "tokio",
 ]
 
@@ -4069,6 +4091,7 @@ dependencies = [
  "databend-common-metrics",
  "databend-common-pipeline",
  "databend-common-pipeline-transforms",
+ "databend-common-spill",
  "databend-common-sql",
  "databend-common-statistics",
  "databend-common-storage",
@@ -5366,7 +5389,6 @@ dependencies = [
  "async-trait",
  "backon",
  "base64 0.22.1",
- "buf-list",
  "bumpalo",
  "bytes",
  "bytesize",
@@ -5404,6 +5426,7 @@ dependencies = [
  "databend-common-pipeline-transforms",
  "databend-common-script",
  "databend-common-settings",
+ "databend-common-spill",
  "databend-common-sql",
  "databend-common-sql-test-support",
  "databend-common-statistics",

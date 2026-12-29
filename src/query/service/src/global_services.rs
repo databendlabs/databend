@@ -35,6 +35,7 @@ use databend_common_management::WorkloadMgr;
 use databend_common_meta_api::kv_pb_api::compress;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_store::MetaStoreProvider;
+use databend_common_spill::SpillStore;
 use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_tracing::GlobalLogger;
@@ -62,7 +63,6 @@ use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
 use crate::sessions::QueriesQueueManager;
 use crate::sessions::SessionManager;
-use crate::spillers::SpillStore;
 #[cfg(feature = "task-support")]
 use crate::task::service::TaskService;
 
@@ -201,7 +201,7 @@ impl GlobalServices {
         SecurityPolicyCacheManager::init()?;
 
         DataOperator::init(&config.storage, config.spill.storage_params.clone()).await?;
-        SpillStore::init(&config.spill)?;
+        SpillStore::init(config.spill.buffer_pool_workers)?;
         // The shared pools are a share of the server memory limit. They are reclaimed when it
         // is reached, so only while `max_memory_limit_enabled` enforces it.
         CacheManager::init(

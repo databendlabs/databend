@@ -17,19 +17,18 @@ use std::sync::Arc;
 use databend_common_catalog::runtime_filter_info::RuntimeTopNBoundary;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::processors::AccumulatingTransform;
 use databend_common_pipeline_transforms::sorts::core::RowConverter;
 use databend_common_pipeline_transforms::sorts::core::Rows;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
 use databend_common_storages_fuse::operations::read::top_n_boundary_cache::insert_top_n_boundary;
 
 use super::TopNCandidates;
 use super::split_block;
 use crate::sessions::QueryContext;
-use crate::spillers::SpilledBlock;
-use crate::spillers::Spiller;
 
 /// The partial stage of TopN.
 ///
@@ -52,7 +51,6 @@ pub struct TransformPartialTopN<R: Rows> {
     max_block_size: usize,
 
     memory_settings: MemorySettings,
-    spill_schema: DataSchemaRef,
     spiller: Spiller,
     /// Candidate files, of one block each.
     spilled: Vec<SpilledBlock>,
@@ -74,7 +72,6 @@ impl<R: Rows> TransformPartialTopN<R> {
         sort_row_offset: usize,
         max_block_size: usize,
         memory_settings: MemorySettings,
-        spill_schema: DataSchemaRef,
         runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
         boundary_cache_key: Option<String>,
     ) -> Self {
@@ -84,7 +81,6 @@ impl<R: Rows> TransformPartialTopN<R> {
             sort_row_offset,
             max_block_size,
             memory_settings,
-            spill_schema,
             spiller: Spiller::create(ctx),
             spilled: vec![],
             runtime_top_n_filter,
@@ -142,9 +138,7 @@ impl<R: Rows> TransformPartialTopN<R> {
     fn restore_spilled_candidates(&mut self) -> Result<()> {
         for spilled in std::mem::take(&mut self.spilled) {
             self.absorb_runtime_top_n_boundary();
-            let mut reader = self
-                .spiller
-                .read(self.spill_schema.clone(), vec![spilled])?;
+            let mut reader = self.spiller.read(vec![spilled])?;
 
             while let Some(block) = reader.read()? {
                 check_interrupt()?;

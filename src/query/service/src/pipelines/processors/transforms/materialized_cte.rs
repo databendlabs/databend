@@ -26,17 +26,16 @@ use databend_common_catalog::table_context::TableContextProgress;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::MemorySettings;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
 
 use crate::sessions::QueryContext;
-use crate::spillers::SpilledBlock;
-use crate::spillers::Spiller;
 
 const MATERIALIZED_CTE_SPILL_UNIT_SIZE: usize = 8 * 1024 * 1024;
 /// Maximum number of blocks per file.
@@ -45,10 +44,7 @@ const MAX_BLOCKS_PER_FILE: usize = 2 << 15;
 #[derive(Clone)]
 pub enum MaterializedCtePayload {
     InMemory(DataBlock),
-    Spilled {
-        block: SpilledBlock,
-        schema: DataSchemaRef,
-    },
+    Spilled(SpilledBlock),
 }
 
 pub struct MaterializedCteSink {
@@ -93,14 +89,10 @@ impl MaterializedCteSink {
         &self,
         data_blocks: Vec<DataBlock>,
     ) -> Result<Vec<MaterializedCtePayload>> {
-        let schema = Arc::new(data_blocks[0].infer_schema());
         let blocks = self.spiller.write(data_blocks.into_iter().map(Ok))?;
         Ok(blocks
             .into_iter()
-            .map(|block| MaterializedCtePayload::Spilled {
-                block,
-                schema: schema.clone(),
-            })
+            .map(MaterializedCtePayload::Spilled)
             .collect())
     }
 
@@ -312,13 +304,11 @@ impl Processor for CTESource {
         if let Some(payload) = self.received_payload.take() {
             let data_block = match payload {
                 MaterializedCtePayload::InMemory(data) => data,
-                MaterializedCtePayload::Spilled { block, schema } => self
-                    .spiller
-                    .read(schema, vec![block])?
-                    .read()?
-                    .ok_or_else(|| {
+                MaterializedCtePayload::Spilled(block) => {
+                    self.spiller.read(vec![block])?.read()?.ok_or_else(|| {
                         ErrorCode::Internal("Failed to restore materialized cte spilled block")
-                    })?,
+                    })?
+                }
             };
 
             if !data_block.is_empty() {

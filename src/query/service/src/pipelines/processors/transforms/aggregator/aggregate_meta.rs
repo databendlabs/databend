@@ -20,8 +20,7 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockProfileStatistics;
 use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
-
-use crate::spillers::SpilledBlock;
+use databend_common_spill::SpilledBlock;
 
 pub struct SpilledPayload {
     pub bucket: isize,

@@ -47,7 +47,9 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::EmptySink;
 use databend_common_pipeline::sources::EmptySource;
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
+use databend_common_spill::Spiller;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::NodeTaskPlan;
@@ -74,6 +76,7 @@ use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::builders::SortPipelineBuilder;
+use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::servers::flight::v1::exchange::DataExchange;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
 use crate::servers::flight::v1::exchange::ExchangeSorting;
@@ -88,7 +91,6 @@ use crate::servers::flight::v1::scatter::FlightScatter;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
-use crate::spillers::SortSpillerImpl;
 
 #[derive(Clone)]
 struct FlightFrameCodec {
@@ -953,21 +955,19 @@ impl IPhysicalPlan for Recluster {
         };
         match self.layout {
             ReclusterTaskLayout::MetadataOnly => unreachable!(),
-            ReclusterTaskLayout::Hilbert => {
-                let spiller = SortSpillerImpl::new(builder.ctx.clone())?;
-                build_hilbert_task_pipeline(
-                    builder.ctx.clone(),
-                    &mut builder.main_pipeline,
-                    table,
-                    task,
-                    self.ttl.as_ref(),
-                    self.table_meta_timestamps,
-                    max_threads,
-                    max_io,
-                    spiller,
-                    &sorter,
-                )
-            }
+            ReclusterTaskLayout::Hilbert => build_hilbert_task_pipeline(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table,
+                task,
+                self.ttl.as_ref(),
+                self.table_meta_timestamps,
+                max_threads,
+                max_io,
+                Spiller::create(builder.ctx.clone()),
+                MemorySettings::from_sort_settings(&builder.ctx)?,
+                &sorter,
+            ),
             ReclusterTaskLayout::Vector => build_vector_task_pipeline(
                 builder.ctx.clone(),
                 &mut builder.main_pipeline,

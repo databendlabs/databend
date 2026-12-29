@@ -20,9 +20,9 @@ use std::time::Duration;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
-use databend_query::spillers::SpillTarget;
-use databend_query::spillers::record_read_profile;
-use databend_query::spillers::record_write_profile;
+use databend_common_spill::SpillTarget;
+use databend_common_spill::record_read_profile;
+use databend_common_spill::record_write_profile;
 
 fn create_test_profile() -> Arc<Profile> {
     Arc::new(Profile::create(

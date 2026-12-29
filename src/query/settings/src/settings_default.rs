@@ -27,8 +27,6 @@ use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
 
-use super::settings_getter_setter::SpillFileFormat;
-
 static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
@@ -564,10 +562,10 @@ impl DefaultSettings {
                 }),
                 ("spilling_file_format", DefaultSettingValue {
                     value: UserSettingValue::String("parquet".to_string()),
-                    desc: "Set the storage file format for spilling.",
+                    desc: "Has no effect: spill files are always Parquet.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::String(SpillFileFormat::range())),
+                    range: Some(SettingRange::String(vec!["arrow".to_string(), "parquet".to_string()])),
                 }),
                 ("spilling_to_disk_vacuum_unknown_temp_dirs_limit", DefaultSettingValue {
                     value: UserSettingValue::UInt64(u64::MAX),

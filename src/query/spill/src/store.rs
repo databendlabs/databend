@@ -22,7 +22,6 @@ use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayload;
 use databend_common_base::runtime::UnlimitedFuture;
-use databend_common_config::SpillConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::storage::StorageParams;
@@ -40,7 +39,7 @@ use tokio::sync::watch;
 
 /// A file is stored as objects of up to this size, which are uploaded and read in parallel: one
 /// connection to remote storage is slow. A smaller size costs more requests.
-const OBJECT_SIZE: usize = 8 << 20;
+pub(crate) const OBJECT_SIZE: usize = 8 << 20;
 
 #[derive(Clone, Copy)]
 pub enum SpillTarget {
@@ -75,21 +74,21 @@ pub struct SpillStore {
 }
 
 impl SpillStore {
-    pub fn init(config: &SpillConfig) -> Result<()> {
+    pub fn init(workers: usize) -> Result<()> {
         let data_operator = DataOperator::instance();
         GlobalInstance::set(SpillStore::create(
             data_operator.spill_operator(),
             SpillTarget::from_storage_params(data_operator.spill_params()),
-            config.buffer_pool_workers,
+            workers,
         )?);
         Ok(())
     }
 
-    pub(super) fn instance() -> Arc<SpillStore> {
+    pub(crate) fn instance() -> Arc<SpillStore> {
         GlobalInstance::get()
     }
 
-    pub(super) fn create(
+    pub fn create(
         operator: Operator,
         target: SpillTarget,
         workers: usize,
@@ -103,7 +102,7 @@ impl SpillStore {
         }))
     }
 
-    pub(super) fn target(&self) -> SpillTarget {
+    pub(crate) fn target(&self) -> SpillTarget {
         self.target
     }
 
@@ -112,7 +111,7 @@ impl SpillStore {
     /// The task neither waits nor fails at the memory limit of the query: that would block a
     /// worker shared by all queries, and the task has to go on to free its memory. The query
     /// hits the limit on its own threads.
-    pub(super) fn spawn(
+    pub(crate) fn spawn(
         &self,
         name: &'static str,
         task: impl Future<Output = ()> + Send + 'static,
@@ -133,7 +132,7 @@ impl SpillStore {
 
     /// Stores `data` as the file `path` without waiting for it. Blocks only while the uploads of
     /// all queries hold too much memory.
-    pub(super) fn write(&self, path: String, data: Buffer) -> SpillFile {
+    pub(crate) fn write(&self, path: String, data: Buffer) -> SpillFile {
         let size = data.len();
         let count = size.div_ceil(OBJECT_SIZE).max(1);
         let object_size = size.div_ceil(count);
@@ -169,7 +168,7 @@ impl SpillStore {
 }
 
 /// A task that panicked drops its channels without a response.
-pub(super) fn task_lost() -> ErrorCode {
+pub(crate) fn task_lost() -> ErrorCode {
     ErrorCode::Internal("The spill task exited without a response")
 }
 
@@ -213,36 +212,16 @@ pub struct SpillFile {
 }
 
 impl SpillFile {
-    pub(super) fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.size
     }
 
-    pub(super) fn path(&self) -> &str {
-        &self.objects[0].path
-    }
-
-    pub(super) fn object_paths(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn object_paths(&self) -> impl Iterator<Item = &str> {
         self.objects.iter().map(|object| object.path.as_str())
     }
 
-    pub(super) async fn read(&self) -> Result<Buffer> {
-        let objects = self
-            .objects
-            .iter()
-            .enumerate()
-            .map(|(i, object)| async move {
-                object.ready().await?;
-                let size = self.object_size.min(self.size - i * self.object_size);
-                let mut data = Vec::with_capacity(size);
-                let reader = self.operator.reader(&object.path).await?;
-                reader.read_into(&mut data, ..).await?;
-                Ok::<_, ErrorCode>(Bytes::from(data))
-            });
-        Ok(try_join_all(objects).await?.into())
-    }
-
     /// Reads `ranges` of the file, which are in order.
-    pub(super) async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+    pub(crate) async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let size = self.object_size as u64;
         let settings = ReadSettings::default();
         let settings = &settings;
@@ -385,7 +364,6 @@ mod tests {
         let data = Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let file = store.write("file".to_string(), data.clone().into());
         assert_eq!(file.objects.len(), 3);
-        assert_eq!(file.read().await.unwrap().to_bytes(), data);
 
         let object = file.object_size;
         let ranges = [

@@ -23,6 +23,7 @@ use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::sorts::Base;
 use databend_common_pipeline_transforms::sorts::BoundedMultiSortMergeProcessor;
 use databend_common_pipeline_transforms::sorts::BroadcastChannel;
@@ -43,7 +44,7 @@ use databend_common_pipeline_transforms::sorts::core::algorithm::HeapSort;
 use databend_common_pipeline_transforms::sorts::core::algorithm::LoserTreeSort;
 use databend_common_pipeline_transforms::sorts::core::algorithm::SortAlgorithm;
 use databend_common_pipeline_transforms::sorts::core::select_row_type;
-use databend_common_pipeline_transforms::traits::SortSpiller;
+use databend_common_spill::Spiller;
 
 use super::*;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
@@ -65,12 +66,12 @@ enum SortType {
     BoundedMergeSort(Vec<Arc<InputPort>>),
 }
 
-pub struct TransformSortBuilder<S: SortSpiller> {
+pub struct TransformSortBuilder {
     key_desc: SortKeyDescription,
     block_size: usize,
     input_has_order_col: bool,
     keep_order_col: bool,
-    spiller: Option<S>,
+    spill: Option<(Spiller, MemorySettings)>,
     enable_loser_tree: bool,
     limit: Option<usize>,
     enable_fixed_rows: bool,
@@ -78,16 +79,16 @@ pub struct TransformSortBuilder<S: SortSpiller> {
     enable_sort_spill_stream_regroup: bool,
 }
 
-impl<S: SortSpiller> TransformSortBuilder<S> {
+impl TransformSortBuilder {
     pub fn new(
         key_desc: SortKeyDescription,
         block_size: usize,
         enable_fixed_rows: bool,
-    ) -> TransformSortBuilder<S> {
+    ) -> TransformSortBuilder {
         TransformSortBuilder {
             key_desc,
             block_size,
-            spiller: None,
+            spill: None,
             input_has_order_col: false,
             keep_order_col: false,
             enable_loser_tree: false,
@@ -98,8 +99,9 @@ impl<S: SortSpiller> TransformSortBuilder<S> {
         }
     }
 
-    pub fn with_spiller(mut self, spiller: S) -> Self {
-        self.spiller = Some(spiller);
+    /// The memory settings tell the sort when to spill.
+    pub fn with_spiller(mut self, spiller: Spiller, memory_settings: MemorySettings) -> Self {
+        self.spill = Some((spiller, memory_settings));
         self
     }
 
@@ -216,10 +218,12 @@ impl<S: SortSpiller> TransformSortBuilder<S> {
         self.limit.map(|limit| limit <= 10000).unwrap_or_default()
     }
 
-    fn new_base(&self, order_col_rebuilder: Option<OrderColRebuilder>) -> Base<S> {
+    fn new_base(&self, order_col_rebuilder: Option<OrderColRebuilder>) -> Base {
+        let (spiller, memory_settings) = self.spill.clone().unwrap();
         Base {
             sort_row_offset: self.key_desc.sort_row_offset(),
-            spiller: self.spiller.clone().unwrap(),
+            spiller,
+            memory_settings,
             limit: self.limit,
             order_col_rebuilder,
         }
@@ -273,13 +277,13 @@ impl<S: SortSpiller> TransformSortBuilder<S> {
     }
 }
 
-struct Build<'a, S: SortSpiller> {
-    params: &'a TransformSortBuilder<S>,
+struct Build<'a> {
+    params: &'a TransformSortBuilder,
     typ: Option<SortType>,
     output: Arc<OutputPort>,
 }
 
-impl<S: SortSpiller> Build<'_, S> {
+impl Build<'_> {
     fn make_order_col_rebuilder<A>(&self) -> Result<Option<OrderColRebuilder>>
     where
         A: SortAlgorithm + 'static,
@@ -313,14 +317,16 @@ impl<S: SortSpiller> Build<'_, S> {
         let sort_row_offset = key_desc.sort_row_offset();
         let row_converter = <A::Rows as Rows>::Converter::new(key_desc)?;
         let order_col_rebuilder = self.make_order_col_rebuilder::<A>()?;
-        Ok(Box::new(TransformSort::<A, S>::new(
+        let (spiller, memory_settings) = self.params.spill.clone().unwrap();
+        Ok(Box::new(TransformSort::<A>::new(
             input,
             self.output.clone(),
             sort_row_offset,
             row_converter,
             self.params.block_size,
             self.params.limit.map(|limit| (limit, sort_limit)),
-            self.params.spiller.clone().unwrap(),
+            spiller,
+            memory_settings,
             // Source sort columns are part of the input block, so they are always available
             // and cannot be dropped by a trailing `pop_columns(1)`.
             !self.params.keep_order_col && !uses_source_sort_col,
@@ -344,7 +350,7 @@ impl<S: SortSpiller> Build<'_, S> {
         assert!(!self.params.input_has_order_col);
         let row_converter = <A::Rows as Rows>::Converter::new(self.params.key_desc.clone())?;
         let order_col_rebuilder = self.make_order_col_rebuilder::<A>()?;
-        Ok(Box::new(TransformSortCollect::<A, S>::new(
+        Ok(Box::new(TransformSortCollect::<A>::new(
             input,
             self.output.clone(),
             self.params.new_base(order_col_rebuilder),
@@ -367,7 +373,7 @@ impl<S: SortSpiller> Build<'_, S> {
         <A::Rows as Rows>::Converter: Send + 'static,
     {
         let order_col_rebuilder = self.make_order_col_rebuilder::<A>()?;
-        Ok(Box::new(TransformSortRestore::<A, S>::new(
+        Ok(Box::new(TransformSortRestore::<A>::new(
             input,
             self.output.clone(),
             self.params.new_base(order_col_rebuilder),
@@ -407,7 +413,7 @@ impl<S: SortSpiller> Build<'_, S> {
     }
 }
 
-impl<S: SortSpiller> RowsTypeVisitor for Build<'_, S> {
+impl RowsTypeVisitor for Build<'_> {
     type Result = Result<Box<dyn Processor>>;
     fn sort_key_desc(&self) -> SortKeyDescription {
         self.params.key_desc.clone()

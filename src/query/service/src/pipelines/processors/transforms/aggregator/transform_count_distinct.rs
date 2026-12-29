@@ -35,9 +35,6 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataField;
-use databend_common_expression::DataSchema;
-use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FromData;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberColumn;
@@ -55,6 +52,8 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
 use databend_common_pipeline_transforms::MemorySettings;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
 use log::info;
 use parking_lot::Mutex;
 
@@ -64,8 +63,6 @@ use crate::servers::flight::v1::exchange::ExchangeShuffleTransform;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::SpilledBlock;
-use crate::spillers::Spiller;
 
 /// The bits of a key of this type, mapped one to one to the low bits of a `u64` by
 /// [`read_bits`]: integers, Date and Timestamp, also inside `Nullable`. `None` for other types.
@@ -625,12 +622,11 @@ struct SpillContext {
     memory: MemorySettings,
     /// The least bytes of keys a stream spills at once.
     min_bytes: usize,
-    schema: DataSchemaRef,
 }
 
 impl SpillContext {
     /// `None` when the aggregation does not spill, with `max_aggregate_spill_level = 0`.
-    fn try_create<K: RouteKey>(ctx: Arc<QueryContext>, streams: usize) -> Result<Option<Self>> {
+    fn try_create(ctx: Arc<QueryContext>, streams: usize) -> Result<Option<Self>> {
         let settings = ctx.get_settings();
         if settings.get_max_aggregate_spill_level()? == 0 {
             return Ok(None);
@@ -644,20 +640,11 @@ impl SpillContext {
             limit = limit.min(memory.max_query_memory_usage);
         }
         let min_bytes = (limit / (2 * streams.max(1))).clamp(MIN_SPILL_BYTES, MAX_SPILL_BYTES);
-        let uint64 = DataType::Number(NumberDataType::UInt64);
-        let mut fields = vec![];
-        if K::GROUPED {
-            fields.push(DataField::new("group", uint64.clone()));
-        }
-        for word in 0..K::Hash::WORDS {
-            fields.push(DataField::new(&format!("key_hash_{word}"), uint64.clone()));
-        }
         let progress = ctx.get_aggregate_spill_progress();
         Ok(Some(SpillContext {
             spiller: Spiller::create(ctx).with_progress(progress),
             memory,
             min_bytes,
-            schema: Arc::new(DataSchema::new(fields)),
         }))
     }
 }
@@ -1095,7 +1082,7 @@ impl<K: RouteKey> Build<K> {
         // One reader per block, which starts to fetch it at once: up to
         // `SPILL_READS_IN_FLIGHT` requests overlap instead of waiting on each other, as the spill
         // storage may be remote.
-        let open = |block| spill.spiller.read(spill.schema.clone(), vec![block]);
+        let open = |block| spill.spiller.read(vec![block]);
         let mut readers = VecDeque::with_capacity(SPILL_READS_IN_FLIGHT);
         for block in blocks.by_ref().take(SPILL_READS_IN_FLIGHT) {
             readers.push_back(open(block)?);
@@ -1264,7 +1251,7 @@ fn build<K: RouteKey>(pipeline: &mut Pipeline, plan: CountDistinctPipeline) -> R
         null_groups: Mutex::new(vec![]),
         rows: plan.outputs.iter().map(|_| AtomicU64::new(0)).collect(),
         outputs: plan.outputs.clone(),
-        spill: SpillContext::try_create::<K>(plan.ctx.clone(), streams)?,
+        spill: SpillContext::try_create(plan.ctx.clone(), streams)?,
         spilled: Mutex::new(vec![]),
     });
 

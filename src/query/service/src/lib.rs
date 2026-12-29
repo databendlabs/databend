@@ -63,7 +63,6 @@ pub mod schedulers;
 pub mod servers;
 pub mod sessions;
 pub mod share;
-pub mod spillers;
 pub mod stream;
 pub mod table_functions;
 #[cfg(any(test, feature = "test-util"))]

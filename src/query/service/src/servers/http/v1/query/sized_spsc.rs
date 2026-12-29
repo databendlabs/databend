@@ -40,8 +40,8 @@ use tokio::sync::Notify;
 
 use super::blocks_serializer::BlocksCollector;
 use super::blocks_serializer::BlocksSerializer;
-use crate::spillers::read_file;
-use crate::spillers::write_file;
+use super::page_file::read_file;
+use super::page_file::write_file;
 
 pub fn sized_spsc(max_size: usize, page_size: usize) -> (SizedChannelSender, SizedChannelReceiver) {
     let chan = Arc::new(SizedChannel::new(max_size, page_size));

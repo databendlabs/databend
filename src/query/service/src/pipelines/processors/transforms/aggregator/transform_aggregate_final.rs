@@ -138,7 +138,6 @@ impl TransformFinalAggregate {
         let spiller = AggregateSpiller::create(
             ctx.clone(),
             SPILL_BUCKET_NUM,
-            params.states_schema(),
             // Every final processor buffers the blocks it spills on its own: halve the block
             // bytes to bound the buffers of all of them.
             0,

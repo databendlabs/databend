@@ -18,6 +18,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_spill::Spiller;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::plans::CacheSource;
 
@@ -30,7 +31,6 @@ use crate::physical_plans::physical_plan_builder::PhysicalPlanBuilder;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::HashJoinCacheState;
 use crate::pipelines::processors::transforms::TransformCacheScan;
-use crate::spillers::Spiller;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CacheScan {

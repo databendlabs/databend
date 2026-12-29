@@ -843,12 +843,6 @@ impl QueryContext {
         self.shared.cluster_spill_progress.write().clear();
     }
 
-    /// Counts one spill file in the statistics of the query, which deletes its objects when it ends.
-    pub fn add_spill_file(&self, objects: impl IntoIterator<Item = String>, bytes: usize) {
-        self.incr_spill_progress(1, bytes);
-        self.shared.spilled_files.write().extend(objects);
-    }
-
     pub fn set_cluster_spill_progress(&self, source_target: &str, stats: SpillProgress) {
         if stats.file_nums != 0 {
             let _ = self

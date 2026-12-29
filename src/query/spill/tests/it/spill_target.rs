@@ -16,7 +16,7 @@
 
 use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
-use databend_query::spillers::SpillTarget;
+use databend_common_spill::SpillTarget;
 
 #[test]
 fn test_spill_target_from_storage_params() {

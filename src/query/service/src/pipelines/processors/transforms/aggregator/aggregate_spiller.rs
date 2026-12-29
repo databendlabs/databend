@@ -20,18 +20,16 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockConcatStream;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchemaRef;
+use databend_common_spill::Spiller;
 use log::info;
 
 use crate::pipelines::processors::transforms::aggregator::SerializedPayload;
 use crate::pipelines::processors::transforms::aggregator::SpilledPayload;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::Spiller;
 
 pub struct AggregateSpiller {
     spiller: Spiller,
-    data_schema: DataSchemaRef,
     /// The states of each bucket that are not written yet.
     buffers: Vec<BlockConcatStream>,
     spilled: Vec<SpilledPayload>,
@@ -43,14 +41,12 @@ impl AggregateSpiller {
     pub fn create(
         ctx: Arc<QueryContext>,
         buckets: usize,
-        data_schema: DataSchemaRef,
         max_block_rows: usize,
         max_block_bytes: usize,
     ) -> Self {
         let progress = ctx.get_aggregate_spill_progress();
         AggregateSpiller {
             spiller: Spiller::create(ctx).with_progress(progress),
-            data_schema,
             buffers: (0..buckets)
                 .map(|_| BlockConcatStream::create(max_block_rows, max_block_bytes))
                 .collect(),
@@ -111,7 +107,7 @@ impl AggregateSpiller {
         let start = Instant::now();
         let data_block = self
             .spiller
-            .read(self.data_schema.clone(), vec![block])?
+            .read(vec![block])?
             .read()?
             .ok_or_else(|| ErrorCode::Internal("read empty block from final aggregate"))?;
         info!(
@@ -128,11 +124,9 @@ impl AggregateSpiller {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::Arc;
 
     use databend_common_exception::Result;
     use databend_common_expression::DataBlock;
-    use databend_common_expression::DataSchema;
     use databend_common_expression::FromData;
     use databend_common_expression::types::Int32Type;
 
@@ -145,13 +139,7 @@ mod tests {
         let ctx = fixture.new_query_ctx().await?;
 
         let partition_count = 4;
-        let mut spiller = AggregateSpiller::create(
-            ctx.clone(),
-            partition_count,
-            Arc::new(DataSchema::empty()),
-            1024,
-            1024 * 1024,
-        );
+        let mut spiller = AggregateSpiller::create(ctx.clone(), partition_count, 1024, 1024 * 1024);
 
         let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1i32, 2, 3])]);
 
