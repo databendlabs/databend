@@ -4279,6 +4279,7 @@ dependencies = [
  "futures",
  "log",
  "opendal 0.55.0",
+ "parking_lot 0.12.3",
  "parquet",
  "rand 0.8.5",
  "serde",
@@ -5754,6 +5755,7 @@ dependencies = [
 name = "databend-storages-common-pruner"
 version = "0.1.0"
 dependencies = [
+ "databend-common-base",
  "databend-common-catalog",
  "databend-common-exception",
  "databend-common-expression",
@@ -5763,6 +5765,7 @@ dependencies = [
  "jsonb",
  "log",
  "serde",
+ "tokio",
  "typetag",
 ]
 

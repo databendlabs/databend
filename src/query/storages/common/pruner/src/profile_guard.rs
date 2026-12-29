@@ -17,13 +17,13 @@ use std::time::Instant;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 
-pub(crate) struct ProfileGuard {
+pub struct ProfileGuard {
     name: ProfileStatisticsName,
     start: Instant,
 }
 
 impl ProfileGuard {
-    pub(crate) fn new(name: ProfileStatisticsName) -> Self {
+    pub fn new(name: ProfileStatisticsName) -> Self {
         Self {
             name,
             start: Instant::now(),
