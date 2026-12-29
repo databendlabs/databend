@@ -140,17 +140,26 @@ where
     }
 
     fn accumulate_row(&self, input: UnaryAccumulateRowInput<'_>) -> Result<()> {
-        let (column, validity) = Self::strip_nullable_column(input.column, None);
-        if validity
-            .as_ref()
-            .is_some_and(|validity| !validity.get(input.row).unwrap())
-        {
+        let valid = if RESULT_NULL {
+            entry_row_is_valid(input.column, input.row)
+        } else {
+            entry_row_is_not_null(input.column, input.row)
+        };
+        if !valid {
             return Ok(());
         }
 
         if RESULT_NULL {
             *Self::flag(input.state) = 1;
         }
+        if !input.column.data_type().is_nullable() {
+            return self.nested.accumulate_row(UnaryAccumulateRowInput {
+                state: Self::inner_state(input.state),
+                column: input.column,
+                row: input.row,
+            });
+        }
+        let column = strip_entry_nullable(input.column);
         self.nested.accumulate_row(UnaryAccumulateRowInput {
             state: Self::inner_state(input.state),
             column: &column,

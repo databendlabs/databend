@@ -331,6 +331,11 @@ where C: Combinator
         self.input_types
     }
 
+    pub(crate) fn with_native_null_input(mut self) -> Self {
+        self.combinator = self.combinator.with_native_null_input();
+        self
+    }
+
     pub(crate) fn create<I>(
         self,
         return_type: DataType,

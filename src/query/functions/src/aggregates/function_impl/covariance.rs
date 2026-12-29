@@ -133,45 +133,57 @@ impl<const TYPE: u8> CovarianceState<TYPE> {
     fn add_value(&mut self, left: f64, right: f64) {
         let left_delta = left - self.left_mean;
         let right_delta = right - self.right_mean;
+        let prev_count = self.count;
 
         self.count += 1;
-        let new_left_mean = self.left_mean + left_delta / self.count as f64;
-        let new_right_mean = self.right_mean + right_delta / self.count as f64;
+        if (left_delta.is_finite() && right_delta.is_finite())
+            || prev_count == 0
+            || !(left.is_finite()
+                && right.is_finite()
+                && self.left_mean.is_finite()
+                && self.right_mean.is_finite())
+        {
+            let new_left_mean = self.left_mean + left_delta / self.count as f64;
+            let new_right_mean = self.right_mean + right_delta / self.count as f64;
 
-        self.co_moments += (left - new_left_mean) * (right - self.right_mean);
-        self.left_mean = new_left_mean;
-        self.right_mean = new_right_mean;
+            self.co_moments += (left - new_left_mean) * (right - self.right_mean);
+            self.left_mean = new_left_mean;
+            self.right_mean = new_right_mean;
+        } else {
+            let factor = prev_count as f64 / self.count as f64;
+            self.co_moments += delta_product(left, self.left_mean, right, self.right_mean, factor);
+            self.left_mean = merge_mean(prev_count, self.left_mean, 1, left);
+            self.right_mean = merge_mean(prev_count, self.right_mean, 1, right);
+        }
     }
 
     fn merge_state(&mut self, rhs: &Self) {
-        let total = self.count + rhs.count;
-        if total == 0 {
+        if rhs.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            self.count = rhs.count;
+            self.co_moments = rhs.co_moments;
+            self.left_mean = rhs.left_mean;
+            self.right_mean = rhs.right_mean;
             return;
         }
 
-        let factor = self.count as f64 * rhs.count as f64 / total as f64;
-        let left_delta = self.left_mean - rhs.left_mean;
-        let right_delta = self.right_mean - rhs.right_mean;
+        let total = self.count + rhs.count;
+        let total_f = total as f64;
+        let factor = (self.count as f64 / total_f) * rhs.count as f64;
 
-        self.co_moments += rhs.co_moments + left_delta * right_delta * factor;
-
-        if large_and_comparable(self.count, rhs.count) {
-            self.left_mean = (self.left_sum() + rhs.left_sum()) / total as f64;
-            self.right_mean = (self.right_sum() + rhs.right_sum()) / total as f64;
-        } else {
-            self.left_mean = rhs.left_mean + left_delta * self.count as f64 / total as f64;
-            self.right_mean = rhs.right_mean + right_delta * self.count as f64 / total as f64;
-        }
-
+        self.co_moments += rhs.co_moments
+            + delta_product(
+                self.left_mean,
+                rhs.left_mean,
+                self.right_mean,
+                rhs.right_mean,
+                factor,
+            );
+        self.left_mean = merge_mean(self.count, self.left_mean, rhs.count, rhs.left_mean);
+        self.right_mean = merge_mean(self.count, self.right_mean, rhs.count, rhs.right_mean);
         self.count = total;
-    }
-
-    fn left_sum(&self) -> f64 {
-        self.count as f64 * self.left_mean
-    }
-
-    fn right_sum(&self) -> f64 {
-        self.count as f64 * self.right_mean
     }
 
     fn result_value(&self) -> f64 {
@@ -194,6 +206,54 @@ impl<const TYPE: u8> CovarianceState<TYPE> {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+/// Computes `(a1 - a2) * (b1 - b2) * factor` without spurious `Inf * 0 = NaN`
+/// when finite inputs have an overflowing difference, while preserving `NaN`/`Inf`
+/// semantics for genuinely non-finite inputs.
+#[inline]
+fn delta_product(a1: f64, a2: f64, b1: f64, b2: f64, factor: f64) -> f64 {
+    let da = a1 - a2;
+    let db = b1 - b2;
+    if da.is_finite() && db.is_finite() {
+        return scaled_product(da, db, factor);
+    }
+    if !(a1.is_finite() && a2.is_finite() && b1.is_finite() && b2.is_finite()) {
+        return scaled_product(da, db, factor);
+    }
+    match (da.is_finite(), db.is_finite()) {
+        (false, true) => scaled_product(0.5 * a1 - 0.5 * a2, db, 2.0 * factor),
+        (true, false) => scaled_product(da, 0.5 * b1 - 0.5 * b2, 2.0 * factor),
+        (false, false) => scaled_product(0.5 * a1 - 0.5 * a2, 0.5 * b1 - 0.5 * b2, 4.0 * factor),
+        (true, true) => unreachable!(),
+    }
+}
+
+/// Computes `a * b * factor` without premature intermediate overflow.
+/// Scales the larger magnitude term when `factor <= 1.0`, or the smaller term
+/// when `factor > 1.0`.
+#[inline]
+fn scaled_product(a: f64, b: f64, factor: f64) -> f64 {
+    if (factor <= 1.0) == (a.abs() >= b.abs()) {
+        (a * factor) * b
+    } else {
+        a * (b * factor)
+    }
+}
+
+#[inline]
+fn merge_mean(lhs_count: u64, lhs_mean: f64, rhs_count: u64, rhs_mean: f64) -> f64 {
+    let total = (lhs_count + rhs_count) as f64;
+    let delta = rhs_mean - lhs_mean;
+    if delta.is_finite() && !large_and_comparable(lhs_count, rhs_count) {
+        if lhs_count >= rhs_count {
+            lhs_mean + delta * (rhs_count as f64 / total)
+        } else {
+            rhs_mean - delta * (lhs_count as f64 / total)
+        }
+    } else {
+        (lhs_count as f64 / total) * lhs_mean + (rhs_count as f64 / total) * rhs_mean
     }
 }
 
@@ -383,4 +443,107 @@ fn add_batch<const TYPE: u8, L, R>(
             R::to_owned_scalar(right).as_(),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_empty_state_is_identity_for_large_means() {
+        let mut populated = CovarianceState::<COVAR_POP>::default();
+        populated.add_value(1e200, 1e200);
+        populated.add_value(1e200, 1e200);
+
+        let empty = CovarianceState::<COVAR_POP>::default();
+
+        let mut lhs = CovarianceState::<COVAR_POP>::default();
+        lhs.merge_state(&populated);
+        assert_eq!(lhs.count, 2);
+        assert_eq!(lhs.result_value(), 0.0);
+
+        lhs.merge_state(&empty);
+        assert_eq!(lhs.count, 2);
+        assert_eq!(lhs.result_value(), 0.0);
+    }
+
+    #[test]
+    fn merge_state_avoids_premature_product_overflow() {
+        let mut lhs = CovarianceState::<COVAR_POP>::default();
+        lhs.add_value(-7e153, -7e153);
+        let mut rhs = CovarianceState::<COVAR_POP>::default();
+        rhs.add_value(7e153, 7e153);
+
+        lhs.merge_state(&rhs);
+        assert_eq!(lhs.count, 2);
+        assert_eq!(lhs.left_mean, 0.0);
+        assert_eq!(lhs.right_mean, 0.0);
+        let covar = lhs.result_value();
+        assert!(covar.is_finite());
+        assert!((covar - 4.9e307).abs() / 4.9e307 < 1e-12);
+
+        // Asymmetric large/small delta where `left_delta * right_delta` overflows
+        // before multiplying by `factor = 0.5`.
+        let mut a = CovarianceState::<COVAR_POP>::default();
+        a.add_value(-1e200, -5e107);
+        let mut b = CovarianceState::<COVAR_POP>::default();
+        b.add_value(1e200, 5e107);
+        a.merge_state(&b);
+        let asym = a.result_value();
+        assert!(asym.is_finite());
+        assert!((asym - 5e307).abs() / 5e307 < 1e-12);
+    }
+
+    #[test]
+    fn finite_delta_overflow_avoids_nan_while_preserving_non_finite_inputs() {
+        // `add_value` delta overflow on finite inputs (both argument orders, POP & SAMP).
+        for swapped in [false, true] {
+            let mut pop = CovarianceState::<COVAR_POP>::default();
+            let mut samp = CovarianceState::<COVAR_SAMP>::default();
+            for x in [-1e308, 1e308, 0.0, 0.0] {
+                let (l, r) = if swapped { (1.0, x) } else { (x, 1.0) };
+                pop.add_value(l, r);
+                samp.add_value(l, r);
+            }
+            assert_eq!(pop.result_value(), 0.0);
+            assert_eq!(samp.result_value(), 0.0);
+        }
+
+        // `merge_state` delta overflow between finite means (both argument orders, POP & SAMP).
+        for swapped in [false, true] {
+            let mut front_pop = CovarianceState::<COVAR_POP>::default();
+            let mut back_pop = CovarianceState::<COVAR_POP>::default();
+            let mut front_samp = CovarianceState::<COVAR_SAMP>::default();
+            let mut back_samp = CovarianceState::<COVAR_SAMP>::default();
+            for x in [1e308, 1e308] {
+                let (l, r) = if swapped { (1.0, x) } else { (x, 1.0) };
+                front_pop.add_value(l, r);
+                front_samp.add_value(l, r);
+            }
+            for x in [-7e307, -1.2e308] {
+                let (l, r) = if swapped { (1.0, x) } else { (x, 1.0) };
+                back_pop.add_value(l, r);
+                back_samp.add_value(l, r);
+            }
+            front_pop.merge_state(&back_pop);
+            front_samp.merge_state(&back_samp);
+            assert_eq!(front_pop.result_value(), 0.0);
+            assert_eq!(front_samp.result_value(), 0.0);
+        }
+
+        // True Inf / NaN inputs still propagate NaN in both `add_value` and `merge_state`.
+        for non_finite in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut seq = CovarianceState::<COVAR_SAMP>::default();
+            seq.add_value(0.0, 1.0);
+            seq.add_value(non_finite, 1.0);
+            assert!(seq.result_value().is_nan());
+
+            let mut lhs = CovarianceState::<COVAR_SAMP>::default();
+            lhs.add_value(non_finite, 1.0);
+            let mut rhs = CovarianceState::<COVAR_SAMP>::default();
+            rhs.add_value(0.0, 1.0);
+            lhs.merge_state(&rhs);
+            assert!(lhs.result_value().is_nan());
+        }
+    }
 }

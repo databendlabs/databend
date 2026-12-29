@@ -147,21 +147,26 @@ where I: AggregateEval
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
-        let (columns, validity) = Self::strip_nullable_columns(input.columns, None);
-        if validity
-            .as_ref()
-            .is_some_and(|validity| !validity.get(input.row).unwrap())
-        {
-            return Ok(());
+        for entry in input.columns.iter() {
+            let valid = if FULL_NULL_FILTER {
+                entry_row_is_valid(entry, input.row)
+            } else {
+                entry_row_is_not_null(entry, input.row)
+            };
+            if !valid {
+                return Ok(());
+            }
         }
 
         if RESULT_NULL {
             Self::mark_seen(input.state);
         }
-        self.nested.accumulate_row(AccumulateRowInput {
-            state: Self::inner_state(input.state),
-            columns: (&columns).into(),
-            row: input.row,
+        with_stripped_nullable(input.columns, input.columns.len(), |columns| {
+            self.nested.accumulate_row(AccumulateRowInput {
+                state: Self::inner_state(input.state),
+                columns,
+                row: input.row,
+            })
         })
     }
 

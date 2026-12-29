@@ -11,6 +11,7 @@ include ./window_ntile.test
 include ./window_partition_spill.test
 include ./window_qualify.test
 include ./window_range.test
+include ./window_sliding_aggregate.test
 include ./window_subquery.test
 include ./window_wisconsin.test
 

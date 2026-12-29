@@ -182,7 +182,7 @@ impl CountBuilder {
     fn create(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
         let has_argument = !build.args_type().is_empty();
 
-        build.create(
+        build.with_native_null_input().create(
             UInt64Type::data_type(),
             CountEval::state_description(),
             CountEval::new(has_argument),
@@ -204,7 +204,7 @@ impl CountEval {
 
     fn argument_validity(columns: ProjectedBlock<'_>, validity: Option<&Bitmap>) -> Option<Bitmap> {
         columns.iter().fold(validity.cloned(), |acc, entry| {
-            column_merge_validity(&entry.clone(), acc)
+            column_merge_validity(entry, acc)
         })
     }
 
@@ -213,7 +213,9 @@ impl CountEval {
     }
 
     fn row_is_valid(columns: ProjectedBlock<'_>, row: usize) -> bool {
-        Self::argument_validity(columns, None).is_none_or(|validity| validity.get(row).unwrap())
+        columns
+            .iter()
+            .all(|entry| entry_row_is_not_null(entry, row))
     }
 }
 
@@ -225,6 +227,9 @@ impl AggregateEval for CountEval {
     fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
         if !self.has_argument {
             return Err(ErrorCode::BadArguments("count(*) expects rows-only input"));
+        }
+        if input.columns.iter().any(is_all_null_entry) {
+            return Ok(());
         }
 
         let validity = Self::argument_validity(input.columns, input.validity);
@@ -244,6 +249,9 @@ impl AggregateEval for CountEval {
             return self.accumulate_row_count_keys(AccumulateRowCountKeysInput {
                 states: input.states,
             });
+        }
+        if input.columns.iter().any(is_all_null_entry) {
+            return Ok(());
         }
 
         let validity = Self::argument_validity(input.columns, input.validity);
@@ -373,4 +381,248 @@ fn serialize_counts(states: AggregateStateSet<'_>, builder: &mut ColumnBuilder) 
     states.for_each_state::<CountState>(None, |state| {
         builder.push_item(state.count);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::BlockEntry;
+    use databend_common_expression::Column;
+    use databend_common_expression::ColumnBuilder;
+    use databend_common_expression::FromData;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::ScalarRef;
+    use databend_common_expression::aggregate::aggregate_function::AggregateStateOwner;
+    use databend_common_expression::types::BooleanType;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberScalar;
+
+    use super::*;
+    use crate::aggregates::AGGR_REGISTRY;
+
+    fn eval_count_value(
+        agg: &AggregateCallRef,
+        entries: &[BlockEntry],
+        row_by_row: bool,
+    ) -> Result<u64> {
+        let owner = AggregateStateOwner::new(vec![agg.clone()])?;
+        let state = owner.state(0);
+        if row_by_row {
+            for row in 0..entries[0].len() {
+                agg.accumulate_row(state, entries.into(), row)?;
+            }
+        } else {
+            agg.accumulate(state, entries.into())?;
+        }
+        let mut builder = ColumnBuilder::with_capacity(&agg.signature().return_type, 1);
+        agg.merge_result(state, &mut builder)?;
+        let col = builder.build();
+        let Some(ScalarRef::Number(NumberScalar::UInt64(v))) = col.index(0) else {
+            panic!("expected UInt64 count result");
+        };
+        Ok(v)
+    }
+
+    #[test]
+    fn count_and_count_if_null_and_const_nullable_string_semantics() -> Result<()> {
+        let n = 8;
+        let null_entry = BlockEntry::Const(Scalar::Null, DataType::Null, n);
+        let null_col = BlockEntry::Column(Column::Null { len: n });
+        let true_entry = BlockEntry::Const(Scalar::Boolean(true), DataType::Boolean, n);
+        let false_entry = BlockEntry::Const(Scalar::Boolean(false), DataType::Boolean, n);
+        let cond_col: BlockEntry =
+            BooleanType::from_data(vec![true, false, true, true, false, true, false, true]).into();
+        let large_const = BlockEntry::Const(
+            Scalar::String("a".repeat(65536)),
+            DataType::String.wrap_nullable(),
+            n,
+        );
+
+        let count_null = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count",
+            params: &[],
+            args_type: &[DataType::Null],
+            distinct: false,
+            order_by: &[],
+        })?;
+        for row_by_row in [false, true] {
+            assert_eq!(
+                eval_count_value(&count_null, std::slice::from_ref(&null_entry), row_by_row)?,
+                0
+            );
+            assert_eq!(
+                eval_count_value(&count_null, std::slice::from_ref(&null_col), row_by_row)?,
+                0
+            );
+        }
+
+        let count_if_null_true = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count_if",
+            params: &[],
+            args_type: &[DataType::Null, DataType::Boolean],
+            distinct: false,
+            order_by: &[],
+        })?;
+        for row_by_row in [false, true] {
+            assert_eq!(
+                eval_count_value(
+                    &count_if_null_true,
+                    &[null_entry.clone(), true_entry.clone()],
+                    row_by_row
+                )?,
+                0
+            );
+            assert_eq!(
+                eval_count_value(
+                    &count_if_null_true,
+                    &[null_col.clone(), true_entry.clone()],
+                    row_by_row
+                )?,
+                0
+            );
+        }
+
+        let count_if_val_null = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count_if",
+            params: &[],
+            args_type: &[DataType::String.wrap_nullable(), DataType::Null],
+            distinct: false,
+            order_by: &[],
+        })?;
+        for row_by_row in [false, true] {
+            assert_eq!(
+                eval_count_value(
+                    &count_if_val_null,
+                    &[large_const.clone(), null_entry.clone()],
+                    row_by_row
+                )?,
+                0
+            );
+        }
+
+        let count_if_str = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count_if",
+            params: &[],
+            args_type: &[DataType::String.wrap_nullable(), DataType::Boolean],
+            distinct: false,
+            order_by: &[],
+        })?;
+        for row_by_row in [false, true] {
+            assert_eq!(
+                eval_count_value(
+                    &count_if_str,
+                    &[large_const.clone(), true_entry.clone()],
+                    row_by_row
+                )?,
+                n as u64
+            );
+            assert_eq!(
+                eval_count_value(
+                    &count_if_str,
+                    &[large_const.clone(), false_entry.clone()],
+                    row_by_row
+                )?,
+                0
+            );
+            assert_eq!(
+                eval_count_value(
+                    &count_if_str,
+                    &[large_const.clone(), cond_col.clone()],
+                    row_by_row
+                )?,
+                5
+            );
+        }
+
+        // Also check `accumulate_keys` for `count_if(NULL, true)` and `count_if(Const(Nullable(String)), true)`.
+        for (agg, entries, expected) in [
+            (
+                &count_if_null_true,
+                vec![null_entry.clone(), true_entry.clone()],
+                vec![0u64, 0],
+            ),
+            (
+                &count_if_str,
+                vec![large_const.clone(), cond_col.clone()],
+                vec![2u64, 3],
+            ),
+        ] {
+            let owners = (0..2)
+                .map(|_| AggregateStateOwner::new(vec![agg.clone()]))
+                .collect::<Result<Vec<_>>>()?;
+            let places: Vec<_> = (0..n).map(|i| owners[i % 2].state(0).addr).collect();
+            let loc = owners[0].state(0).loc;
+            agg.accumulate_keys(AggregateStateSet::new(&places, loc), (&entries).into())?;
+            let mut got = Vec::new();
+            for owner in &owners {
+                let mut builder = ColumnBuilder::with_capacity(&agg.signature().return_type, 1);
+                agg.merge_result(owner.state(0), &mut builder)?;
+                let col = builder.build();
+                let Some(ScalarRef::Number(NumberScalar::UInt64(v))) = col.index(0) else {
+                    panic!("expected UInt64");
+                };
+                got.push(v);
+            }
+            assert_eq!(got, expected);
+        }
+
+        // `count_state(NULL)` + `count_merge` keeps `UInt64(0)` state compatibility.
+        let count_state_null = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count_state",
+            params: &[],
+            args_type: &[DataType::Null],
+            distinct: false,
+            order_by: &[],
+        })?;
+        let state_owner = AggregateStateOwner::new(vec![count_state_null.clone()])?;
+        count_state_null.accumulate(state_owner.state(0), (&[null_entry][..]).into())?;
+        let mut state_builder =
+            ColumnBuilder::with_capacity(&count_state_null.signature().return_type, 1);
+        count_state_null.merge_result(state_owner.state(0), &mut state_builder)?;
+        let state_col = state_builder.build();
+        let count_merge = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count_merge",
+            params: &[],
+            args_type: &[count_state_null.signature().return_type.clone()],
+            distinct: false,
+            order_by: &[],
+        })?;
+        assert_eq!(
+            eval_count_value(&count_merge, &[BlockEntry::Column(state_col)], false)?,
+            0
+        );
+
+        // `count_state(Const(Nullable(String)))` + `count_merge` preserves exact count.
+        let count_state_str = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count_state",
+            params: &[],
+            args_type: &[DataType::String.wrap_nullable()],
+            distinct: false,
+            order_by: &[],
+        })?;
+        let str_state_owner = AggregateStateOwner::new(vec![count_state_str.clone()])?;
+        count_state_str.accumulate(
+            str_state_owner.state(0),
+            std::slice::from_ref(&large_const).into(),
+        )?;
+        let mut str_state_builder =
+            ColumnBuilder::with_capacity(&count_state_str.signature().return_type, 1);
+        count_state_str.merge_result(str_state_owner.state(0), &mut str_state_builder)?;
+        let str_state_col = str_state_builder.build();
+        let count_merge_str = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count_merge",
+            params: &[],
+            args_type: &[count_state_str.signature().return_type.clone()],
+            distinct: false,
+            order_by: &[],
+        })?;
+        assert_eq!(
+            eval_count_value(
+                &count_merge_str,
+                &[BlockEntry::Column(str_state_col)],
+                false
+            )?,
+            n as u64
+        );
+        Ok(())
+    }
 }

@@ -63,6 +63,37 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::aggregate_function::AggregateRegistry;
+use databend_common_expression::types::number::F64;
+
+/// Wrapping addition for integer sum/avg accumulators (`i64`, `u64`) and
+/// standard addition for `F64`. Matches `[profile.release]` (`overflow-checks = false`)
+/// in `dev`/`test`/`ci` builds so associative re-grouping (parallel hash
+/// aggregation and sliding-window SWAG) never panics on intermediate signed
+/// sums whose final result is in range.
+pub(crate) trait SumAdd: Copy {
+    fn sum_add(self, rhs: Self) -> Self;
+}
+
+impl SumAdd for i64 {
+    #[inline(always)]
+    fn sum_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+}
+
+impl SumAdd for u64 {
+    #[inline(always)]
+    fn sum_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+}
+
+impl SumAdd for F64 {
+    #[inline(always)]
+    fn sum_add(self, rhs: Self) -> Self {
+        self + rhs
+    }
+}
 
 struct AggregateRegistration {
     register: fn(&mut AggregateRegistry),

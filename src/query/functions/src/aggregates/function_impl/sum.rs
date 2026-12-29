@@ -50,6 +50,7 @@ use databend_common_expression::with_number_mapped_type;
 use num_traits::AsPrimitive;
 
 use super::AggregateRegistration;
+use super::SumAdd;
 use super::adaptors::*;
 
 pub struct AggregateNumberSumState<R>
@@ -371,7 +372,7 @@ fn sum_selected<T, R>(
 ) -> R
 where
     T: AsPrimitive<R>,
-    R: Number + std::ops::AddAssign,
+    R: Number + SumAdd,
 {
     let mut sum = R::default();
     match validity {
@@ -379,21 +380,18 @@ where
             if (validity.true_count() as f64 / validity.len() as f64) < SELECTIVITY_THRESHOLD =>
         {
             for index in TrueIdxIter::new(validity.len(), Some(validity)) {
-                sum += value_at(index).as_();
+                sum = sum.sum_add(value_at(index).as_());
             }
         }
         Some(validity) => {
             for (value, valid) in values.zip(validity.iter()) {
                 if valid {
-                    sum += value.as_();
+                    sum = sum.sum_add(value.as_());
                 }
             }
         }
         None => {
-            sum = values.fold(sum, |mut sum, value| {
-                sum += value.as_();
-                sum
-            });
+            sum = values.fold(sum, |sum, value| sum.sum_add(value.as_()));
         }
     }
     sum
@@ -402,7 +400,7 @@ where
 impl<T, R> UnaryState<NumberType<T>, NumberType<R>> for AggregateNumberSumState<NumberType<R>>
 where
     T: Number + AsPrimitive<R>,
-    R: Number + AsPrimitive<f64> + std::ops::AddAssign,
+    R: Number + AsPrimitive<f64> + SumAdd,
 {
     type FunctionInfo = ();
 
@@ -411,7 +409,7 @@ where
     }
 
     fn add(&mut self, value: T, _function_info: &Self::FunctionInfo) -> Result<()> {
-        self.value += value.as_();
+        self.value = self.value.sum_add(value.as_());
         Ok(())
     }
 
@@ -426,38 +424,41 @@ where
                 let value: R = value.as_();
                 let count = validity.map_or(rows, Bitmap::true_count);
                 for _ in 0..count {
-                    self.value += value;
+                    self.value = self.value.sum_add(value);
                 }
             }
             ColumnView::Column(buffer) => {
-                self.value += sum_selected(
+                self.value = self.value.sum_add(sum_selected(
                     buffer.iter().copied(),
                     // SAFETY: called with the indices of `validity`, which has the length of the column.
                     |i| unsafe { *buffer.get_unchecked(i) },
                     validity,
-                );
+                ));
             }
             // Keep validity-aware iteration on the original path below.
             column @ ColumnView::Encoded(_) if validity.is_none() => {
                 with_column_view_iter!(NumberType<T>, &column, |values| {
-                    self.value +=
-                        sum_selected(values, |i| unsafe { column.index_unchecked(i) }, None);
+                    self.value = self.value.sum_add(sum_selected(
+                        values,
+                        |i| unsafe { column.index_unchecked(i) },
+                        None,
+                    ));
                 });
             }
             ColumnView::Encoded(view) => {
-                self.value += sum_selected(
+                self.value = self.value.sum_add(sum_selected(
                     view.iter(),
                     // SAFETY: as above.
                     |i| unsafe { view.index_unchecked(i) },
                     validity,
-                );
+                ));
             }
         }
         Ok(())
     }
 
     fn merge(&mut self, rhs: &Self) -> Result<()> {
-        self.value += rhs.value;
+        self.value = self.value.sum_add(rhs.value);
         Ok(())
     }
 
@@ -497,7 +498,7 @@ where
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
         let value = NumberType::<R>::try_downcast_scalar(&value)?;
-        self.value += NumberType::<R>::to_owned_scalar(value);
+        self.value = self.value.sum_add(NumberType::<R>::to_owned_scalar(value));
         Ok(())
     }
 
@@ -505,7 +506,9 @@ where
         input: MergeSerializedInput<'_>,
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        merge_serialized_field::<Self, NumberType<R>>(input, |state, value| state.value += value)
+        merge_serialized_field::<Self, NumberType<R>>(input, |state, value| {
+            state.value = state.value.sum_add(value);
+        })
     }
 }
 
@@ -1007,6 +1010,24 @@ mod tests {
         )?;
         unchecked.add_batch(ColumnView::Const(2, 3), None, &())?;
         assert_eq!(i128::from_u64_array(unchecked.value), 13);
+        Ok(())
+    }
+
+    #[test]
+    fn signed_int64_sum_wraps_intermediate_reassociation_without_panic() -> Result<()> {
+        let mut suffix = AggregateNumberSumState::<Int64Type>::default();
+        suffix.add(i64::MAX, &())?;
+        suffix.add(i64::MAX, &())?;
+        suffix.add(-i64::MAX, &())?;
+
+        let mut tail = AggregateNumberSumState::<Int64Type>::default();
+        tail.add(-i64::MAX, &())?;
+
+        <AggregateNumberSumState<Int64Type> as UnaryState<Int64Type, Int64Type>>::merge(
+            &mut suffix,
+            &tail,
+        )?;
+        assert_eq!(suffix.value, 0);
         Ok(())
     }
 }
