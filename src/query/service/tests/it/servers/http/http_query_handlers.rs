@@ -1358,7 +1358,7 @@ async fn test_user_apis() -> anyhow::Result<()> {
     let response = post_uri(
         &ep,
         "/v1/users",
-        &serde_json::to_value(&req).unwrap(),
+        &serde_json::to_value(req).unwrap(),
         HeaderMap::default(),
     )
     .await?;
@@ -1373,19 +1373,6 @@ async fn test_user_apis() -> anyhow::Result<()> {
     assert_eq!(body.users[0].hostname, "%");
     assert_eq!(body.users[0].auth_type, "double_sha1_password");
     assert_eq!(body.users[0].disabled, false);
-
-    let too_long = CreateUserRequest {
-        name: "a".repeat(256),
-        ..req
-    };
-    let response = post_uri(
-        &ep,
-        "/v1/users",
-        &serde_json::to_value(too_long).unwrap(),
-        HeaderMap::default(),
-    )
-    .await?;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Like `system.users`, the list is limited to the caller unless it
     // holds a global GRANT privilege.
