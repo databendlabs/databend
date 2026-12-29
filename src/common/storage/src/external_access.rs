@@ -40,8 +40,8 @@ use databend_common_meta_app::storage::StorageParams;
 use crate::StorageConfig;
 
 /// URI schemes accepted by `storage.allowed_external_schemes`.
-const EXTERNAL_STORAGE_SCHEMES: [&str; 14] = [
-    "azblob", "cos", "fs", "ftp", "gcs", "hdfs", "hf", "http", "https", "ipfs", "obs", "oss", "s3",
+const EXTERNAL_STORAGE_SCHEMES: [&str; 13] = [
+    "azblob", "cos", "ftp", "gcs", "hdfs", "hf", "http", "https", "ipfs", "obs", "oss", "s3",
     "webhdfs",
 ];
 
@@ -64,7 +64,6 @@ fn catalog_location_scheme(scheme: &str) -> String {
         "s3a" | "s3n" => "s3".to_string(),
         "gs" => "gcs".to_string(),
         "abfs" | "abfss" | "wasb" | "wasbs" | "az" => "azblob".to_string(),
-        "file" => "fs".to_string(),
         _ => scheme,
     }
 }
@@ -237,7 +236,6 @@ mod tests {
             ("abfss", "azblob"),
             ("wasbs", "azblob"),
             ("oss", "oss"),
-            ("file", "fs"),
             ("hdfs", "hdfs"),
         ] {
             assert_eq!(catalog_location_scheme(location), scheme, "{location}");

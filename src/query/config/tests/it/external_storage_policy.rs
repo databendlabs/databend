@@ -84,8 +84,10 @@ fn test_external_storage_policy_from_file() -> Result<()> {
     assert_eq!(config.storage.allowed_external_schemes, Some(vec![]));
     assert_eq!(config.storage.inline_location_roles, Some(vec![]));
 
-    let err = from_file("allowed_external_schemes = ['s4']").unwrap_err();
-    assert_eq!(err.code(), ErrorCode::INVALID_CONFIG);
+    for scheme in ["s4", "fs", "file", " FS "] {
+        let err = from_file(&format!("allowed_external_schemes = ['s3', '{scheme}']")).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::INVALID_CONFIG, "{scheme:?}");
+    }
     Ok(())
 }
 
@@ -103,5 +105,8 @@ fn test_external_storage_policy_from_args() -> Result<()> {
         Some(vec!["s3".to_string()])
     );
     assert_eq!(config.storage.inline_location_roles, Some(vec![]));
+
+    let err = from_args(&["--storage-allowed-external-schemes", "fs"]).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::INVALID_CONFIG);
     Ok(())
 }
