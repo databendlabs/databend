@@ -149,8 +149,22 @@ FROM system.stages WHERE name = 'alter_stage_internal';
 statement ok
 CREATE STAGE alter_stage_external url='s3://testbucket/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
+# Exclude the owning account_admin role. The runner's root user still has
+# global READ, WRITE and SUPER. Non-root cases: 18_0035_alter_stage_url_privilege.sh.
+statement ok
+SET SECONDARY ROLES NONE
+
+statement ok
+SET ROLE public
+
 statement ok
 ALTER STAGE alter_stage_external SET URL = 's3://testbucket/05_0016/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
+
+statement ok
+SET ROLE account_admin
+
+statement ok
+SET SECONDARY ROLES ALL
 
 query T
 SELECT url FROM system.stages WHERE name = 'alter_stage_external';
