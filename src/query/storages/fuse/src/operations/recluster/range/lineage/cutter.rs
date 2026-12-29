@@ -19,6 +19,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BinaryHeap;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -29,6 +30,7 @@ use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
 
+use super::plan::RECLUSTER_LINEAGE_FALLBACK;
 use super::plan::RunBounds;
 use super::plan::TaskInput;
 use crate::io::DATA_PAGE;
@@ -39,11 +41,24 @@ use crate::io::PageHeader;
 use crate::io::cut_page;
 
 pub(super) const MAX_WINDOW: usize = 8 << 20;
-const MIN_WINDOW: usize = 1 << 20;
+pub(super) const MIN_WINDOW: usize = 1 << 20;
 const DECODE_BYTES: usize = 4 << 20;
 const DICTIONARY_FACTOR: usize = 4;
 
 pub(super) type LeafBytes = (ColumnId, Buffer, Compression);
+
+/// The page the reads of a leaf start at, instead of the start of its chunk.
+pub(super) struct LeafStart {
+    /// The first row of the page.
+    pub(super) row: usize,
+    /// The offset of the page in the file.
+    pub(super) offset: u64,
+    /// The dictionary page of the chunk, empty when it has none.
+    pub(super) dictionary: Buffer,
+}
+
+/// `(run, field)` to the page its reads start at.
+pub(super) type LeafStarts = HashMap<(usize, usize), LeafStart>;
 
 pub(super) struct DecodeWork {
     pub(super) priority: usize,
@@ -77,10 +92,35 @@ struct DictionaryPage {
     released: bool,
 }
 
+fn dictionary(page: &Buffer) -> Result<Option<DictionaryPage>> {
+    if page.is_empty() {
+        return Ok(None);
+    }
+    let bytes: Vec<Bytes> = page.clone().collect();
+    match cut_page(&bytes, page.len()) {
+        PageCut::Page { header, len }
+            if header.page_type == DICTIONARY_PAGE && len == page.len() =>
+        {
+            Ok(Some(DictionaryPage {
+                bytes,
+                len,
+                uncompressed: header.uncompressed_size,
+                values: header.dictionary_len.unwrap_or(0),
+                released: false,
+            }))
+        }
+        _ => Err(ErrorCode::Internal(format!(
+            "{RECLUSTER_LINEAGE_FALLBACK}: recluster cannot read the dictionary page of a column chunk"
+        ))),
+    }
+}
+
 struct LeafCut {
     leaf: LeafBytes,
     repeated: bool,
     len: usize,
+    /// The first row in these bytes: above 0 when the reads start inside the chunk.
+    start_row: usize,
     unit: usize,
     unit_offset: usize,
     arrived: BTreeMap<usize, Bytes>,
@@ -96,18 +136,19 @@ impl LeafCut {
         self.cursor == self.len
     }
 
-    fn uncut(&self) -> Vec<Bytes> {
-        let mut parts = Vec::new();
+    /// The bytes from the cursor on that have arrived without a gap.
+    fn uncut(&self) -> VecDeque<Bytes> {
+        let mut parts = VecDeque::new();
         if let Some((start, bytes)) = self.arrived.range(..=self.cursor).next_back()
             && start + bytes.len() > self.cursor
         {
-            parts.push(bytes.slice(self.cursor - start..));
+            parts.push_back(bytes.slice(self.cursor - start..));
         }
         for (start, bytes) in self.arrived.range(self.cursor + 1..) {
             if *start >= self.contiguous {
                 break;
             }
-            parts.push(bytes.clone());
+            parts.push_back(bytes.clone());
         }
         parts
     }
@@ -122,22 +163,16 @@ impl LeafCut {
     }
 
     fn cut(&mut self) -> Result<bool> {
-        let mut cut = false;
+        let start = self.cursor;
+        // Listed once for all pages: a window arrives in up to thousands of parts.
+        let mut parts = self.uncut();
         while self.cursor < self.contiguous {
-            let parts = self.uncut();
-            match cut_page(&parts) {
+            match cut_page(parts.make_contiguous(), self.contiguous - self.cursor) {
                 PageCut::Page { header, len } => {
-                    let bytes = prefix(&parts, len);
+                    let bytes = take_prefix(&mut parts, len);
                     let offset = self.cursor;
                     self.cursor += len;
-                    while let Some(e) = self.arrived.first_entry() {
-                        if e.key() + e.get().len() > self.cursor {
-                            break;
-                        }
-                        e.remove();
-                    }
                     self.add_page(header, bytes, len, offset)?;
-                    cut = true;
                 }
                 PageCut::Incomplete if self.contiguous < self.len => break,
                 PageCut::Incomplete | PageCut::Invalid => {
@@ -148,7 +183,13 @@ impl LeafCut {
                 }
             }
         }
-        Ok(cut)
+        while let Some(e) = self.arrived.first_entry() {
+            if e.key() + e.get().len() > self.cursor {
+                break;
+            }
+            e.remove();
+        }
+        Ok(self.cursor > start)
     }
 
     fn add_page(
@@ -209,30 +250,34 @@ impl LeafCut {
     }
 
     fn rows_before(&self, offset: usize, run_rows: usize) -> usize {
+        let rest = run_rows.saturating_sub(self.start_row) as u128;
         let rows = match self.rows_cut {
             Some(r) if self.cursor > 0 => {
-                r + (offset.saturating_sub(self.cursor) as u128 * run_rows as u128
-                    / self.len.max(1) as u128) as usize
+                r + (offset.saturating_sub(self.cursor) as u128 * rest / self.len.max(1) as u128)
+                    as usize
             }
-            _ => (offset as u128 * run_rows as u128 / self.len.max(1) as u128) as usize,
+            _ => self.start_row + (offset as u128 * rest / self.len.max(1) as u128) as usize,
         };
         rows.min(run_rows)
     }
 
     fn offset_of(&self, row: usize, run_rows: usize) -> usize {
-        (row as u128 * self.len as u128).div_ceil(run_rows.max(1) as u128) as usize
+        let rest = run_rows.saturating_sub(self.start_row).max(1) as u128;
+        (row.saturating_sub(self.start_row) as u128 * self.len as u128).div_ceil(rest) as usize
     }
 }
 
-fn prefix(parts: &[Bytes], mut len: usize) -> Vec<Bytes> {
+fn take_prefix(parts: &mut VecDeque<Bytes>, mut len: usize) -> Vec<Bytes> {
     let mut out = Vec::new();
-    for p in parts {
-        if len == 0 {
+    while len > 0
+        && let Some(part) = parts.front_mut()
+    {
+        if part.len() > len {
+            out.push(part.split_to(len));
             break;
         }
-        let take = p.len().min(len);
-        out.push(p.slice(..take));
-        len -= take;
+        len -= part.len();
+        out.extend(parts.pop_front());
     }
     out
 }
@@ -376,7 +421,12 @@ pub(super) struct StreamCut {
 }
 
 impl StreamCut {
-    pub(super) fn new(input: &TaskInput, bounds: &[RunBounds], first_needed_row: &[usize]) -> Self {
+    pub(super) fn new(
+        input: &TaskInput,
+        bounds: &[RunBounds],
+        first_needed_row: &[usize],
+        starts: &LeafStarts,
+    ) -> Result<Self> {
         let mut cut = Self {
             fields: Vec::new(),
             index: Vec::with_capacity(input.runs.len()),
@@ -396,8 +446,32 @@ impl StreamCut {
                 }
                 let fc = cut.fields.len();
                 index[field] = Some(fc);
+                // The rows before the start are reported as skipped, the way dead leading pages
+                // are, and never read.
+                let (start_row, skipped, mut dictionary) = match starts.get(&(run_idx, field)) {
+                    Some(s) => (
+                        s.row,
+                        s.offset - leaves[0].offset,
+                        dictionary(&s.dictionary)?,
+                    ),
+                    None => (0, 0, None),
+                };
                 for (li, l) in leaves.iter().enumerate() {
-                    chunks.push((l.file, l.offset, l.len, fc, li));
+                    chunks.push((l.file, l.offset + skipped, l.len - skipped, fc, li));
+                }
+                if start_row > 0 {
+                    cut.works.push(DecodeWork {
+                        priority: bounds[run_idx].output_of(0),
+                        run: run_idx,
+                        field,
+                        seq: 0,
+                        chunks: Vec::new(),
+                        start: Some(0),
+                        rows: Some(start_row),
+                        max_rows: start_row,
+                        bytes: 0,
+                        last: false,
+                    });
                 }
                 cut.fields.push(FieldCut {
                     run: run_idx,
@@ -407,20 +481,21 @@ impl StreamCut {
                         .map(|l| LeafCut {
                             leaf: (l.column_id, Buffer::new(), l.compression),
                             repeated: l.repeated,
-                            len: l.len as usize,
+                            len: (l.len - skipped) as usize,
+                            start_row,
                             unit: 0,
                             unit_offset: 0,
                             arrived: BTreeMap::new(),
                             contiguous: 0,
                             cursor: 0,
-                            dictionary: None,
+                            dictionary: dictionary.take(),
                             pages: VecDeque::new(),
-                            rows_cut: Some(0),
+                            rows_cut: Some(start_row),
                         })
                         .collect(),
                     whole: leaves.len() > 1,
-                    next_seq: 0,
-                    rows: Some(0),
+                    next_seq: u32::from(start_row > 0),
+                    rows: Some(start_row),
                 });
             }
             cut.index.push(index);
@@ -464,7 +539,7 @@ impl StreamCut {
         for ui in 0..cut.units.len() {
             cut.push_candidate(ui, input, bounds);
         }
-        cut
+        Ok(cut)
     }
 
     pub(super) fn push_candidate(&mut self, unit: usize, input: &TaskInput, bounds: &[RunBounds]) {
@@ -674,6 +749,9 @@ mod tests {
     use parquet::file::serialized_reader::SerializedFileReader;
 
     use super::*;
+    use crate::FuseBlockPartInfo;
+    use crate::operations::recluster::range::lineage::plan::LeafChunk;
+    use crate::operations::recluster::range::lineage::plan::RunInput;
 
     fn column_chunk(rows: i64, version: WriterVersion, dictionary: bool) -> Bytes {
         let schema = Arc::new(Schema::new(vec![Field::new(
@@ -709,6 +787,7 @@ mod tests {
             leaf: (0, Buffer::new(), Compression::Lz4Raw),
             repeated,
             len,
+            start_row: 0,
             unit: 0,
             unit_offset: 0,
             arrived: BTreeMap::new(),
@@ -793,5 +872,78 @@ mod tests {
         assert_eq!(cut.works[2].bytes, 100);
         assert!(cut.works[2].last);
         assert!(cut.fields[0].leaves[0].dictionary.is_none());
+    }
+
+    #[test]
+    fn test_reads_start_at_page() -> Result<()> {
+        // 1000 rows in pages of 100 rows; the reads start at the page of row 300.
+        for dict in [false, true] {
+            let chunk = column_chunk(1000, WriterVersion::PARQUET_1_0, dict);
+            let mut whole = leaf_cut(chunk.len(), false);
+            whole.add(0, chunk.clone());
+            whole.cut()?;
+            let offset = whole.pages[3].offset;
+            let dict_len = whole.dictionary.as_ref().map_or(0, |d| d.len);
+
+            let input = TaskInput {
+                runs: vec![RunInput {
+                    part: FuseBlockPartInfo::create(
+                        "b".to_string(),
+                        None,
+                        0,
+                        1000,
+                        HashMap::new(),
+                        None,
+                        Compression::Lz4Raw,
+                        None,
+                        None,
+                        None,
+                        vec![],
+                    ),
+                    part_idx: 0,
+                    files: vec!["b".to_string()],
+                    rows: 1000,
+                    fields: vec![vec![LeafChunk {
+                        column_id: 0,
+                        file: 0,
+                        offset: 64,
+                        len: chunk.len() as u64,
+                        compression: Compression::Lz4Raw,
+                        repeated: false,
+                    }]],
+                    bytes: 0,
+                }],
+                key_fields: vec![],
+            };
+            let bounds = [RunBounds::from_dense(&[0, 1000])];
+            let starts = LeafStarts::from([((0, 0), LeafStart {
+                row: 300,
+                offset: 64 + offset as u64,
+                dictionary: Buffer::from(chunk.slice(..dict_len)),
+            })]);
+            let mut cut = StreamCut::new(&input, &bounds, &[350], &starts)?;
+
+            // The bytes of rows 0..300 are not in any read, and the rows count as skipped.
+            assert_eq!(
+                (cut.units[0].offset, cut.units[0].len),
+                (64 + offset as u64, chunk.len() - offset)
+            );
+            let skip = &cut.works[0];
+            assert!(skip.chunks.is_empty());
+            assert_eq!(
+                (skip.seq, skip.start, skip.rows, skip.bytes),
+                (0, Some(0), Some(300), 0)
+            );
+
+            cut.add_bytes(0, 0, Buffer::from(chunk.slice(offset..)), &input, &bounds)?;
+            assert_eq!(cut.works.len(), 2);
+            let data = &cut.works[1];
+            assert_eq!(
+                (data.seq, data.start, data.rows, data.last),
+                (1, Some(300), Some(700), true)
+            );
+            assert_eq!(data.bytes, dict_len + chunk.len() - offset);
+        }
+        Ok(())
     }
 }

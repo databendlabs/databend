@@ -34,9 +34,8 @@ use crate::FuseBlockPartInfo;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::operations::TransformTtlFilter;
+use crate::operations::recluster::base::LineageBudget;
 use crate::operations::recluster::base::ReclusterIndexMergeState;
-use crate::operations::recluster::base::recommended_recluster_serializers;
-use crate::operations::recluster::base::table_has_sync_inverted_index;
 use crate::operations::stored_leaf_column_ids;
 use crate::statistics::ClusterStatsGenerator;
 
@@ -75,7 +74,7 @@ pub fn resolve_lineage_key_fields(
     lineage_key_fields(stats_gen, table.schema().fields().len())
 }
 
-/// Sizes bounded serializer fan-out and mounts [`build_recluster_lineage_pipeline`] onto `pipeline`.
+/// Mounts [`build_recluster_lineage_pipeline`] onto `pipeline`, within `budget`.
 #[allow(clippy::too_many_arguments)]
 pub fn mount_recluster_lineage_source(
     ctx: Arc<dyn TableContext>,
@@ -87,24 +86,13 @@ pub fn mount_recluster_lineage_source(
     stats_gen: &ClusterStatsGenerator,
     key_fields: Vec<usize>,
     thresholds: BlockThresholds,
-    bytes_per_output_block: usize,
     max_threads: usize,
     max_io_requests: usize,
-    lineage_budget: usize,
-    has_virtual_columns: bool,
+    budget: LineageBudget,
     index_merge: Option<Arc<ReclusterIndexMergeState>>,
     ttl: Option<TransformTtlFilter>,
     key_range: Option<LineageKeyRange>,
 ) -> Result<()> {
-    let rebuilds_inverted = index_merge.is_none() && table_has_sync_inverted_index(table);
-    let effective_budget = lineage_budget.max(1);
-    let num_serializers = recommended_recluster_serializers(
-        effective_budget,
-        bytes_per_output_block,
-        max_threads,
-        has_virtual_columns,
-        rebuilds_inverted,
-    );
     let enable_fixed_rows = ctx.get_settings().get_enable_fixed_rows_sort()?;
     build_recluster_lineage_pipeline(
         ctx,
@@ -119,8 +107,8 @@ pub fn mount_recluster_lineage_source(
         enable_fixed_rows,
         max_threads,
         max_io_requests,
-        num_serializers,
-        effective_budget,
+        budget.serializers,
+        budget.stream_bytes,
         index_merge,
         ttl,
         key_range,

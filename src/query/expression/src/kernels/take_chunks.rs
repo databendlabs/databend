@@ -266,8 +266,7 @@ impl Column {
                 Self::take_block_value_types::<BooleanType>(&columns, &data_type, builder, indices)
             }
             Column::Binary(_) => {
-                let builder = BinaryType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<BinaryType>(&columns, &data_type, builder, indices)
+                Self::take_block_binary_types::<BinaryType>(&columns, &data_type, indices)
             }
             Column::String(_) => {
                 let builder = StringType::create_builder(result_size, &[]);
@@ -329,8 +328,7 @@ impl Column {
                 )
             }
             Column::Bitmap(_) => {
-                let builder = BitmapType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<BitmapType>(&columns, &data_type, builder, indices)
+                Self::take_block_binary_types::<BitmapType>(&columns, &data_type, indices)
             }
             Column::Nullable(_) => {
                 let inner_columns = columns
@@ -368,12 +366,10 @@ impl Column {
                 Column::Tuple(fields)
             }
             Column::Variant(_) => {
-                let builder = VariantType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<VariantType>(&columns, &data_type, builder, indices)
+                Self::take_block_binary_types::<VariantType>(&columns, &data_type, indices)
             }
             Column::Geometry(_) => {
-                let builder = GeometryType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<GeometryType>(&columns, &data_type, builder, indices)
+                Self::take_block_binary_types::<GeometryType>(&columns, &data_type, indices)
             }
             Column::Geography(_) => {
                 let builder = GeographyType::create_builder(result_size, &[]);
@@ -990,6 +986,31 @@ impl Column {
             T::push_item(&mut builder, val.clone());
         }
         T::upcast_column_with_type(T::build_column(builder), data_type)
+    }
+
+    /// Takes into a builder of exactly the bytes taken: growing it would copy the data again and
+    /// again, and leave up to half of the buffer unused.
+    fn take_block_binary_types<T>(
+        columns: &TakeColumns<'_>,
+        data_type: &DataType,
+        indices: &[BlockIndex],
+    ) -> Column
+    where
+        T: ValueType<Column = BinaryColumn, ColumnBuilder = BinaryColumnBuilder>,
+    {
+        let offsets = columns
+            .iter()
+            .map(|col| T::try_downcast_column(col).unwrap().offsets().clone())
+            .collect_vec();
+        let bytes: u64 = indices
+            .iter()
+            .map(|&(block_index, row)| {
+                let offsets = &offsets[block_index as usize];
+                offsets[row as usize + 1] - offsets[row as usize]
+            })
+            .sum();
+        let builder = BinaryColumnBuilder::with_capacity(indices.len(), bytes as usize);
+        Self::take_block_value_types::<T>(columns, data_type, builder, indices)
     }
 
     fn take_block_value_types<T: ValueType>(

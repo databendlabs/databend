@@ -22,6 +22,7 @@
 //! file offsets, and the footer is appended — producing the `Vec<Bytes>` payload the fuse write
 //! path forwards straight to opendal.
 
+use std::io::Write;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -43,7 +44,9 @@ use parquet::file::metadata::KeyValue;
 use parquet::file::metadata::ParquetMetaDataBuilder;
 use parquet::file::metadata::ParquetMetaDataWriter;
 use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::file::properties::WriterPropertiesPtr;
+use parquet::file::writer::TrackedWrite;
 use parquet::schema::types::ColumnDescPtr;
 use parquet::schema::types::SchemaDescPtr;
 
@@ -218,16 +221,23 @@ impl BlockParquetWriter {
     }
 }
 
+/// A column chunk in the file with the locations of its pages, `None` when they are not known.
+pub(super) type ClosedChunk = (ColumnChunkMetaData, Option<OffsetIndexMetaData>);
+
 pub(super) fn push_closed_writer(
     writer: ArrowColumnWriter,
     col_descr: ColumnDescPtr,
     payload: &mut Vec<Bytes>,
     file_offset: &mut i64,
     total_uncompressed: &mut i64,
-) -> Result<ColumnChunkMetaData> {
+) -> Result<ClosedChunk> {
     let (data, close) = writer.close()?.into_parts();
     let metadata = close.metadata;
+    let mut offset_index = close.offset_index;
     let write_offset = *file_offset;
+    for page in offset_index.iter_mut().flat_map(|i| &mut i.page_locations) {
+        page.offset += write_offset;
+    }
     let map_offset = |x: i64| x + write_offset;
     for chunk in data {
         *file_offset += chunk.len() as i64;
@@ -257,18 +267,40 @@ pub(super) fn push_closed_writer(
     if let Some(page_encoding_stats) = metadata.page_encoding_stats() {
         builder = builder.set_page_encoding_stats(page_encoding_stats.clone());
     }
-    Ok(builder.build()?)
+    Ok((builder.build()?, offset_index))
+}
+
+/// Keeps the footer and drops the data written before it, so that the offsets the footer is
+/// written with are file offsets without a copy of the data.
+struct FooterSink {
+    data_len: usize,
+    footer: Vec<u8>,
+}
+
+impl Write for FooterSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let data = buf.len().min(self.data_len);
+        self.data_len -= data;
+        self.footer.extend_from_slice(&buf[data..]);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(super) fn finish_single_row_group(
     encoded_arrow_schema: String,
     props: &WriterPropertiesPtr,
     schema_descr: SchemaDescPtr,
-    column_chunks: Vec<ColumnChunkMetaData>,
+    column_chunks: Vec<ClosedChunk>,
     total_uncompressed: i64,
     num_rows: usize,
     mut payload: Vec<Bytes>,
 ) -> Result<SerializedParquet> {
+    let (column_chunks, offset_index): (Vec<_>, Vec<_>) = column_chunks.into_iter().unzip();
+    let offset_index: Option<Vec<_>> = offset_index.into_iter().collect();
     let row_group = RowGroupMetaData::builder(schema_descr.clone())
         .set_column_metadata(column_chunks)
         .set_total_byte_size(total_uncompressed)
@@ -296,10 +328,18 @@ pub(super) fn finish_single_row_group(
     );
     let metadata = ParquetMetaDataBuilder::new(file_metadata)
         .set_row_groups(vec![row_group])
+        .set_offset_index(offset_index.map(|index| vec![index]))
         .build();
-    let mut footer = Vec::new();
-    ParquetMetaDataWriter::new(&mut footer, &metadata).finish()?;
-    payload.push(Bytes::from(footer));
+    let mut sink = FooterSink {
+        data_len: payload.iter().map(Bytes::len).sum(),
+        footer: Vec::new(),
+    };
+    let mut writer = TrackedWrite::new(&mut sink);
+    for chunk in &payload {
+        writer.write_all(chunk)?;
+    }
+    ParquetMetaDataWriter::new_with_tracked(writer, &metadata).finish()?;
+    payload.push(Bytes::from(sink.footer));
     Ok(SerializedParquet { payload, metadata })
 }
 
@@ -752,13 +792,12 @@ mod tests {
         assert_eq!(old, new);
     }
 
-    // Zero-copy footer assembly deliberately omits the per-column OffsetIndex (the old
-    // ArrowWriter wrote one even with stats disabled). A multi-page column chunk must still be
-    // fully readable by a standard parquet reader, which falls back to walking page headers
-    // sequentially when no OffsetIndex is present. This locks in that the omission is safe.
+    // The footer carries the OffsetIndex, whose page locations are file offsets: a reader can
+    // start a column chunk at any page.
     #[test]
-    fn test_multi_page_chunk_without_offset_index_reads_back() {
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    fn test_multi_page_chunk_with_offset_index_reads_back() {
+        use parquet::file::metadata::PageIndexPolicy;
+        use parquet::file::metadata::ParquetMetaDataReader;
         use parquet::file::reader::FileReader;
         use parquet::file::reader::SerializedFileReader;
 
@@ -785,12 +824,33 @@ mod tests {
         let serialized = writer.finish().unwrap();
         let bytes = bytes::Bytes::from(serialized.payload.concat());
 
-        // The file must carry NO offset index (documents the zero-copy tradeoff).
-        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
-        assert!(
-            builder.metadata().offset_index().is_none(),
-            "BlockParquetWriter is expected to omit the OffsetIndex"
-        );
+        let meta = ParquetMetaDataReader::new()
+            .with_offset_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&bytes)
+            .unwrap();
+        for (chunk, index) in meta
+            .row_group(0)
+            .columns()
+            .iter()
+            .zip(&meta.offset_index().unwrap()[0])
+        {
+            let (start, len) = chunk.byte_range();
+            let pages = index.page_locations();
+            assert!(pages.len() > 1);
+            assert_eq!(pages[0].offset, chunk.data_page_offset());
+            for pair in pages.windows(2) {
+                assert_eq!(
+                    pair[0].offset + pair[0].compressed_page_size as i64,
+                    pair[1].offset
+                );
+                assert!(pair[0].first_row_index < pair[1].first_row_index);
+            }
+            let last = pages.last().unwrap();
+            assert_eq!(
+                last.offset + last.compressed_page_size as i64,
+                (start + len) as i64
+            );
+        }
 
         // Each column chunk must actually span multiple pages, so the sequential page-header
         // walk on the read side is genuinely exercised.

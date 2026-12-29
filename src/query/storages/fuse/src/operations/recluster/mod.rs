@@ -33,7 +33,6 @@ pub use hilbert::plan_hilbert_round;
 pub use range::LineageKeyRange;
 pub use range::NodeTightBlocks;
 pub use range::RECLUSTER_LINEAGE_FALLBACK;
-pub use range::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 pub use range::RangeDeletedRows;
 pub use range::RangeLineageMode;
 pub use range::RangePartitionRouter;

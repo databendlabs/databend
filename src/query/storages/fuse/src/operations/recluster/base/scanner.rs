@@ -333,8 +333,13 @@ pub struct ReclusterCarry {
     pub(crate) index_merge_disabled: bool,
     /// Latched on `RECLUSTER_LINEAGE_FALLBACK` to bypass lineage gather on retry.
     pub(crate) lineage_disabled: bool,
-    /// In-memory wave halving shift (`0..=4`) applied after `RECLUSTER_RANGE_BUCKET_OVERFLOW`.
+    /// In-memory wave halving shift (`0..=4`) applied after a round exceeded the memory limit.
     pub(crate) range_budget_shift: u8,
+    /// Set by the `Range` planner, whose waves the shift shrinks.
+    pub(crate) range_planned: bool,
+    /// Whether the last planned round left out blocks to rewrite only because they do not fit
+    /// the memory available.
+    pub(crate) memory_limited: bool,
 }
 
 impl ReclusterCarry {
@@ -374,7 +379,11 @@ impl ReclusterCarry {
     }
 
     pub fn can_shrink_range_wave(&self) -> bool {
-        self.range_budget_shift < MAX_RANGE_BUDGET_SHIFT
+        self.range_planned && self.range_budget_shift < MAX_RANGE_BUDGET_SHIFT
+    }
+
+    pub fn is_memory_limited(&self) -> bool {
+        self.memory_limited
     }
 
     pub fn shrink_range_wave(&mut self) -> bool {

@@ -123,8 +123,8 @@ pub enum PageCut {
 }
 
 /// Reads the page that starts the bytes in `parts`, which hold a column chunk from a page
-/// boundary on, only as far as its bytes have arrived.
-pub fn cut_page(parts: &[Bytes]) -> PageCut {
+/// boundary on, only as far as its `available` bytes have arrived.
+pub fn cut_page(parts: &[Bytes], available: usize) -> PageCut {
     let mut input = Input::new(parts);
     let Some(header) = PageHeader::read(&mut input) else {
         return match input.exhausted {
@@ -132,7 +132,6 @@ pub fn cut_page(parts: &[Bytes]) -> PageCut {
             false => PageCut::Invalid,
         };
     };
-    let available = parts.iter().map(Bytes::len).sum::<usize>();
     match input.consumed.checked_add(header.compressed_size) {
         Some(len) if len <= available => PageCut::Page { header, len },
         Some(_) => PageCut::Incomplete,
@@ -546,7 +545,7 @@ mod tests {
                         .step_by(7)
                         .map(|i| chunk.slice(i..(i + 7).min(arrived)))
                         .collect::<Vec<_>>();
-                    match cut_page(&parts) {
+                    match cut_page(&parts, arrived - offset) {
                         PageCut::Page { header, len } => {
                             assert_eq!(arrived, end, "{version:?}");
                             assert_eq!(offset + len, end);
@@ -570,7 +569,7 @@ mod tests {
             }
         }
         assert!(matches!(
-            cut_page(&[Bytes::from_static(&[0xff; 16])]),
+            cut_page(&[Bytes::from_static(&[0xff; 16])], 16),
             PageCut::Invalid
         ));
     }

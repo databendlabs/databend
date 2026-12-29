@@ -315,7 +315,7 @@ fn assemble_with_passthrough_core(
                     written_bytes
                 };
                 total_uncompressed += pre.uncompressed_size;
-                column_chunks.push(
+                column_chunks.push((
                     ColumnChunkMetaData::builder(schema_descr.column(i))
                         .set_compression(pre.compression)
                         .set_encodings(pre.encodings)
@@ -327,7 +327,8 @@ fn assemble_with_passthrough_core(
                             pre.dictionary_page_offset.map(|o| write_offset + o),
                         )
                         .build()?,
-                );
+                    None,
+                ));
             }
         } else {
             let (single_schema, single_pq_schema): (&Arc<Schema>, &SchemaDescriptor) = match &source

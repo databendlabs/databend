@@ -38,12 +38,12 @@ use parquet::arrow::ArrowSchemaConverter;
 #[allow(deprecated)]
 use parquet::arrow::arrow_writer::get_column_writers;
 use parquet::arrow::encode_arrow_schema;
-use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterPropertiesPtr;
 use parquet::schema::types::SchemaDescPtr;
 
 use super::SerializedParquet;
+use super::block::ClosedChunk;
 use super::block::PARQUET_MAGIC;
 use super::block::finish_single_row_group;
 use super::block::push_closed_writer;
@@ -73,7 +73,7 @@ pub struct ColumnarParquetWriter {
     payload: Vec<Bytes>,
     file_offset: i64,
     total_uncompressed: i64,
-    column_chunks: Vec<ColumnChunkMetaData>,
+    column_chunks: Vec<ClosedChunk>,
     next_field_idx: usize,
     next_leaf_idx: usize,
 }

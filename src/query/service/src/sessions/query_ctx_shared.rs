@@ -162,6 +162,8 @@ pub struct QueryContextShared {
     /// Round-scoped retryable abort (e.g. `RECLUSTER_LINEAGE_FALLBACK`)
     /// delivered before `set_executor` attaches; never poisons `aborting`.
     pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
+    /// Whether the current round retries after exceeding the memory limit of a node.
+    round_memory_retry: AtomicBool,
     /// Monotonic generation for isolating distributed exchange rounds under one query.
     exchange_generation: AtomicUsize,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
@@ -311,6 +313,7 @@ impl QueryContextShared {
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
             pending_round_error: Arc::new(Mutex::new(None)),
+            round_memory_retry: AtomicBool::new(false),
             exchange_generation: AtomicUsize::new(0),
             stage_attachment: Arc::new(RwLock::new(None)),
             created_time,
@@ -952,6 +955,14 @@ impl QueryContextShared {
         } else {
             *self.pending_round_error.lock() = Some(cause);
         }
+    }
+
+    pub fn set_round_memory_retry(&self, retry: bool) {
+        self.round_memory_retry.store(retry, Ordering::Release);
+    }
+
+    pub fn round_memory_retry(&self) -> bool {
+        self.round_memory_retry.load(Ordering::Acquire)
     }
 
     pub fn clear_pending_round_error(&self) {

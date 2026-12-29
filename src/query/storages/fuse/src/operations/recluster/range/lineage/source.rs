@@ -68,18 +68,25 @@ use databend_common_pipeline_transforms::sorts::core::VariableRowConverter;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_storages_common_io::ReadSettings;
 use futures_util::StreamExt;
+use futures_util::TryStreamExt;
 use futures_util::stream::FuturesUnordered;
 use opendal::Buffer;
 use opendal::Operator;
 use parking_lot::Mutex;
+use parquet::file::metadata::PageIndexPolicy;
+use parquet::file::metadata::ParquetMetaDataReader;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::cutter::DecodeWork;
+use super::cutter::LeafStart;
+use super::cutter::LeafStarts;
 use super::cutter::MAX_WINDOW;
+use super::cutter::MIN_WINDOW;
 use super::cutter::StreamCut;
 use super::plan::LineagePlan;
 use super::plan::RECLUSTER_LINEAGE_FALLBACK;
+use super::plan::RunInput;
 use super::plan::TaskInput;
 use super::plan::plan_lineage;
 use crate::FuseBlockPartInfo;
@@ -754,7 +761,125 @@ impl LineageHub {
         let Some(plan) = self.wait_for_plan().await? else {
             return Ok(());
         };
-        self.run_data_reads(plan).await
+        let starts = self.leaf_starts(&plan).await?;
+        self.run_data_reads(plan, &starts).await
+    }
+
+    /// The pages the reads of the wide leaves start at: those of the first row this node needs.
+    async fn leaf_starts(&self, plan: &LineagePlan) -> Result<LeafStarts> {
+        let runs = self.input.runs.iter().zip(&plan.first_needed_row);
+        let reads = runs
+            .enumerate()
+            .filter(|(_, (run, first))| **first > 0 && **first < run.rows)
+            .map(|(idx, (run, first))| self.run_starts(idx, run, *first));
+        let starts: Vec<_> = futures_util::stream::iter(reads.collect::<Vec<_>>())
+            .buffer_unordered(self.io_limit)
+            .try_collect()
+            .await?;
+        Ok(starts.into_iter().flatten().collect())
+    }
+
+    /// Empty when the file has no offset index, as those written by older versions.
+    async fn run_starts(
+        &self,
+        run_idx: usize,
+        run: &RunInput,
+        first_needed: usize,
+    ) -> Result<Vec<((usize, usize), LeafStart)>> {
+        let mut starts = Vec::new();
+        for (file_idx, path) in run.files.iter().enumerate() {
+            let wide: Vec<_> = run
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(f, l)| !self.input.key_fields.contains(f) && l.len() == 1)
+                .map(|(f, l)| (f, &l[0]))
+                .filter(|(_, l)| l.file == file_idx && !l.repeated && l.len > MIN_WINDOW as u64)
+                .collect();
+            if wide.is_empty() {
+                continue;
+            }
+            let size = self.operator.stat(path).await?.content_length();
+            let tail_start = size.saturating_sub(MIN_WINDOW as u64);
+            let tail = self
+                .operator
+                .read_with(path)
+                .range(tail_start..size)
+                .await?;
+            let mut reader =
+                ParquetMetaDataReader::new().with_offset_index_policy(PageIndexPolicy::Optional);
+            match reader.try_parse_sized(&tail.to_bytes(), size) {
+                Ok(()) => {}
+                Err(parquet::errors::ParquetError::NeedMoreData(needed))
+                    if needed <= MAX_WINDOW =>
+                {
+                    let more_start = size.saturating_sub(needed as u64);
+                    let more = self
+                        .operator
+                        .read_with(path)
+                        .range(more_start..size)
+                        .await?;
+                    if reader.try_parse_sized(&more.to_bytes(), size).is_err() {
+                        continue;
+                    }
+                }
+                Err(_) => continue,
+            }
+            let Ok(meta) = reader.finish() else {
+                continue;
+            };
+            let Some(index) = meta.offset_index().and_then(|i| i.first()) else {
+                continue;
+            };
+            let Some(rg) = meta.row_groups().first() else {
+                continue;
+            };
+            let columns = rg.columns();
+            for (field, leaf) in wide {
+                let Some(col) = columns.iter().position(|c| c.byte_range().0 == leaf.offset) else {
+                    continue;
+                };
+                let Some(col_idx) = index.get(col) else {
+                    continue;
+                };
+                let pages = col_idx.page_locations();
+                let page = pages.partition_point(|p| {
+                    usize::try_from(p.first_row_index).is_ok_and(|r| r <= first_needed)
+                });
+                let (Some(first), Some(page)) = (pages.first(), pages.get(page.saturating_sub(1)))
+                else {
+                    continue;
+                };
+                let (Ok(first_off), Ok(page_off), Ok(page_row)) = (
+                    u64::try_from(first.offset),
+                    u64::try_from(page.offset),
+                    usize::try_from(page.first_row_index),
+                ) else {
+                    continue;
+                };
+                let chunk_end = leaf.offset.saturating_add(leaf.len);
+                if first_off < leaf.offset
+                    || first_off - leaf.offset > MAX_WINDOW as u64
+                    || page_off <= first_off
+                    || page_off - first_off <= MIN_WINDOW as u64
+                    || page_off >= chunk_end
+                    || page_row == 0
+                    || page_row > first_needed
+                {
+                    continue;
+                }
+                let dictionary = match leaf.offset..first_off {
+                    range if range.is_empty() => Buffer::new(),
+                    range => self.operator.read_with(path).range(range).await?,
+                };
+                starts.push(((run_idx, field), LeafStart {
+                    row: page_row,
+                    offset: page_off,
+                    dictionary,
+                }));
+            }
+        }
+        Ok(starts)
     }
 
     async fn run_key_reads(&self) -> Result<()> {
@@ -854,8 +979,11 @@ impl LineageHub {
         }
     }
 
-    async fn run_data_reads(&self, plan: Arc<LineagePlan>) -> Result<()> {
-        let mut cut = StreamCut::new(&self.input, &plan.bounds, &plan.first_needed_row);
+    async fn run_data_reads(&self, plan: Arc<LineagePlan>, starts: &LeafStarts) -> Result<()> {
+        let mut cut = StreamCut::new(&self.input, &plan.bounds, &plan.first_needed_row, starts)?;
+        if !cut.works.is_empty() {
+            self.publish_decode_works(&mut cut.works);
+        }
         let mut in_flight: AbortSet<Result<(usize, usize, Buffer)>> = AbortSet::default();
         let (mut read_count, mut read_bytes) = (0u64, 0u64);
 
@@ -990,6 +1118,8 @@ impl LineageHub {
                 while let Some(res) =
                     futures_util::FutureExt::now_or_never(in_flight.0.next()).flatten()
                 {
+                    // Every read may be done by now: let other tasks of the runtime run.
+                    tokio::task::yield_now().await;
                     let (unit, start, buf) = joined(res)?;
                     cut.add_bytes(unit, start, buf, &self.input, &plan.bounds)?;
                 }

@@ -145,8 +145,27 @@ pub fn table_has_sync_inverted_index(table: &FuseTable) -> bool {
         .any(|idx| matches!(idx.index_type, TableIndexType::Inverted) && idx.sync_creation)
 }
 
+/// Memory of one `TransformSerializeBlock`: the block, its Parquet pages, and the indexes built
+/// along with it. The buffer of a page keeps the capacity of the uncompressed page, so the pages
+/// grow to the size of the block; serializers are not at the end of their blocks all at once.
+fn serializer_bytes(
+    bytes_per_block: usize,
+    has_virtual_columns: bool,
+    rebuilds_inverted_index: bool,
+) -> usize {
+    let blk = bytes_per_block.max(32 << 20);
+    let mut bytes = blk.saturating_add(blk / 2);
+    if has_virtual_columns {
+        bytes = bytes.saturating_add(blk / 8);
+    }
+    if rebuilds_inverted_index {
+        bytes = bytes.saturating_add(blk / 2);
+    }
+    bytes
+}
+
 /// Bounds concurrent `TransformSerializeBlock` instances downstream of a recluster source,
-/// scaling down cleanly to `1..=3` serializers on multi-GiB blocks instead of forcing `.max(4)`.
+/// scaling down cleanly to a single serializer on multi-GiB blocks.
 pub fn recommended_recluster_serializers(
     budget: usize,
     bytes_per_block: usize,
@@ -154,30 +173,82 @@ pub fn recommended_recluster_serializers(
     has_virtual_columns: bool,
     rebuilds_inverted_index: bool,
 ) -> usize {
-    let blk = bytes_per_block.max(32 << 20);
-    let mut per_ser = blk.saturating_add(blk / 4);
-    if has_virtual_columns {
-        per_ser = per_ser.saturating_add((blk * 3) / 8);
-    }
-    if rebuilds_inverted_index {
-        per_ser = per_ser.saturating_add(blk / 2);
-    }
-    (budget / per_ser.max(64 << 20)).clamp(1, max_threads.max(1))
+    (budget
+        / serializer_bytes(
+            bytes_per_block,
+            has_virtual_columns,
+            rebuilds_inverted_index,
+        ))
+    .clamp(1, max_threads.max(1))
 }
 
-/// Computes `(window_outputs, window_bytes)` for lineage gather planning, matching the executor's
-/// bounded serializer concurrency so large-block tables (`block_size_threshold` in multi-GiB range)
-/// cap simultaneous output blocks to stay within `lineage_mem_budget`.
+/// How a lineage gather divides the memory budget of its node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineageBudget {
+    pub serializers: usize,
+    /// Decoded source columns and gathered blocks no serializer has taken yet.
+    pub stream_bytes: usize,
+    /// Output writers of the index merge.
+    pub index_writer_bytes: usize,
+}
+
+impl LineageBudget {
+    /// `index_bytes` is the size of the source indexes a merge holds and of its output writers,
+    /// `None` without one.
+    pub fn split(
+        budget: usize,
+        bytes_per_block: usize,
+        max_threads: usize,
+        has_virtual_columns: bool,
+        rebuilds_inverted_index: bool,
+        index_bytes: Option<(usize, usize)>,
+    ) -> Self {
+        let (index_source_bytes, writer_bytes) = index_bytes.unwrap_or_default();
+        let index_writer_bytes = match index_bytes {
+            Some(_) => writer_bytes.min(budget / 4).max(256 << 20),
+            None => 0,
+        };
+        let rest = budget
+            .saturating_sub(index_writer_bytes)
+            .saturating_sub(index_source_bytes);
+        // The output being gathered is in memory twice: its source columns, and the new block.
+        let min_stream = bytes_per_block.saturating_mul(2);
+        let serializer = serializer_bytes(
+            bytes_per_block,
+            has_virtual_columns,
+            rebuilds_inverted_index,
+        );
+        // To the nearest: the peaks of the stream and of the serializers rarely coincide.
+        let serializers = (rest
+            .saturating_sub(min_stream)
+            .min(rest / 2 + serializer / 2)
+            + serializer / 2)
+            / serializer;
+        let serializers = serializers.clamp(1, max_threads.max(1));
+        let stream_bytes = rest
+            .saturating_sub(serializers.saturating_mul(serializer))
+            .max(min_stream);
+        Self {
+            serializers,
+            stream_bytes,
+            index_writer_bytes,
+        }
+    }
+}
+
+/// Computes `(window_outputs, window_bytes)` for lineage gather planning: the outputs in flight
+/// and the least memory they take, with one serializer (see [`LineageBudget::split`]).
 pub fn lineage_window_budget(
+    budget: usize,
+    bytes_per_block: usize,
     max_threads: usize,
-    max_bytes_per_block: usize,
-    lineage_mem_budget: usize,
 ) -> (usize, usize) {
-    let lineage_out_blk = (max_bytes_per_block / 5).max(100 << 20);
-    let max_window_by_budget =
-        ((lineage_mem_budget * 35 / 100) / lineage_out_blk).saturating_sub(1);
-    let window_outputs = max_window_by_budget.clamp(2, max_threads.max(1) + 1);
-    let window_bytes = (window_outputs + 1).saturating_mul(lineage_out_blk);
+    let serializers =
+        LineageBudget::split(budget, bytes_per_block, max_threads, true, false, None).serializers;
+    let window_outputs = (serializers + 2).min(max_threads.max(1) + 1);
+    let window_bytes = bytes_per_block
+        .saturating_mul(2)
+        .saturating_add(serializer_bytes(bytes_per_block, true, false));
     (window_outputs, window_bytes)
 }
 
@@ -298,25 +369,47 @@ mod tests {
             2 << 30
         );
         assert_eq!(compute_node_memory_budget(32 << 30, 32 << 30, 0, 50, 1), 0);
-        assert!((1..=3).contains(&recommended_recluster_serializers(
-            14 << 30,
-            4300 << 20,
-            16,
-            true,
-            false
-        )));
+        assert_eq!(
+            recommended_recluster_serializers(14 << 30, 4300 << 20, 16, true, false),
+            2
+        );
         assert_eq!(
             recommended_recluster_serializers(4 << 30, 4300 << 20, 16, true, true),
             1
         );
+        assert_eq!(
+            recommended_recluster_serializers(14 << 30, 125 << 20, 16, true, false),
+            16
+        );
 
-        let (norm_win, norm_mem) = lineage_window_budget(16, 200 << 20, 7 << 30);
-        assert_eq!(norm_win, 17);
-        assert_eq!(norm_mem, 18 * (100 << 20));
+        // The parts of a budget add up to it, within the half serializer it is rounded by.
+        for (budget, blk, index) in [
+            (
+                20usize << 30,
+                3600usize << 20,
+                Some((1500usize << 20, 900usize << 20)),
+            ),
+            (32 << 30, 4 << 30, Some((1 << 30, 1 << 30))),
+            (64 << 30, 4 << 30, None),
+            (4 << 30, 125 << 20, Some((64 << 20, 64 << 20))),
+        ] {
+            let b = LineageBudget::split(budget, blk, 16, true, false, index);
+            let serializer = serializer_bytes(blk, true, false);
+            let used = b.serializers * serializer
+                + b.stream_bytes
+                + b.index_writer_bytes
+                + index.map_or(0, |(sources, _)| sources);
+            assert!(used >= budget && used <= budget + serializer / 2, "{blk}");
+            assert!(b.serializers > 1 && b.stream_bytes >= 2 * blk);
+        }
+        // A budget below the least a gather takes still makes progress, one block at a time.
+        let tight = LineageBudget::split(8 << 30, 4 << 30, 16, true, false, None);
+        assert_eq!((tight.serializers, tight.stream_bytes), (1, 8 << 30));
 
-        let (large_win, large_mem) = lineage_window_budget(16, 2 << 30, 7 << 30);
-        assert!((2..17).contains(&large_win));
-        assert!(large_mem < (7 << 30) / 2);
+        assert_eq!(lineage_window_budget(20 << 30, 125 << 20, 16).0, 17);
+        let (outputs, bytes) = lineage_window_budget(20 << 30, 4 << 30, 16);
+        assert_eq!(outputs, 4);
+        assert_eq!(bytes, 14848 << 20);
 
         let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
         assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 36 / 100));

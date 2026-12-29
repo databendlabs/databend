@@ -22,6 +22,7 @@ use std::time::SystemTime;
 
 use bytesize::ByteSize;
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
@@ -51,7 +52,6 @@ use databend_common_sql::plans::ReclusterPlan;
 use databend_common_storages_fuse::FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::RECLUSTER_LINEAGE_FALLBACK;
-use databend_common_storages_fuse::operations::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 use databend_common_storages_fuse::operations::ReclusterCarry;
 use databend_common_storages_fuse::operations::ReclusterMode;
 use databend_common_storages_fuse::operations::ReclusterRoundPlan;
@@ -105,6 +105,7 @@ use crate::sessions::TableContextTelemetry;
 const MAX_SEGMENT_CLAIM_RETRIES: usize = 3;
 const ZONE_MAP_REFRESH_ROUNDS: usize = 10;
 const RECLUSTER_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+const MEMORY_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn is_index_merge_schema_mismatch_retry(err: &ErrorCode, allow_index_merge_fallback: bool) -> bool {
     allow_index_merge_fallback && err.message().contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)
@@ -114,8 +115,9 @@ fn is_lineage_fallback_retry(err: &ErrorCode, allow_lineage_fallback: bool) -> b
     allow_lineage_fallback && err.message().contains(RECLUSTER_LINEAGE_FALLBACK)
 }
 
-fn is_range_overflow_retry(err: &ErrorCode, allow_range_shrink: bool) -> bool {
-    allow_range_shrink && err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
+/// Whether a smaller wave may succeed where one exceeded the memory limit.
+fn is_memory_retry(err: &ErrorCode, allow_range_shrink: bool) -> bool {
+    allow_range_shrink && err.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT
 }
 
 fn is_retryable_recluster_error(
@@ -130,13 +132,15 @@ fn is_retryable_recluster_error(
             | ErrorCode::TABLE_VERSION_MISMATCHED
             | ErrorCode::UNRESOLVABLE_CONFLICT
     ) || is_lineage_fallback_retry(err, allow_lineage_fallback)
-        || is_range_overflow_retry(err, allow_range_shrink)
+        || is_memory_retry(err, allow_range_shrink)
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReclusterRoundOutcome {
     Committed,
     NoParts,
+    /// Blocks to rewrite are left, but none fit the memory available.
+    InsufficientMemory,
     ClaimRetriesExhausted,
 }
 
@@ -145,6 +149,7 @@ impl ReclusterRoundOutcome {
         match self {
             Self::Committed => None,
             Self::NoParts => Some("no_recluster_parts"),
+            Self::InsufficientMemory => Some("insufficient_memory"),
             Self::ClaimRetriesExhausted => Some("claim_retries_exhausted"),
         }
     }
@@ -194,6 +199,7 @@ impl Interpreter for ReclusterTableInterpreter {
             let mut push_downs = None;
             let mut carry = ReclusterCarry::default();
             let start = SystemTime::now();
+            let start_memory = GLOBAL_MEM_STAT.get_memory_usage();
             let timeout = Duration::from_secs(recluster_timeout_secs);
             let is_final = self.plan.is_final;
             let ttl = self.maintenance_ttl().await;
@@ -230,6 +236,9 @@ impl Interpreter for ReclusterTableInterpreter {
 
                 match res {
                     Ok(outcome) => {
+                        if outcome == ReclusterRoundOutcome::InsufficientMemory {
+                            self.warn_insufficient_memory();
+                        }
                         if let Some(reason) = outcome.stop_reason() {
                             break (Ok(()), reason);
                         }
@@ -260,10 +269,10 @@ impl Interpreter for ReclusterTableInterpreter {
                         );
                         let lineage_fallback =
                             is_lineage_fallback_retry(&e, allow_lineage_fallback);
-                        let range_overflow = is_range_overflow_retry(&e, allow_range_shrink);
+                        let memory_exceeded = is_memory_retry(&e, allow_range_shrink);
                         let retryable = schema_mismatch_fallback
                             || lineage_fallback
-                            || range_overflow
+                            || memory_exceeded
                             || (is_final
                                 && is_retryable_recluster_error(
                                     &e,
@@ -276,8 +285,9 @@ impl Interpreter for ReclusterTableInterpreter {
                         if lineage_fallback {
                             carry.disable_lineage_gather();
                         }
-                        if range_overflow {
+                        if memory_exceeded {
                             carry.shrink_range_wave();
+                            Self::wait_memory_released(start_memory).await;
                         }
                         if retryable {
                             warn!(
@@ -511,6 +521,27 @@ impl ReclusterTableInterpreter {
         }
     }
 
+    /// The memory of a failed round is freed as its tasks unwind; planning the next one before
+    /// would find none available.
+    async fn wait_memory_released(start_memory: usize) {
+        let limit = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
+        let target = start_memory.saturating_add(limit.saturating_sub(start_memory) / 4);
+        let deadline = Instant::now() + MEMORY_RELEASE_TIMEOUT;
+        while limit > 0 && GLOBAL_MEM_STAT.get_memory_usage() > target && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn warn_insufficient_memory(&self) {
+        let message = format!(
+            "Recluster of '{}.{}' stopped with overlapping blocks left: they do not fit the memory available. Retry with more memory or more nodes.",
+            self.plan.database, self.plan.table
+        );
+        warn!(event = "recluster.insufficient_memory"; "{message}");
+        self.ctx.push_warning(message);
+    }
+
     async fn maintenance_ttl(&self) -> Option<MaintenanceTtl> {
         if self.plan.selection.is_some() {
             return None;
@@ -536,6 +567,8 @@ impl ReclusterTableInterpreter {
     ) -> Result<ReclusterRoundOutcome> {
         self.ctx.clear_table_meta_timestamps_cache();
         self.ctx.clear_pending_round_error();
+        self.ctx
+            .set_round_memory_retry(carry.can_shrink_range_wave());
         let start = SystemTime::now();
         let settings = self.ctx.get_settings();
 
@@ -586,7 +619,10 @@ impl ReclusterTableInterpreter {
                 )
                 .await?
             else {
-                return Ok(ReclusterRoundOutcome::NoParts);
+                return Ok(match carry.is_memory_limited() {
+                    true => ReclusterRoundOutcome::InsufficientMemory,
+                    false => ReclusterRoundOutcome::NoParts,
+                });
             };
             let Some(claim_manager) = &claim_manager else {
                 break (round_plan, None, round_ttl);
@@ -652,7 +688,7 @@ impl ReclusterTableInterpreter {
                             &err,
                             !carry.is_index_merge_disabled(),
                         ) || is_lineage_fallback_retry(&err, !carry.is_lineage_disabled())
-                            || is_range_overflow_retry(&err, carry.can_shrink_range_wave())
+                            || is_memory_retry(&err, carry.can_shrink_range_wave())
                             || (self.plan.is_final
                                 && is_retryable_recluster_error(
                                     &err,
@@ -734,7 +770,7 @@ impl ReclusterTableInterpreter {
             let will_retry =
                 is_index_merge_schema_mismatch_retry(err, !carry.is_index_merge_disabled())
                     || is_lineage_fallback_retry(err, !carry.is_lineage_disabled())
-                    || is_range_overflow_retry(err, carry.can_shrink_range_wave())
+                    || is_memory_retry(err, carry.can_shrink_range_wave())
                     || (self.plan.is_final
                         && is_retryable_recluster_error(
                             err,
@@ -1260,11 +1296,9 @@ mod tests {
         assert!(is_retryable_recluster_error(&lineage_err, true, false));
         assert!(!is_retryable_recluster_error(&lineage_err, false, false));
 
-        let overflow_err = ErrorCode::MemoryExceedsLimit(format!(
-            "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: bucket 0 exceeded cap"
-        ));
-        assert!(is_range_overflow_retry(&overflow_err, true));
-        assert!(!is_range_overflow_retry(&overflow_err, false));
+        let overflow_err = ErrorCode::MemoryExceedsLimit("memory usage exceeds limit");
+        assert!(is_memory_retry(&overflow_err, true));
+        assert!(!is_memory_retry(&overflow_err, false));
         assert!(is_retryable_recluster_error(&overflow_err, false, true));
         assert!(!is_retryable_recluster_error(&overflow_err, false, false));
 

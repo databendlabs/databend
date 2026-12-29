@@ -756,7 +756,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 self.total_bytes,
                 self.total_compressed,
                 out_t,
-                bytes_per_block,
                 max_threads,
                 self.virtual_column_layout.clone(),
                 self.table_meta_timestamps,

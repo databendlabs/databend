@@ -21,6 +21,7 @@ use databend_common_catalog::plan::Partitions;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockIndex;
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
@@ -412,12 +413,15 @@ fn plan_output_ranges(
         return vec![];
     }
     let total_bytes: f64 = lineage.iter().map(|&(r, _)| row_bytes[r as usize]).sum();
-    if !thresholds.check_too_large(total_rows, total_bytes as usize) {
+    let total_bytes_usize = total_bytes as usize;
+    if total_rows <= thresholds.min_rows_per_block.saturating_mul(2)
+        && total_bytes_usize < thresholds.min_bytes_per_block.saturating_mul(2)
+    {
         return std::iter::once(0..total_rows).collect();
     }
-    let outputs = thresholds
-        .calc_compact_block_num(total_rows, total_bytes as usize)
-        .clamp(1, total_rows);
+    // Blocks near the target, each of them full: a slice of a key range is rarely a multiple of
+    // the target, and larger blocks take longer to write and more memory.
+    let (outputs, _) = thresholds.compact_split(BlockSize::new(total_rows, total_bytes_usize, 0));
     let rows_share = total_rows.div_ceil(outputs);
     let bytes_share = total_bytes / outputs as f64;
     let rows_cap = thresholds.min_rows_per_block.saturating_mul(2).max(1);
@@ -606,5 +610,10 @@ mod tests {
         let t_small = BlockThresholds::new(2, 1000, 1000, 10);
         assert_eq!(plan_output_ranges(&lin[..4], &[4.0], &t_small), vec![0..4]);
         assert_eq!(plan_output_ranges(&lin[..5], &[4.0], &t_small).len(), 2);
+
+        // 1.75 targets (by rows or by bytes alone) are two blocks of 87.5% each, not one of 175%.
+        assert_eq!(plan_output_ranges(&lin[..175], &[10.0], &t).len(), 2);
+        assert_eq!(plan_output_ranges(&lin[..100], &[17.5], &t).len(), 2);
+        assert_eq!(plan_output_ranges(&lin[..150], &[10.0], &t).len(), 1);
     }
 }

@@ -83,7 +83,7 @@ use crate::statistics::ClusterStatsGenerator;
 
 /// Round-scoped retry marker emitted when a pure in-memory range bucket exceeds node/bucket RAM,
 /// allowing `ReclusterTableInterpreter` to halve the wave budget and retry in memory.
-pub const RECLUSTER_RANGE_BUCKET_OVERFLOW: &str = "RECLUSTER_RANGE_BUCKET_OVERFLOW";
+const RECLUSTER_RANGE_BUCKET_OVERFLOW: &str = "RECLUSTER_RANGE_BUCKET_OVERFLOW";
 
 const LOCAL_COMPRESS_CHUNK_BYTES: usize = 8 << 20;
 const LOCAL_WORKER_MAX_BUF_BYTES: usize = 32 << 20;

@@ -39,6 +39,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
@@ -58,6 +59,7 @@ use databend_common_expression::types::number::F32;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_io::constants::DEFAULT_BLOCK_BUFFER_SIZE;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_metrics::storage::metrics_inc_recluster_build_task_milliseconds;
@@ -139,6 +141,9 @@ pub struct NodeTightBlocks {
     /// Exclusive upper encoded key bound for Virtual Key-Range (`[lo, hi)`) lineage gather.
     #[serde(default)]
     pub key_range_hi: Option<Vec<u8>>,
+    /// Number of key ranges the rows of the blocks are divided into, one a node.
+    #[serde(default)]
+    pub key_slices: usize,
 }
 
 /// Lineage-gather partitioning strategy selected by the `Range` wave planner.
@@ -599,6 +604,16 @@ fn apply_lineage_index_merge_costs(
     costs.avg_idx_writer = total_writer_bytes.div_ceil(group_idxs.len());
 }
 
+/// The window of a gather of `idxs`, which holds each of their bytes at most as source column, in
+/// the gathered block and twice in a serializer.
+fn window_bytes_of(idxs: &[usize], blocks: &[&ReclusterBlock], window_bytes: usize) -> usize {
+    idxs.iter()
+        .map(|&i| blocks[i].meta.block_size as usize)
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(4)
+        .min(window_bytes)
+}
+
 fn lineage_peak_mem(
     idxs: &[usize],
     blocks: &[&ReclusterBlock],
@@ -621,7 +636,7 @@ fn lineage_peak_mem(
     let idx_mem_bytes = idxs
         .len()
         .saturating_mul(costs.avg_idx_writer.saturating_add(costs.avg_idx_resident));
-    window_bytes
+    window_bytes_of(idxs, blocks, window_bytes)
         .saturating_add(active_runs.saturating_mul(costs.avg_over))
         .saturating_add(key_bytes)
         .saturating_add(lineage_bytes)
@@ -665,7 +680,7 @@ fn vkr_node_peak_mem(
         .saturating_mul(costs.avg_idx_writer)
         .div_ceil(k);
     let idx_resident = node_idxs.len().saturating_mul(costs.avg_idx_resident);
-    window_bytes
+    window_bytes_of(node_idxs, blocks, window_bytes)
         .saturating_add(active_runs.saturating_mul(costs.avg_over))
         .saturating_add(key_bytes)
         .saturating_add(lineage_bytes)
@@ -1849,6 +1864,8 @@ pub async fn plan_range_round(
     ttl: Option<Arc<TtlDrop>>,
 ) -> Result<Option<RangeReclusterPlan>> {
     let start = Instant::now();
+    carry.range_planned = true;
+    carry.memory_limited = false;
     if table.cluster_key_id().is_none() || limit == Some(0) {
         return Ok(None);
     }
@@ -1929,12 +1946,6 @@ pub async fn plan_range_round(
         .max(ctx.get_max_node_memory_usage());
     let max_query_mem = settings.get_max_query_memory_usage()? as usize;
     let spill_ratio = settings.get_sort_spilling_memory_ratio()?;
-    let avail_node_mem = match (max_mem > 0, max_query_mem > 0) {
-        (true, true) => max_mem.saturating_sub(used_mem).min(max_query_mem),
-        (true, false) => max_mem.saturating_sub(used_mem),
-        (false, true) => max_query_mem,
-        (false, false) => 0,
-    };
     let shift = carry.range_budget_shift();
     let exec_node_budget =
         compute_node_memory_budget(max_mem, used_mem, max_query_mem, spill_ratio, 1).max(64 << 20);
@@ -1960,8 +1971,28 @@ pub async fn plan_range_round(
         budgets.in_mem_single.min(per_node_cap)
     }
     .max(1);
-    let lineage_mem_budget = if use_node_mem && avail_node_mem > 0 {
-        ((avail_node_mem * 40 / 100) >> shift).max(per_node_in_mem)
+    // The bytes of a full output block: `calc_rows_for_recluster` exceeds the table's target by
+    // at most the default block size.
+    let target_block_bytes = scanner
+        .properties
+        .block_thresholds
+        .max_bytes_per_block
+        .div_ceil(2);
+    let output_block_bytes = target_block_bytes + target_block_bytes.min(DEFAULT_BLOCK_BUFFER_SIZE);
+    let (lineage_window_outputs, lineage_win_mem) =
+        lineage_window_budget(exec_node_budget, output_block_bytes, max_threads);
+    let lineage_mem_budget = if use_node_mem {
+        // Below the least memory a gather of such blocks takes, the budget may be exceeded up to
+        // what the node has left. After an overflow, only what the wave adds to it shrinks.
+        let hard_limit = match max_mem {
+            0 => usize::MAX,
+            _ => (max_mem.saturating_sub(used_mem) / 5).saturating_mul(4),
+        };
+        let budget = exec_node_budget
+            .max(lineage_win_mem.saturating_add(lineage_win_mem / 4))
+            .min(hard_limit);
+        let least = lineage_win_mem.min(budget);
+        least + ((budget - least) >> shift)
     } else {
         per_node_in_mem
     };
@@ -1970,11 +2001,6 @@ pub async fn plan_range_round(
     } else {
         cluster_nodes.saturating_mul(MAX_BUCKETS_PER_NODE)
     });
-    let (lineage_window_outputs, lineage_win_mem) = lineage_window_budget(
-        max_threads,
-        scanner.properties.block_thresholds.max_bytes_per_block,
-        lineage_mem_budget,
-    );
     let coord_sample_budget =
         (budgets.in_mem_wave / cluster_nodes.max(1) / 4).clamp(64 << 20, 512 << 20);
     let decode_rt = carry.decode_runtime(max_threads)?;
@@ -2152,17 +2178,28 @@ pub async fn plan_range_round(
                 .properties
                 .block_thresholds
                 .calc_rows_for_recluster(cand_rows, cand_bytes, cand_comp);
-            let cand_est_outputs = if !scanner
+            let out_thresholds = scanner
                 .properties
                 .block_thresholds
-                .check_too_large(cand_rows, cand_bytes)
+                .recluster_output_thresholds(cand_rpb, cand_bpb);
+            let cand_est_outputs = if cand_rows
+                <= scanner
+                    .properties
+                    .block_thresholds
+                    .min_rows_per_block
+                    .saturating_mul(2)
+                && cand_bytes
+                    < scanner
+                        .properties
+                        .block_thresholds
+                        .min_bytes_per_block
+                        .saturating_mul(2)
             {
                 1
             } else {
-                cand_rows
-                    .div_ceil(cand_rpb.max(1))
-                    .max(cand_bytes.div_ceil(cand_bpb.max(1)))
-                    .max(1)
+                out_thresholds
+                    .compact_split(BlockSize::new(cand_rows, cand_bytes, cand_comp))
+                    .0
             };
             let has_remote_flight = cluster
                 .nodes
@@ -2476,6 +2513,23 @@ pub async fn plan_range_round(
                     && !is_small_compaction
                     && only_moves_boundaries(&sel, &blocks, &scanner.properties.block_thresholds))
             {
+                let truncated_by_mem = sel.len() < comp_idxs.len()
+                    && comp_idxs.len() <= MAX_SEGMENT_LOCATIONS_PER_CLAIM;
+                if truncated_by_mem
+                    && (sel.len() < min_sel
+                        || peak_set
+                            .as_ref()
+                            .is_some_and(|pc| sel.iter().filter(|i| pc.contains(i)).count() < 2)
+                        || (!is_unordered
+                            && !is_small_compaction
+                            && !only_moves_boundaries(
+                                &comp_idxs,
+                                &blocks,
+                                &scanner.properties.block_thresholds,
+                            )))
+                {
+                    carry.memory_limited = true;
+                }
                 continue;
             }
 
@@ -2610,9 +2664,11 @@ pub async fn plan_range_round(
             let (stats, parts) =
                 FuseTable::to_partitions(Some(&schema), &pa_metas, &col_nodes, None, None);
             let carry_index_sources = use_lineage_gather && !merge_specs.is_empty();
-            let has_vkr = tight_slices
+            let key_slices = tight_slices
                 .iter()
-                .any(|(_, lo, hi)| lo.is_some() || hi.is_some());
+                .filter(|(_, lo, hi)| lo.is_some() || hi.is_some())
+                .count();
+            let has_vkr = key_slices > 0;
             let tight_blocks_by_node: Vec<_> = tight_slices
                 .into_iter()
                 .map(|(nt, key_range_lo, key_range_hi)| {
@@ -2636,6 +2692,7 @@ pub async fn plan_range_round(
                         inverted_index_sources,
                         key_range_lo,
                         key_range_hi,
+                        key_slices,
                     }
                 })
                 .collect();
@@ -3023,6 +3080,8 @@ mod tests {
         assert_eq!(choose_buckets_per_node(4, 16, 200 << 30, 800, 3 << 30), 17);
 
         let mut carry = ReclusterCarry::default();
+        assert!(!carry.can_shrink_range_wave());
+        carry.range_planned = true;
         for expected in 1..=4 {
             assert!(carry.can_shrink_range_wave());
             assert!(carry.shrink_range_wave());

@@ -603,6 +603,14 @@ impl QueryContext {
         self.shared.finish_round_executor(cause)
     }
 
+    pub fn set_round_memory_retry(&self, retry: bool) {
+        self.shared.set_round_memory_retry(retry)
+    }
+
+    pub fn round_memory_retry(&self) -> bool {
+        self.shared.round_memory_retry()
+    }
+
     pub fn clear_pending_round_error(&self) {
         self.shared.clear_pending_round_error()
     }

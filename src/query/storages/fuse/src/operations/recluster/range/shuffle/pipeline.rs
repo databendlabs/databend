@@ -24,6 +24,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
@@ -42,6 +43,7 @@ use databend_common_pipeline_transforms::build_ordered_compact_pipeline;
 use databend_common_pipeline_transforms::processors::Transform;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
+use databend_storages_common_index::estimate_index_merge_writer_bytes;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use super::bucket_sort::NodeBucketSortState;
@@ -52,6 +54,7 @@ use crate::FuseBlockPartInfo;
 use crate::FuseTable;
 use crate::operations::TransformTtlFilter;
 use crate::operations::add_aggregate_state_reaggregate_transform;
+use crate::operations::recluster::base::LineageBudget;
 use crate::operations::recluster::base::ReclusterIndexMergeInputs;
 use crate::operations::recluster::base::ReclusterIndexMergeState;
 use crate::operations::recluster::base::ReclusterSortRunner;
@@ -97,7 +100,6 @@ pub fn build_range_lineage_sink_pipeline(
     total_bytes: usize,
     total_compressed: usize,
     out_thresholds: BlockThresholds,
-    bytes_per_block: usize,
     max_threads: usize,
     virtual_column_layout: Option<VirtualColumnLayout>,
     table_meta_timestamps: TableMetaTimestamps,
@@ -124,32 +126,51 @@ pub fn build_range_lineage_sink_pipeline(
         .transpose()?;
     let deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
     let ratio = settings.get_sort_spilling_memory_ratio()?;
-    let lineage_budget = current_node_memory_budget(&ctx, ratio, 1)?;
-    let mut index_merge = None;
-    if settings.get_enable_recluster_inverted_index_merge()?
+    let node_budget = current_node_memory_budget(&ctx, ratio, 1)?;
+    let index_inputs = if settings.get_enable_recluster_inverted_index_merge()?
         && !table
             .schema()
             .fields()
             .iter()
             .any(|f| matches!(f.data_type(), TableDataType::AggregateState { .. }))
-        && let Some(inputs) = ReclusterIndexMergeInputs::try_create_from_parts(
+    {
+        ReclusterIndexMergeInputs::try_create_from_parts(
             table,
             &local_tight.parts,
             &local_tight.inverted_index_sources,
             None,
             settings.get_vector_index_build_threshold()? as usize,
         )?
-    {
-        let max_live_writer_bytes = (lineage_budget / 2).max(256 << 20);
-        index_merge = Some(ReclusterIndexMergeState::create(
+    } else {
+        None
+    };
+    // The blocks of a key range are on every node, each writing its share of their rows.
+    let share = |total: u64| (total as usize).div_ceil(local_tight.key_slices.max(1));
+    let written = BlockSize::new(share(local_rows), share(local_bytes), 0);
+    let (outputs, _) = out_thresholds.compact_split(written);
+    let index_bytes = index_inputs.as_ref().map(|inputs| {
+        let sources = inputs.max_single_index_source_bytes(&local_tight.inverted_index_sources);
+        let writers = estimate_index_merge_writer_bytes(outputs + 1, sources);
+        (sources as usize, writers)
+    });
+    let budget = LineageBudget::split(
+        node_budget,
+        written.bytes.div_ceil(outputs.max(1)),
+        max_threads,
+        virtual_column_layout.is_some(),
+        index_inputs.is_none() && table_has_sync_inverted_index(table),
+        index_bytes,
+    );
+    let index_merge = index_inputs.map(|inputs| {
+        ReclusterIndexMergeState::create(
             ctx.clone(),
             table,
             inputs,
             max_threads,
-            max_live_writer_bytes,
+            budget.index_writer_bytes,
             table_meta_timestamps,
-        ));
-    }
+        )
+    });
 
     let key_range = if local_tight.key_range_lo.is_some() || local_tight.key_range_hi.is_some() {
         Some((
@@ -169,11 +190,9 @@ pub fn build_range_lineage_sink_pipeline(
         &stats_gen,
         key_fields,
         out_thresholds,
-        bytes_per_block,
         max_threads,
         max_io,
-        lineage_budget,
-        virtual_column_layout.is_some(),
+        budget,
         index_merge.clone(),
         ttl_filter,
         key_range,
