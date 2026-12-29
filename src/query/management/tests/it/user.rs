@@ -293,6 +293,28 @@ mod update {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_upsert_user_info_rejects_stale_seq() -> Result<(), MetaError> {
+        let meta_store = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        let user_mgr = UserMgr::create(Arc::new(meta_store), &Tenant::new_literal("tenant1"));
+        let mut user = UserInfo::new("test_exact_upsert", "%", default_test_auth_info());
+        user.stage_id = Some(1);
+        let seq = user_mgr.upsert_user_info(&user, 0).await?.unwrap();
+        assert!(user_mgr.upsert_user_info(&user, 0).await?.is_err());
+
+        let ident = user.identity();
+        user_mgr.drop_user(&ident).await?.unwrap();
+        let mut replacement = user.clone();
+        replacement.stage_id = Some(2);
+        let replacement_seq = user_mgr.upsert_user_info(&replacement, 0).await?.unwrap();
+
+        assert!(user_mgr.upsert_user_info(&user, seq).await?.is_err());
+        let current = user_mgr.get_user(&ident).await?.unwrap();
+        assert_eq!(current.seq, replacement_seq);
+        assert_eq!(current.data.stage_id, Some(2));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_update_user_normal() -> Result<(), MetaError> {
         let test_user_name = "test_update_user";
         let test_hostname = "localhost";

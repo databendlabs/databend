@@ -19,7 +19,6 @@ use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeSet;
 use databend_common_meta_app::principal::UserPrivilegeType;
-use databend_common_meta_app::schema::CreateOption;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::UserApiProvider;
 use poem::IntoResponse;
@@ -31,7 +30,6 @@ use poem::web::Json;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::interpreters::common::purge_replaced_user_stage;
 use crate::servers::http::v1::HttpQueryContext;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -166,16 +164,9 @@ async fn create_user(ctx: &HttpQueryContext, req: CreateUserRequest) -> Result<(
         );
     }
     let tenant = ctx.session.get_current_tenant();
-    let previous = user_api
-        .create_user(&tenant, user_info, &CreateOption::CreateOrReplace)
-        .await?;
-    purge_replaced_user_stage(
-        ctx.session.create_query_context(ctx.version),
-        &tenant,
-        previous,
-    )
-    .await;
-    Ok(())
+    user_api
+        .upsert_user_preserving_stage(&tenant, user_info)
+        .await
 }
 
 #[poem::handler]

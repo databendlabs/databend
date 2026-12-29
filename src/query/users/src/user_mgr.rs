@@ -238,14 +238,7 @@ impl UserApiProvider {
         }
     }
 
-    /// Add a user, returning the previous account if its stage prefix was retired.
-    #[async_backtrace::framed]
-    pub async fn create_user(
-        &self,
-        tenant: &Tenant,
-        mut user_info: UserInfo,
-        create_option: &CreateOption,
-    ) -> Result<Option<UserInfo>> {
+    async fn validate_new_user_info(&self, tenant: &Tenant, user_info: &UserInfo) -> Result<()> {
         // The user name is the directory of the user stage `@~` under the storage root.
         if !StageInfo::is_valid_prefix_name(&user_info.name) {
             return Err(ErrorCode::IllegalUser(format!(
@@ -276,11 +269,27 @@ impl UserApiProvider {
                 user_info.name
             )));
         }
-        user_info.stage_id = if self.user_stage_instance_id_enabled(tenant).await? {
-            Some(self.allocate_stage_id().await?)
+        Ok(())
+    }
+
+    async fn allocate_user_stage_id(&self, tenant: &Tenant) -> Result<Option<u64>> {
+        if self.user_stage_instance_id_enabled(tenant).await? {
+            Ok(Some(self.allocate_stage_id().await?))
         } else {
-            None
-        };
+            Ok(None)
+        }
+    }
+
+    /// Add a user, returning the previous account if its stage prefix was retired.
+    #[async_backtrace::framed]
+    pub async fn create_user(
+        &self,
+        tenant: &Tenant,
+        mut user_info: UserInfo,
+        create_option: &CreateOption,
+    ) -> Result<Option<UserInfo>> {
+        self.validate_new_user_info(tenant, &user_info).await?;
+        user_info.stage_id = self.allocate_user_stage_id(tenant).await?;
         let stage_id = user_info.stage_id;
         let identity = user_info.identity();
         let res = self
@@ -297,6 +306,52 @@ impl UserApiProvider {
                 identity.display()
             ))),
         }
+    }
+
+    /// Upsert account metadata without changing the stage of an existing user.
+    #[async_backtrace::framed]
+    pub async fn upsert_user_preserving_stage(
+        &self,
+        tenant: &Tenant,
+        mut user_info: UserInfo,
+    ) -> Result<()> {
+        const MAX_ATTEMPTS: usize = 8;
+
+        self.validate_new_user_info(tenant, &user_info).await?;
+        let identity = user_info.identity();
+        let client = self.user_api(tenant);
+        let created_on = user_info.created_on;
+        for _ in 0..MAX_ATTEMPTS {
+            let seq = match client
+                .get_user(&identity)
+                .await
+                .map_err(meta_service_error)?
+            {
+                Some(current) => {
+                    user_info.stage_id = current.data.stage_id;
+                    user_info.created_on = current.data.created_on;
+                    current.seq
+                }
+                None => {
+                    user_info.stage_id = self.allocate_user_stage_id(tenant).await?;
+                    user_info.created_on = created_on;
+                    0
+                }
+            };
+            // Re-read on conflict so we never attach a retired stage after DROP or replacement.
+            if client
+                .upsert_user_info(&user_info, seq)
+                .await
+                .map_err(meta_service_error)?
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err(ErrorCode::UnresolvableConflict(format!(
+            "User {} changed while updating it",
+            identity.display()
+        )))
     }
 
     #[async_backtrace::framed]

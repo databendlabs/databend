@@ -219,9 +219,12 @@ impl UserApi for UserMgr {
         let req = UpsertPB::update(ident.clone(), user.clone()).with(MatchSeq::Exact(seq));
         let res = self.kv_api.upsert_pb(&req).await?;
 
-        match res.result {
-            Some(SeqV { seq, .. }) => Ok(Ok(seq)),
-            None => Ok(Err(ident.unknown_error(func_name!()))),
+        if res.is_changed()
+            && let Some(SeqV { seq, .. }) = res.result
+        {
+            Ok(Ok(seq))
+        } else {
+            Ok(Err(ident.unknown_error(func_name!())))
         }
     }
 

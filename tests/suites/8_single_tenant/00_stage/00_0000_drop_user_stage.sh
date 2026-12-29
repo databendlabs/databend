@@ -29,6 +29,13 @@ COPY INTO @~/nested/ FROM (SELECT 1) FILE_FORMAT = (TYPE = CSV) SINGLE = TRUE;
 "
 }
 
+post_user() {
+	curl -fsS -u root: "http://${QUERY_MYSQL_HANDLER_HOST}:${QUERY_HTTP_HANDLER_PORT}/v1/users" \
+		-H 'Content-Type: application/json' \
+		-d "{\"name\":\"$1\",\"auth_type\":\"double_sha1_password\",\"auth_string\":\"$2\"}" \
+		-o /dev/null
+}
+
 count_stage_files() {
 	bendsql_connect_user "$1" "$2" --output tsv \
 		--query="SELECT count(*) FROM list_stage(location => '@~')"
@@ -67,6 +74,10 @@ write_stage_file "$legacy" "$password"
 bendsql_connect_root_null --query="SET GLOBAL enable_stage_instance_id = 1;"
 printf 'Legacy stage after activation: '
 count_stage_files "$legacy" "$password"
+post_user "$legacy" "$new_password"
+[[ $(stage_s3_prefix @~ --user "$legacy" --password "$new_password") == "$legacy_prefix" ]]
+printf 'Legacy stage after HTTP password update: '
+count_stage_files "$legacy" "$new_password"
 bendsql_connect_root_null --query="DROP USER $legacy;"
 printf 'Legacy S3 objects after drop: '
 count_s3_objects "$legacy_prefix"
@@ -79,10 +90,8 @@ replacement_prefix=$(stage_prefix "$legacy_replaced" "$new_password")
 printf 'Legacy S3 objects after replacement: '
 count_s3_objects "$legacy_replaced_prefix"
 
-bendsql_connect_root_null --query="
-CREATE USER $user IDENTIFIED BY '$password';
-CREATE USER $neighbor IDENTIFIED BY '$password';
-"
+bendsql_connect_root_null --query="CREATE USER $user IDENTIFIED BY '$password';"
+post_user "$neighbor" "$password"
 write_stage_file "$user" "$password"
 write_stage_file "$neighbor" "$password"
 old_prefix=$(stage_prefix "$user" "$password")
@@ -137,16 +146,13 @@ write_stage_file "$user" "$new_password"
 printf 'Replacement stage after writing a file: '
 count_stage_files "$user" "$new_password"
 
-# POST /v1/users uses CREATE OR REPLACE, not ALTER. Replace the populated neighbor.
-curl -fsS -u root: "http://${QUERY_MYSQL_HANDLER_HOST}:${QUERY_HTTP_HANDLER_PORT}/v1/users" \
-	-H 'Content-Type: application/json' \
-	-d "{\"name\":\"$neighbor\",\"auth_type\":\"double_sha1_password\",\"auth_string\":\"$new_password\"}" \
-	-o /dev/null
-http_prefix=$(stage_prefix "$neighbor" "$new_password")
-[[ $http_prefix != "$neighbor_prefix" ]]
-printf 'Retired S3 objects after HTTP replacement: '
+post_user "$neighbor" "$new_password"
+[[ $(stage_prefix "$neighbor" "$new_password") == "$neighbor_prefix" ]]
+printf 'Stage files after HTTP password update: '
+count_stage_files "$neighbor" "$new_password"
+printf 'S3 objects after HTTP password update: '
 count_s3_objects "$neighbor_prefix"
-printf 'Other user stage after HTTP replacement: '
+printf 'Other user stage after HTTP password update: '
 count_stage_files "$user" "$new_password"
 
 for attempt in 1 2 3; do
