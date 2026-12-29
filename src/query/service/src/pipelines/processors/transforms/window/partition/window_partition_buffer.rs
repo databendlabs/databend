@@ -14,21 +14,17 @@
 
 use std::sync::Arc;
 
-use databend_base::uniq_id::GlobalUniq;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::sorts::SortedBlockIterator;
-use databend_common_storage::DataOperator;
-use databend_common_storages_parquet::ReadSettings;
 
 use crate::pipelines::processors::transforms::DataProcessorStrategy;
 use crate::sessions::QueryContext;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpilledRowGroup;
-use crate::spillers::SpillsBufferPool;
+use crate::spillers::SpilledBlock;
+use crate::spillers::Spiller;
 
 const MAX_CONCAT_BYTES: usize = 32 * 1024 * 1024;
 
@@ -66,59 +62,30 @@ fn written_size(blocks: &[DataBlock]) -> usize {
         .sum()
 }
 
-/// One sorted run, stored in a file of its own with one row group per page.
+/// One sorted run, stored in a file of its own.
 struct SpilledRun {
     schema: DataSchemaRef,
-    pages: Vec<SpilledRowGroup>,
+    pages: Vec<SpilledBlock>,
 }
 
 impl SpilledRun {
     /// `None` if the run has no rows.
-    fn write(
-        ctx: &Arc<QueryContext>,
-        prefix: &str,
-        run: SortedBlockIterator,
-    ) -> Result<Option<Self>> {
-        let data_operator = DataOperator::instance();
-        let path = format!("{}/{}", prefix, GlobalUniq::unique());
-        let mut writer = SpillsBufferPool::instance().writer(
-            data_operator.spill_operator(),
-            path,
-            SpillTarget::from_storage_params(data_operator.spill_params()),
-        );
+    fn write(spiller: &Spiller, run: SortedBlockIterator) -> Result<Option<Self>> {
         let mut schema = None;
-        for page in run {
-            check_interrupt()?;
-            let page = page?;
-            if page.is_empty() {
-                continue;
+        let pages = spiller.write(run.inspect(|page| {
+            if let Ok(page) = page {
+                schema.get_or_insert_with(|| Arc::new(page.infer_schema()));
             }
-            if schema.is_none() {
-                schema = Some(Arc::new(page.infer_schema()));
-            }
-            writer.write(page)?;
-            writer.flush_row_groups()?;
-        }
-        let (_, pages) = writer.close()?;
-        let Some(schema) = schema else {
-            return Ok(None);
-        };
-        if let Some(page) = pages.first() {
-            page.file.register(ctx);
-        }
-        Ok(Some(SpilledRun { schema, pages }))
+        }))?;
+        Ok(match schema {
+            Some(schema) if !pages.is_empty() => Some(SpilledRun { schema, pages }),
+            _ => None,
+        })
     }
 
     /// The reader fetches the pages in order and holds at most one ahead of the page being merged.
-    fn open(self) -> Result<SortedBlockIterator> {
-        let data_operator = DataOperator::instance();
-        let mut reader = SpillsBufferPool::instance().reader(
-            data_operator.spill_operator(),
-            self.schema,
-            self.pages,
-            SpillTarget::from_storage_params(data_operator.spill_params()),
-            ReadSettings::default(),
-        )?;
+    fn open(self, spiller: &Spiller) -> Result<SortedBlockIterator> {
+        let mut reader = spiller.read(self.schema, self.pages)?;
         Ok(Box::new(std::iter::from_fn(move || {
             check_interrupt().and_then(|_| reader.read()).transpose()
         })))
@@ -159,23 +126,16 @@ impl PartitionSlot {
     }
 
     #[fastrace::trace(name = "PartitionSlot::spill_blocks")]
-    fn spill_blocks(
-        &mut self,
-        ctx: &Arc<QueryContext>,
-        prefix: &str,
-        run: SortedBlockIterator,
-    ) -> Result<()> {
+    fn spill_blocks(&mut self, spiller: &Spiller, run: SortedBlockIterator) -> Result<()> {
         log::debug!(id = self.id; "spill new run");
 
-        self.spilled_runs
-            .extend(SpilledRun::write(ctx, prefix, run)?);
+        self.spilled_runs.extend(SpilledRun::write(spiller, run)?);
         Ok(())
     }
 }
 
 pub(super) struct WindowPartitionBuffer {
-    ctx: Arc<QueryContext>,
-    prefix: String,
+    spiller: Spiller,
     partitions: Vec<PartitionSlot>,
     memory_settings: MemorySettings,
     min_row_group_size: usize,
@@ -187,15 +147,13 @@ pub(super) struct WindowPartitionBuffer {
 impl WindowPartitionBuffer {
     pub fn new(
         ctx: Arc<QueryContext>,
-        prefix: String,
         num_partitions: usize,
         sort_block_size: usize,
         memory_settings: MemorySettings,
     ) -> Result<Self> {
         let partitions = (0..num_partitions).map(PartitionSlot::new).collect();
         Ok(Self {
-            ctx,
-            prefix,
+            spiller: Spiller::create(ctx),
             partitions,
             memory_settings,
             min_row_group_size: 10 * 1024 * 1024,
@@ -246,7 +204,7 @@ impl WindowPartitionBuffer {
                 partition.spilled_size += written_size(&blocks);
                 let blocks = concat_data_blocks(blocks, self.sort_block_size)?;
                 let run = strategy.sort_run(blocks, spilled_size)?;
-                partition.spill_blocks(&self.ctx, &self.prefix, run)?;
+                partition.spill_blocks(&self.spiller, run)?;
                 return Ok(());
             }
 
@@ -268,7 +226,7 @@ impl WindowPartitionBuffer {
             partition.spilled_size += written_size(&blocks);
             let blocks = concat_data_blocks(blocks, self.sort_block_size)?;
             let run = strategy.sort_run(blocks, spilled_size)?;
-            partition.spill_blocks(&self.ctx, &self.prefix, run)?;
+            partition.spill_blocks(&self.spiller, run)?;
         } else {
             self.can_spill = false;
         }
@@ -288,7 +246,7 @@ impl WindowPartitionBuffer {
         let spilled = p.spilled_size;
         p.spilled_size += written_size(&blocks);
         let run = strategy.sort_run(concat_data_blocks(blocks, self.sort_block_size)?, spilled)?;
-        p.spill_blocks(&self.ctx, &self.prefix, run)
+        p.spill_blocks(&self.spiller, run)
     }
 
     pub fn restore_partition(
@@ -301,7 +259,7 @@ impl WindowPartitionBuffer {
         let p = &mut self.partitions[index];
         let mut runs = Vec::new();
         for run in std::mem::take(&mut p.spilled_runs) {
-            runs.push(run.open()?);
+            runs.push(run.open(&self.spiller)?);
         }
         if let Some(bs) = p.take_blocks(None)
             && !bs.is_empty()
@@ -377,8 +335,7 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(64 * 1024)
             .build();
-        let mut buffer =
-            WindowPartitionBuffer::new(ctx.clone(), ctx.query_id_spill_prefix(), 1, 1024, memory)?;
+        let mut buffer = WindowPartitionBuffer::new(ctx.clone(), 1, 1024, memory)?;
         buffer.min_row_group_size = 1;
 
         let blocks = (0..rows as usize)
@@ -448,8 +405,7 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(spill_unit)
             .build();
-        let mut buffer =
-            WindowPartitionBuffer::new(ctx.clone(), ctx.query_id_spill_prefix(), 1, 1024, memory)?;
+        let mut buffer = WindowPartitionBuffer::new(ctx.clone(), 1, 1024, memory)?;
         buffer.min_row_group_size = spill_unit;
 
         let mut added = 0;
@@ -518,8 +474,7 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(usize::MAX)
             .build();
-        let mut buffer =
-            WindowPartitionBuffer::new(ctx.clone(), ctx.query_id_spill_prefix(), 1, 1024, memory)?;
+        let mut buffer = WindowPartitionBuffer::new(ctx.clone(), 1, 1024, memory)?;
         buffer.min_row_group_size = 1;
         buffer.add_data_block(0, block.clone());
         buffer.spill(&strategy)?;

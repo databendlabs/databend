@@ -25,14 +25,12 @@ use databend_common_expression::FunctionContext;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_storages_parquet::ReadSettings;
 
 use super::probe::CrossJoinProbe;
 use super::replay::CrossReplayState;
 use super::replay::ProbeSource;
 use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::hash_join::common::JoinSpillWriter;
 use crate::pipelines::processors::transforms::hash_join::common::SquashBlocks;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::Join;
@@ -40,6 +38,9 @@ use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
+use crate::sessions::TableContextSpillProgress;
+use crate::spillers::SpilledBlock;
+use crate::spillers::Spiller;
 use crate::spillers::SpillsDataReader;
 
 /// The build bytes a processor holds even under memory pressure. Every round reads the whole probe
@@ -57,7 +58,6 @@ enum ReplayStage {
 /// The build side stays in memory until it causes memory pressure. Then both sides are spilled
 /// and `final_probe` joins them in rounds, see [`CrossReplayState`].
 pub struct CrossJoin {
-    ctx: Arc<QueryContext>,
     desc: Arc<HashJoinDesc>,
     basic_state: Arc<BasicHashJoinState>,
     replay_state: Arc<CrossReplayState>,
@@ -75,8 +75,9 @@ pub struct CrossJoin {
     build_bytes: usize,
     /// [`MIN_BUILD_BYTES`], or 0 if the spill is forced.
     min_build_bytes: usize,
-    writer: Option<JoinSpillWriter>,
-    read_settings: ReadSettings,
+    spiller: Spiller,
+    /// Blocks this processor spilled of the side being consumed.
+    spilled: Vec<SpilledBlock>,
     /// The build file being loaded. It stays open across rounds, as it reads ahead.
     build_reader: Option<SpillsDataReader>,
     build_schema: DataSchemaRef,
@@ -97,6 +98,7 @@ impl CrossJoin {
         replay_state: Arc<CrossReplayState>,
     ) -> Result<CrossJoin> {
         let settings = ctx.get_settings();
+        let progress = ctx.get_join_spill_progress();
         let max_block_size = (settings.get_max_block_size()? as usize).max(1);
         let max_block_bytes = settings.get_max_block_bytes()? as usize;
         let filter_executor = desc.other_predicate.clone().map(|predicate| {
@@ -124,8 +126,8 @@ impl CrossJoin {
                 true => 0,
                 false => MIN_BUILD_BYTES,
             },
-            writer: None,
-            read_settings: ReadSettings::from_settings(&settings)?,
+            spiller: Spiller::create(ctx).with_progress(progress),
+            spilled: vec![],
             build_reader: None,
             build_schema: project_schema(&desc.build_schema, &desc.build_projection),
             probe_schema: project_schema(&desc.probe_schema, &desc.probe_projection),
@@ -133,7 +135,6 @@ impl CrossJoin {
             stage: ReplayStage::FlushProbe,
             round: 0,
             desc,
-            ctx,
         })
     }
 
@@ -147,13 +148,12 @@ impl CrossJoin {
     }
 
     fn write(&mut self, block: DataBlock) -> Result<()> {
-        let writer = match &mut self.writer {
-            Some(writer) => writer,
-            None => self
-                .writer
-                .insert(JoinSpillWriter::create(&self.ctx.query_id_spill_prefix())),
-        };
-        writer.write(&self.ctx, block)
+        self.spilled.extend(self.spiller.write([Ok(block)])?);
+        Ok(())
+    }
+
+    fn take_spilled(&mut self) -> Option<Vec<SpilledBlock>> {
+        (!self.spilled.is_empty()).then(|| std::mem::take(&mut self.spilled))
     }
 
     fn spill_build_chunks(&mut self) -> Result<()> {
@@ -168,9 +168,7 @@ impl CrossJoin {
         if let Some(block) = self.squash_blocks.finalize()? {
             self.write(block)?;
         }
-        if let Some(writer) = self.writer.take()
-            && let Some(file) = writer.finish(&self.ctx)
-        {
+        if let Some(file) = self.take_spilled() {
             self.replay_state.add_probe_source(ProbeSource::File(file));
         }
         if self.probe_rows > 0 {
@@ -194,7 +192,7 @@ impl CrossJoin {
             let Some(file) = self.replay_state.steal_build_file() else {
                 return Ok(None);
             };
-            self.build_reader = Some(file.reader(self.build_schema.clone(), self.read_settings)?);
+            self.build_reader = Some(self.spiller.read(self.build_schema.clone(), file)?);
         }
     }
 
@@ -254,9 +252,7 @@ impl Join for CrossJoin {
         if self.replay_state.is_spilled() {
             // Processors that finished before the spill started left their chunks in memory.
             self.spill_build_chunks()?;
-            if let Some(writer) = self.writer.take()
-                && let Some(file) = writer.finish(&self.ctx)
-            {
+            if let Some(file) = self.take_spilled() {
                 self.replay_state.add_build_file(file);
             }
         }
@@ -313,7 +309,7 @@ impl Join for CrossJoin {
                 Ok(Some(Box::new(ReplayProbeStream {
                     replay_state: self.replay_state.clone(),
                     probe_schema: self.probe_schema.clone(),
-                    read_settings: self.read_settings,
+                    spiller: self.spiller.clone(),
                     reader: None,
                     stream: self.stream(),
                 })))
@@ -377,7 +373,7 @@ impl JoinStream for CrossJoinStream<'_> {
 struct ReplayProbeStream<'a> {
     replay_state: Arc<CrossReplayState>,
     probe_schema: DataSchemaRef,
-    read_settings: ReadSettings,
+    spiller: Spiller,
     reader: Option<SpillsDataReader>,
     stream: CrossJoinStream<'a>,
 }
@@ -397,7 +393,7 @@ impl ReplayProbeStream<'_> {
                 None => return Ok(None),
                 Some(ProbeSource::Rows(rows)) => return Ok(Some(DataBlock::new(vec![], rows))),
                 Some(ProbeSource::File(file)) => {
-                    let reader = file.reader(self.probe_schema.clone(), self.read_settings)?;
+                    let reader = self.spiller.read(self.probe_schema.clone(), file)?;
                     self.reader = Some(reader);
                 }
             }

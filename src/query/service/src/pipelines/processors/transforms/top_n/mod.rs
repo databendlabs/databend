@@ -24,16 +24,6 @@ use databend_common_pipeline_transforms::sorts::core::Rows;
 pub use transform_final_top_n::TransformFinalTopN;
 pub use transform_partial_top_n::TransformPartialTopN;
 
-use crate::spillers::SpilledRowGroup;
-
-/// Metadata of one spilled candidate file, written by
-/// [`TransformPartialTopN`] under memory pressure and restored at the end
-/// of its input.
-#[derive(Debug)]
-pub struct SpilledCandidates {
-    pub row_groups: Vec<SpilledRowGroup>,
-}
-
 /// The candidate set of a TopN stage.
 ///
 /// Invariants:

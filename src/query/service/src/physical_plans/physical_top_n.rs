@@ -35,7 +35,6 @@ use databend_common_pipeline_transforms::sorts::core::select_row_type;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::executor::physical_plans::SortDesc;
 use databend_common_sql::optimizer::ir::PExpr;
-use databend_common_storages_parquet::ReadSettings;
 use itertools::Itertools;
 
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -194,7 +193,6 @@ impl IPhysicalPlan for PartialTopNPlan {
             max_block_size,
             memory_settings,
             spill_schema,
-            read_settings: ReadSettings::from_settings(&builder.settings)?,
             enable_fixed_rows: self.enable_fixed_rows,
             runtime_top_n_filter: filter,
             boundary_cache_key,
@@ -357,7 +355,6 @@ struct PartialTopNParams {
     max_block_size: usize,
     memory_settings: MemorySettings,
     spill_schema: DataSchemaRef,
-    read_settings: ReadSettings,
     enable_fixed_rows: bool,
     runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
     boundary_cache_key: Option<String>,
@@ -397,7 +394,6 @@ impl PartialTopNParams {
                     params.max_block_size,
                     params.memory_settings.clone(),
                     params.spill_schema.clone(),
-                    params.read_settings,
                     params.runtime_top_n_filter.clone(),
                     params.boundary_cache_key.clone(),
                 );

@@ -25,11 +25,8 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_expression::hash_util::hash_by_method;
 use databend_common_pipeline::core::check_interrupt;
-use databend_common_storages_parquet::ReadSettings;
 
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::hash_join::common::JoinSpillWriter;
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::hash_join::grace::grace_state::GraceHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::hybrid::HybridHashJoin;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
@@ -38,6 +35,9 @@ use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join_table::hash_bits;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
+use crate::sessions::TableContextSpillProgress;
+use crate::spillers::SpilledBlock;
+use crate::spillers::Spiller;
 use crate::spillers::SpillsDataReader;
 
 pub struct GraceHashJoin {
@@ -45,18 +45,18 @@ pub struct GraceHashJoin {
     pub(crate) hash_method_kind: HashMethodKind,
     pub(crate) function_context: FunctionContext,
 
-    pub(crate) location_prefix: String,
     pub(crate) shift_bits: usize,
 
     pub(crate) stage: RestoreStage,
     pub(crate) state: Arc<GraceHashJoinState>,
 
-    pub(crate) partitions: Vec<JoinSpillWriter>,
+    pub(crate) spiller: Spiller,
+    /// The blocks this processor spilled of the side being consumed, by partition.
+    pub(crate) partitions: Vec<Vec<SpilledBlock>>,
     pub(crate) build_partition_stream: BlockPartitionStream,
     pub(crate) probe_partition_stream: BlockPartitionStream,
 
     pub(crate) memory_hash_join: HybridHashJoin,
-    pub(crate) read_settings: ReadSettings,
 }
 
 impl Join for GraceHashJoin {
@@ -67,32 +67,14 @@ impl Join for GraceHashJoin {
         };
 
         for (id, data_block) in ready_partitions {
-            check_interrupt()?;
-            self.partitions[id].write(&self.state.ctx, data_block)?;
+            self.partitions[id].extend(self.spiller.write([Ok(data_block)])?);
         }
 
         Ok(())
     }
 
     fn final_build(&mut self) -> Result<Option<ProgressValues>> {
-        let mut partitions_meta = Vec::with_capacity(self.partitions.len());
-
-        let mut ready_partitions = Vec::with_capacity(self.partitions.len());
-        for id in 0..self.partitions.len() {
-            check_interrupt()?;
-            let mut partition = JoinSpillWriter::create(&self.location_prefix);
-
-            std::mem::swap(&mut self.partitions[id], &mut partition);
-            ready_partitions.push(partition);
-        }
-
-        for (id, partition) in ready_partitions.into_iter().enumerate() {
-            check_interrupt()?;
-            if let Some(metadata) = partition.finish(&self.state.ctx) {
-                partitions_meta.push((id, metadata));
-            }
-        }
-
+        let partitions_meta = self.take_spilled_partitions();
         if !partitions_meta.is_empty() {
             let locked = self.state.mutex.lock();
             let _locked = locked.unwrap_or_else(PoisonError::into_inner);
@@ -116,8 +98,7 @@ impl Join for GraceHashJoin {
         let ready_partitions = self.partition_probe_data(data)?;
 
         for (id, data_block) in ready_partitions {
-            check_interrupt()?;
-            self.partitions[id].write(&self.state.ctx, data_block)?;
+            self.partitions[id].extend(self.spiller.write([Ok(data_block)])?);
         }
 
         Ok(Box::new(EmptyJoinStream))
@@ -184,25 +165,18 @@ impl GraceHashJoin {
         let settings = ctx.get_settings();
         let rows = settings.get_max_block_size()? as usize;
         let bytes = settings.get_max_block_bytes()? as usize;
-        let location_prefix = ctx.query_id_spill_prefix();
-
-        let mut partitions = Vec::with_capacity(16);
-
-        for _ in 0..16 {
-            partitions.push(JoinSpillWriter::create(&location_prefix));
-        }
+        let progress = ctx.get_join_spill_progress();
 
         Ok(GraceHashJoin {
             desc,
             state,
             shift_bits,
-            location_prefix,
             hash_method_kind,
             memory_hash_join,
             function_context: function_ctx,
             stage: RestoreStage::FlushMemory,
-            partitions,
-            read_settings: ReadSettings::from_settings(&ctx.get_settings())?,
+            partitions: vec![vec![]; 16],
+            spiller: Spiller::create(ctx).with_progress(progress),
             build_partition_stream: BlockPartitionStream::create(rows, bytes, 16),
             probe_partition_stream: BlockPartitionStream::create(rows, bytes, 16),
         })
@@ -238,7 +212,7 @@ impl GraceHashJoin {
         !*self.state.finished
     }
 
-    fn steal_restore_build_task(&mut self) -> Option<SpillMetadata> {
+    fn steal_restore_build_task(&mut self) -> Option<Vec<SpilledBlock>> {
         let locked = self.state.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
         self.state.restore_build_queue.as_mut().pop_front()
@@ -246,7 +220,7 @@ impl GraceHashJoin {
 
     fn restore_build_data(&mut self) -> Result<()> {
         while let Some(data) = self.steal_restore_build_task() {
-            let mut reader = data.reader(self.desc.build_schema.clone(), self.read_settings)?;
+            let mut reader = self.spiller.read(self.desc.build_schema.clone(), data)?;
 
             loop {
                 check_interrupt()?;
@@ -302,26 +276,25 @@ impl GraceHashJoin {
         ready_partitions
     }
 
+    fn take_spilled_partitions(&mut self) -> Vec<(usize, Vec<SpilledBlock>)> {
+        self.partitions
+            .iter_mut()
+            .map(std::mem::take)
+            .enumerate()
+            .filter(|(_, blocks)| !blocks.is_empty())
+            .collect()
+    }
+
     fn finalize_probe_data(&mut self) -> Result<()> {
         let ready_partitions_id = self.probe_partition_stream.partition_ids();
 
         for id in ready_partitions_id {
-            check_interrupt()?;
             if let Some(data_block) = self.probe_partition_stream.finalize_partition(id) {
-                self.partitions[id].write(&self.state.ctx, data_block)?;
+                self.partitions[id].extend(self.spiller.write([Ok(data_block)])?);
             }
         }
 
-        let ready_partitions = std::mem::take(&mut self.partitions);
-        let mut partitions_meta = Vec::with_capacity(self.partitions.len());
-
-        for (id, partition) in ready_partitions.into_iter().enumerate() {
-            check_interrupt()?;
-            if let Some(metadata) = partition.finish(&self.state.ctx) {
-                partitions_meta.push((id, metadata));
-            }
-        }
-
+        let partitions_meta = self.take_spilled_partitions();
         if !partitions_meta.is_empty() {
             let locked = self.state.mutex.lock();
             let _locked = locked.unwrap_or_else(PoisonError::into_inner);
@@ -386,7 +359,7 @@ impl<'a> RestoreProbeStream<'a> {
         })
     }
 
-    fn steal_restore_probe_task(&mut self) -> Option<SpillMetadata> {
+    fn steal_restore_probe_task(&mut self) -> Option<Vec<SpilledBlock>> {
         let locked = self.join.state.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
         self.join.state.restore_probe_queue.as_mut().pop_front()
@@ -428,7 +401,7 @@ impl RestoreProbeStream<'_> {
             if self.spills_reader.is_none() {
                 if let Some(data) = self.steal_restore_probe_task() {
                     let schema = self.join.desc.probe_schema.clone();
-                    self.spills_reader = Some(data.reader(schema, self.join.read_settings)?);
+                    self.spills_reader = Some(self.join.spiller.read(schema, data)?);
                 }
 
                 if self.spills_reader.is_none() {

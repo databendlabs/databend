@@ -12,19 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod async_buffer;
 mod profile;
 mod serialize;
 mod sort;
-mod upload;
+mod spiller;
+mod store;
 
-pub use async_buffer::SpillTarget;
-pub use async_buffer::SpilledRowGroup;
-pub use async_buffer::SpillsBufferPool;
-pub use async_buffer::SpillsDataReader;
-pub use async_buffer::SpillsDataWriter;
 pub use profile::record_read_profile;
 pub use profile::record_write_profile;
 pub use serialize::read_file;
 pub use serialize::write_file;
 pub use sort::SortSpillerImpl;
+pub use spiller::SpilledBlock;
+pub use spiller::Spiller;
+pub use spiller::SpillsDataReader;
+pub use store::SpillStore;
+pub use store::SpillTarget;

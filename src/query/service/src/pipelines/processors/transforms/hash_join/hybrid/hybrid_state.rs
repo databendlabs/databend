@@ -22,12 +22,12 @@ use concurrent_queue::ConcurrentQueue;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::hash_join::grace::GraceHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::hash_join_factory::HashJoinFactory;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
+use crate::spillers::SpilledBlock;
 
 /// States shared by all processors of one hybrid hash join level.
 #[derive(Clone)]
@@ -124,7 +124,7 @@ impl HybridHashJoinState {
     }
 
     /// The `index`-th file holding build rows of this level, once it switched to grace mode.
-    pub fn spilled_build_file(&self, index: usize) -> Option<SpillMetadata> {
+    pub fn spilled_build_file(&self, index: usize) -> Option<Vec<SpilledBlock>> {
         let next_level = self
             .next_level
             .lock()

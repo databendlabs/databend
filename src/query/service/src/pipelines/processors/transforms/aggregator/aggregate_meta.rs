@@ -21,11 +21,11 @@ use databend_common_expression::BlockProfileStatistics;
 use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
 
-use crate::spillers::SpilledRowGroup;
+use crate::spillers::SpilledBlock;
 
 pub struct SpilledPayload {
     pub bucket: isize,
-    pub row_group: SpilledRowGroup,
+    pub block: SpilledBlock,
 }
 
 /// The partial aggregate states of several buckets, passed between the processors of a node.

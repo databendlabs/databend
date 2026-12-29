@@ -16,57 +16,56 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use databend_base::uniq_id::GlobalUniq;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::traits::SortSpiller;
 use databend_common_pipeline_transforms::traits::SpillReader;
-use databend_common_storage::DataOperator;
 use opendal::Buffer;
-use opendal::Operator;
 use parking_lot::Mutex;
 
 use super::SpillTarget;
-use super::SpillsBufferPool;
+use super::Spiller;
 use super::record_read_profile;
-use super::record_write_profile;
 use super::serialize::Layout;
 use super::serialize::deserialize_block;
 use super::serialize::serialize_blocks;
-use super::upload::SpillFile;
+use super::spiller::SpillBuffer;
+use super::store::SpillFile;
+use super::store::SpillStore;
+use super::store::task_lost;
 use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
-/// Writes one file per spill, for sort and Hilbert recluster.
+/// Writes one file per spill, for sort and Hilbert recluster, in the format that `spilling_file_format` selects.
 #[derive(Clone)]
 pub struct SortSpillerImpl(Arc<SortStorage>);
 
 struct SortStorage {
-    ctx: Arc<QueryContext>,
-    operator: Operator,
-    buffer_pool: Arc<SpillsBufferPool>,
+    spiller: Spiller,
     memory_settings: MemorySettings,
     use_parquet: bool,
-    target: SpillTarget,
-    /// By path.
-    files: Mutex<HashMap<String, (SpillFile, Layout)>>,
+    /// By path: the sort passes its blocks between processors in block metas, which cannot hold
+    /// the files.
+    files: Mutex<HashMap<String, SortFile>>,
+}
+
+#[derive(Clone)]
+struct SortFile {
+    file: SpillFile,
+    layout: Layout,
 }
 
 impl SortSpillerImpl {
     pub fn new(ctx: Arc<QueryContext>) -> Result<Self> {
         let settings = ctx.get_settings();
-        let data_operator = DataOperator::instance();
         Ok(Self(Arc::new(SortStorage {
             memory_settings: MemorySettings::from_sort_settings(&ctx)?,
             use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-            operator: data_operator.spill_operator(),
-            target: SpillTarget::from_storage_params(data_operator.spill_params()),
-            buffer_pool: SpillsBufferPool::instance(),
+            spiller: Spiller::create(ctx),
             files: Default::default(),
-            ctx,
         })))
     }
 }
@@ -77,42 +76,51 @@ impl SortSpiller for SortSpillerImpl {
     fn spill(&self, blocks: Vec<DataBlock>) -> Result<String> {
         let start = Instant::now();
         let storage = &self.0;
-        let path = format!(
-            "{}/{}",
-            storage.ctx.query_id_spill_prefix(),
-            GlobalUniq::unique()
-        );
-        let mut writer = storage
-            .buffer_pool
-            .buffer_writer(storage.operator.clone(), path.clone());
-        let (layout, size) = serialize_blocks(blocks, storage.use_parquet, &mut writer)?;
-        let file = writer.finish();
-        file.register(&storage.ctx);
-        storage.files.lock().insert(path.clone(), (file, layout));
-        record_write_profile(storage.target, start.elapsed(), size);
+        let mut buffer = SpillBuffer::default();
+        let (layout, _) = serialize_blocks(blocks, storage.use_parquet, &mut buffer)?;
+        let file = storage
+            .spiller
+            .write_file(buffer.into_data(), start.elapsed());
+        let path = file.path().to_owned();
+        storage
+            .files
+            .lock()
+            .insert(path.clone(), SortFile { file, layout });
         Ok(path)
     }
 
     fn reader(&self, path: &str) -> Result<SortReader> {
         let storage = &self.0;
-        let (file, layout) = storage
+        let SortFile { file, layout } = storage
             .files
             .lock()
             .get(path)
             .cloned()
             .ok_or_else(|| ErrorCode::Internal(format!("Missing sort spill file: {path}")))?;
+        let store = storage.spiller.store();
         Ok(SortReader {
-            receiver: storage
-                .buffer_pool
-                .read_buffer(storage.operator.clone(), file),
+            receiver: read_file(store, file),
             layout,
-            target: storage.target,
+            target: store.target(),
         })
     }
 
     fn memory_settings(&self) -> &MemorySettings {
         &self.0.memory_settings
     }
+}
+
+pub(super) fn read_file(
+    store: &SpillStore,
+    file: SpillFile,
+) -> async_channel::Receiver<Result<Buffer>> {
+    let (sender, receiver) = async_channel::bounded(1);
+    store.spawn("spill_read_file", async move {
+        if !sender.is_closed() {
+            let _ = sender.send(file.read().await).await;
+        }
+    });
+    receiver
 }
 
 pub struct SortReader {
@@ -124,10 +132,7 @@ pub struct SortReader {
 impl SpillReader for SortReader {
     fn read(self) -> Result<DataBlock> {
         let start = Instant::now();
-        let data = self
-            .receiver
-            .recv_blocking()
-            .map_err(|err| ErrorCode::Internal(format!("Sort spill read interrupted: {err}")))??;
+        let data = self.receiver.recv_blocking().map_err(|_| task_lost())??;
         let size = data.len();
         let block = deserialize_block(&self.layout, data)?;
         record_read_profile(self.target, start.elapsed(), size);

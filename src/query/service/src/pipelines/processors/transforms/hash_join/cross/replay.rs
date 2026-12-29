@@ -19,13 +19,13 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
+use crate::spillers::SpilledBlock;
 
 /// Probe data that every round reads again.
 #[derive(Clone)]
 pub(super) enum ProbeSource {
-    File(SpillMetadata),
+    File(Vec<SpilledBlock>),
     /// Rows without columns, which Parquet cannot store.
     Rows(usize),
 }
@@ -33,7 +33,7 @@ pub(super) enum ProbeSource {
 #[derive(Default)]
 struct Replay {
     /// Build files no processor has opened yet.
-    build: VecDeque<SpillMetadata>,
+    build: VecDeque<Vec<SpilledBlock>>,
     /// Build row groups no round has loaded yet, those of opened files included.
     unread_build_row_groups: usize,
     probe: Vec<ProbeSource>,
@@ -67,9 +67,9 @@ impl CrossReplayState {
         self.spilled.store(true, Ordering::Release);
     }
 
-    pub(super) fn add_build_file(&self, file: SpillMetadata) {
+    pub(super) fn add_build_file(&self, file: Vec<SpilledBlock>) {
         let mut replay = self.replay();
-        replay.unread_build_row_groups += file.row_groups.len();
+        replay.unread_build_row_groups += file.len();
         replay.build.push_back(file);
     }
 
@@ -90,7 +90,7 @@ impl CrossReplayState {
         !replay.finished
     }
 
-    pub(super) fn steal_build_file(&self) -> Option<SpillMetadata> {
+    pub(super) fn steal_build_file(&self) -> Option<Vec<SpilledBlock>> {
         self.replay().build.pop_front()
     }
 

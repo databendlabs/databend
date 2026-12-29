@@ -85,15 +85,9 @@ impl<S: DataProcessorStrategy> TransformWindowPartitionCollect<S> {
             index_map[*partition] = index;
         }
 
-        let prefix = ctx.query_id_spill_prefix();
         let sort_block_size = settings.get_window_partition_sort_block_size()? as usize;
-        let buffer = WindowPartitionBuffer::new(
-            ctx,
-            prefix,
-            partitions.len(),
-            sort_block_size,
-            memory_settings,
-        )?;
+        let buffer =
+            WindowPartitionBuffer::new(ctx, partitions.len(), sort_block_size, memory_settings)?;
 
         Ok(Self {
             input,

@@ -19,18 +19,18 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 
 use crate::pipelines::processors::transforms::hash_join::common::CStyleCell;
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
 use crate::sessions::QueryContext;
+use crate::spillers::SpilledBlock;
 
 pub struct GraceHashJoinState {
     pub mutex: Mutex<()>,
     pub ctx: Arc<QueryContext>,
     pub finished: CStyleCell<bool>,
     pub restore_partition: CStyleCell<Option<usize>>,
-    pub restore_build_queue: CStyleCell<VecDeque<SpillMetadata>>,
-    pub restore_probe_queue: CStyleCell<VecDeque<SpillMetadata>>,
-    pub build_row_groups: CStyleCell<BTreeMap<usize, Vec<SpillMetadata>>>,
-    pub probe_row_groups: CStyleCell<BTreeMap<usize, Vec<SpillMetadata>>>,
+    pub restore_build_queue: CStyleCell<VecDeque<Vec<SpilledBlock>>>,
+    pub restore_probe_queue: CStyleCell<VecDeque<Vec<SpilledBlock>>>,
+    pub build_row_groups: CStyleCell<BTreeMap<usize, Vec<Vec<SpilledBlock>>>>,
+    pub probe_row_groups: CStyleCell<BTreeMap<usize, Vec<Vec<SpilledBlock>>>>,
 }
 
 impl GraceHashJoinState {
@@ -48,7 +48,7 @@ impl GraceHashJoinState {
     }
 
     /// The `index`-th spilled build file. The files stay listed until the probe input is finished.
-    pub fn build_file(&self, index: usize) -> Option<SpillMetadata> {
+    pub fn build_file(&self, index: usize) -> Option<Vec<SpilledBlock>> {
         let locked = self.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
         self.build_row_groups.values().flatten().nth(index).cloned()

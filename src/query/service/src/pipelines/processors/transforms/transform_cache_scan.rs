@@ -24,12 +24,12 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline::sources::SyncSource;
 use databend_common_pipeline::sources::SyncSourcer;
 use databend_common_sql::IndexType;
-use databend_common_storages_parquet::ReadSettings;
 
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::HybridLevelStates;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
+use crate::spillers::Spiller;
 use crate::spillers::SpillsDataReader;
 
 pub struct HashJoinCacheState {
@@ -41,7 +41,7 @@ pub struct HashJoinCacheState {
     chunk_offsets: Vec<usize>,
     /// The next chunk or spill file to read, shared by the sources of one scan.
     next: Arc<AtomicUsize>,
-    read_settings: ReadSettings,
+    spiller: Spiller,
     reader: Option<SpillsDataReader>,
 }
 
@@ -53,7 +53,7 @@ impl Clone for HashJoinCacheState {
             file_offsets: self.file_offsets.clone(),
             chunk_offsets: self.chunk_offsets.clone(),
             next: self.next.clone(),
-            read_settings: self.read_settings,
+            spiller: self.spiller.clone(),
             // Every source reads its own files.
             reader: None,
         }
@@ -66,7 +66,7 @@ impl HashJoinCacheState {
         column_indexes: Vec<IndexType>,
         states: HybridLevelStates,
         desc: Arc<HashJoinDesc>,
-        read_settings: ReadSettings,
+        spiller: Spiller,
     ) -> HashJoinCacheState {
         let chunk_offsets = column_indexes
             .iter()
@@ -78,7 +78,7 @@ impl HashJoinCacheState {
             file_offsets: column_indexes,
             chunk_offsets,
             next: Arc::new(AtomicUsize::new(0)),
-            read_settings,
+            spiller,
             reader: None,
         }
     }
@@ -104,7 +104,7 @@ impl HashJoinCacheState {
             let Some(file) = self.states.hybrid.spilled_build_file(index) else {
                 return Ok(None);
             };
-            self.reader = Some(file.reader(self.desc.build_schema.clone(), self.read_settings)?);
+            self.reader = Some(self.spiller.read(self.desc.build_schema.clone(), file)?);
         }
     }
 }

@@ -62,7 +62,7 @@ use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
 use crate::sessions::QueriesQueueManager;
 use crate::sessions::SessionManager;
-use crate::spillers::SpillsBufferPool;
+use crate::spillers::SpillStore;
 #[cfg(feature = "task-support")]
 use crate::task::service::TaskService;
 
@@ -149,7 +149,6 @@ impl GlobalServices {
         // 4. cluster discovery init.
         ClusterDiscovery::init(config, version).await?;
 
-        SpillsBufferPool::init(&config.spill)?;
         // TODO(xuanwo):
         //
         // This part is a bit complex because catalog are used widely in different
@@ -202,6 +201,7 @@ impl GlobalServices {
         SecurityPolicyCacheManager::init()?;
 
         DataOperator::init(&config.storage, config.spill.storage_params.clone()).await?;
+        SpillStore::init(&config.spill)?;
         // The shared pools are a share of the server memory limit. They are reclaimed when it
         // is reached, so only while `max_memory_limit_enabled` enforces it.
         CacheManager::init(

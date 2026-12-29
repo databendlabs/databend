@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_base::uniq_id::GlobalUniq;
 use databend_common_catalog::runtime_filter_info::RuntimeTopNBoundary;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -24,16 +23,13 @@ use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::processors::AccumulatingTransform;
 use databend_common_pipeline_transforms::sorts::core::RowConverter;
 use databend_common_pipeline_transforms::sorts::core::Rows;
-use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::operations::read::top_n_boundary_cache::insert_top_n_boundary;
-use databend_common_storages_parquet::ReadSettings;
 
-use super::SpilledCandidates;
 use super::TopNCandidates;
 use super::split_block;
 use crate::sessions::QueryContext;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpillsBufferPool;
+use crate::spillers::SpilledBlock;
+use crate::spillers::Spiller;
 
 /// The partial stage of TopN.
 ///
@@ -57,10 +53,9 @@ pub struct TransformPartialTopN<R: Rows> {
 
     memory_settings: MemorySettings,
     spill_schema: DataSchemaRef,
-    location_prefix: String,
-    read_settings: ReadSettings,
-    spilled: Vec<SpilledCandidates>,
-    ctx: Arc<QueryContext>,
+    spiller: Spiller,
+    /// Candidate files, of one block each.
+    spilled: Vec<SpilledBlock>,
     /// The runtime TopN boundary shared with the input scans, and the payload
     /// offset of the first source sort column, from which boundary values are
     /// published.
@@ -80,7 +75,6 @@ impl<R: Rows> TransformPartialTopN<R> {
         max_block_size: usize,
         memory_settings: MemorySettings,
         spill_schema: DataSchemaRef,
-        read_settings: ReadSettings,
         runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
         boundary_cache_key: Option<String>,
     ) -> Self {
@@ -91,10 +85,8 @@ impl<R: Rows> TransformPartialTopN<R> {
             max_block_size,
             memory_settings,
             spill_schema,
-            location_prefix: ctx.query_id_spill_prefix(),
-            read_settings,
+            spiller: Spiller::create(ctx),
             spilled: vec![],
-            ctx,
             runtime_top_n_filter,
             boundary_cache_key,
         }
@@ -138,24 +130,8 @@ impl<R: Rows> TransformPartialTopN<R> {
         let Some((block, _)) = self.candidates.finish() else {
             return Ok(());
         };
-        if block.is_empty() {
-            return Ok(());
-        }
-
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-
-        let path = format!("{}/{}", self.location_prefix, GlobalUniq::unique());
-        let mut writer = buffer_pool.writer(operator, path, target);
-        writer.write(block.consume_convert_to_full())?;
-        let (_, row_groups) = writer.close()?;
-
-        if let Some(row_group) = row_groups.first() {
-            row_group.file.register(&self.ctx);
-            self.spilled.push(SpilledCandidates { row_groups });
-        }
+        self.spilled
+            .extend(self.spiller.write([Ok(block.consume_convert_to_full())])?);
         Ok(())
     }
 
@@ -164,24 +140,11 @@ impl<R: Rows> TransformPartialTopN<R> {
     /// so the sorted admission path applies. No spilling happens here: the
     /// in-memory footprint stays bounded by the candidate capacity.
     fn restore_spilled_candidates(&mut self) -> Result<()> {
-        if self.spilled.is_empty() {
-            return Ok(());
-        }
-
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-
         for spilled in std::mem::take(&mut self.spilled) {
             self.absorb_runtime_top_n_boundary();
-            let mut reader = buffer_pool.reader(
-                operator.clone(),
-                self.spill_schema.clone(),
-                spilled.row_groups,
-                target,
-                self.read_settings,
-            )?;
+            let mut reader = self
+                .spiller
+                .read(self.spill_schema.clone(), vec![spilled])?;
 
             while let Some(block) = reader.read()? {
                 check_interrupt()?;
