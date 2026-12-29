@@ -35,6 +35,7 @@ use databend_common_pipeline::sinks::AsyncSinker;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangeResult;
+use databend_storages_common_pruner::RuntimeFilterPruneContext;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
@@ -46,7 +47,6 @@ use super::PrunedColumnOrientedSegmentMeta;
 use crate::FuseBlockPartInfo;
 use crate::pruning::BlockPruner;
 use crate::pruning::BloomIndexFile;
-use crate::pruning_pipeline::RuntimeFilterPruneContext;
 
 pub struct ColumnOrientedBlockPruneSink {
     block_pruner: Arc<BlockPruner>,

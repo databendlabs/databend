@@ -25,6 +25,8 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::secondary_index::SECONDARY_INDEX;
+use super::secondary_index::secondary_index;
 use crate::servers::flight::v1::actions::GET_RUNNING_QUERY_DUMP;
 use crate::servers::flight::v1::actions::INIT_QUERY_FRAGMENTS;
 use crate::servers::flight::v1::actions::KILL_QUERY;
@@ -146,6 +148,7 @@ pub fn flight_actions() -> FlightActions {
         .action(TRUNCATE_TABLE, truncate_table)
         .action(KILL_QUERY, kill_query)
         .action(SYSTEM_ACTION, system_action)
+        .action(SECONDARY_INDEX, secondary_index)
         .action(GET_RUNNING_QUERY_DUMP, get_running_query_dump)
         .action(PERF, perf)
         .action(PING, ping)

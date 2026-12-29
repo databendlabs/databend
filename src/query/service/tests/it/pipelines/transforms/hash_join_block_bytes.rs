@@ -195,7 +195,6 @@ fn build_hash_join(
         non_equi_conditions,
         join_type,
         marker_index: None,
-        from_correlated_subquery: false,
         mark_nulls_from_key: false,
         probe_to_build: vec![],
         output_schema: Arc::new(DataSchema::new(fields)),
@@ -224,7 +223,6 @@ async fn execute_hash_join(
     settings.set_setting("max_block_size".into(), "65536".into())?;
     settings.set_setting("max_block_bytes".into(), MAX_BLOCK_BYTES.to_string())?;
     settings.set_setting("force_join_data_spill".into(), u8::from(spill).to_string())?;
-    settings.set_setting("enable_experimental_new_join".into(), "1".into())?;
 
     let mut plan = PhysicalPlan::new(join);
     plan.adjust_plan_id(&mut 0);

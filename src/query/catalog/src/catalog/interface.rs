@@ -100,6 +100,9 @@ use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexHead;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::MetaId;
@@ -203,6 +206,27 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
     async fn get_table_meta_by_id(&self, table_id: u64) -> Result<Option<SeqV<TableMeta>>>;
 
     /// Batch get table metadata by table IDs. Missing tables remain `None` in the result.
+    async fn get_secondary_indexes(
+        &self,
+        _tenant: &Tenant,
+        _ids: &[SecondaryIndexId],
+    ) -> Result<Vec<Option<SeqV<SecondaryIndexHead>>>> {
+        Err(ErrorCode::Unimplemented(
+            "get_secondary_indexes is not supported by this catalog",
+        ))
+    }
+
+    async fn begin_secondary_index_gc(
+        &self,
+        _tenant: &Tenant,
+        _id: &SecondaryIndexId,
+        _before_ms: i64,
+    ) -> Result<Option<Vec<SecondaryIndexSnapshot>>> {
+        Err(ErrorCode::Unimplemented(
+            "begin_secondary_index_gc is not supported by this catalog",
+        ))
+    }
+
     async fn mget_table_metas_by_ids(
         &self,
         _table_ids: &[u64],

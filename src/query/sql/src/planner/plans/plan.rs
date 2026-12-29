@@ -144,17 +144,17 @@ use crate::plans::InspectWarehousePlan;
 use crate::plans::KillPlan;
 use crate::plans::ModifyTableColumnPlan;
 use crate::plans::ModifyTableCommentPlan;
+use crate::plans::OptimizeCompactBlockPlan;
 use crate::plans::OptimizeCompactSegmentPlan;
+use crate::plans::OptimizePlan;
 use crate::plans::PresignPlan;
 use crate::plans::ReclusterPlan;
 use crate::plans::RefreshDatabaseCachePlan;
 use crate::plans::RefreshDynamicTablePlan;
 use crate::plans::RefreshLineagePlan;
 use crate::plans::RefreshMaterializedViewPlan;
-use crate::plans::RefreshStoredColumnPlan;
+use crate::plans::RefreshPlan;
 use crate::plans::RefreshTableCachePlan;
-use crate::plans::RefreshTableIndexPlan;
-use crate::plans::RefreshVirtualColumnPlan;
 use crate::plans::RemoveStagePlan;
 use crate::plans::RenameDatabasePlan;
 use crate::plans::RenameTableColumnPlan;
@@ -348,10 +348,9 @@ pub enum Plan {
     DropTableTag(Box<DropTableTagPlan>),
 
     // Optimize
+    Optimize(Box<OptimizePlan>),
     OptimizeCompactSegment(Box<OptimizeCompactSegmentPlan>),
-    OptimizeCompactBlock {
-        s_expr: Box<SExpr>,
-    },
+    OptimizeCompactBlock(Box<OptimizeCompactBlockPlan>),
 
     // Insert
     Insert(Box<Insert>),
@@ -386,14 +385,12 @@ pub enum Plan {
     // Indexes
     CreateTableIndex(Box<CreateTableIndexPlan>),
     DropTableIndex(Box<DropTableIndexPlan>),
-    RefreshTableIndex(Box<RefreshTableIndexPlan>),
 
     // Virtual Columns
-    RefreshVirtualColumn(Box<RefreshVirtualColumnPlan>),
     VacuumVirtualColumn(Box<VacuumVirtualColumnPlan>),
 
-    // Stored Columns
-    RefreshStoredColumn(Box<RefreshStoredColumnPlan>),
+    // Refresh of derived data: STORED columns, indexes, virtual columns
+    Refresh(Box<RefreshPlan>),
 
     // Account
     AlterUser(Box<AlterUserPlan>),
@@ -569,8 +566,10 @@ impl Plan {
             Plan::Replace(_)
             | Plan::ReclusterTable(_)
             | Plan::DataMutation { .. }
+            | Plan::Optimize(_)
             | Plan::OptimizeCompactSegment(_)
-            | Plan::OptimizeCompactBlock { .. } => QueryKind::Update,
+            | Plan::OptimizeCompactBlock(_) => QueryKind::Update,
+            Plan::Refresh(p) if !p.legacy_scalar_output => QueryKind::Update,
             _ => QueryKind::Other,
         }
     }
@@ -627,10 +626,9 @@ impl Plan {
             Plan::CopyIntoLocation(plan) => plan.schema(),
             Plan::CreateTask(plan) => plan.schema(),
             Plan::DescribeTask(plan) => plan.schema(),
-            Plan::RefreshVirtualColumn(plan) => plan.schema(),
             Plan::VacuumVirtualColumn(plan) => plan.schema(),
-            Plan::RefreshStoredColumn(plan) => plan.schema(),
-            Plan::RefreshTableIndex(plan) => plan.schema(),
+            Plan::Optimize(plan) => plan.schema(),
+            Plan::Refresh(plan) => plan.schema(),
             Plan::ShowTasks(plan) => plan.schema(),
             Plan::ExecuteTask(plan) => plan.schema(),
             Plan::DescRowAccessPolicy(plan) => plan.schema(),

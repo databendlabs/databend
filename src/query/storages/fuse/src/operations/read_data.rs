@@ -256,7 +256,7 @@ impl FuseTable {
             let table = self.clone();
             let table_schema = self.schema_with_stream();
             let push_downs = plan.push_downs.clone();
-            let secondary_index_tables = plan.statistics.secondary_index_tables.clone();
+            let secondary_indexes = plan.statistics.secondary_indexes.clone();
             let ctx = ctx.clone();
             let (tx, rx) = async_channel::bounded(max_io_requests);
             pipeline.set_on_init(move || {
@@ -275,7 +275,7 @@ impl FuseTable {
                                 0,
                                 ReadPartitionsPruningMode::Normal,
                                 None,
-                                secondary_index_tables,
+                                secondary_indexes,
                             )
                             .await
                         {

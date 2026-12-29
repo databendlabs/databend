@@ -16,6 +16,10 @@ mod from;
 mod to;
 pub use self::to::table_schema_arrow_leaf_paths;
 
+/// Databend's Arrow field metadata key for the logical type, distinct from Arrow's
+/// `ARROW:extension:name`. Even on import, Databend treats this key as a type declaration:
+/// an unknown name or incompatible layout is an error. Only an absent key permits inference
+/// from the physical type alone, so an older reader cannot silently read a new type as binary.
 pub const EXTENSION_KEY: &str = "Extension";
 pub const ARROW_EXT_TYPE_EMPTY_ARRAY: &str = "EmptyArray";
 pub const ARROW_EXT_TYPE_EMPTY_MAP: &str = "EmptyMap";

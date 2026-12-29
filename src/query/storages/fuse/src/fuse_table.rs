@@ -656,7 +656,7 @@ impl FuseTable {
         Ok((len, !skipped_unexpired))
     }
 
-    async fn remove_index_files_under_prefixes<P, F>(
+    pub(crate) async fn remove_index_files_under_prefixes<P, F>(
         ctx: Arc<dyn TableContext>,
         op: &Operator,
         prefixes: &[String],
@@ -1320,43 +1320,13 @@ impl FuseTable {
                     .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location);
 
                 // tweak schema
-                if let Some(ids_string) = table_info
-                    .schema()
-                    .metadata
-                    .get(FUSE_OPT_KEY_ATTACH_COLUMN_IDS)
-                {
-                    // extract ids of column to include
-                    let ids: Vec<ColumnId> = ids_string
-                        .as_str()
-                        .split(",")
-                        .map(|s| s.parse::<u32>())
-                        .try_collect()?;
-
-                    // retain the columns that are still there
-                    let fields: Vec<TableField> = ids
-                        .iter()
-                        .filter_map(|id| base_table_schema.field_of_column_id(*id).ok().cloned())
-                        .collect();
-
-                    if fields.is_empty() {
-                        return Err(ErrorCode::StorageOther(format!(
-                            "no effective columns found in ATTACH table {}",
-                            table_info.desc
-                        )));
-                    }
-
-                    let mut new_schema = table_info.meta.schema.as_ref().clone();
-                    new_schema.metadata = base_table_schema.metadata.clone();
-                    new_schema.metadata.insert(
-                        FUSE_OPT_KEY_ATTACH_COLUMN_IDS.to_owned(),
-                        ids_string.clone(),
-                    );
-                    new_schema.next_column_id = base_table_schema.next_column_id();
-                    new_schema.fields = fields;
-                    table_info.meta.schema = Arc::new(new_schema);
-                } else {
-                    table_info.meta.schema = Arc::new(base_table_schema);
-                }
+                let schema = Self::project_attached_schema(
+                    &table_info.meta.schema,
+                    &base_table_schema,
+                    &table_info.desc,
+                )?
+                .unwrap_or(base_table_schema);
+                table_info.meta.schema = Arc::new(schema);
 
                 // tweak table/field comments
                 let comments = hint.entity_comments;
@@ -1381,6 +1351,50 @@ impl FuseTable {
             "does not matter".to_string(),
         );
         Ok(())
+    }
+
+    /// Whether `schema` is the schema of an ATTACH table with a column list: the snapshots it
+    /// reads hold columns it does not show, see `project_attached_schema`.
+    pub fn has_attached_column_list(schema: &TableSchema) -> bool {
+        schema.metadata.contains_key(FUSE_OPT_KEY_ATTACH_COLUMN_IDS)
+    }
+
+    /// The schema of an ATTACH table with a column list, `attached_schema`, over a snapshot
+    /// of the source table whose schema is `base_schema`: the listed columns still there, in
+    /// list order. The column list is access control, so every snapshot is read through it.
+    /// `None` when the table attaches all columns.
+    pub(crate) fn project_attached_schema(
+        attached_schema: &TableSchema,
+        base_schema: &TableSchema,
+        table_desc: &str,
+    ) -> Result<Option<TableSchema>> {
+        let Some(ids_string) = attached_schema.metadata.get(FUSE_OPT_KEY_ATTACH_COLUMN_IDS) else {
+            return Ok(None);
+        };
+        let ids: Vec<ColumnId> = ids_string
+            .as_str()
+            .split(",")
+            .map(|s| s.parse::<u32>())
+            .try_collect()?;
+        let fields: Vec<TableField> = ids
+            .iter()
+            .filter_map(|id| base_schema.field_of_column_id(*id).ok().cloned())
+            .collect();
+        if fields.is_empty() {
+            return Err(ErrorCode::StorageOther(format!(
+                "no effective columns found in ATTACH table {table_desc}"
+            )));
+        }
+
+        let mut schema = attached_schema.clone();
+        schema.metadata = base_schema.metadata.clone();
+        schema.metadata.insert(
+            FUSE_OPT_KEY_ATTACH_COLUMN_IDS.to_owned(),
+            ids_string.clone(),
+        );
+        schema.next_column_id = base_schema.next_column_id();
+        schema.fields = fields;
+        Ok(Some(schema))
     }
 
     pub fn get_table_retention_period(&self) -> Option<std::time::Duration> {
@@ -2093,9 +2107,21 @@ pub enum RetentionPolicy {
 /// treat them as trusted (e.g. allow the AWS credential chain and skip the
 /// user-SQL endpoint egress policy).
 fn is_system_history_table(table_info: &TableInfo, storage: &StorageParams) -> bool {
-    table_info
-        .database_name_from_desc()
+    database_name_of(table_info)
         .is_some_and(|db_name| is_history_log_table(db_name, &table_info.name, storage))
+}
+
+/// The database name of a table loaded by name, whose `desc` is
+/// `'<db_name>'.'<table_name>'`.
+///
+/// The known table name is stripped from the end rather than splitting on
+/// `.`, as the database name may itself contain `'.'`.
+fn database_name_of(table_info: &TableInfo) -> Option<&str> {
+    table_info
+        .desc
+        .strip_suffix(&format!(".'{}'", table_info.name))?
+        .strip_prefix('\'')?
+        .strip_suffix('\'')
 }
 
 /// Force-enable the AWS credential chain on S3 storage params when it has not
@@ -2145,6 +2171,7 @@ mod tests {
     use super::TableStorageKind;
     use super::allow_credential_chain_for_s3;
     use super::apply_storage_class;
+    use super::database_name_of;
     use super::is_system_history_table;
 
     fn table_info_with_db(db_name: &str) -> TableInfo {
@@ -2174,20 +2201,14 @@ mod tests {
             "",
         ] {
             let info = table_info_with_db(db);
-            assert_eq!(info.database_name_from_desc(), Some(db), "{}", info.desc);
-            assert_eq!(info.database_name().unwrap(), db, "{}", info.desc);
-
-            let mut mv = info.clone();
-            mv.meta.engine = "MATERIALIZED_VIEW".to_string();
-            assert_eq!(mv.database_name().unwrap(), db, "{}", mv.desc);
+            assert_eq!(database_name_of(&info), Some(db), "{}", info.desc);
         }
 
         // Not a `'<db_name>'.'<table_name>'` desc of this table.
         for desc in ["", "'system_history'.'other'", "system_history.t", "'t'"] {
             let mut info = table_info_with_db("system_history");
             info.desc = desc.to_string();
-            assert_eq!(info.database_name_from_desc(), None, "{desc}");
-            assert!(info.database_name().is_err(), "{desc}");
+            assert_eq!(database_name_of(&info), None, "{desc}");
         }
     }
 

@@ -20,8 +20,6 @@ use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::secondary_index::bound_index_tables;
-use databend_enterprise_features::vacuum::VacuumHandler;
 use databend_enterprise_features::vacuum::get_vacuum_handler;
 use log::info;
 use log::warn;
@@ -43,27 +41,9 @@ pub(crate) async fn vacuum_table(
     })?;
 
     table.check_mutable_for_maintenance()?;
-    let handler = get_vacuum_handler();
-    handler
+    get_vacuum_handler()
         .do_vacuum2(table, ctx.clone(), respect_flash_back)
-        .await?;
-    vacuum_index_tables(ctx, table, handler.as_ref(), respect_flash_back).await
-}
-
-/// Vacuums the hidden tables of the SECONDARY indexes of `table`, which listings of its
-/// database do not show.
-async fn vacuum_index_tables(
-    ctx: &Arc<dyn TableContext>,
-    table: &FuseTable,
-    handler: &dyn VacuumHandler,
-    respect_flash_back: bool,
-) -> Result<()> {
-    for index_table in bound_index_tables(ctx.as_ref(), table).await {
-        handler
-            .do_vacuum2(index_table.as_ref(), ctx.clone(), respect_flash_back)
-            .await?;
-    }
-    Ok(())
+        .await
 }
 
 pub(crate) async fn vacuum_tables(
@@ -133,11 +113,7 @@ async fn vacuum_database(
             // Earlier tables may take days to vacuum. Refresh by ID so the
             // snapshot captured by list_tables does not hold back LVT and GC.
             let table = table.refresh(ctx.as_ref()).await?;
-            handler
-                .do_vacuum2(table.as_ref(), ctx.clone(), false)
-                .await?;
-            let table = FuseTable::try_from_table(table.as_ref())?;
-            vacuum_index_tables(ctx, table, handler.as_ref(), false).await
+            handler.do_vacuum2(table.as_ref(), ctx.clone(), false).await
         }
         .await;
         if let Err(error) = result {
@@ -180,6 +156,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl VacuumHandler for SnapshotRecordingVacuumHandler {
+        async fn vacuum_secondary_index(
+            &self,
+            _: &dyn Table,
+            _: Arc<dyn TableContext>,
+            _: &str,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
         async fn do_vacuum2(
             &self,
             table: &dyn Table,

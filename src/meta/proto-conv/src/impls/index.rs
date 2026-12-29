@@ -88,7 +88,11 @@ impl FromToProto for mt::MarkedDeletedIndexMeta {
     fn to_pb(&self) -> Self::PB {
         Self::PB {
             ver: VER,
-            min_reader_ver: MIN_READER_VER,
+            min_reader_ver: if self.index_type == mt::MarkedDeletedIndexType::SECONDARY {
+                197
+            } else {
+                MIN_READER_VER
+            },
             dropped_on: self.dropped_on.to_pb(),
             index_type: self.index_type.clone() as i32,
         }

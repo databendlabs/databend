@@ -26,6 +26,7 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::sorts::Base;
 use databend_common_pipeline_transforms::sorts::BoundedMultiSortMergeProcessor;
 use databend_common_pipeline_transforms::sorts::BroadcastChannel;
+use databend_common_pipeline_transforms::sorts::OrderColRebuilder;
 use databend_common_pipeline_transforms::sorts::SortBoundEdge;
 use databend_common_pipeline_transforms::sorts::SortDummyRoute;
 use databend_common_pipeline_transforms::sorts::SortSampleState;
@@ -215,11 +216,12 @@ impl<S: SortSpiller> TransformSortBuilder<S> {
         self.limit.map(|limit| limit <= 10000).unwrap_or_default()
     }
 
-    fn new_base(&self) -> Base<S> {
+    fn new_base(&self, order_col_rebuilder: Option<OrderColRebuilder>) -> Base<S> {
         Base {
             sort_row_offset: self.key_desc.sort_row_offset(),
             spiller: self.spiller.clone().unwrap(),
             limit: self.limit,
+            order_col_rebuilder,
         }
     }
 
@@ -278,6 +280,25 @@ struct Build<'a, S: SortSpiller> {
 }
 
 impl<S: SortSpiller> Build<'_, S> {
+    fn make_order_col_rebuilder<A>(&self) -> Result<Option<OrderColRebuilder>>
+    where
+        A: SortAlgorithm + 'static,
+        <A::Rows as Rows>::Converter: Send + 'static,
+    {
+        if !self.params.key_desc.can_drop_order_col_on_spill() {
+            return Ok(None);
+        }
+        let converter = std::sync::Mutex::new(<A::Rows as Rows>::Converter::new(
+            self.params.key_desc.clone(),
+        )?);
+        Ok(Some(Arc::new(move |block: &DataBlock| {
+            let guard = converter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(guard.convert(block)?.to_column())
+        })))
+    }
+
     fn build_sort<A>(
         &mut self,
         sort_limit: bool,
@@ -291,6 +312,7 @@ impl<S: SortSpiller> Build<'_, S> {
         let uses_source_sort_col = key_desc.uses_source_sort_col();
         let sort_row_offset = key_desc.sort_row_offset();
         let row_converter = <A::Rows as Rows>::Converter::new(key_desc)?;
+        let order_col_rebuilder = self.make_order_col_rebuilder::<A>()?;
         Ok(Box::new(TransformSort::<A, S>::new(
             input,
             self.output.clone(),
@@ -305,6 +327,7 @@ impl<S: SortSpiller> Build<'_, S> {
             self.params.input_has_order_col || uses_source_sort_col,
             self.params.enable_restore_prefetch,
             self.params.enable_sort_spill_stream_regroup,
+            order_col_rebuilder,
         )?))
     }
 
@@ -320,10 +343,11 @@ impl<S: SortSpiller> Build<'_, S> {
     {
         assert!(!self.params.input_has_order_col);
         let row_converter = <A::Rows as Rows>::Converter::new(self.params.key_desc.clone())?;
+        let order_col_rebuilder = self.make_order_col_rebuilder::<A>()?;
         Ok(Box::new(TransformSortCollect::<A, S>::new(
             input,
             self.output.clone(),
-            self.params.new_base(),
+            self.params.new_base(order_col_rebuilder),
             self.params.block_size,
             default_num_merge,
             sort_limit,
@@ -338,11 +362,15 @@ impl<S: SortSpiller> Build<'_, S> {
     }
 
     fn build_sort_restore<A>(&mut self, input: Arc<InputPort>) -> Result<Box<dyn Processor>>
-    where A: SortAlgorithm + 'static {
+    where
+        A: SortAlgorithm + 'static,
+        <A::Rows as Rows>::Converter: Send + 'static,
+    {
+        let order_col_rebuilder = self.make_order_col_rebuilder::<A>()?;
         Ok(Box::new(TransformSortRestore::<A, S>::new(
             input,
             self.output.clone(),
-            self.params.new_base(),
+            self.params.new_base(order_col_rebuilder),
             !self.params.keep_order_col && !self.params.key_desc.uses_source_sort_col(),
         )?))
     }

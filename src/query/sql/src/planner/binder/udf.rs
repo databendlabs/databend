@@ -148,6 +148,11 @@ impl Binder {
         udf_definition: &UDFDefinition,
     ) -> Result<UserDefinedFunction> {
         let name = normalize_identifier(udf_name, &self.name_resolution_ctx).to_string();
+        if is_builtin_function(&name.to_lowercase()) {
+            return Err(ErrorCode::UdfAlreadyExists(format!(
+                "UDF already exists: '{name}'; It is a builtin function"
+            )));
+        }
         let description = udf_description.clone().unwrap_or_default();
         match udf_definition {
             UDFDefinition::LambdaUDF {
@@ -199,11 +204,6 @@ impl Binder {
                 match arg_types {
                     UDFArgs::Types(types) => {
                         for arg_type in types {
-                            if matches!(arg_type, TypeName::StageLocation) {
-                                return Err(ErrorCode::InvalidArgument(
-                                    "StageLocation must have a corresponding variable name",
-                                ));
-                            }
                             arg_datatypes.push(resolve_type_name_udf(arg_type)?);
                         }
                     }

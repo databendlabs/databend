@@ -21,18 +21,16 @@ use std::time::Instant;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::is_materialized_view_engine;
-use databend_common_pipeline::core::ExecutionInfo;
-use databend_common_pipeline::core::always_callback;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::plans::MaintenanceAuthPin;
 use databend_common_sql::plans::MaintenanceTarget;
-use databend_common_sql::plans::OptimizeCompactBlock;
+use databend_common_sql::plans::OptimizeCompactBlockPlan;
+use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_sql::plans::ReclusterPlan;
-use databend_common_sql::plans::RelOperator;
 use log::info;
 
-use crate::interpreters::Interpreter;
 use crate::interpreters::OptimizeCompactBlockInterpreter;
 use crate::interpreters::ReclusterTableInterpreter;
 use crate::interpreters::common::metrics_inc_compact_hook_compact_time_ms;
@@ -40,11 +38,6 @@ use crate::interpreters::common::metrics_inc_compact_hook_main_operation_time_ms
 use crate::interpreters::hook::table_hook_task::TableHookTarget;
 use crate::interpreters::hook::table_hook_task::TableHookTask;
 use crate::interpreters::hook::table_id_matches_target;
-use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
-use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
-use crate::interpreters::hook::vacuum_hook::hook_vacuum_temp_files;
-use crate::pipelines::executor::ExecutorSettings;
-use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextPartitionStats;
@@ -115,9 +108,10 @@ impl TableHookTask {
         let write_progress_value = write_progress.as_ref().get_values();
         let scan_progress = ctx.get_scan_progress();
         let scan_progress_value = scan_progress.as_ref().get_values();
+        let total_scan_value = ctx.get_total_scan_value();
 
         match compact_table(
-            ctx,
+            ctx.clone(),
             compact_target,
             compaction_limits,
             self.lock_opt.clone(),
@@ -138,6 +132,7 @@ impl TableHookTask {
         // reset the progress value
         write_progress.set(&write_progress_value);
         scan_progress.set(&scan_progress_value);
+        ctx.restore_total_scan_value(&total_scan_value);
         metrics_inc_compact_hook_compact_time_ms(
             op_name,
             compact_start_at.elapsed().as_millis() as u64,
@@ -169,50 +164,50 @@ async fn compact_table(
     ctx.clear_table_meta_timestamps_cache();
 
     let compact_start = Instant::now();
+    let mut skipped_busy_lock = false;
     let compact_result: Result<()> = async {
-        // do compact.
-        let compact_block = RelOperator::CompactBlock(OptimizeCompactBlock {
+        // Scope the table lock to the compact stage so the subsequent recluster stage's own
+        // commit-time table lock (`acquire_commit_lock`) never queues behind this revision.
+        let _table_lock = match ctx
+            .clone()
+            .acquire_table_lock_by_id(&compact_target.catalog, compact_target.table_id, &lock_opt)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(err)
+                if lock_opt == LockTableOption::LockNoRetry
+                    && err.code() == ErrorCode::TABLE_ALREADY_LOCKED =>
+            {
+                info!(
+                    "Skip compact hook on {}.{} because table lock is busy: {}",
+                    compact_target.database, compact_target.table, err
+                );
+                skipped_busy_lock = true;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let compact_block = OptimizeCompactBlockPlan {
             catalog: compact_target.catalog.clone(),
             database: compact_target.database.clone(),
             table: compact_target.table.clone(),
-            expected_table_id: Some(compact_target.table_id),
-            secondary_index: compact_target.secondary_index.clone(),
+            pinned_target: MaintenanceAuthPin::pinned(PinnedTableTarget::table_id(
+                compact_target.table_id,
+            )),
             limit: compaction_limits.clone(),
-        });
-        let s_expr = SExpr::create_leaf(Arc::new(compact_block));
-        let compact_interpreter =
-            OptimizeCompactBlockInterpreter::try_create(ctx.clone(), s_expr, lock_opt.clone())?;
-        let mut build_res = compact_interpreter.execute2().await?;
-        // execute the compact pipeline
-        if build_res.main_pipeline.is_complete_pipeline()? {
-            let query_ctx = ctx.clone();
-            build_res.main_pipeline.set_on_finished(always_callback(
-                move |_info: &ExecutionInfo| {
-                    hook_clear_m_cte_temp_table(&query_ctx)?;
-                    hook_vacuum_temp_files(&query_ctx)?;
-                    hook_disk_temp_dir(&query_ctx)?;
-                    Ok(())
-                },
-            ));
-
-            build_res.set_max_threads(settings.get_max_threads()? as usize);
-            let executor_settings = ExecutorSettings::try_create(ctx.clone())?;
-
-            let mut pipelines = build_res.sources_pipelines;
-            pipelines.push(build_res.main_pipeline);
-
-            let complete_executor =
-                PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
-
-            // Preserve parent-write hints for untouched segments and failed compaction.
-            // CommitSink adds published outputs; refresh filters out no-longer-live sources.
-            ctx.set_executor(complete_executor.get_inner())?;
-            complete_executor.execute().await?;
-            drop(complete_executor);
-        }
+        };
+        let compact_interpreter = OptimizeCompactBlockInterpreter::try_create(
+            ctx.clone(),
+            compact_block,
+            lock_opt.clone(),
+        )?;
+        compact_interpreter.run_compact().await?;
         Ok(())
     }
     .await;
+    if skipped_busy_lock {
+        return Ok(());
+    }
     info!(
         event = "compact_hook.stage_finished",
         stage = "compact",
@@ -227,39 +222,25 @@ async fn compact_table(
     compact_result?;
 
     {
-        // Hidden index tables are always clustered by index_key. The recluster
-        // interpreter will open the table by ID and check the binding.
-        let target = if compact_target.secondary_index.is_some() {
-            Some(MaintenanceTarget::Table)
-        } else {
-            let table = ctx
-                .get_table(
-                    &compact_target.catalog,
-                    &compact_target.database,
-                    &compact_target.table,
-                )
-                .await?;
-            if !table_id_matches_target(
-                "compact",
-                Some(compact_target.table_id),
-                table.get_id(),
+        let table = ctx
+            .get_table(
                 &compact_target.catalog,
                 &compact_target.database,
                 &compact_target.table,
-            ) {
-                return Ok(());
-            }
-            table.cluster_key_meta().map(|_| {
-                if is_materialized_view_engine(table.engine()) {
-                    MaintenanceTarget::MaterializedView {
-                        table_id: table.get_id(),
-                    }
-                } else {
-                    MaintenanceTarget::Table
-                }
-            })
-        };
-        if let Some(target) = target {
+            )
+            .await?;
+        if !table_id_matches_target(
+            "compact",
+            Some(compact_target.table_id),
+            table.get_id(),
+            &compact_target.catalog,
+            &compact_target.database,
+            &compact_target.table,
+        ) {
+            return Ok(());
+        }
+        // do recluster.
+        if table.cluster_key_meta().is_some() {
             let recluster_start = Instant::now();
             let recluster_result: Result<()> = async {
                 // evict the table from cache
@@ -271,32 +252,25 @@ async fn compact_table(
                 // Spill is disabled to keep this synchronous hook fast (spilling adds
                 // disk IO). Admission must then keep tasks inside the memory budget.
                 // TODO: remove once the async hook is enabled.
-                // The hidden table of a SECONDARY index is reclustered FINAL over all of
-                // its segments, which merges whole sorted runs: it keeps the spill of the
-                // session, so a large table does not run out of memory.
-                let secondary_index = compact_target.secondary_index.is_some();
-                if !secondary_index {
-                    ctx.set_enable_sort_spill(false);
-                }
-                let limit = match secondary_index {
-                    true => None,
-                    false => Some(settings.get_auto_compaction_segments_limit()? as usize),
+                ctx.set_enable_sort_spill(false);
+                let target = if is_materialized_view_engine(table.engine()) {
+                    MaintenanceTarget::MaterializedView {
+                        table_id: table.get_id(),
+                    }
+                } else {
+                    MaintenanceTarget::Table
                 };
                 let recluster = ReclusterPlan {
                     catalog: compact_target.catalog.clone(),
                     database: compact_target.database.clone(),
                     table: compact_target.table.clone(),
                     target,
-                    expected_table_id: Some(compact_target.table_id),
-                    secondary_index: compact_target.secondary_index.clone(),
-                    limit,
+                    pinned_target: MaintenanceAuthPin::pinned(PinnedTableTarget::table_id(
+                        compact_target.table_id,
+                    )),
+                    limit: Some(settings.get_auto_compaction_segments_limit()? as usize),
                     selection: None,
-                    // A refresh adds a sorted run over the key range of the hidden table of
-                    // a SECONDARY index, and its blocks are full: one round of a recluster,
-                    // around one overlap, leaves the rest for a refresh that may not come.
-                    // A FINAL recluster passes over the table once, round by round, each
-                    // within the memory budget, until the overlap is within its depth.
-                    is_final: secondary_index,
+                    is_final: false,
                 };
                 let allow_segment_claims = lock_opt != LockTableOption::NoLock;
                 let recluster_interpreter = ReclusterTableInterpreter::try_create(
@@ -304,10 +278,7 @@ async fn compact_table(
                     recluster,
                     allow_segment_claims,
                 )?;
-                // Recluster will be done in `ReclusterTableInterpreter::execute2` directly,
-                // we do not need to use `PipelineCompleteExecutor` to execute it.
-                let build_res = recluster_interpreter.execute2().await?;
-                debug_assert!(build_res.main_pipeline.is_empty());
+                recluster_interpreter.run_recluster().await?;
                 Ok(())
             }
             .await;

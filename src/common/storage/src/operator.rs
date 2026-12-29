@@ -18,8 +18,6 @@ use std::io::ErrorKind;
 use std::io::Result;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -27,6 +25,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_base::runtime::metrics::FamilyCounter;
 use databend_common_base::runtime::metrics::register_counter_family;
 use databend_common_exception::ErrorCode;
@@ -75,16 +74,6 @@ use crate::unsupported_fs::FS_UNSUPPORTED;
 
 static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, String)>>> =
     LazyLock::new(|| register_counter_family("opendal_retries_count"));
-
-static TOTAL_OPENDAL_RETRIES: AtomicU64 = AtomicU64::new(0);
-
-/// Total retries intercepted by [`DatabendRetryInterceptor`] on this node.
-///
-/// Sample around a storage call to detect whether an internal retry occurred even when
-/// the outer call returned `Ok`.
-pub fn total_opendal_retries() -> u64 {
-    TOTAL_OPENDAL_RETRIES.load(Ordering::Acquire)
-}
 
 /// An in-memory data store is process state owned by [`DataOperator`] and cannot be reopened from
 /// `StorageParams::Memory`; reuse that instance instead of the evictable [`OperatorCache`].
@@ -305,8 +294,12 @@ fn build_operator<B: Builder>(
         //
         // Magic happens here. We will add a layer upon original
         // storage operator so that all underlying storage operations
-        // will send to storage runtime.
-        .layer(RuntimeLayer::new(GlobalIORuntime::instance()))
+        // will send to storage runtime, while CPU-bound presigning stays
+        // on the query runtime when initialized.
+        .layer(
+            RuntimeLayer::new(GlobalIORuntime::instance())
+                .with_presign_runtime(GlobalQueryRuntime::try_runtime()),
+        )
         // Test-only fault injection; inert unless a test installs a rule. Below the retry
         // layer so that injected temporary errors are retried like real ones.
         .layer(FaultInjectionLayer)
@@ -788,7 +781,6 @@ impl DatabendRetryInterceptor {
 
 impl RetryInterceptor for DatabendRetryInterceptor {
     fn intercept(&self, err: &opendal::Error, dur: Duration) {
-        TOTAL_OPENDAL_RETRIES.fetch_add(1, Ordering::Release);
         let labels = vec![("err", err.kind().to_string())];
         METRIC_OPENDAL_RETRIES_COUNT.get_or_create(&labels).inc();
         if let Some(stats) = &self.retry_stats {
@@ -2189,5 +2181,174 @@ mod tests {
                 .to_vec(),
             b"rows"
         );
+    }
+
+    #[tokio::test]
+    async fn build_operator_presign_runs_on_query_runtime() {
+        use std::sync::Mutex;
+
+        use databend_common_base::base::GlobalInstance;
+        use databend_common_base::runtime::GlobalIORuntime;
+        use databend_common_base::runtime::GlobalQueryRuntime;
+        use opendal::Builder;
+        use opendal::Configurator;
+        use opendal::raw::Access;
+        use opendal::raw::AccessorInfo;
+        use opendal::raw::OpPresign;
+        use opendal::raw::OpRead;
+        use opendal::raw::PresignedRequest;
+        use opendal::raw::RpPresign;
+        use opendal::raw::RpRead;
+        use opendal::raw::oio;
+
+        struct DropTestingGuard(String);
+        impl Drop for DropTestingGuard {
+            fn drop(&mut self) {
+                GlobalInstance::drop_testing(&self.0);
+            }
+        }
+
+        #[derive(Debug)]
+        struct ProbePresignAccess {
+            presign_runtimes: Arc<Mutex<Vec<tokio::runtime::Id>>>,
+            read_runtimes: Arc<Mutex<Vec<tokio::runtime::Id>>>,
+        }
+
+        #[derive(Debug)]
+        struct ProbePresignReader;
+
+        impl oio::Read for ProbePresignReader {
+            async fn read(&mut self) -> opendal::Result<opendal::Buffer> {
+                Ok(opendal::Buffer::new())
+            }
+        }
+
+        impl Access for ProbePresignAccess {
+            type Reader = ProbePresignReader;
+            type Writer = ();
+            type Lister = ();
+            type Deleter = ();
+
+            fn info(&self) -> Arc<AccessorInfo> {
+                let info = AccessorInfo::default();
+                info.set_native_capability(opendal::Capability {
+                    read: true,
+                    presign: true,
+                    presign_read: true,
+                    ..Default::default()
+                });
+                Arc::new(info)
+            }
+
+            async fn read(
+                &self,
+                _path: &str,
+                _args: OpRead,
+            ) -> opendal::Result<(RpRead, Self::Reader)> {
+                self.read_runtimes
+                    .lock()
+                    .unwrap()
+                    .push(tokio::runtime::Handle::current().id());
+                Ok((RpRead::new(), ProbePresignReader))
+            }
+
+            async fn presign(&self, _path: &str, _args: OpPresign) -> opendal::Result<RpPresign> {
+                GlobalIORuntime::debug_assert_not_on_io_runtime("op.presign");
+                self.presign_runtimes
+                    .lock()
+                    .unwrap()
+                    .push(tokio::runtime::Handle::current().id());
+                Ok(RpPresign::new(PresignedRequest::new(
+                    http::Method::GET,
+                    http::Uri::from_static("https://example.com/signed"),
+                    http::HeaderMap::new(),
+                )))
+            }
+        }
+
+        #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+        struct ProbePresignConfig;
+
+        impl Configurator for ProbePresignConfig {
+            type Builder = ProbePresignBuilder;
+
+            fn into_builder(self) -> Self::Builder {
+                unreachable!()
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct ProbePresignBuilder {
+            presign_runtimes: Arc<Mutex<Vec<tokio::runtime::Id>>>,
+            read_runtimes: Arc<Mutex<Vec<tokio::runtime::Id>>>,
+        }
+
+        impl Builder for ProbePresignBuilder {
+            type Config = ProbePresignConfig;
+
+            fn build(self) -> opendal::Result<impl Access> {
+                Ok(ProbePresignAccess {
+                    presign_runtimes: self.presign_runtimes,
+                    read_runtimes: self.read_runtimes,
+                })
+            }
+        }
+
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("build_operator_presign_runs_on_query_runtime")
+            .to_string();
+        GlobalInstance::init_testing(&thread_name);
+        let _guard = DropTestingGuard(thread_name);
+        GlobalIORuntime::init(2).unwrap();
+        GlobalQueryRuntime::init(2).unwrap();
+
+        let io_rt = GlobalIORuntime::instance();
+        let query_rt = GlobalQueryRuntime::try_runtime().unwrap();
+        let io_rt_id = io_rt.inner().id();
+        let query_rt_id = query_rt.inner().id();
+
+        let presign_runtimes = Arc::new(Mutex::new(Vec::new()));
+        let read_runtimes = Arc::new(Mutex::new(Vec::new()));
+        let op = super::build_operator(
+            ProbePresignBuilder {
+                presign_runtimes: presign_runtimes.clone(),
+                read_runtimes: read_runtimes.clone(),
+            },
+            None,
+            EndpointPolicyScope::Trusted,
+            None,
+        )
+        .unwrap();
+
+        // Calling presign from GlobalIORuntime offloads onto GlobalQueryRuntime.
+        let op_io = op.clone();
+        io_rt
+            .spawn(async move { op_io.presign_read("a/b.csv", Duration::from_secs(60)).await })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Calling presign from GlobalQueryRuntime stays on GlobalQueryRuntime.
+        let op_q = op.clone();
+        query_rt
+            .spawn(async move { op_q.presign_read("a/c.csv", Duration::from_secs(60)).await })
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Calling read from GlobalQueryRuntime still dispatches onto GlobalIORuntime.
+        let op_read = op.clone();
+        query_rt
+            .spawn(async move { op_read.read("a/b.csv").await })
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(*presign_runtimes.lock().unwrap(), vec![
+            query_rt_id,
+            query_rt_id
+        ]);
+        assert_eq!(*read_runtimes.lock().unwrap(), vec![io_rt_id]);
     }
 }

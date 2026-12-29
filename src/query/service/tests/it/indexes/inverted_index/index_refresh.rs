@@ -37,7 +37,7 @@ use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::core::Pipeline;
-use databend_common_sql::plans::RefreshTableIndexPlan;
+use databend_common_sql::plans::RefreshPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::read::InvertedIndexReader;
@@ -46,10 +46,9 @@ use databend_common_storages_fuse::io::read::bloom::block_filter_reader::load_in
 use databend_common_storages_fuse::io::read::load_spatial_index_files;
 use databend_common_storages_fuse::io::read::load_spatial_index_meta;
 use databend_common_storages_fuse::io::read::read_segment_stats;
-use databend_common_storages_fuse::operations::do_refresh_table_index;
 use databend_common_storages_fuse::pruning::create_inverted_index_query;
 use databend_query::interpreters::Interpreter;
-use databend_query::interpreters::RefreshTableIndexInterpreter;
+use databend_query::interpreters::RefreshInterpreter;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::sessions::TableContext;
@@ -110,7 +109,6 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
     let tenant = ctx.get_tenant();
 
     let req = CreateTableIndexReq {
-        index_table: None,
         create_option: CreateOption::Create,
         table_id,
         tenant,
@@ -124,16 +122,15 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
     let res = catalog.create_table_index(req).await;
     assert!(res.is_ok());
 
-    let refresh_index_plan = RefreshTableIndexPlan {
-        index_type: AstTableIndexType::Inverted,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name.clone(),
-        segment_locs: None,
-        limit: None,
-    };
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
+    let refresh_index_plan = RefreshPlan::legacy_table_index(
+        AstTableIndexType::Inverted,
+        fixture.default_catalog_name(),
+        fixture.default_db_name(),
+        fixture.default_table_name(),
+        index_name.clone(),
+        None,
+    );
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?
@@ -293,7 +290,7 @@ async fn test_partial_compact_refreshes_untouched_blocks() -> anyhow::Result<()>
     assert_eq!(before.segments.len(), 3);
     // Model accumulated write hints, as when async hooks coalesce writes.
     ctx.written_segment_locations()
-        .extend(before.segments.iter().cloned());
+        .extend(table.get_id(), before.segments.iter().cloned());
     // A threshold of 1 gives a two-block hint. Compact includes one boundary
     // segment, rewriting three of the four segments and leaving one untouched.
     TestFixture::execute_query_with_ctx(
@@ -435,8 +432,8 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
                 .iter()
                 .find(|old| old.location == block.location)
                 .unwrap();
-            // Ngram refresh still writes the original block-derived file.
-            assert_eq!(
+            // The replaced file stays as it is for the snapshots that reference it.
+            assert_ne!(
                 Some(bloom_location),
                 old.bloom_filter_index_location.as_ref()
             );
@@ -561,7 +558,6 @@ async fn test_refresh_batch_conflict_does_not_publish_snapshot() -> anyhow::Resu
     let catalog = ctx.get_catalog(&fixture.default_catalog_name()).await?;
     catalog
         .create_table_index(CreateTableIndexReq {
-            index_table: None,
             create_option: CreateOption::CreateOrReplace,
             tenant: ctx.get_tenant(),
             table_id: table.get_id(),
@@ -725,8 +721,8 @@ async fn refresh_batch_non_index_metadata(
     Ok(result)
 }
 
-// Read serialized filter payloads, not the whole file: refresh may append new
-// Ngram columns in place, but must not rebuild ordinary Bloom or valid siblings.
+// Read serialized filter payloads, not the whole file: refresh may add new
+// Ngram columns, but must not rebuild ordinary Bloom or valid siblings.
 async fn refresh_batch_filters(
     fixture: &TestFixture,
 ) -> anyhow::Result<BTreeMap<String, BTreeMap<String, Vec<u8>>>> {
@@ -940,131 +936,6 @@ async fn test_refresh_batch_legacy_spatial_statistics_and_indexes() -> anyhow::R
             after.snapshot_id
         );
     }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_refresh_rejects_stale_internal_definitions() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture.create_default_database().await?;
-    fixture
-        .execute_command(&format!(
-            "CREATE TABLE {}.{} (a STRING, v VECTOR(4), g GEOMETRY)",
-            fixture.default_db_name(),
-            fixture.default_table_name()
-        ))
-        .await?;
-    let name = format!(
-        "{}.{}",
-        fixture.default_db_name(),
-        fixture.default_table_name()
-    );
-    for (kind, index, definition) in [
-        ("INVERTED", "inv0", "(a)"),
-        ("NGRAM", "ngram0", "(a)"),
-        ("VECTOR", "vec0", "(v) distance='l2'"),
-        ("SPATIAL", "geo0", "(g)"),
-    ] {
-        fixture
-            .execute_command(&format!(
-                "CREATE ASYNC {kind} INDEX {index} ON {name}{definition}"
-            ))
-            .await?;
-    }
-    // SQL type mismatches are covered by sqllogic. These malformed definitions
-    // can only be supplied by internal callers; reject them before any scan.
-    let ctx = fixture.new_query_ctx().await?;
-    let table = fixture.latest_default_table().await?;
-    let fuse = FuseTable::try_from_table(table.as_ref())?;
-
-    // Both single-index entries share schema validation after module extraction.
-    // A full-table schema must not be accepted for a single-column definition.
-    for name in ["inv0", "ngram0", "vec0", "geo0"] {
-        let index = &table.get_table_info().meta.indexes[name];
-        let mut pipeline = Pipeline::create();
-        let result = if index.index_type == TableIndexType::Inverted {
-            fuse.do_refresh_inverted_index(
-                ctx.clone(),
-                name.into(),
-                index.version.clone(),
-                &index.options,
-                table.schema(),
-                None,
-                &mut pipeline,
-            )
-            .await
-        } else {
-            do_refresh_table_index(
-                fuse,
-                ctx.clone(),
-                name.into(),
-                index.index_type.clone(),
-                table.schema(),
-                None,
-                &mut pipeline,
-            )
-            .await
-        };
-        let error = result.unwrap_err();
-        assert_eq!(error.code(), 1602);
-        assert!(
-            error
-                .to_string()
-                .contains("definition changed before refresh")
-        );
-        assert!(pipeline.is_empty());
-    }
-
-    // The generic entry must keep rejecting Inverted; its dedicated entry owns
-    // the version/options checks as well as the shared schema validation.
-    let mut pipeline = Pipeline::create();
-    let error = do_refresh_table_index(
-        fuse,
-        ctx.clone(),
-        "inv0".into(),
-        TableIndexType::Inverted,
-        Arc::new(table.schema().project(&[0])),
-        None,
-        &mut pipeline,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::REFRESH_INDEX_ERROR);
-    assert!(error.to_string().contains("not support"));
-    assert!(pipeline.is_empty());
-
-    // Inverted-specific version/options checks must remain in its entry point.
-    let index = &table.get_table_info().meta.indexes["inv0"];
-    for (version, options) in [
-        (format!("{}-stale", index.version), index.options.clone()),
-        (
-            index.version.clone(),
-            BTreeMap::from([("tokenizer".into(), "whitespace".into())]),
-        ),
-    ] {
-        let mut pipeline = Pipeline::create();
-        let error = fuse
-            .do_refresh_inverted_index(
-                ctx.clone(),
-                "inv0".into(),
-                version,
-                &options,
-                Arc::new(table.schema().project(&[0])),
-                None,
-                &mut pipeline,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), 1602);
-        assert!(
-            error
-                .to_string()
-                .contains("definition changed before refresh")
-        );
-        assert!(pipeline.is_empty());
-    }
-    assert_eq!(ctx.get_scan_progress().get_values().rows, 0);
-    assert!(fuse.read_table_snapshot().await?.is_none());
     Ok(())
 }
 

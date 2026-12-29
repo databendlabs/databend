@@ -52,7 +52,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_io::prelude::bincode_serialize_into_buf;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
-use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::secondary_index::PinnedSecondaryIndex;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_storage::ColumnNode;
@@ -63,6 +63,7 @@ use databend_storages_common_index::NgramArgs;
 use databend_storages_common_index::NgramHashAlgorithm;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::BlockMetaIndex;
+use databend_storages_common_pruner::RuntimeFilterPruneContext;
 use databend_storages_common_pruner::TopNPruner;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
@@ -118,7 +119,6 @@ use crate::pruning_pipeline::LazySegmentReceiverSource;
 use crate::pruning_pipeline::PrunedColumnOrientedSegmentMeta;
 use crate::pruning_pipeline::PrunedCompactSegmentMeta;
 use crate::pruning_pipeline::PrunedSegmentMeta;
-use crate::pruning_pipeline::RuntimeFilterPruneContext;
 use crate::pruning_pipeline::RuntimeTopNSegmentReorder;
 use crate::pruning_pipeline::SampleBlockMetasTransform;
 use crate::pruning_pipeline::SegmentPruneTransform;
@@ -200,6 +200,50 @@ fn read_partitions_pruning_mode(push_downs: &Option<PushDownInfo>) -> ReadPartit
         .unwrap_or_default()
 }
 
+/// Both segment formats need statistics for the scan, not just its output.
+/// `None` means read all statistics.
+fn projected_stat_columns(
+    schema: &TableSchema,
+    push: Option<&PushDownInfo>,
+    runtime: Option<&RuntimeFilterPruneContext>,
+    internal_columns: Option<&HashSet<String>>,
+) -> Option<HashSet<ColumnId>> {
+    let push = push?;
+    let mut ids = push
+        .projection
+        .as_ref()?
+        .project_schema(schema)
+        .to_leaf_column_id_set();
+    // PushDownInfo can also be constructed directly with filter-only columns.
+    let expressions = push
+        .filters
+        .iter()
+        .chain(&push.secure_filters)
+        .map(|f| &f.filter)
+        .chain(push.prewhere.iter().map(|p| &p.filter))
+        .chain(push.order_by.iter().map(|(expr, _, _)| expr));
+    for name in expressions.flat_map(|expr| expr.column_refs().into_keys()) {
+        if !internal_columns.is_some_and(|names| names.contains(&name)) {
+            ids.extend(schema.inner_column(&name)?.leaf_column_ids());
+        }
+    }
+    if let Some(virtual_columns) = &push.virtual_column {
+        ids.extend(&virtual_columns.source_column_ids);
+    }
+    if let Some(index) = &push.vector_index {
+        ids.insert(index.column_id);
+    }
+    if let Some(runtime) = runtime {
+        ids.extend(runtime.statistics_column_ids());
+    }
+    let leaves = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().num_leaf_columns())
+        .sum::<usize>();
+    (ids.len() < leaves).then_some(ids)
+}
+
 fn enable_prune_cache_for_query(ctx: &Arc<dyn TableContext>) -> Result<bool> {
     Ok(ctx.get_settings().get_enable_prune_cache()?
         && !matches!(ctx.get_query_kind(), QueryKind::Explain))
@@ -259,7 +303,7 @@ fn deterministic_prune_cache_key(
     segments_location: &[SegmentLocation],
     push_downs: &PushDownInfo,
     vector_settings: Option<VectorPruneSettings>,
-    secondary_index_tables: &[TableInfo],
+    secondary_indexes: &[PinnedSecondaryIndex],
     whole_scan: bool,
 ) -> Option<String> {
     if !push_downs.is_deterministic || !push_downs.runtime_filter_probe_columns.is_empty() {
@@ -286,7 +330,7 @@ fn deterministic_prune_cache_key(
         None => String::new(),
     };
 
-    let secondary_indexes = secondary_index_prune_cache_key(secondary_index_tables);
+    let secondary_indexes = secondary_index_prune_cache_key(secondary_indexes);
 
     // Prefix each part with its length, so that parts cannot run into each other.
     let mut hasher = Sha256::new();
@@ -483,7 +527,7 @@ impl FuseTable {
                     .apply_segment_zone_map(&ctx, &push_downs, &mut read_info)
                     .await;
                 let segment_len = read_info.segment_count();
-                let secondary_index_tables =
+                let secondary_indexes =
                     if segment_len > 0 && pruning_mode == ReadPartitionsPruningMode::Normal {
                         pin_secondary_indexes(&ctx, self, &push_downs, &read_info.snapshot).await?
                     } else {
@@ -498,15 +542,9 @@ impl FuseTable {
                 }
 
                 let runtime_index = push_downs.as_ref().is_some_and(|push| {
-                    self.get_table_info().meta.indexes.values().any(|index| {
-                        index
-                            .column_ids
-                            .iter()
-                            .any(|id| push.runtime_filter_probe_columns.contains(id))
-                            && secondary_index_tables.iter().any(|table| {
-                                index.index_table_id().ok() == Some(table.ident.table_id)
-                            })
-                    })
+                    secondary_indexes
+                        .iter()
+                        .any(|pin| push.runtime_filter_probe_columns.contains(&pin.column_id))
                 });
                 let mut distribute = pruning_mode == ReadPartitionsPruningMode::Normal
                     && (self.is_column_oriented()
@@ -516,13 +554,13 @@ impl FuseTable {
                 // scan again: they prune the segments here, once, and a scan they leave few
                 // segments to is pruned here, its blocks shuffled to the nodes.
                 let mut pruner = None;
-                if distribute && !runtime_index && !secondary_index_tables.is_empty() {
+                if distribute && !runtime_index && !secondary_indexes.is_empty() {
                     let cache_key = self.snapshot_prune_cache_key(
                         &ctx,
                         &push_downs,
                         pruning_mode,
                         &read_info.pruning_segments(),
-                        &secondary_index_tables,
+                        &secondary_indexes,
                     )?;
                     if let Some((mut statistics, partitions)) = Self::check_prune_cache(&cache_key)
                     {
@@ -537,7 +575,7 @@ impl FuseTable {
                         push_downs.clone(),
                         self.schema_with_stream(),
                         self.operator.clone(),
-                        &secondary_index_tables,
+                        &secondary_indexes,
                     )?;
                     let mut kept = read_info.segment_locations.clone();
                     if prune_segments_by_secondary_indexes(&loaded, &mut kept, nodes_num).await? {
@@ -570,7 +608,7 @@ impl FuseTable {
                     if let Some(pruning) = zone_map_pruning {
                         pruning.record(&mut statistics.pruning_stats);
                     }
-                    statistics.secondary_index_tables = secondary_index_tables;
+                    statistics.secondary_indexes = secondary_indexes;
                     return Ok((
                         statistics,
                         Partitions::create(PartitionsShuffleKind::Mod, segments),
@@ -591,7 +629,7 @@ impl FuseTable {
                         summary,
                         pruning_mode,
                         reusable_pruned_metas,
-                        secondary_index_tables,
+                        secondary_indexes,
                         pruner,
                     )
                     .await?;
@@ -655,7 +693,7 @@ impl FuseTable {
                 &lazy_init_segments,
                 push_downs,
                 vector_prune_settings(&ctx, push_downs)?,
-                &plan.statistics.secondary_index_tables,
+                &plan.statistics.secondary_indexes,
                 false,
             ),
             _ => None,
@@ -690,7 +728,7 @@ impl FuseTable {
             push_downs,
             table_schema.clone(),
             dal,
-            &plan.statistics.secondary_index_tables,
+            &plan.statistics.secondary_indexes,
         )?);
         // Segment zone map pruning ran in `do_read_partitions`, before the lazy
         // parts were created; its numbers travel in the plan statistics. The
@@ -726,7 +764,7 @@ impl FuseTable {
                         .as_ref()
                         .is_some_and(|push| !push.runtime_filter_probe_columns.is_empty())
                     {
-                        plan.statistics.secondary_index_tables.clone()
+                        plan.statistics.secondary_indexes.clone()
                     } else {
                         vec![]
                     },
@@ -761,7 +799,7 @@ impl FuseTable {
         summary: usize,
         pruning_mode: ReadPartitionsPruningMode,
         reusable_pruned_metas: Option<ReusablePrunedMetas>,
-        secondary_index_tables: Vec<TableInfo>,
+        secondary_indexes: Vec<PinnedSecondaryIndex>,
     ) -> Result<(PartStatistics, Partitions, Option<ReusablePrunedMetas>)> {
         self.prune_snapshot_blocks_with(
             ctx,
@@ -771,7 +809,7 @@ impl FuseTable {
             summary,
             pruning_mode,
             reusable_pruned_metas,
-            secondary_index_tables,
+            secondary_indexes,
             None,
         )
         .await
@@ -785,7 +823,7 @@ impl FuseTable {
         push_downs: &Option<PushDownInfo>,
         pruning_mode: ReadPartitionsPruningMode,
         segments_location: &[SegmentLocation],
-        secondary_index_tables: &[TableInfo],
+        secondary_indexes: &[PinnedSecondaryIndex],
     ) -> Result<Option<String>> {
         match push_downs {
             Some(push_downs) if enable_prune_cache_for_query(ctx)? => {
@@ -796,7 +834,7 @@ impl FuseTable {
                     segments_location,
                     &push_downs,
                     vector_prune_settings(ctx, &push_downs)?,
-                    secondary_index_tables,
+                    secondary_indexes,
                     true,
                 ))
             }
@@ -815,7 +853,7 @@ impl FuseTable {
         summary: usize,
         pruning_mode: ReadPartitionsPruningMode,
         reusable_pruned_metas: Option<ReusablePrunedMetas>,
-        secondary_index_tables: Vec<TableInfo>,
+        secondary_indexes: Vec<PinnedSecondaryIndex>,
         pruner: Option<FusePruner>,
     ) -> Result<(PartStatistics, Partitions, Option<ReusablePrunedMetas>)> {
         let num_segments_to_prune = segments_location.len();
@@ -834,7 +872,7 @@ impl FuseTable {
             &push_downs,
             pruning_mode,
             &segments_location,
-            &secondary_index_tables,
+            &secondary_indexes,
         )?;
         if enable_prune_cache
             && let Some(cached_result) = Self::check_prune_cache(&derterministic_cache_key)
@@ -850,10 +888,16 @@ impl FuseTable {
                 push_downs.clone(),
                 table_schema.clone(),
                 dal.clone(),
-                &secondary_index_tables,
+                &secondary_indexes,
             )?,
         };
 
+        // Lightweight pruning returns blocks to a later scan with potentially different columns.
+        if pruning_mode == ReadPartitionsPruningMode::Normal {
+            pruner.stat_columns =
+                projected_stat_columns(&table_schema, push_downs.as_ref(), None, None)
+                    .map(Arc::new);
+        }
         let current_segment_locations = segments_location.clone();
         let reusable_pruned_metas =
             reusable_pruned_metas.filter(|_| pruning_mode == ReadPartitionsPruningMode::Normal);
@@ -970,7 +1014,7 @@ impl FuseTable {
         derterministic_cache_key: Option<String>,
         partitions_total: usize,
         plan_id: u32,
-        secondary_index_tables: Vec<TableInfo>,
+        secondary_indexes: Vec<PinnedSecondaryIndex>,
     ) -> Result<()> {
         // Every stage of this pipeline works on whole segments, so there is no
         // point in having more processors than segments to prune on this node:
@@ -981,12 +1025,17 @@ impl FuseTable {
             |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
             max_threads,
         )?;
-        let runtime_filter_prune_context = RuntimeFilterPruneContext::with_secondary_indexes(
+        let runtime_indexes = crate::secondary_index::RuntimeSecondaryIndexes::new(
+            self,
+            secondary_indexes,
+            ctx.clone(),
+            scan_id,
+        );
+        let runtime_filter_prune_context = RuntimeFilterPruneContext::create(
             ctx.clone(),
             scan_id,
             pruner.table_schema.clone(),
-            self,
-            secondary_index_tables,
+            runtime_indexes.is_some(),
         )?;
         let segment_pruner = SegmentPruner::create(
             pruner.pruning_ctx.clone(),
@@ -1006,6 +1055,7 @@ impl FuseTable {
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
                 runtime_filter_prune_context.clone(),
+                runtime_indexes.clone(),
             )
         })?;
         // Block-level pruning below is CPU bound; go back to `max_threads`.
@@ -1020,7 +1070,18 @@ impl FuseTable {
             max_threads,
         )?;
 
-        let pruning_cost = pruner.pruning_ctx.pruning_cost.clone();
+        let stat_columns = if runtime_scan_filters.is_empty() {
+            projected_stat_columns(
+                &pruner.table_schema,
+                pruner.push_down.as_ref(),
+                runtime_filter_prune_context.as_ref(),
+                None,
+            )
+            .map(Arc::new)
+        } else {
+            // Runtime scan filters need not expose every column they inspect.
+            None
+        };
         let pruning_ctx = pruner.pruning_ctx.clone();
         prune_pipeline.add_transform(|input, output| {
             ExtractSegmentTransform::create(
@@ -1028,7 +1089,7 @@ impl FuseTable {
                 output,
                 pruning_ctx.ctx.cache_policy(),
                 pruning_ctx.clone(),
-                pruning_cost.clone(),
+                stat_columns.clone(),
             )
         })?;
         let sample_probability = table_sample(&pruner.push_down)?;
@@ -1053,6 +1114,7 @@ impl FuseTable {
                     output,
                     block_pruner.clone(),
                     runtime_filter_prune_context_for_block.clone(),
+                    runtime_indexes.clone(),
                 )
             })?;
         } else {
@@ -1222,79 +1284,41 @@ impl FuseTable {
         let runtime_filter_prune_context =
             RuntimeFilterPruneContext::try_create(ctx.clone(), scan_id, table_schema.clone())?;
 
-        // Only physical columns have `meta_<id>` and `stat_<id>` entries in a
-        // column-oriented segment. Internal columns are materialized later from block metadata;
-        // their physical dependencies have already been added to the pushdown projection.
-        let is_physical_column =
-            |column_id| !databend_common_expression::is_internal_column_id(column_id);
-        let projection_column_ids = {
-            let arrow_schema = table_schema.as_ref().into();
-            let column_nodes = ColumnNodes::new_from_schema(&arrow_schema, Some(&table_schema));
-            let column_nodes = match push_down.as_ref().and_then(|p| p.projection.as_ref()) {
-                Some(projection) => {
-                    match push_down.as_ref().and_then(|p| p.output_columns.as_ref()) {
-                        Some(output_columns) => {
-                            output_columns.project_column_nodes(&column_nodes)?
-                        }
-                        None => projection.project_column_nodes(&column_nodes)?,
-                    }
-                }
-                None => column_nodes.column_nodes.iter().collect(),
-            };
-            column_nodes
-                .iter()
-                .flat_map(|c| c.leaf_column_ids.clone())
-                .filter(|column_id| is_physical_column(*column_id))
-                .collect::<Vec<_>>()
-        };
-        let filter_column_ids = match push_down
+        // Only column-oriented segments can project physical locations separately.
+        let mut column_stats = projected_stat_columns(
+            &table_schema,
+            push_down.as_ref(),
+            runtime_filter_prune_context.as_ref(),
+            Some(&internal_column_names),
+        )
+        .unwrap_or_else(|| table_schema.to_leaf_column_id_set());
+        let column_metas = push_down
             .as_ref()
-            .and_then(|p| p.effective_filters(&BUILTIN_FUNCTIONS))
-        {
-            Some(filters) => {
-                let mut column_ids = HashSet::new();
-                let filter = &filters.filter.as_expr(&BUILTIN_FUNCTIONS);
-                let column_refs = filter.column_refs();
-                for (column_name, _) in column_refs {
-                    if internal_column_names.contains(&column_name) {
-                        continue;
-                    }
-                    let field = table_schema.field_with_name(&column_name)?;
-                    for column_id in field.leaf_column_ids() {
-                        if is_physical_column(column_id) {
-                            column_ids.insert(column_id);
-                        }
-                    }
-                }
-                column_ids
-            }
-            None => HashSet::new(),
-        };
-        let mut block_prune_column_ids = projection_column_ids.clone();
-        for column_id in &filter_column_ids {
-            if !block_prune_column_ids.contains(column_id) {
-                block_prune_column_ids.push(*column_id);
-            }
-        }
-        if let Some(runtime_filter_prune_context) = &runtime_filter_prune_context {
-            for column_id in runtime_filter_prune_context.statistics_column_ids() {
-                if is_physical_column(*column_id) && !block_prune_column_ids.contains(column_id) {
-                    block_prune_column_ids.push(*column_id);
-                }
-            }
-        }
+            .and_then(|p| {
+                p.projection
+                    .as_ref()
+                    .map(|projection| p.output_columns.as_ref().unwrap_or(projection))
+            })
+            .map_or_else(
+                || table_schema.to_leaf_column_ids(),
+                |p| p.project_schema(&table_schema).to_leaf_column_ids(),
+            );
         let runtime_scan_filters = ctx.get_runtime_scan_filters(scan_id);
-        if let Some((_, order)) = runtime_scan_filters.preferred_filter()
-            && is_physical_column(order.column_id)
-            && !block_prune_column_ids.contains(&order.column_id)
-        {
-            block_prune_column_ids.push(order.column_id);
+        if let Some((_, order)) = runtime_scan_filters.preferred_filter() {
+            column_stats.insert(order.column_id);
         }
-
         let mut segment_column_projection = HashSet::new();
-        for column_id in projection_column_ids.iter() {
-            segment_column_projection.insert(meta_name(*column_id));
+        for column_id in column_metas {
+            if !databend_common_expression::is_internal_column_id(column_id) {
+                column_stats.insert(column_id);
+                segment_column_projection.insert(meta_name(column_id));
+            }
         }
+        let mut block_prune_column_ids: Vec<_> = column_stats
+            .into_iter()
+            .filter(|id| !databend_common_expression::is_internal_column_id(*id))
+            .collect();
+        block_prune_column_ids.sort_unstable();
         for column_id in &block_prune_column_ids {
             segment_column_projection.insert(stat_name(*column_id));
         }
@@ -1328,6 +1352,7 @@ impl FuseTable {
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
                 runtime_filter_prune_context.clone(),
+                None,
             )
         })?;
         // Same segment scheduling as the row-oriented path.
@@ -1353,15 +1378,13 @@ impl FuseTable {
         Ok(())
     }
 
-    /// `secondary_index_tables` are the hidden tables of the SECONDARY indexes to prune with,
-    /// pinned by `pin_secondary_indexes`.
     pub fn build_fuse_pruner(
         &self,
         ctx: Arc<dyn TableContext>,
         push_downs: Option<PushDownInfo>,
         table_schema: TableSchemaRef,
         dal: Operator,
-        secondary_index_tables: &[TableInfo],
+        secondary_indexes: &[PinnedSecondaryIndex],
     ) -> Result<FusePruner> {
         let file_owner = self.file_owner();
         let ngram_args =
@@ -1393,7 +1416,7 @@ impl FuseTable {
         let spatial_index_columns =
             Self::create_spatial_index_columns(&self.table_info.meta.indexes);
         let secondary_index_pruner =
-            SecondaryIndexPruner::try_create(self, &push_downs, secondary_index_tables);
+            SecondaryIndexPruner::try_create(self, &push_downs, secondary_indexes);
 
         let mut pruner = FusePruner::create_with_options(
             &ctx,
@@ -2084,6 +2107,34 @@ mod tests {
             is_deterministic: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn scan_stats_include_filter_only_columns() {
+        use databend_common_expression::TableDataType;
+        use databend_common_expression::TableField;
+        use databend_common_expression::types::NumberDataType;
+
+        let schema = TableSchema::new(
+            ["f", "source", "output", "unused"]
+                .into_iter()
+                .map(|name| TableField::new(name, TableDataType::Number(NumberDataType::Float64)))
+                .collect(),
+        );
+        let mut push = PushDownInfo {
+            projection: Some(Projection::Columns(vec![1, 2])),
+            output_columns: Some(Projection::Columns(vec![2])),
+            ..float_filter_push_downs(1.0)
+        };
+        let check = |push: &PushDownInfo| {
+            assert_eq!(
+                projected_stat_columns(&schema, Some(push), None, None),
+                Some(HashSet::from([0, 1, 2]))
+            );
+        };
+        check(&push);
+        push.secure_filters = push.filters.take();
+        check(&push);
     }
 
     fn cache_key(func_ctx: &FunctionContext, push_downs: &PushDownInfo) -> String {

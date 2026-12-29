@@ -930,7 +930,7 @@ impl Visitor for MaterializedViewChecker {
                 self.not_supported = true;
             }
         } else if let Some(property) = BUILTIN_FUNCTIONS.get_property(&name) {
-            if property.kind == FunctionKind::SRF || property.non_deterministic {
+            if property.kind == FunctionKind::SRF || !property.is_deterministic() {
                 self.not_supported = true;
             }
         } else {

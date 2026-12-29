@@ -12,70 +12,95 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The binding between a SECONDARY index and the hidden table that stores its data.
-//!
-//! `CREATE INDEX` registers, in one Meta transaction, the index definition on the base table
-//! and a hidden Fuse table in the database of the base table. Each side names the other by ID:
-//! the index option [`OPT_KEY_INDEX_TABLE_ID`] holds the ID of the hidden table, and the table
-//! option [`OPT_KEY_SECONDARY_INDEX_OF`] of the hidden table holds the ID of the base table.
-//! Both are decimal strings maintained by the system only.
+use std::time::Duration;
 
-use crate::schema::TableIndex;
-use crate::schema::TableIndexType;
-use crate::schema::TableMeta;
+use databend_common_expression::TableDataType;
+use databend_meta_client::kvapi;
+use serde::Deserialize;
+use serde::Serialize;
 
-/// Index option of a SECONDARY index: the ID of its hidden table.
-pub const OPT_KEY_INDEX_TABLE_ID: &str = "index_table_id";
+use crate::tenant_key::ident::TIdent;
+use crate::tenant_key::resource::TenantResource;
 
-/// Table option of a hidden index table: the ID of the table it indexes.
-pub const OPT_KEY_SECONDARY_INDEX_OF: &str = "secondary_index_of";
+pub const HISTORY_RETENTION: Duration = Duration::from_secs(3600);
 
-/// Internal name of the hidden table of version `index_version` of an index on `table_id`.
-pub fn secondary_index_table_name(table_id: u64, index_version: &str) -> String {
-    format!("__secondary_index_{table_id}_{index_version}")
-}
-
-/// What automatic maintenance of the hidden table of a SECONDARY index is bound to: the
-/// version of the index and its hidden table. Maintenance reaches the hidden table only
-/// through it, by ID, and stops once the index is dropped or created again.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SecondaryIndexBinding {
-    /// The base table.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, kvapi::KeyCodec)]
+pub struct SecondaryIndexId {
     pub table_id: u64,
-    pub index_name: String,
-    pub index_version: String,
-    pub index_table_id: u64,
+    pub version: String,
 }
 
-impl TableIndex {
-    /// The ID of the hidden table of a SECONDARY index, from [`OPT_KEY_INDEX_TABLE_ID`].
-    pub fn index_table_id(&self) -> Result<u64, String> {
-        if self.index_type != TableIndexType::Secondary {
-            return Err(format!("index {} is not a SECONDARY index", self.name));
-        }
-        let value = self
-            .options
-            .get(OPT_KEY_INDEX_TABLE_ID)
-            .ok_or_else(|| format!("index {} has no option {OPT_KEY_INDEX_TABLE_ID}", self.name))?;
-        value.parse::<u64>().map_err(|_| {
-            format!(
-                "index {} has an invalid option {OPT_KEY_INDEX_TABLE_ID}: '{value}'",
-                self.name
-            )
-        })
+pub type HeadIdent = TIdent<HeadResource, SecondaryIndexId>;
+pub struct HeadResource;
+impl TenantResource for HeadResource {
+    const PREFIX: &'static str = "__fd_secondary_index";
+    const TYPE: &'static str = "SecondaryIndexHead";
+    const HAS_TENANT: bool = false;
+    type ValueType = SecondaryIndexHead;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, kvapi::KeyCodec)]
+pub struct RetiredIndex {
+    pub table_id: u64,
+    pub version: String,
+    pub seq: u64,
+}
+
+pub type HistoryIdent = TIdent<HistoryResource, RetiredIndex>;
+pub struct HistoryResource;
+impl TenantResource for HistoryResource {
+    const PREFIX: &'static str = "__fd_secondary_index_history";
+    const TYPE: &'static str = "SecondaryIndexHistory";
+    const HAS_TENANT: bool = false;
+    type ValueType = SecondaryIndexHead;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryIndexHead {
+    pub key_type: TableDataType,
+    /// New files older than this fence can no longer be published.
+    pub gc_before_ms: i64,
+    /// None between CREATE and the first successful REFRESH, even for an empty table.
+    pub snapshot: Option<SecondaryIndexSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondaryIndexSnapshot {
+    pub format_version: u64,
+    pub manifest: String,
+    pub segments: String,
+    pub blocks: String,
+    pub blocks_footer_offset: u64,
+}
+
+impl SecondaryIndexSnapshot {
+    pub const VERSION: u64 = 1;
+
+    pub fn segments_location(&self) -> (String, u64) {
+        (self.segments.clone(), self.format_version)
+    }
+
+    pub fn blocks_location(&self) -> (String, u64) {
+        (self.blocks.clone(), self.format_version)
     }
 }
 
-impl TableMeta {
-    /// Whether this is the hidden table of a SECONDARY index, of any table.
-    pub fn is_secondary_index_table(&self) -> bool {
-        self.options.contains_key(OPT_KEY_SECONDARY_INDEX_OF)
-    }
+/// A scan must see one publication across all pruning workers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedSecondaryIndex {
+    pub table_id: u64,
+    pub version: String,
+    pub column_id: u32,
+    pub key_type: TableDataType,
+    pub snapshot: SecondaryIndexSnapshot,
+}
 
-    /// Whether this is the hidden table of a SECONDARY index of the table `table_id`.
-    pub fn is_secondary_index_table_of(&self, table_id: u64) -> bool {
-        self.options
-            .get(OPT_KEY_SECONDARY_INDEX_OF)
-            .is_some_and(|owner| *owner == table_id.to_string())
-    }
+/// The original OCC condition survives repeated REFRESHes within one transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryIndexUpdate {
+    pub id: SecondaryIndexId,
+    pub seq: u64,
+    pub previous: SecondaryIndexHead,
+    pub snapshot: SecondaryIndexSnapshot,
+    pub first_write_ms: i64,
 }

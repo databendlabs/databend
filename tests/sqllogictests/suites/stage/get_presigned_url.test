@@ -1,0 +1,112 @@
+# External stage: bare @stage and quoted '@stage', default and explicit expiration.
+query BBB
+SELECT
+    get_presigned_url(@data, 'csv/prefix/ab.csv') LIKE '%csv/prefix/ab.csv%X-Amz-Expires=3600%',
+    get_presigned_url('@data', 'csv/prefix/ab.csv', 600) LIKE '%csv/prefix/ab.csv%X-Amz-Expires=600%',
+    get_presigned_url(@data, 'csv/prefix/ab.csv') LIKE 'http%'
+----
+1 1 1
+
+# Internal stage and user stage.
+statement ok
+DROP STAGE IF EXISTS presign_fn_internal
+
+statement ok
+CREATE STAGE presign_fn_internal
+
+query BB
+SELECT
+    get_presigned_url(@presign_fn_internal, 'dir/sample.xlsx', 120) LIKE '%/stage/internal/presign_fn_internal/dir/sample.xlsx%X-Amz-Expires=120%',
+    get_presigned_url(@~, 'notes/sample.txt', 180) LIKE '%notes/sample.txt%X-Amz-Expires=180%'
+----
+1 1
+
+# Batch composition with list_stage.
+query TB
+SELECT
+    f.name,
+    get_presigned_url(@data, f.name, 300) LIKE concat('%', f.name, '%X-Amz-Expires=300%')
+FROM list_stage(location => '@data/csv/prefix/') AS f
+ORDER BY f.name
+----
+csv/prefix/ab.csv 1
+csv/prefix/ab/cd.csv 1
+csv/prefix/ab/cd.csv.bk 1
+
+# Dynamic columns and NULL propagation.
+statement ok
+DROP TABLE IF EXISTS presign_fn_inputs
+
+statement ok
+CREATE TABLE presign_fn_inputs (
+    id INT,
+    stage_ref VARCHAR NULL,
+    rel_path VARCHAR NULL,
+    ttl INT NULL
+)
+
+statement ok
+INSERT INTO presign_fn_inputs VALUES
+    (1, '@data', 'csv/prefix/ab.csv', 60),
+    (2, '@data', NULL, 60),
+    (3, NULL, 'csv/prefix/ab.csv', 60),
+    (4, '@data', 'csv/prefix/ab.csv', NULL),
+    (5, '@data', 'csv/prefix/ab/cd.csv', 120)
+
+query IB
+SELECT
+    id,
+    get_presigned_url(stage_ref, rel_path, ttl) LIKE concat('%', rel_path, '%X-Amz-Expires=', to_string(ttl), '%')
+FROM presign_fn_inputs
+ORDER BY id
+----
+1 1
+2 NULL
+3 NULL
+4 NULL
+5 1
+
+statement ok
+DROP TABLE presign_fn_inputs
+
+# Empty input and all-NULL batches.
+statement ok
+DROP TABLE IF EXISTS presign_fn_empty
+
+statement ok
+CREATE TABLE presign_fn_empty (stage_ref VARCHAR NULL, rel_path VARCHAR NULL)
+
+query T
+SELECT get_presigned_url(@data, rel_path) FROM presign_fn_empty
+----
+
+statement ok
+INSERT INTO presign_fn_empty VALUES ('@data', NULL), (NULL, 'csv/prefix/ab.csv')
+
+query T
+SELECT get_presigned_url(stage_ref, rel_path) FROM presign_fn_empty
+----
+NULL
+NULL
+
+statement ok
+DROP TABLE presign_fn_empty
+
+# Validation errors: arity, stage subpath, directory path, non-positive TTL.
+statement error get_presigned_url function need two or three arguments
+SELECT get_presigned_url(@data)
+
+statement error stage argument must be a stage name
+SELECT get_presigned_url(@data/csv, 'ab.csv')
+
+statement error get_presigned_url location must be a file
+SELECT get_presigned_url(@data, 'csv/prefix/')
+
+statement error get_presigned_url expiration time must be positive
+SELECT get_presigned_url(@data, 'csv/prefix/ab.csv', 0)
+
+statement error get_presigned_url expiration time must be positive
+SELECT get_presigned_url(@data, 'csv/prefix/ab.csv', -10)
+
+statement ok
+DROP STAGE presign_fn_internal

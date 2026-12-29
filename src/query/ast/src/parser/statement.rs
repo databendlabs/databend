@@ -1437,19 +1437,34 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ),
         map(
             rule! {
-                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_3 ~ #optimize_table_action ~ ( LIMIT ~ #literal_u64 )?
+                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_3 ~ #comma_separated_list0(optimize_table_action)
             },
-            |(_, _, (catalog, database, table), action, opt_limit)| {
+            |(_, _, (catalog, database, table), actions)| {
                 Statement::OptimizeTable(OptimizeTableStmt {
                     catalog,
                     database,
                     table,
-                    action,
-                    limit: opt_limit.map(|(_, limit)| limit),
+                    actions,
                 })
             },
         ),
     ));
+    let optimize_tables = map(
+        rule! {
+            OPTIMIZE ~ TABLES ~ ( FROM ~ ^#dot_separated_idents_1_to_2 )? ~ ^REFRESH ~ #opt_limit_u64
+        },
+        |(_, _, opt_database, _, limit)| {
+            let (catalog, database) = match opt_database {
+                Some((_, (catalog, database))) => (catalog, Some(database)),
+                None => (None, None),
+            };
+            Statement::OptimizeTables(OptimizeTablesStmt {
+                catalog,
+                database,
+                limit,
+            })
+        },
+    );
     let vacuum_temp_files = map(
         rule! {
             VACUUM ~ TEMPORARY ~ FILES ~ (RETAIN ~ #literal_duration)? ~ (LIMIT ~ #literal_u64)?
@@ -3286,7 +3301,9 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ABORT | ROLLBACK => rule!(#abort).parse(i),
         TRUNCATE => rule!(#truncate_table : "`TRUNCATE TABLE [<database>.]<table>`"
             ).parse(i),
-        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE <table> (PURGE | (COMPACT [SEGMENT] | RECLUSTER [FINAL] [WHERE <expr>]) [LIMIT <n>])`"
+        OPTIMIZE => rule!(
+            #optimize_table : "`OPTIMIZE TABLE <table> [PURGE | COMPACT [SEGMENT] [LIMIT <n>] | RECLUSTER [FINAL] [WHERE <expr>] [LIMIT <n>] | REFRESH [INDEX [(<index>, ...)] | STORED COLUMN [(<column>, ...)] | VIRTUAL COLUMN [OVERWRITE]] [WHERE <expr>] [LIMIT <n>]] [, ...]`"
+            | #optimize_tables : "`OPTIMIZE TABLES [FROM <database>] REFRESH [LIMIT <n>]`"
             ).parse(i),
         VACUUM => rule!(
             #vacuum_all : "`VACUUM ALL`"
@@ -5674,43 +5691,77 @@ pub fn add_column_option(i: Input) -> IResult<AddColumnOption> {
 fn recluster_table(i: Input) -> IResult<OptimizeTableStmt> {
     map(
         rule! {
-            #dot_separated_idents_1_to_3 ~ #recluster_clause ~ ( LIMIT ~ #literal_u64 )?
+            #dot_separated_idents_1_to_3 ~ #recluster_action
         },
-        |((catalog, database, table), (is_final, selection), opt_limit)| OptimizeTableStmt {
+        |((catalog, database, table), action)| OptimizeTableStmt {
             catalog,
             database,
             table,
-            action: OptimizeTableAction::Recluster {
-                is_final,
-                selection: selection.map(Box::new),
-            },
-            limit: opt_limit.map(|(_, limit)| limit),
+            actions: vec![action],
         },
     )
     .parse(i)
 }
 
-fn recluster_clause(i: Input) -> IResult<(bool, Option<Expr>)> {
+fn opt_limit_u64(i: Input) -> IResult<Option<u64>> {
+    map(rule! { ( LIMIT ~ ^#literal_u64 )? }, |opt| {
+        opt.map(|(_, limit)| limit)
+    })
+    .parse(i)
+}
+
+fn recluster_action(i: Input) -> IResult<OptimizeTableAction> {
     map(
-        rule! { RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? },
-        |(_, is_final, selection)| (is_final.is_some(), selection.map(|(_, expr)| expr)),
+        rule! { RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? ~ #opt_limit_u64 },
+        |(_, is_final, opt_selection, limit)| OptimizeTableAction::Recluster {
+            is_final: is_final.is_some(),
+            selection: opt_selection.map(|(_, selection)| Box::new(selection)),
+            limit,
+        },
     )
     .parse(i)
 }
 
-pub fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
+fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
+    let compact = map(
+        rule! { COMPACT ~ SEGMENT? ~ #opt_limit_u64 },
+        |(_, opt_segment, limit)| OptimizeTableAction::Compact {
+            target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
+            limit,
+        },
+    );
+    let refresh = map(
+        rule! { REFRESH ~ #refresh_target? ~ ( WHERE ~ ^#expr )? ~ #opt_limit_u64 },
+        |(_, opt_target, opt_selection, limit)| OptimizeTableAction::Refresh {
+            target: opt_target.unwrap_or(RefreshTarget::All),
+            selection: opt_selection.map(|(_, selection)| Box::new(selection)),
+            limit,
+        },
+    );
+    rule!(#compact | #recluster_action | #refresh).parse(i)
+}
+
+fn refresh_target(i: Input) -> IResult<RefreshTarget> {
+    let names = |i| {
+        map(
+            rule! { ( "(" ~ ^#comma_separated_list1(ident) ~ ^")" )? },
+            |opt_names| opt_names.map_or_else(Vec::new, |(_, names, _)| names),
+        )
+        .parse(i)
+    };
     alt((
-        map(rule! { COMPACT ~ SEGMENT? }, |(_, opt_segment)| {
-            OptimizeTableAction::Compact {
-                target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
-            }
+        map(rule! { INDEX ~ #names }, |(_, names)| {
+            RefreshTarget::Index { names }
         }),
-        map(recluster_clause, |(is_final, selection)| {
-            OptimizeTableAction::Recluster {
-                is_final,
-                selection: selection.map(Box::new),
-            }
+        map(rule! { STORED ~ ^COLUMN ~ #names }, |(_, _, names)| {
+            RefreshTarget::StoredColumn { names }
         }),
+        map(
+            rule! { VIRTUAL ~ ^COLUMN ~ OVERWRITE? },
+            |(_, _, opt_overwrite)| RefreshTarget::VirtualColumn {
+                overwrite: opt_overwrite.is_some(),
+            },
+        ),
     ))
     .parse(i)
 }

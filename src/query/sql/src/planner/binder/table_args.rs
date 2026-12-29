@@ -35,7 +35,11 @@ use crate::DefinitionScope;
 use crate::ScalarBinder;
 use crate::ScalarExpr;
 use crate::planner::QueryExecutor;
+use crate::plans::AsyncFunctionArgument;
+use crate::plans::AsyncFunctionCall;
 use crate::plans::ConstantExpr;
+use crate::plans::Visitor as ScalarVisitor;
+use crate::plans::walk_expr;
 
 /// Check if an AST expression contains a subquery
 pub(crate) fn contains_subquery(expr: &Expr) -> bool {
@@ -99,9 +103,34 @@ pub(crate) fn execute_subquery_for_scalar(
     Ok(col_value.index(0).unwrap().to_owned())
 }
 
+fn contains_presigned_url_call(scalar: &ScalarExpr) -> bool {
+    struct PresignedUrlFinder(bool);
+
+    impl ScalarVisitor<'_> for PresignedUrlFinder {
+        fn visit(&mut self, expr: &ScalarExpr) -> Result<()> {
+            if self.0 {
+                return Ok(());
+            }
+            walk_expr(self, expr)
+        }
+
+        fn visit_async_function_call(&mut self, call: &AsyncFunctionCall) -> Result<()> {
+            if matches!(call.func_arg, AsyncFunctionArgument::GetPresignedUrl(_)) {
+                self.0 = true;
+            }
+            Ok(())
+        }
+    }
+
+    let mut finder = PresignedUrlFinder(false);
+    finder.visit(scalar).unwrap();
+    finder.0
+}
+
 /// Try to fold an expression to a constant scalar value.
-/// If constant folding fails and the expression contains a subquery,
-/// execute the subquery and return the result.
+/// If constant folding fails and the expression contains a subquery or a
+/// column-free `get_presigned_url` call, execute it and return the scalar
+/// result.
 fn try_fold_to_scalar(
     scalar: ScalarExpr,
     ast_expr: &Expr,
@@ -112,7 +141,9 @@ fn try_fold_to_scalar(
     match scalar.constant_value(&scalar_binder.get_func_ctx()?) {
         Some((scalar, _)) => Ok(scalar),
         None => {
-            if contains_subquery(ast_expr) {
+            if contains_subquery(ast_expr)
+                || (contains_presigned_url_call(&scalar) && scalar.used_columns().is_empty())
+            {
                 if let Some(executor) = subquery_executor {
                     return execute_subquery_for_scalar(executor, ast_expr, definition_scope);
                 }

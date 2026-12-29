@@ -249,14 +249,12 @@ impl TableContextTelemetry for QueryContext {
     }
 
     fn get_status_info(&self) -> String {
-        let status = self.shared.status.read();
-        status.clone()
+        self.shared.get_status_info()
     }
 
     fn set_status_info(&self, info: &str) {
-        info!("Status update: {}", info);
-        let mut status = self.shared.status.write();
-        *status = info.to_string();
+        self.shared.status.set_message(info);
+        info!("Status update: {}", self.get_status_info());
     }
 
     fn get_data_cache_metrics(&self) -> &DataCacheMetrics {

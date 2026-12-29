@@ -8,15 +8,12 @@ statement ok
 USE test_secondary_index_maintenance
 
 statement ok
-SET auto_compaction_imperfect_blocks_threshold = 0
-
-statement ok
 CREATE TABLE t (a INT, b INT)
 
 statement ok
 CREATE INDEX idx_b ON t (b)
 
-# Each refresh adds a block of index rows to the hidden table.
+# Each refresh adds a posting run.
 statement ok
 INSERT INTO t VALUES (1, 1), (1, 101), (1, NULL)
 
@@ -41,13 +38,9 @@ REFRESH INDEX idx_b ON t
 ----
 1
 
-# A refresh that only updates the directory still commits, and compacts the hidden table,
-# dropping the index rows of the deleted block.
+# A directory-only refresh removes the deleted block from the live set.
 statement ok
 DELETE FROM t WHERE a = 2
-
-statement ok
-SET auto_compaction_imperfect_blocks_threshold = 2
 
 query I
 REFRESH INDEX idx_b ON t
@@ -76,9 +69,6 @@ SELECT a FROM t WHERE b IS NULL
 
 # Inside a transaction, maintenance waits for COMMIT, and ROLLBACK discards it.
 statement ok
-SET auto_compaction_imperfect_blocks_threshold = 0
-
-statement ok
 INSERT INTO t VALUES (4, 1)
 
 query I
@@ -88,9 +78,6 @@ REFRESH INDEX idx_b ON t
 
 statement ok
 DELETE FROM t
-
-statement ok
-SET auto_compaction_imperfect_blocks_threshold = 2
 
 statement ok
 BEGIN
@@ -131,9 +118,6 @@ query I
 SELECT a FROM t WHERE b = 1
 ----
 5
-
-statement ok
-UNSET auto_compaction_imperfect_blocks_threshold
 
 statement ok
 USE default

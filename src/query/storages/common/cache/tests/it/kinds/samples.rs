@@ -56,7 +56,7 @@ use databend_storages_common_cache::kinds::parquet;
 use databend_storages_common_cache::kinds::secondary_index;
 use databend_storages_common_cache::kinds::secondary_index::DirectoryFooter;
 use databend_storages_common_cache::kinds::secondary_index::DirectoryRowsValue;
-use databend_storages_common_cache::kinds::secondary_index::HitsValue;
+use databend_storages_common_cache::kinds::secondary_index::LsmBytes;
 use databend_storages_common_cache::kinds::segment;
 use databend_storages_common_cache::kinds::spatial;
 use databend_storages_common_cache::kinds::table;
@@ -474,14 +474,21 @@ impl Sample for secondary_index::DirectoryRows {
     fn sample(seed: u32) -> DirectoryRowsValue {
         DirectoryRowsValue {
             ids: uuids(seed, 256),
+            block_seq: (0..256).collect(),
             segment_idx: (0..256).collect(),
         }
     }
 }
 
-impl Sample for secondary_index::Hits {
-    fn sample(seed: u32) -> HitsValue {
-        HitsValue(uuids(seed, 64))
+impl Sample for secondary_index::LsmMeta {
+    fn sample(seed: u32) -> LsmBytes {
+        LsmBytes(bytes(seed, 4096))
+    }
+}
+
+impl Sample for secondary_index::Lsm {
+    fn sample(seed: u32) -> LsmBytes {
+        LsmBytes(bytes(seed, 4096))
     }
 }
 

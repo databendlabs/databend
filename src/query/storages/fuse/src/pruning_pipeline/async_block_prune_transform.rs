@@ -24,16 +24,18 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransformer;
 use databend_storages_common_pruner::BlockMetaIndex;
+use databend_storages_common_pruner::RuntimeFilterPruneContext;
 use databend_storages_common_table_meta::meta::BlockMeta;
 
 use crate::pruning::BlockPruner;
-use crate::pruning_pipeline::RuntimeFilterPruneContext;
 use crate::pruning_pipeline::block_metas_meta::BlockMetasMeta;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
+use crate::secondary_index::RuntimeSecondaryIndexes;
 
 pub struct AsyncBlockPruneTransform {
     pub block_pruner: Arc<BlockPruner>,
     runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+    runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
 }
 
 impl AsyncBlockPruneTransform {
@@ -42,6 +44,7 @@ impl AsyncBlockPruneTransform {
         output: Arc<OutputPort>,
         block_pruner: Arc<BlockPruner>,
         runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+        runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
@@ -49,6 +52,7 @@ impl AsyncBlockPruneTransform {
             AsyncBlockPruneTransform {
                 block_pruner,
                 runtime_filter_prune_context,
+                runtime_indexes,
             },
         )))
     }
@@ -78,7 +82,8 @@ impl AsyncAccumulatingTransform for AsyncBlockPruneTransform {
                         runtime_stats_pruner,
                         self.runtime_filter_prune_context
                             .as_ref()
-                            .and_then(RuntimeFilterPruneContext::secondary_index_pruner),
+                            .filter(|ctx| ctx.filters_ready())
+                            .and_then(|_| self.runtime_indexes.as_ref()?.pruner()),
                     )
                     .await?;
 

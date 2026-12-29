@@ -30,7 +30,7 @@ use databend_storages_common_cache::kinds::inverted;
 use databend_storages_common_cache::kinds::secondary_index;
 use databend_storages_common_cache::kinds::secondary_index::DirectoryFooter;
 use databend_storages_common_cache::kinds::secondary_index::DirectoryRowsValue;
-use databend_storages_common_cache::kinds::secondary_index::HitsValue;
+use databend_storages_common_cache::kinds::secondary_index::LsmBytes;
 use databend_storages_common_cache::kinds::segment;
 use databend_storages_common_cache::kinds::spatial;
 use databend_storages_common_cache::kinds::table;
@@ -81,7 +81,7 @@ pub struct FuseCaches {
     pub secondary_index: SecondaryIndexCache,
 }
 
-/// SECONDARY indexes: block directory files, and hits by hidden block.
+/// SECONDARY indexes: directory files and immutable LSM regions.
 #[derive(Clone)]
 pub struct SecondaryIndexCache {
     /// Footers of `blocks` files, keyed by file location.
@@ -89,9 +89,8 @@ pub struct SecondaryIndexCache {
     /// Whole `segments` files keyed by location, and row groups of `blocks` files keyed by
     /// `{location}#{row_group}`.
     pub directory_rows: MemCache<DirectoryRowsValue>,
-    /// Hits of a predicate in a hidden block (`enable_condition_cache`), keyed by predicate
-    /// and block location.
-    pub hits: MemCache<HitsValue>,
+    pub lsm_meta: MemCache<LsmBytes>,
+    pub lsm: MemCache<LsmBytes>,
 }
 
 impl SecondaryIndexCache {
@@ -99,7 +98,8 @@ impl SecondaryIndexCache {
         SecondaryIndexCache {
             directory_meta: self.directory_meta.with_policy(policy),
             directory_rows: self.directory_rows.with_policy(policy),
-            hits: self.hits.with_policy(policy),
+            lsm_meta: self.lsm_meta.with_policy(policy),
+            lsm: self.lsm.with_policy(policy),
         }
     }
 }
@@ -214,7 +214,8 @@ impl FuseCaches {
             secondary_index: SecondaryIndexCache {
                 directory_meta: manager.cache::<secondary_index::DirectoryMeta>(),
                 directory_rows: manager.cache::<secondary_index::DirectoryRows>(),
-                hits: manager.cache::<secondary_index::Hits>(),
+                lsm_meta: manager.cache::<secondary_index::LsmMeta>(),
+                lsm: manager.cache::<secondary_index::Lsm>(),
             },
         })
     }
@@ -222,6 +223,7 @@ impl FuseCaches {
     /// Registers the process-wide instance. Called once, right after the cache manager is set up.
     pub fn init(manager: &CacheManager) {
         GlobalInstance::set(Self::new(manager));
+        crate::operations::RefreshCleanLedger::init_global();
     }
 
     /// The caches read under `policy` too (`MemCache::with_policy`): with

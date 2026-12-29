@@ -57,7 +57,6 @@ use databend_common_sql::plans::CreateStreamPlan;
 use databend_common_sql::plans::InsertInputSource;
 use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::ModifyColumnAction;
-use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::PresignAction;
 use databend_common_sql::plans::RewriteKind;
 use databend_common_sql::plans::SetScalarsOrQuery;
@@ -90,7 +89,7 @@ use crate::share::share_mgr;
 use crate::sql::plans::Plan;
 
 pub struct PrivilegeAccess {
-    ctx: Arc<QueryContext>,
+    pub(super) ctx: Arc<QueryContext>,
     cache: QueryAccessCache,
 }
 
@@ -273,13 +272,23 @@ async fn load_ownership_checks(
 }
 
 // table functions that need `Super` privilege
-const SYSTEM_TABLE_FUNCTIONS: [&str; 5] = [
+const SYSTEM_TABLE_FUNCTIONS: &[&str] = &[
     "fuse_amend",
     "set_cache_capacity",
     "send_notification",
     "fuse_vacuum_drop_aggregating_index",
     "fuse_vacuum_drop_inverted_index",
+    "fuse_vacuum2",
+    "fuse_vacuum_temporary_table",
+    "fuse_virtual_column_build",
+    "fuse_time_travel_size",
 ];
+
+fn is_system_table_function(table_func_name: &str) -> bool {
+    SYSTEM_TABLE_FUNCTIONS
+        .iter()
+        .any(|x| x.eq_ignore_ascii_case(table_func_name))
+}
 
 pub(crate) async fn validate_stage_write_access(
     ctx: Arc<QueryContext>,
@@ -355,7 +364,7 @@ pub(crate) async fn validate_share_object_by_id(
 }
 
 impl PrivilegeAccess {
-    fn new(ctx: Arc<QueryContext>) -> Self {
+    pub(super) fn new(ctx: Arc<QueryContext>) -> Self {
         PrivilegeAccess {
             ctx,
             cache: QueryAccessCache::default(),
@@ -491,7 +500,7 @@ impl PrivilegeAccess {
         Ok(Some(object))
     }
 
-    fn access_system_history(
+    pub(super) fn access_system_history(
         &self,
         catalog_name: Option<&str>,
         db_name: Option<&str>,
@@ -605,7 +614,7 @@ impl PrivilegeAccess {
         )))
     }
 
-    async fn validate_db_access(
+    pub(super) async fn validate_db_access(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -701,7 +710,7 @@ impl PrivilegeAccess {
     /// The queries of a session share its temporary tables, so the session may hold one under
     /// the name of the permanent table this query resolved. Only the resolved table decides the
     /// exemption, and resolving it here keeps the name on that table for the rest of the query.
-    async fn is_resolved_temp_table(
+    pub(super) async fn is_resolved_temp_table(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -715,7 +724,7 @@ impl PrivilegeAccess {
                 .is_ok_and(|table| table.is_temp())
     }
 
-    async fn validate_table_access(
+    pub(super) async fn validate_table_access(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -1252,7 +1261,7 @@ impl PrivilegeAccess {
         Ok(())
     }
 
-    async fn validate_mv_source_access(&self, mv_table: &dyn Table) -> Result<()> {
+    pub(super) async fn validate_mv_source_access(&self, mv_table: &dyn Table) -> Result<()> {
         if !is_materialized_view_engine(mv_table.engine()) {
             return Err(ErrorCode::TableEngineNotSupported(format!(
                 "'{}' is not a materialized view",
@@ -1307,7 +1316,7 @@ impl PrivilegeAccess {
         .await
     }
 
-    async fn validate_table_index_access(
+    pub(super) async fn validate_table_index_access(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -1765,7 +1774,7 @@ impl PrivilegeAccess {
         Ok(false)
     }
 
-    async fn validate_access(
+    pub(super) async fn validate_access(
         &self,
         grant_object: &GrantObject,
         privilege: UserPrivilegeType,
@@ -2005,7 +2014,7 @@ impl PrivilegeAccess {
         )))
     }
 
-    async fn validate_udf_access(&self, udf_names: HashSet<&String>) -> Result<()> {
+    pub(super) async fn validate_udf_access(&self, udf_names: HashSet<&String>) -> Result<()> {
         // Note: validate_udf_access is not used for validate Create UDF
         for udf in udf_names {
             self.validate_access(
@@ -2154,7 +2163,7 @@ impl PrivilegeAccess {
     }
 
     async fn validate_table_function_access(&self, table_func_name: &str) -> Result<()> {
-        if SYSTEM_TABLE_FUNCTIONS.iter().any(|x| x == &table_func_name) {
+        if is_system_table_function(table_func_name) {
             // need Super privilege to invoke system table functions
             let privilege = UserPrivilegeType::Super;
             let session = self.ctx.get_current_session();
@@ -2539,16 +2548,11 @@ impl AccessChecker for PrivilegeAccess {
             }
 
             // Virtual Column.
-            Plan::RefreshVirtualColumn(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
-            }
             Plan::VacuumVirtualColumn(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
             }
-            // Stored Column.
-            Plan::RefreshStoredColumn(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Alter, false, false).await?
-            }
+            // Refresh.
+            Plan::Refresh(plan) => self.validate_refresh_access(plan, enable_experimental_rbac_check).await?,
 
             // Table.
             Plan::ShowCreateTable(plan) => {
@@ -2796,23 +2800,21 @@ impl AccessChecker for PrivilegeAccess {
                 return Ok(())
             }
             Plan::ReclusterTable(plan) => {
-                match &plan.target {
-                    MaintenanceTarget::Table => self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Alter, false, false).await?,
-                    MaintenanceTarget::MaterializedView { .. } => {
-                        let table = self.ctx.get_table(&plan.catalog, &plan.database, &plan.table).await?;
-                        self.validate_mv_source_access(table.as_ref()).await?
-                    }
-                }
+                self.validate_recluster_access(plan).await?;
             }
             Plan::TruncateTable(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Delete, false, false).await?
             }
-            Plan::OptimizeCompactSegment(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
+            Plan::Optimize(plan) => {
+                for stage in &plan.stages {
+                    self.check(ctx, stage).await?;
+                }
             }
-            Plan::OptimizeCompactBlock { s_expr, .. } => {
-                let plan: OptimizeCompactBlock = s_expr.plan().clone().try_into()?;
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
+            Plan::OptimizeCompactSegment(plan) => {
+                self.validate_compact_access(&plan.catalog, &plan.database, &plan.table, &plan.pinned_target).await?;
+            }
+            Plan::OptimizeCompactBlock(plan) => {
+                self.validate_compact_access(&plan.catalog, &plan.database, &plan.table, &plan.pinned_target).await?;
             }
             Plan::VacuumTable(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
@@ -3113,10 +3115,6 @@ impl AccessChecker for PrivilegeAccess {
             | Plan::AlterRole(_)
             | Plan::AlterUser(_) => {
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Alter, false, false)
-                    .await?;
-            }
-            Plan::RefreshTableIndex(plan) => {
-                self.validate_table_index_access(&plan.catalog, &plan.database, &plan.table)
                     .await?;
             }
             Plan::CopyIntoTable(plan) => {
@@ -3545,6 +3543,7 @@ mod tests {
 
     use super::OwnershipLookup;
     use super::QueryAccessCache;
+    use super::is_system_table_function;
     use super::load_ownership_checks;
 
     fn database(db_id: u64) -> OwnershipObject {
@@ -3842,5 +3841,22 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::META_SERVICE_ERROR);
         assert_eq!(api.batch_sizes.lock().len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_privileged_fuse_table_functions_require_super() {
+        for func in [
+            "fuse_vacuum2",
+            "FUSE_VACUUM2",
+            "fuse_vacuum_temporary_table",
+            "fuse_virtual_column_build",
+            "fuse_time_travel_size",
+        ] {
+            assert!(
+                is_system_table_function(func),
+                "expected `{func}` to require SUPER privilege"
+            );
+        }
+        assert!(!is_system_table_function("numbers"));
     }
 }

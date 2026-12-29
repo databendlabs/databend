@@ -179,8 +179,10 @@ impl Processor for StripeDecoderForCopy {
         if let Some(mut stripe) = stripe {
             if let Some(batch) = stripe.iter.next() {
                 let start = Instant::now();
-                let block =
-                    DataBlock::from_record_batch(stripe.schema.data_schema.as_ref(), &batch?)?;
+                let block = DataBlock::from_foreign_record_batch(
+                    stripe.schema.data_schema.as_ref(),
+                    &batch?,
+                )?;
                 let block = self.project(block, &stripe.projection)?;
                 if let Some(copy_status) = &self.copy_status {
                     copy_status.add_chunk(&stripe.path, FileStatus {

@@ -567,19 +567,44 @@ impl Binder {
         // Collect arguments in policy.columns_ids order (matches the policy parameter list).
         // Previously this iterated `fields` (schema order) with a contains-filter, which
         // silently reordered arguments when USING column order differed from schema order.
-        let arguments: Vec<Expr> = policy
-            .columns_ids
-            .iter()
-            .filter_map(|col_id| fields.iter().find(|t| t.column_id == *col_id))
-            .map(|t| Expr::ColumnRef {
+        // A snapshot read by Time Travel may predate a column the policy reads: its rows
+        // cannot be filtered, so they are not read. Only the current table names the column.
+        let mut arguments = Vec::with_capacity(policy.columns_ids.len());
+        for col_id in &policy.columns_ids {
+            let Some(field) = fields.iter().find(|t| t.column_id == *col_id) else {
+                let catalog = self
+                    .metadata
+                    .read()
+                    .table(table_index)
+                    .catalog()
+                    .to_string();
+                let current = databend_common_base::runtime::block_on(self.ctx.get_table(
+                    &catalog,
+                    database_name,
+                    table_name,
+                ))?;
+                let column = current
+                    .schema()
+                    .field_of_column_id(*col_id)?
+                    .name()
+                    .to_string();
+                return Err(ErrorCode::IllegalReference(format!(
+                    "Cannot read table '{database_name}'.'{table_name}': its row access policy \
+                     reads column '{column}', which does not exist in the snapshot being read"
+                )));
+            };
+            arguments.push(Expr::ColumnRef {
                 span: None,
                 column: ColumnRef {
                     database: None,
                     table: None,
-                    column: ast::ColumnID::Name(Identifier::from_name(None, t.name.to_string())),
+                    column: ast::ColumnID::Name(Identifier::from_name(
+                        None,
+                        field.name.to_string(),
+                    )),
                 },
-            })
-            .collect();
+            });
+        }
         let policy = policy.policy_id;
         let tenant = self.ctx.get_tenant();
         let cache = SecurityPolicyCacheManager::instance();

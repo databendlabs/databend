@@ -105,8 +105,7 @@ impl Binder {
             | RelOperator::Window(_)
             | RelOperator::WindowGroup(_)
             | RelOperator::Mutation(_)
-            | RelOperator::MutationSource(_)
-            | RelOperator::CompactBlock(_) => {
+            | RelOperator::MutationSource(_) => {
                 return Err(ErrorCode::SyntaxException(format!(
                     "{:?} is not allowed in recursive cte",
                     expr.plan().rel_op()

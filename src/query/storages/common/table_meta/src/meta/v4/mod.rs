@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod block_directory;
+mod projected_blocks;
 mod segment;
 mod segment_zone_map;
 mod snapshot;
 mod table_snapshot_statistics;
 
-pub use block_directory::BlockDirectoryMeta;
 pub use segment::CompactSegmentInfo;
 pub use segment::RawBlockMeta;
 pub use segment::SegmentInfo;

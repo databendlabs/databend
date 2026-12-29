@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! SECONDARY indexes: the block directory files of hidden table snapshots, and the base
-//! blocks the index rows of a hidden block name for a predicate. Directory files are written
-//! once, under new locations, and so are hidden blocks: nothing invalidates these entries.
+//! Immutable secondary index directory files and LSM regions.
 
 use std::mem::size_of;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
 use uuid::Uuid;
 
@@ -68,6 +67,7 @@ impl CacheDef for DirectoryRows {
 /// none for `segments`.
 pub struct DirectoryRowsValue {
     pub ids: Box<[Uuid]>,
+    pub block_seq: Box<[u64]>,
     pub segment_idx: Box<[u32]>,
 }
 
@@ -75,25 +75,38 @@ impl CachedItem for DirectoryRowsValue {
     fn mem_bytes(&self) -> usize {
         size_of::<Self>()
             + self.ids.len() * size_of::<Uuid>()
+            + self.block_seq.len() * size_of::<u64>()
             + self.segment_idx.len() * size_of::<u32>()
     }
 }
 
-/// The distinct base blocks the index rows of a hidden block name whose key matches a
-/// deterministic predicate (`enable_condition_cache`), by hidden block and predicate.
-pub struct Hits;
+/// Cache the manifest and per-file fence indexes with other navigation
+/// metadata. Streaming posting blocks must not evict them.
+pub struct LsmMeta;
 
-impl CacheDef for Hits {
-    type Value = HitsValue;
-    const NAME: &'static str = "memory_cache_secondary_index_hits";
-    const POOL: Pool = Pool::Index;
+impl CacheDef for LsmMeta {
+    type Value = LsmBytes;
+    const NAME: &'static str = "memory_cache_secondary_index_lsm_meta";
+    const POOL: Pool = Pool::Meta;
+    const DISK: bool = true;
+    const SHARE_LOADS: bool = true;
 }
 
-/// Block IDs, ascending.
-pub struct HitsValue(pub Box<[Uuid]>);
+/// Filter and posting regions, addressed by immutable location and range.
+pub struct Lsm;
 
-impl CachedItem for HitsValue {
+impl CacheDef for Lsm {
+    type Value = LsmBytes;
+    const NAME: &'static str = "memory_cache_secondary_index_lsm";
+    const POOL: Pool = Pool::Index;
+    const DISK: bool = true;
+    const SHARE_LOADS: bool = true;
+}
+
+pub struct LsmBytes(pub Bytes);
+
+impl CachedItem for LsmBytes {
     fn mem_bytes(&self) -> usize {
-        size_of::<Self>() + self.0.len() * size_of::<Uuid>()
+        size_of::<Self>() + self.0.len()
     }
 }

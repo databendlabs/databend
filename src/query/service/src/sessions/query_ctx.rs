@@ -68,7 +68,6 @@ use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::StageTableInfo;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
@@ -93,7 +92,6 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 #[cfg(feature = "storage-stage")]
@@ -184,6 +182,7 @@ use crate::sessions::Session;
 use crate::sessions::SessionManager;
 use crate::sessions::query_affect::QueryAffect;
 use crate::sessions::query_ctx_shared::MemoryUpdater;
+use crate::sessions::query_status::Work;
 use crate::spillers;
 use crate::sql::binder::StageResolver;
 use crate::storages::Table;
@@ -207,7 +206,7 @@ pub struct QueryContext {
 impl QueryContext {
     // Each table will create a new QueryContext
     // So partition_queue could be independent in each table context
-    // see `builder_join.rs` for more details
+    // see `PipelineBuilder::create_sub_pipeline_builder` for more details
     pub fn create_from(other: &QueryContext) -> Arc<QueryContext> {
         QueryContext::create_from_shared(other.shared.clone())
     }
@@ -615,6 +614,69 @@ impl QueryContext {
 
     pub fn next_exchange_generation(&self) {
         self.shared.next_exchange_generation()
+    }
+
+    /// Shows `scope` in front of the status of the query until the guard is dropped.
+    pub fn enter_status_scope(&self, scope: String) -> impl Drop + Send + use<> {
+        struct Guard(Arc<QueryContextShared>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.status.pop_scope();
+            }
+        }
+        self.shared.status.push_scope(scope);
+        Guard(self.shared.clone())
+    }
+
+    /// Announces the blocks that the query is about to read and write: the status shows how
+    /// far it is until the guard is dropped, and clients get the total for their progress bar.
+    /// `total.rows` is 0 if it is not known.
+    pub fn track_work(
+        &self,
+        blocks: usize,
+        total: ProgressValues,
+    ) -> impl Drop + Send + Sync + use<> {
+        struct Guard(Arc<QueryContextShared>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.status.set_work(None);
+            }
+        }
+        self.incr_total_scan_value(total.clone());
+        self.shared.status.set_work(Some(Work::start(
+            blocks,
+            total.rows,
+            self.get_scan_progress_value(),
+            self.get_write_progress_value(),
+        )));
+        Guard(self.shared.clone())
+    }
+
+    /// Takes back what maintenance after a write added to the total of the write.
+    pub fn restore_total_scan_value(&self, value: &ProgressValues) {
+        self.shared.total_scan_values.set(value);
+    }
+
+    pub fn enter_round_scoped_remote_errors(&self) -> impl Drop + Send + use<> {
+        struct Guard(Arc<QueryContextShared>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0
+                    .round_scoped_remote_errors
+                    .store(self.1, Ordering::Release);
+            }
+        }
+        let prev = self
+            .shared
+            .round_scoped_remote_errors
+            .swap(true, Ordering::AcqRel);
+        Guard(self.shared.clone(), prev)
+    }
+
+    pub fn is_round_scoped_remote_errors(&self) -> bool {
+        self.shared
+            .round_scoped_remote_errors
+            .load(Ordering::Acquire)
     }
 
     pub fn reset_remote_nodes_memory_usage(&self) {

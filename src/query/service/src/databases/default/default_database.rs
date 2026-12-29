@@ -54,7 +54,6 @@ use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpdateDatabaseOptionsReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
-use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_meta_client::types::SeqV;
 use log::warn;
 
@@ -96,12 +95,6 @@ impl DefaultDatabase {
         .into()
     }
 
-    /// The table a name lookup finds. The hidden table of a SECONDARY index is reached only
-    /// through its index, by ID: name lookups and listings of a database leave it out.
-    pub fn visible_by_name(table_niv: Option<TableNIV>) -> Option<TableNIV> {
-        table_niv.filter(|niv| !niv.value().is_secondary_index_table())
-    }
-
     pub fn try_create(ctx: DatabaseContext, db_info: DatabaseInfo) -> Result<Box<dyn Database>> {
         Ok(Box::new(Self { ctx, db_info }))
     }
@@ -137,7 +130,6 @@ impl DefaultDatabase {
 
         Ok(name_id_metas
             .into_iter()
-            .filter(|(_, _, meta)| !meta.data.is_secondary_index_table())
             .map(|(name, id, meta)| Arc::new(Self::table_info(self.get_db_name(), &name, id, meta)))
             .collect())
     }
@@ -168,7 +160,7 @@ impl Database for DefaultDatabase {
             .await
             .map_err(meta_service_error)?;
 
-        let Some(table_niv) = Self::visible_by_name(table_niv) else {
+        let Some(table_niv) = table_niv else {
             return Err(Self::unknown_table_error(self.get_db_name(), table_name));
         };
 
@@ -192,7 +184,6 @@ impl Database for DefaultDatabase {
         // An explicitly requested table history must still report load failures.
         metas
             .into_iter()
-            .filter(|(_, meta)| !meta.data.is_secondary_index_table())
             .map(|(id, meta)| {
                 let info = Self::table_info(self.get_db_name(), table_name, id, meta);
                 self.get_table_by_info(&info)
@@ -232,9 +223,7 @@ impl Database for DefaultDatabase {
         let table_infos = metas
             .into_iter()
             // A table dropped since it was listed keeps its metadata until it is vacuumed.
-            .filter(|(_, _, meta)| {
-                meta.data.drop_on.is_none() && !meta.data.is_secondary_index_table()
-            })
+            .filter(|(_, _, meta)| meta.data.drop_on.is_none())
             .map(|(name, id, meta)| Self::table_info(self.get_db_name(), &name, id, meta))
             .filter(|info| keep.keep(info))
             .map(Arc::new)
@@ -257,7 +246,6 @@ impl Database for DefaultDatabase {
         // Explicit lookups must still report a table that cannot be loaded.
         table_infos
             .iter()
-            .filter(|info| !info.meta.is_secondary_index_table())
             .map(|info| self.get_table_by_info(info))
             .collect()
     }
@@ -281,7 +269,7 @@ impl Database for DefaultDatabase {
             )
             .await?
             .into_iter()
-            .filter(|i| i.value().drop_on.is_some() && !i.value().is_secondary_index_table())
+            .filter(|i| i.value().drop_on.is_some())
             .map(|niv| {
                 let (name, id, meta) = niv.unpack();
                 Arc::new(Self::table_info(

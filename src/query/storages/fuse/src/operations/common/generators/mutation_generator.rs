@@ -15,6 +15,8 @@
 databend_common_tracing::register_module_tag!("[SINK-COMMIT]");
 
 use std::any::Any;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
@@ -27,16 +29,32 @@ use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_metrics::storage::*;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
+use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 use log::info;
+use parking_lot::Mutex;
 
 use crate::operations::common::ConflictResolveContext;
 use crate::operations::common::SnapshotGenerator;
 use crate::statistics::TableStatsGenerator;
 use crate::statistics::merge_statistics;
 use crate::statistics::reducers::deduct_statistics_mut;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshCommitOutcome {
+    InPlaceNoSnapshot,
+    SupersededNoop,
+    Committed {
+        snapshot_location: String,
+        direct: bool,
+        superseded: HashSet<usize>,
+        replaced_segments: HashMap<String, Location>,
+    },
+}
+
+pub type RefreshCommitReceipt = Arc<Mutex<Option<RefreshCommitOutcome>>>;
 
 #[derive(Clone)]
 pub struct MutationGenerator {
@@ -47,6 +65,7 @@ pub struct MutationGenerator {
     logical_change_delta: (u64, u64),
     expected_indexes: Vec<TableIndex>,
     expected_stored_columns: Vec<(ColumnId, String)>,
+    refresh_commit_receipt: Option<RefreshCommitReceipt>,
 }
 
 impl MutationGenerator {
@@ -58,6 +77,7 @@ impl MutationGenerator {
             logical_change_delta: (0, 0),
             expected_indexes: Vec::new(),
             expected_stored_columns: Vec::new(),
+            refresh_commit_receipt: None,
         }
     }
 
@@ -72,6 +92,59 @@ impl MutationGenerator {
     ) -> Self {
         self.expected_stored_columns = expected_stored_columns;
         self
+    }
+
+    pub fn with_refresh_commit_receipt(mut self, receipt: Option<RefreshCommitReceipt>) -> Self {
+        self.refresh_commit_receipt = receipt;
+        self
+    }
+
+    pub fn record_refresh_outcome(&self, outcome: RefreshCommitOutcome) {
+        if let Some(receipt) = &self.refresh_commit_receipt {
+            *receipt.lock() = Some(outcome);
+        }
+    }
+
+    pub fn prepare_committed_refresh(
+        &self,
+        snapshot: &TableSnapshot,
+        snapshot_location: &str,
+    ) -> Option<(RefreshCommitReceipt, RefreshCommitOutcome)> {
+        let receipt = self.refresh_commit_receipt.as_ref()?.clone();
+        let snap_segs: HashSet<&Location> = snapshot.segments.iter().collect();
+        let base_segs = self.base_snapshot.segments();
+        let mut superseded = HashSet::new();
+        let mut replaced_segments = HashMap::new();
+        let mut record = |idx: usize, new_loc: &Location| {
+            if snap_segs.contains(new_loc) {
+                if let Some(old_loc) = base_segs.get(idx) {
+                    replaced_segments.insert(old_loc.0.clone(), new_loc.clone());
+                }
+            } else {
+                superseded.insert(idx);
+            }
+        };
+        match &self.conflict_resolve_ctx {
+            ConflictResolveContext::RefreshSegments(r) => {
+                for (&idx, committed) in r {
+                    record(idx, &committed.location);
+                }
+            }
+            ConflictResolveContext::ModifiedSegmentExistsInLatest(c) => {
+                for (&idx, loc) in &c.replaced_segments {
+                    record(idx, loc);
+                }
+            }
+            _ => return None,
+        }
+        let direct = snapshot.prev_snapshot_id == self.base_snapshot.snapshot_id()
+            && snapshot.segments.len() == base_segs.len();
+        Some((receipt, RefreshCommitOutcome::Committed {
+            snapshot_location: snapshot_location.into(),
+            direct,
+            superseded,
+            replaced_segments,
+        }))
     }
 }
 
@@ -97,14 +170,6 @@ impl SnapshotGenerator for MutationGenerator {
     }
 
     fn validate_commit(&self, table_info: &TableInfo) -> Result<()> {
-        // DROP INDEX drops the hidden table of a SECONDARY index; creating the index again
-        // binds a new one. Either way the rewrite belongs to an index that is gone.
-        if table_info.meta.is_secondary_index_table() && table_info.meta.drop_on.is_some() {
-            return Err(ErrorCode::UnresolvableConflict(format!(
-                "index table {} was dropped with its SECONDARY index",
-                table_info.desc
-            )));
-        }
         let indexes = &table_info.meta.indexes;
         for expected in &self.expected_indexes {
             let unchanged = indexes.get(&expected.name).is_some_and(|cur| {
@@ -259,12 +324,10 @@ impl SnapshotGenerator for MutationGenerator {
                 ) && !is_materialized_view_engine(&table_info.meta.engine)
                 {
                     // for compaction, a basic but very important verification:
-                    // the number of rows should be the same, except for rows
-                    // dropped by the table TTL or by a SECONDARY index rewrite.
+                    // the number of rows should be the same, except the rows
+                    // deleted by the table TTL, counted where they are removed.
                     assert_eq!(
-                        ctx.merged_statistics.row_count
-                            + ctx.filtered_rows
-                            + self.logical_change_delta.1,
+                        ctx.merged_statistics.row_count + self.logical_change_delta.1,
                         ctx.removed_statistics.row_count
                     );
                 }

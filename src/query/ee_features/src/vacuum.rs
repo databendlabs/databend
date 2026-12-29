@@ -28,6 +28,13 @@ pub type VacuumDropTablesResult = Result<HashSet<u64>>;
 
 #[async_trait::async_trait]
 pub trait VacuumHandler: Sync + Send + 'static {
+    async fn vacuum_secondary_index(
+        &self,
+        table: &dyn Table,
+        ctx: Arc<dyn TableContext>,
+        version: &str,
+    ) -> Result<()>;
+
     async fn do_vacuum2(
         &self,
         table: &dyn Table,

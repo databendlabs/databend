@@ -50,7 +50,6 @@ use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
@@ -72,13 +71,14 @@ use databend_common_expression::BLOCK_NAME_COLUMN_ID;
 use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
+use databend_common_expression::SEGMENT_NAME_COLUMN_ID;
+use databend_common_expression::SNAPSHOT_NAME_COLUMN_ID;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -169,7 +169,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
                 let thread_name = std::thread::current().name().unwrap().to_string();
                 GlobalInstance::init_testing(&thread_name);
                 GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-                LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+                LiteLicenseManager::init();
                 SecurityPolicyCacheManager::init().unwrap();
             });
         });
@@ -181,7 +181,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
         INIT_GLOBALS.call_once(|| {
             GlobalInstance::init_production();
             GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-            LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+            LiteLicenseManager::init();
             SecurityPolicyCacheManager::init().expect("init security policy cache manager");
         });
     }
@@ -189,12 +189,13 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
 
 struct LiteLicenseManager;
 
-impl LicenseManager for LiteLicenseManager {
-    fn init(_tenant: String) -> Result<()> {
+impl LiteLicenseManager {
+    fn init() {
         GlobalInstance::set(Arc::new(LicenseManagerSwitch::create(Box::new(Self))));
-        Ok(())
     }
+}
 
+impl LicenseManager for LiteLicenseManager {
     fn instance() -> Arc<Box<dyn LicenseManager>> {
         GlobalInstance::get()
     }
@@ -280,19 +281,24 @@ impl DummyCatalog {
         }
     }
 
+    fn set_table_cluster_key(&self, database: &str, table_name: &str, cluster_key: String) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.cluster_key_v2 = Some((0, cluster_key));
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
     fn add_table_index(&self, req: CreateTableIndexReq) -> Result<()> {
         let mut tables = self.tables.write().unwrap();
         for table in tables.values_mut() {
             if table.get_id() == req.table_id
                 && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
             {
-                if matches!(
-                    req.create_option,
-                    databend_common_meta_app::schema::CreateOption::CreateIfNotExists
-                ) && fake.table_info.meta.indexes.contains_key(&req.name)
-                {
-                    return Ok(());
-                }
                 let mut fake = fake.clone();
                 fake.table_info.meta.indexes.insert(
                     req.name.clone(),
@@ -399,17 +405,26 @@ impl Table for FakeTable {
         }
     }
 
-    // for test MERGE INTO, DELETE with `_block_name`, and Fuse search/vector internal columns
+    // for test MERGE INTO, DELETE with `_block_name`, `_segment_name` or `_snapshot_name`,
+    // and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
-        column_id == ROW_ID_COLUMN_ID
-            || column_id == BLOCK_NAME_COLUMN_ID
-            || (self.support_index()
-                && column_id >= VECTOR_SCORE_COLUMN_ID
-                && column_id != CHANGE_ROW_ID_COLUMN_ID)
+        matches!(
+            column_id,
+            ROW_ID_COLUMN_ID
+                | BLOCK_NAME_COLUMN_ID
+                | SEGMENT_NAME_COLUMN_ID
+                | SNAPSHOT_NAME_COLUMN_ID
+        ) || (self.support_index()
+            && column_id >= VECTOR_SCORE_COLUMN_ID
+            && column_id != CHANGE_ROW_ID_COLUMN_ID)
     }
 
     fn support_index(&self) -> bool {
         self.table_info.engine().eq_ignore_ascii_case("FUSE")
+    }
+
+    fn cluster_key_meta(&self) -> Option<(u32, String)> {
+        self.table_info.meta.cluster_key_meta()
     }
 
     fn change_tracking_enabled(&self) -> bool {
@@ -1558,6 +1573,21 @@ impl LiteTableContext {
                     self.default_catalog
                         .set_table_engine(&database, &table_name, "FUSE");
                 }
+                if let Some(cluster_by) = stmt.cluster_by
+                    && !cluster_by.cluster_exprs.is_empty()
+                {
+                    let cluster_key = format!(
+                        "({})",
+                        cluster_by
+                            .cluster_exprs
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    self.default_catalog
+                        .set_table_cluster_key(&database, &table_name, cluster_key);
+                }
                 Ok(())
             }
             Statement::CreateTableIndex(_) => {
@@ -1576,7 +1606,6 @@ impl LiteTableContext {
                     column_ids: p.column_ids,
                     sync_creation: p.sync_creation,
                     options: p.index_options,
-                    index_table: None,
                 })
             }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
@@ -2163,21 +2192,6 @@ impl TableContextRuntimeFilter for LiteTableContext {
     }
 
     fn get_runtime_filters(&self, _id: usize) -> Vec<RuntimeFilterEntry> {
-        vec![]
-    }
-
-    fn get_bloom_runtime_filter_with_id(
-        &self,
-        _id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
-        vec![]
-    }
-
-    fn get_inlist_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        vec![]
-    }
-
-    fn get_min_max_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
         vec![]
     }
 

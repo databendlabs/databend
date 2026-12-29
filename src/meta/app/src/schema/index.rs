@@ -75,6 +75,7 @@ pub enum MarkedDeletedIndexType {
     VECTOR = 4,
     SPATIAL = 5,
     BLOOM = 6,
+    SECONDARY = 7,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

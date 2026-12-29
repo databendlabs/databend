@@ -21,7 +21,6 @@ use bytes::Buf;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableIndex;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableMeta;
 use log::info;
 use log::warn;
@@ -179,13 +178,7 @@ impl SnapshotHintWriter<'_> {
         let hint = SnapshotHint {
             snapshot_full_path: last_snapshot_path,
             entity_comments: EntityComments::from(table_meta),
-            // Older ATTACH readers cannot deserialize the Secondary variant.
-            indexes: table_meta
-                .indexes
-                .iter()
-                .filter(|(_, index)| index.index_type != TableIndexType::Secondary)
-                .map(|(name, index)| (name.clone(), index.clone()))
-                .collect(),
+            indexes: table_meta.indexes.clone(),
         };
 
         let mut bytes = vec![];

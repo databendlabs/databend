@@ -51,7 +51,7 @@ impl PartitionBucket {
             let mut accumulated = 0usize;
             let mut split_idx = None;
             for (idx, block) in self.blocks.iter().enumerate() {
-                accumulated += block.memory_size();
+                accumulated += block.stored_memory_size();
                 if accumulated > threshold {
                     split_idx = Some(idx);
                     break;
@@ -62,8 +62,15 @@ impl PartitionBucket {
             };
             let remain = self.blocks.split_off(idx + 1);
             let emitted = mem::replace(&mut self.blocks, remain);
-            let emitted_size = emitted.iter().map(|b| b.memory_size()).sum::<usize>();
-            self.size = self.blocks.iter().map(|b| b.memory_size()).sum::<usize>();
+            let emitted_size = emitted
+                .iter()
+                .map(|b| b.stored_memory_size())
+                .sum::<usize>();
+            self.size = self
+                .blocks
+                .iter()
+                .map(|b| b.stored_memory_size())
+                .sum::<usize>();
             batches.push(BlockBatch::create_block(emitted));
             if emitted_size == 0 {
                 break;
@@ -200,7 +207,7 @@ impl Processor for LimitFileSizeProcessor {
             .partitions
             .entry(partition)
             .or_insert_with(PartitionBucket::new);
-        bucket.size += block.memory_size();
+        bucket.size += block.stored_memory_size();
         bucket.blocks.push(block);
         if bucket.size > self.threshold {
             let batches = bucket.drain_ready_batches(self.threshold);

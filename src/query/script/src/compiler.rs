@@ -39,7 +39,6 @@ use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::UnaryOperator;
-use databend_common_ast::span::merge_span;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::VisitorMut;
 use databend_common_ast::visit::WalkMut;
@@ -51,6 +50,8 @@ use crate::ir::IterRef;
 use crate::ir::LabelRef;
 use crate::ir::Ref;
 use crate::ir::ScriptIR;
+use crate::ir::ScriptVarRef;
+use crate::ir::ScriptVarSource;
 use crate::ir::SetRef;
 use crate::ir::StatementTemplate;
 use crate::ir::VarRef;
@@ -379,7 +380,7 @@ impl Compiler {
     fn compile_expr(&mut self, expr: &Expr, to_var: VarRef) -> Result<Vec<ScriptIR>> {
         let mut output = vec![];
 
-        let (mut lines, expr) = self.quote_expr(expr)?;
+        let (mut lines, expr, names) = self.quote_expr(expr)?;
         output.append(&mut lines);
 
         // QUERY 'SELECT <expr>', expr_result
@@ -407,7 +408,8 @@ impl Compiler {
             offset: None,
             ignore_result: false,
         }));
-        let stmt = StatementTemplate::new(expr.whole_span(), select_stmt);
+        let stmt =
+            StatementTemplate::new(expr.whole_span(), select_stmt).with_script_var_refs(names);
         let set_ref = SetRef::new_internal(expr.span(), "expr_result", &mut self.ref_allocator);
         output.push(ScriptIR::Query {
             stmt,
@@ -452,10 +454,18 @@ impl Compiler {
         };
 
         // QUERY 'SELECT * FROM generate_series(<start>, <end>, <step>)', for_index_set
-        let (mut lines, lower_bound) = self.quote_expr(lower_bound)?;
+        let (mut lines, lower_bound, mut names) = self.quote_expr(lower_bound)?;
         output.append(&mut lines);
-        let (mut lines, upper_bound) = self.quote_expr(upper_bound)?;
+        let (mut lines, upper_bound, upper_names) = self.quote_expr(upper_bound)?;
         output.append(&mut lines);
+        for name in upper_names {
+            if !names
+                .iter()
+                .any(|n| n.table == name.table && n.column == name.column)
+            {
+                names.push(name);
+            }
+        }
         let (start, end, step) = if is_reverse {
             (upper_bound, lower_bound, -1)
         } else {
@@ -500,7 +510,7 @@ impl Compiler {
             offset: None,
             ignore_result: false,
         }));
-        let stmt = StatementTemplate::new(variable.span, select_stmt);
+        let stmt = StatementTemplate::new(variable.span, select_stmt).with_script_var_refs(names);
         let to_set = SetRef::new_internal(variable.span, "for_index_set", &mut self.ref_allocator);
         output.push(ScriptIR::Query {
             stmt,
@@ -860,44 +870,43 @@ impl Compiler {
         Ok(())
     }
 
-    /// Reject names in nested SQL that older versions resolved to script
-    /// variables, so they cannot silently change meaning now that nested SQL
-    /// follows SQL name resolution.
-    fn check_nested_sql_column_ref(&self, expr: &Expr) -> Result<()> {
+    /// A bare variable name or `r.col` of a row variable. `IDENTIFIER(:v)` is none.
+    fn script_var_ref(&self, expr: &Expr) -> Option<ScriptVarRef> {
         let Expr::ColumnRef {
-            span,
             column:
                 ColumnRef {
                     database: None,
                     table,
                     column: ColumnID::Name(column),
                 },
+            ..
         } = expr
         else {
-            return Ok(());
+            return None;
         };
-
-        match table {
-            None if matches!(self.lookup_ref(column), Ok(RefItem::Var(_))) => {
-                let name = self.normalize_ident(column);
-                Err(ErrorCode::ScriptSemanticError(format!(
-                    "`{name}` is ambiguous in a subquery: use `:{name}` for the \
-                     script variable, or qualify the column with its table name"
-                ))
-                .set_span(*span))
-            }
-            Some(iter) if matches!(self.lookup_ref(iter), Ok(RefItem::Iter(_))) => {
-                let span = merge_span(*span, column.span);
-                let iter = self.normalize_ident(iter);
-                let column = self.normalize_ident(column);
-                Err(ErrorCode::ScriptSemanticError(format!(
-                    "`{iter}.{column}` is ambiguous in a subquery: assign `{iter}.{column}` \
-                     to a variable and use it as `:var`, or use a table alias other than `{iter}`"
-                ))
-                .set_span(span))
-            }
-            _ => Ok(()),
+        let plain = |ident: &Identifier| ident.ident_type == IdentifierType::None;
+        if !plain(column) || table.as_ref().is_some_and(|table| !plain(table)) {
+            return None;
         }
+
+        let value = match table {
+            None => match self.lookup_ref(column) {
+                Ok(RefItem::Var(var)) => ScriptVarSource::Var(var),
+                _ => return None,
+            },
+            Some(table) => match self.lookup_ref(table) {
+                Ok(RefItem::Iter(iter)) => ScriptVarSource::Column {
+                    iter,
+                    column: ColumnAccess::Name(self.normalize_ident(column).0),
+                },
+                _ => return None,
+            },
+        };
+        Some(ScriptVarRef {
+            table: table.as_ref().map(|table| table.name.clone()),
+            column: column.name.clone(),
+            value,
+        })
     }
 
     fn compile_sql_statement(
@@ -1099,10 +1108,12 @@ impl Compiler {
         Err(ErrorCode::ScriptSemanticError("not in a loop".to_string()).set_span(span))
     }
 
-    fn quote_expr(&mut self, expr: &Expr) -> Result<(Vec<ScriptIR>, Expr)> {
+    /// Quote `expr`, also returning the script variable references of its nested SQL.
+    fn quote_expr(&mut self, expr: &Expr) -> Result<(Vec<ScriptIR>, Expr, Vec<ScriptVarRef>)> {
         struct QuoteVisitor<'a> {
             compiler: &'a mut Compiler,
             output: Vec<ScriptIR>,
+            script_var_refs: Vec<ScriptVarRef>,
             query_depth: usize,
         }
 
@@ -1124,7 +1135,16 @@ impl Compiler {
                 if self.query_depth > 0 {
                     // Nested SQL uses the same quoting rules as RESULTSET/RETURN TABLE:
                     // bare names stay SQL names, `:var` is a script variable.
-                    self.compiler.check_nested_sql_column_ref(expr)?;
+                    if let Some(name) = self.compiler.script_var_ref(expr) {
+                        if !self
+                            .script_var_refs
+                            .iter()
+                            .any(|n| n.table == name.table && n.column == name.column)
+                        {
+                            self.script_var_refs.push(name);
+                        }
+                        mark_script_var_ref(expr);
+                    }
                     self.compiler.rewrite_sql_hole_expr(expr)?;
                     return Ok(VisitControl::Continue);
                 }
@@ -1207,11 +1227,12 @@ impl Compiler {
         let mut visitor = QuoteVisitor {
             compiler: self,
             output: vec![],
+            script_var_refs: vec![],
             query_depth: 0,
         };
         expr.walk_mut(&mut visitor)?;
 
-        Ok((visitor.output, expr))
+        Ok((visitor.output, expr, visitor.script_var_refs))
     }
 }
 
@@ -1310,5 +1331,18 @@ fn wrap_is_true(expr: Expr) -> Expr {
             window: None,
             lambda: None,
         },
+    }
+}
+
+fn mark_script_var_ref(expr: &mut Expr) {
+    if let Expr::ColumnRef {
+        column: ColumnRef {
+            column: ColumnID::Name(column),
+            ..
+        },
+        ..
+    } = expr
+    {
+        column.ident_type = IdentifierType::ScriptVarRef;
     }
 }

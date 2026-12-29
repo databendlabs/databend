@@ -226,7 +226,7 @@ where
         DistinctOrNullCombinator(combinator),
         signature,
         metadata,
-        nested,
+        Box::new(nested),
         &state,
         distinct_args_type[0].clone(),
     )
@@ -240,10 +240,10 @@ impl<C: Combinator> Combinator for DistinctOrNullCombinator<C> {
         signature: AggregateSignature,
         metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         let state = state.with_null_flag();
-        let eval = MultiArgSkipNullEval::new(MultiArgOrNullEval::new(eval));
+        let eval = Box::new(MultiArgSkipNullEval::new(MultiArgOrNullEval::new(eval)));
         self.0.create::<ORDERED>(signature, metadata, state, eval)
     }
 }

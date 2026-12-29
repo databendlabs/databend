@@ -50,7 +50,7 @@ pub struct BatchReadPlan {
 impl BatchReadPlan {
     pub fn convert(&self, batch: &RecordBatch) -> Result<DataBlock> {
         let batch = self.transformer.transform_record_batch(batch)?;
-        DataBlock::from_record_batch(&self.data_schema, &batch)
+        DataBlock::from_foreign_record_batch(&self.data_schema, &batch)
     }
 }
 
@@ -61,7 +61,7 @@ pub fn transform_record_batch(
 ) -> Result<DataBlock> {
     match read_plan {
         Some(plan) => plan.convert(batch),
-        None => DataBlock::from_record_batch(data_schema, batch),
+        None => DataBlock::from_foreign_record_batch(data_schema, batch),
     }
 }
 

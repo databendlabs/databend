@@ -43,39 +43,52 @@ pub async fn read_parquet_schema_async_rs(
     infer_schema_with_extension(meta.file_metadata())
 }
 
-pub fn infer_schema_with_extension(meta: &FileMetaData) -> Result<ArrowSchema> {
-    let mut arrow_schema = parquet_to_arrow_schema(meta.schema_descr(), meta.key_value_metadata())?;
-    // Convert data types to extension types using meta information.
-    // Mainly used for types such as Variant and Bitmap,
-    // as they have the same physical type as String.
-    if let Some(metas) = meta.key_value_metadata() {
-        let mut new_fields = Vec::with_capacity(arrow_schema.fields.len());
-        for field in arrow_schema.fields.iter() {
-            let mut new_field = field.clone();
-            for meta in metas {
-                match &meta.value {
-                    Some(ty) if field.name() == &meta.key => {
-                        let f = arrow_schema::Field::new(
-                            field.name(),
-                            field.data_type().clone(),
-                            field.is_nullable(),
-                        )
-                        .with_metadata(HashMap::from([(
-                            EXTENSION_KEY.to_string(),
-                            ty.to_string(),
-                        )]));
-                        new_field = Arc::new(f);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            new_fields.push(new_field);
-        }
-        arrow_schema = ArrowSchema::new_with_metadata(new_fields, arrow_schema.metadata);
-    }
+/// The extension types that Parquet files unloaded by Databend from #12002 until #16386 name in
+/// their key-value metadata, under the name of each column of such a type. Those files have no
+/// `ARROW:schema` that carries the types. The names are those files' format, so they are kept
+/// here as written then rather than taken from the extension types Databend writes now.
+const LEGACY_EXTENSION_TYPES: [&str; 6] = [
+    "EmptyArray",
+    "EmptyMap",
+    "Variant",
+    "Bitmap",
+    "Geometry",
+    "Geography",
+];
 
-    Ok(arrow_schema)
+/// The Arrow schema of a Parquet file with the extension types of Databend: those its
+/// `ARROW:schema` carries, and for a column without one, a legacy key-value entry named after
+/// the column whose value is one of [`LEGACY_EXTENSION_TYPES`]. Other key-value entries are the
+/// metadata of other writers, whatever their keys.
+pub fn infer_schema_with_extension(meta: &FileMetaData) -> Result<ArrowSchema> {
+    let arrow_schema = parquet_to_arrow_schema(meta.schema_descr(), meta.key_value_metadata())?;
+    let mut legacy: HashMap<&str, &str> = HashMap::new();
+    for kv in meta.key_value_metadata().into_iter().flatten() {
+        if let Some(value) = kv.value.as_deref()
+            && LEGACY_EXTENSION_TYPES.contains(&value)
+        {
+            legacy.entry(kv.key.as_str()).or_insert(value);
+        }
+    }
+    if legacy.is_empty() {
+        return Ok(arrow_schema);
+    }
+    let fields = arrow_schema
+        .fields
+        .iter()
+        .map(|field| match legacy.get(field.name().as_str()) {
+            Some(extension) if !field.metadata().contains_key(EXTENSION_KEY) => {
+                let mut metadata = field.metadata().clone();
+                metadata.insert(EXTENSION_KEY.to_string(), extension.to_string());
+                Arc::new(field.as_ref().clone().with_metadata(metadata))
+            }
+            _ => field.clone(),
+        })
+        .collect::<Vec<_>>();
+    Ok(ArrowSchema::new_with_metadata(
+        fields,
+        arrow_schema.metadata,
+    ))
 }
 
 /// Layout of Parquet file
@@ -218,6 +231,7 @@ mod tests {
 
     use crate::parquet::ParquetSchemaTreeNode;
     use crate::parquet::build_parquet_schema_tree;
+    use crate::parquet::infer_schema_with_extension;
 
     #[test]
     fn test_build_parquet_schema_tree() {
@@ -268,5 +282,79 @@ mod tests {
             ParquetSchemaTreeNode::Leaf(5),
         ]);
         assert_eq!(tree, expected_tree);
+    }
+
+    fn file_metadata(
+        schema: &arrow_schema::Schema,
+        key_values: Vec<(&str, &str)>,
+    ) -> parquet::file::metadata::FileMetaData {
+        let schema_descr = ArrowSchemaConverter::new().convert(schema).unwrap();
+        let key_values = key_values
+            .into_iter()
+            .map(|(key, value)| {
+                parquet::file::metadata::KeyValue::new(key.to_string(), value.to_string())
+            })
+            .collect();
+        parquet::file::metadata::FileMetaData::new(
+            1,
+            0,
+            None,
+            Some(key_values),
+            std::sync::Arc::new(schema_descr),
+            None,
+        )
+    }
+
+    fn extension(schema: &arrow_schema::Schema, name: &str) -> Option<String> {
+        schema
+            .field_with_name(name)
+            .unwrap()
+            .metadata()
+            .get(databend_common_expression::converts::arrow::EXTENSION_KEY)
+            .cloned()
+    }
+
+    /// A legacy unloaded file names an extension type by a key-value entry under the column name.
+    /// Entries of other writers that happen to share a column name are not extension types.
+    #[test]
+    fn test_legacy_key_value_extension_types() {
+        use arrow_schema::DataType;
+        use arrow_schema::Field;
+        use arrow_schema::Schema;
+
+        let schema = Schema::new(vec![
+            Field::new("v", DataType::Binary, true),
+            Field::new("description", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, true),
+        ]);
+        let meta = file_metadata(&schema, vec![
+            ("v", "Variant"),
+            ("description", "free text written by another tool"),
+            ("id", "primary key"),
+        ]);
+        let inferred = infer_schema_with_extension(&meta).unwrap();
+        assert_eq!(extension(&inferred, "v").as_deref(), Some("Variant"));
+        assert_eq!(extension(&inferred, "description"), None);
+        assert_eq!(extension(&inferred, "id"), None);
+    }
+
+    /// The extension type an `ARROW:schema` carries is kept over a legacy key-value entry.
+    #[test]
+    fn test_arrow_schema_extension_type_is_kept() {
+        use arrow_schema::DataType;
+        use arrow_schema::Field;
+        use arrow_schema::Schema;
+
+        let schema = Schema::new(vec![
+            Field::new("b", DataType::LargeBinary, true)
+                .with_metadata([("Extension".to_string(), "Bitmap".to_string())].into()),
+        ]);
+        let arrow_schema = parquet::arrow::encode_arrow_schema(&schema);
+        let meta = file_metadata(&schema, vec![
+            (parquet::arrow::ARROW_SCHEMA_META_KEY, &arrow_schema),
+            ("b", "Variant"),
+        ]);
+        let inferred = infer_schema_with_extension(&meta).unwrap();
+        assert_eq!(extension(&inferred, "b").as_deref(), Some("Bitmap"));
     }
 }

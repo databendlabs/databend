@@ -14,6 +14,5 @@
 
 mod inverted_index;
 mod ngram_index;
-mod secondary_index;
 mod spatial_index;
 mod vector_index;

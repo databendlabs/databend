@@ -12,89 +12,59 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One attempt of `REFRESH INDEX`: bind the hidden table, align the directory with the base
-//! table snapshot, and commit the index rows and the new directory in one snapshot.
+//! Align the block directory with the base snapshot and publish it with the posting runs.
 
-use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
-use databend_common_catalog::catalog::Catalog;
+use databend_common_base::runtime::GlobalQueryRuntime;
+use databend_common_base::runtime::ThreadTracker;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
-use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
-use databend_common_license::license::Feature::Vacuum;
-use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_common_meta_app::schema::DatabaseType;
-use databend_common_meta_app::schema::SecondaryIndexBinding;
-use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
-use databend_common_meta_app::schema::TableInfo;
-use databend_common_meta_app::schema::secondary_index_table_name;
-use databend_enterprise_features::vacuum::get_vacuum_handler;
+use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexHead;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexUpdate;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
-use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::Location;
-use databend_storages_common_table_meta::meta::Statistics;
-use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use futures::future::try_join_all;
 use log::info;
-use log::warn;
-use opendal::Operator;
 use uuid::Uuid;
 
+use super::IndexObject;
+use super::IndexWrite;
+use super::index_version;
+use super::validate_snapshot;
 use crate::FuseSegmentFormat;
 use crate::FuseTable;
 use crate::io::FuseCaches;
-use crate::io::MetaWriter;
 use crate::io::SegmentInfoReader;
 use crate::io::TableFiles;
-use crate::operations::ConflictResolveContext;
-use crate::operations::is_auto_vacuum_enabled;
-use crate::operations::set_maintenance_hint;
-use crate::operations::vacuum_tables_from_info;
-use crate::secondary_index::WrittenIndexRows;
-use crate::secondary_index::directory::BlocksReader;
-use crate::secondary_index::directory::BlocksWriter;
-use crate::secondary_index::directory::read_segments;
-use crate::secondary_index::directory::write_segments;
+use crate::secondary_index::IndexWorkers;
 use crate::secondary_index::file_uuid;
 use crate::secondary_index::index_block_id;
-use crate::secondary_index::merge::DirectoryMerger;
-use crate::secondary_index::merge::align_segments;
-use crate::secondary_index::write_tracker::CLEANUP_DRAIN_TIMEOUT;
-use crate::secondary_index::write_tracker::WriteTracker;
+use crate::secondary_index::lsm::build::IndexBlock;
+use crate::secondary_index::lsm::build::index_read_meta;
+use crate::secondary_index::lsm::compaction;
+use crate::secondary_index::lsm::directory::DirectoryMerger;
+use crate::secondary_index::lsm::directory::align_segments;
+use crate::secondary_index::lsm::manifest::Manifest;
+use crate::secondary_index::lsm::parquet::BlocksReader;
+use crate::secondary_index::lsm::parquet::BlocksWriter;
+use crate::secondary_index::lsm::parquet::read_segments;
+use crate::secondary_index::lsm::parquet::write_segments;
+use crate::secondary_index::lsm::serialize;
 use crate::segment_format_from_location;
-use crate::statistics::reducers::merge_statistics_mut;
-
-/// Whether the cluster key ranges of the blocks `a` and `b` summarize overlap, so that a
-/// recluster would merge them; also when either does not tell its range.
-fn key_ranges_overlap(a: &Statistics, b: &Statistics) -> bool {
-    if a.row_count == 0 || b.row_count == 0 {
-        return false;
-    }
-    let (Some(a), Some(b)) = (&a.cluster_stats, &b.cluster_stats) else {
-        return true;
-    };
-    let le = |x: &[Scalar], y: &[Scalar]| {
-        x.iter()
-            .map(Scalar::as_ref)
-            .cmp(y.iter().map(Scalar::as_ref))
-            != Ordering::Greater
-    };
-    a.cluster_key_id != b.cluster_key_id || (le(&a.min, &b.max) && le(&b.min, &a.max))
-}
 
 /// Segments whose metadata is read concurrently.
 const SEGMENT_READ_BATCH: usize = 64;
@@ -103,217 +73,105 @@ fn refresh_error(msg: impl Into<String>) -> ErrorCode {
     ErrorCode::RefreshIndexError(msg.into())
 }
 
-/// The hidden table bound to the SECONDARY index `index` of `base`. Errors unless the index
-/// names a live table that names `base` back.
-pub async fn bind_index_table(
-    ctx: &dyn TableContext,
-    base: &FuseTable,
-    index: &TableIndex,
-) -> Result<Arc<dyn Table>> {
-    let base_info = base.get_table_info();
-    let catalog = ctx.get_catalog(base_info.catalog()).await?;
-    let info = index_table_info(
-        catalog.as_ref(),
-        base.get_id(),
-        index,
-        base_info.database_name()?,
-        base_info.db_type.clone(),
-    )
-    .await?;
-    catalog.get_table_by_info(&info)
+struct Publication {
+    id: SecondaryIndexId,
+    seq: u64,
+    previous: SecondaryIndexHead,
+    write: IndexWrite,
 }
 
-/// The hidden table of `binding`, in database `database` of catalog `catalog`, for automatic
-/// maintenance, which has no base table to start from. Reads both tables by ID, and errors
-/// unless the base table still has the index of the same version bound to the same table.
-pub async fn bind_index_table_by_id(
-    ctx: &dyn TableContext,
-    catalog: &str,
-    database: &str,
-    binding: &SecondaryIndexBinding,
-) -> Result<Arc<dyn Table>> {
-    let catalog = ctx.get_catalog(catalog).await?;
-    let gone = || {
-        refresh_error(format!(
-            "SECONDARY index {} of table {} was dropped or created again",
-            binding.index_name, binding.table_id
-        ))
-    };
-    let base = catalog
-        .get_table_meta_by_id(binding.table_id)
-        .await?
-        .filter(|meta| meta.data.drop_on.is_none())
-        .ok_or_else(gone)?;
-    let index = base
-        .data
-        .indexes
-        .get(&binding.index_name)
-        .filter(|index| {
-            index.index_type == TableIndexType::Secondary
-                && index.version == binding.index_version
-                && index.index_table_id().ok() == Some(binding.index_table_id)
-        })
-        .ok_or_else(gone)?;
-    // A SECONDARY index is only created on tables of a normal database.
-    let db_type = DatabaseType::NormalDB;
-    let info =
-        index_table_info(catalog.as_ref(), binding.table_id, index, database, db_type).await?;
-    catalog.get_table_by_info(&info)
-}
-
-/// The info of the hidden table bound to the SECONDARY index `index` of the table
-/// `base_id` in `catalog`, of the database `database` of type `db_type`.
-async fn index_table_info(
-    catalog: &dyn Catalog,
-    base_id: u64,
-    index: &TableIndex,
-    database: &str,
-    db_type: DatabaseType,
-) -> Result<TableInfo> {
-    let index_table_id = index.index_table_id().map_err(refresh_error)?;
-    let missing = || {
-        refresh_error(format!(
-            "index table {index_table_id} of SECONDARY index {} does not exist",
-            index.name
-        ))
-    };
-    let seq_meta = catalog
-        .get_table_meta_by_id(index_table_id)
-        .await?
-        .ok_or_else(missing)?;
-    if seq_meta.data.drop_on.is_some() {
-        return Err(missing());
-    }
-    if !seq_meta.data.is_secondary_index_table_of(base_id) {
-        return Err(refresh_error(format!(
-            "index table {index_table_id} of SECONDARY index {} does not belong to table {base_id}",
-            index.name,
-        )));
-    }
-    let name = secondary_index_table_name(base_id, &index.version);
-    Ok(TableInfo {
-        ident: TableIdent::new(index_table_id, seq_meta.seq),
-        desc: format!("'{database}'.'{name}'"),
-        name,
-        meta: seq_meta.data,
-        catalog_info: catalog.info(),
-        db_type,
-    })
-}
-
-/// The hidden tables of the SECONDARY indexes of `base` that can be bound.
-pub async fn bound_index_tables(ctx: &dyn TableContext, base: &FuseTable) -> Vec<Arc<dyn Table>> {
-    let mut tables = Vec::new();
-    for index in base.get_table_info().meta.indexes.values() {
-        if index.index_type != TableIndexType::Secondary {
-            continue;
+impl Publication {
+    async fn load(
+        ctx: &dyn TableContext,
+        table: &FuseTable,
+        version: &str,
+        time: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self> {
+        let write = IndexWrite {
+            version: index_version(version)?,
+            time,
+        };
+        let id = SecondaryIndexId {
+            table_id: table.get_id(),
+            version: version.to_owned(),
+        };
+        let catalog = ctx.get_catalog(table.get_table_info().catalog()).await?;
+        let current = catalog
+            .get_secondary_indexes(&ctx.get_tenant(), std::slice::from_ref(&id))
+            .await?
+            .pop()
+            .flatten()
+            .filter(|v| v.seq > 0)
+            .ok_or_else(|| refresh_error("SECONDARY index version no longer exists"))?;
+        if let Some(snapshot) = &current.data.snapshot {
+            validate_snapshot(table, version, snapshot)?;
         }
-        match bind_index_table(ctx, base, index).await {
-            Ok(table) => tables.push(table),
-            Err(e) => warn!(
-                "skip index table of SECONDARY index {} on {}: {e}",
-                index.name,
-                base.get_table_info().desc
-            ),
-        }
-    }
-    tables
-}
-
-/// A block of the base table to build index rows for.
-pub struct IndexBlock {
-    pub block_id: Uuid,
-    pub meta: Arc<BlockMeta>,
-}
-
-/// The parts of `meta` that reading the chunk of the column `column_id` needs. A refresh
-/// holds the meta of each block it indexes until it builds the index rows: of a table of many
-/// columns, the statistics and chunks of the other columns would take most of that memory.
-fn index_read_meta(meta: &BlockMeta, column_id: ColumnId) -> BlockMeta {
-    let chunk_of = |metas: &HashMap<ColumnId, ColumnMeta>| {
-        metas
-            .get(&column_id)
-            .map(|chunk| HashMap::from([(column_id, chunk.clone())]))
-            .unwrap_or_default()
-    };
-    // A split block keeps its groups, so it is read as one; only a group with the
-    // column has a chunk to read.
-    let column_groups = meta
-        .column_groups
-        .iter()
-        .map(|group| ColumnGroupFileMeta {
-            location: group.location.clone(),
-            file_size: group.file_size,
-            leaf_column_metas: chunk_of(&group.leaf_column_metas),
-            bloom: None,
-            compression: group.compression,
+        Ok(Self {
+            id,
+            seq: current.seq,
+            previous: current.data,
+            write,
         })
-        .collect();
-    BlockMeta {
-        row_count: meta.row_count,
-        block_size: meta.block_size,
-        file_size: meta.file_size,
-        col_stats: HashMap::new(),
-        col_metas: chunk_of(&meta.col_metas),
-        cluster_stats: None,
-        partition_stats: None,
-        location: meta.location.clone(),
-        bloom_filter_index_location: None,
-        bloom_filter_index_size: 0,
-        inverted_index_size: None,
-        inverted_index_metas: None,
-        ngram_filter_index_size: None,
-        vector_index_size: None,
-        vector_index_location: None,
-        vector_index_metas: None,
-        spatial_index_size: None,
-        spatial_index_location: None,
-        spatial_stats: None,
-        vector_stats: None,
-        packed_vector_stats: None,
-        virtual_block_meta: None,
-        virtual_path_statistics: None,
-        column_groups,
-        compression: meta.compression,
-        create_on: meta.create_on,
+    }
+
+    async fn publish(
+        &self,
+        ctx: &dyn TableContext,
+        base: &FuseTable,
+        snapshot: SecondaryIndexSnapshot,
+        manifest: &Manifest,
+        submitted: &mut bool,
+    ) -> Result<()> {
+        let catalog = ctx.get_catalog(base.get_table_info().catalog()).await?;
+        base.get_operator()
+            .write(&snapshot.manifest, serialize(manifest)?)
+            .await?;
+        let update = SecondaryIndexUpdate {
+            id: self.id.clone(),
+            seq: self.seq,
+            previous: self.previous.clone(),
+            snapshot,
+            first_write_ms: self.write.time.timestamp_millis(),
+        };
+        *submitted = true;
+        catalog
+            .update_multi_table_meta(&ctx.get_tenant(), UpdateMultiTableMetaReq {
+                secondary_indexes: vec![update],
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
     }
 }
 
-/// What an attempt found: nothing to commit, or a written directory and the blocks of the
-/// base table it covers that have no index rows yet.
-pub enum RefreshPlan {
-    Unchanged,
-    Changed {
-        directory: BlockDirectoryMeta,
-        blocks: Vec<IndexBlock>,
-    },
+struct Prepared {
+    directory: SecondaryIndexSnapshot,
+    manifest: Manifest,
+    blocks: Vec<IndexBlock>,
+    moved: usize,
+    removed: usize,
 }
 
 fn is_definite_meta_rejection(err: &ErrorCode) -> bool {
     matches!(
         err.code(),
         ErrorCode::TABLE_VERSION_MISMATCHED
+            | ErrorCode::UNRESOLVABLE_CONFLICT
             | ErrorCode::UNKNOWN_TABLE_ID
             | ErrorCode::UNKNOWN_TABLE
     )
 }
 
-/// One attempt to refresh a SECONDARY index, pinned to the snapshot of its hidden table and
-/// then to the snapshot of the base table. A conflicting commit discards the attempt; the
-/// caller starts a new one.
+/// Pin the publication before reading the target so a retry cannot move
+/// coverage backwards unless the base table itself was rewound.
 pub struct SecondaryIndexRefresh {
     base: Arc<dyn Table>,
     index: TableIndex,
-    index_table: Arc<dyn Table>,
-    /// The latest snapshot of the hidden table, with the index rows and the directory to extend.
-    previous: Option<Arc<TableSnapshot>>,
+    publication: Publication,
     /// The snapshot of the base table to cover.
     target: Option<Arc<TableSnapshot>>,
     /// The indexed column, as the base table defines it now.
     field: TableField,
-    timestamps: TableMetaTimestamps,
-    /// Per-attempt write tracker for sealing in-flight writes and cleaning up on non-commit.
-    write_tracker: Arc<WriteTracker>,
 }
 
 impl SecondaryIndexRefresh {
@@ -340,14 +198,18 @@ impl SecondaryIndexRefresh {
                 "SECONDARY index {index_name} must have exactly one column"
             )));
         };
-        let index_table = bind_index_table(ctx.as_ref(), fuse, &index).await?;
-        let hidden = FuseTable::try_from_table(index_table.as_ref())?;
+        let publication =
+            Publication::load(ctx.as_ref(), fuse, &index.version, chrono::Utc::now()).await?;
         let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
-        let previous = hidden.read_table_snapshot_with_policy(policy).await?;
         // The target is pinned after the index snapshot, so it is never older than what the
         // directory of that snapshot covers, unless a FLASHBACK of the base table made it so.
         let base = base.refresh(ctx.as_ref()).await?;
         let fuse = FuseTable::try_from_table(base.as_ref())?;
+        if fuse.get_table_info().meta.indexes.get(index_name) != Some(&index) {
+            return Err(refresh_error(
+                "SECONDARY index definition changed during refresh",
+            ));
+        }
         if fuse.is_column_oriented() {
             return Err(refresh_error(
                 "SECONDARY index does not support column-oriented segments",
@@ -378,15 +240,7 @@ impl SecondaryIndexRefresh {
                 .clone(),
             None => field.data_type().clone(),
         };
-        let key_schema = match &previous {
-            Some(previous) => previous.schema.clone(),
-            None => hidden.schema().as_ref().clone(),
-        };
-        let key_type = key_schema
-            .fields()
-            .first()
-            .ok_or_else(|| invalid("its index table has no index key"))?
-            .data_type();
+        let key_type = &publication.previous.key_type;
         if key_type.remove_nullable() != target_type.remove_nullable()
             || key_type.remove_nullable() != field.data_type().remove_nullable()
         {
@@ -395,61 +249,36 @@ impl SecondaryIndexRefresh {
                 field.data_type()
             )));
         }
-        let timestamps = ctx.get_table_meta_timestamps(hidden, previous.clone())?;
         Ok(Self {
             base,
             index,
-            index_table,
-            previous,
+            publication,
             target,
             field,
-            timestamps,
-            write_tracker: WriteTracker::new(),
         })
+    }
+
+    pub(super) fn base_table(&self) -> Arc<dyn Table> {
+        self.base.clone()
     }
 
     pub fn base(&self) -> &FuseTable {
         FuseTable::try_from_table(self.base.as_ref()).unwrap()
     }
 
-    pub fn index_table(&self) -> &FuseTable {
-        FuseTable::try_from_table(self.index_table.as_ref()).unwrap()
-    }
-
-    fn tracked_operator(&self) -> Operator {
-        self.index_table()
-            .get_operator()
-            .layer(self.write_tracker.layer())
-    }
-
-    pub(crate) fn tracked_index_table(&self) -> FuseTable {
-        let mut hidden = self.index_table().clone();
-        hidden.operator = self.tracked_operator();
-        hidden
-    }
-
     pub fn field(&self) -> &TableField {
         &self.field
     }
 
-    pub fn timestamps(&self) -> TableMetaTimestamps {
-        self.timestamps
+    pub(super) fn write(&self) -> IndexWrite {
+        self.publication.write
     }
 
-    /// What automatic maintenance of the hidden table is bound to.
-    pub fn binding(&self) -> SecondaryIndexBinding {
-        SecondaryIndexBinding {
-            table_id: self.base.get_id(),
-            index_name: self.index.name.clone(),
-            index_version: self.index.version.clone(),
-            index_table_id: self.index_table.get_id(),
-        }
-    }
-
-    /// Aligns the directory of the hidden table with the target snapshot. Writes the new
-    /// directory unless the target covers the same segments, and returns the blocks found
-    /// only in segments the old directory does not cover.
-    pub async fn plan(&self, ctx: Arc<dyn TableContext>) -> Result<RefreshPlan> {
+    async fn plan(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        created: &mut Vec<String>,
+    ) -> Result<Option<Prepared>> {
         let mut segments = Vec::new();
         for location in self.target.iter().flat_map(|s| s.segments.iter()) {
             segments.push((file_uuid(&location.0)?, location));
@@ -465,33 +294,30 @@ impl SecondaryIndexRefresh {
         }
         let new_segments = segments.iter().map(|(id, _)| *id).collect::<Vec<_>>();
 
-        let hidden = self.index_table();
-        let operator = self.tracked_operator();
+        let operator = self.base().get_operator();
         // The old directory may be cached by queries; what the refresh reads of it is not
         // read again.
         let cache = FuseCaches::instance()
             .secondary_index
             .with_policy(CachePolicy::READ_ONLY.at_most(ctx.cache_policy()));
-        let old = match &self.previous {
-            None => None,
-            Some(previous) => {
-                let directory = previous.block_directory.as_ref().ok_or_else(|| {
-                    ErrorCode::StorageOther(format!(
-                        "snapshot {} of index table {} has no block directory",
-                        previous.snapshot_id,
-                        hidden.get_table_info().desc
-                    ))
-                })?;
-                let old_segments =
-                    read_segments(&operator, &directory.segments_location, Some(&cache)).await?;
-                if *old_segments.ids == new_segments[..] {
-                    return Ok(RefreshPlan::Unchanged);
-                }
-                Some((directory, old_segments))
+        let previous = self.publication.previous.snapshot.as_ref();
+        let (mut manifest, old_segments) = if let Some(meta) = previous {
+            let segments =
+                read_segments(&operator, &meta.segments_location(), Some(&cache)).await?;
+            if *segments.ids == new_segments[..] {
+                return Ok(None);
             }
+            (
+                Manifest::read(&operator, meta, &cache).await?,
+                Some(segments),
+            )
+        } else {
+            (Manifest::default(), None)
         };
-
-        let old_segments = old.as_ref().map(|(_, s)| &s.ids[..]).unwrap_or_default();
+        let old_segments = old_segments
+            .as_ref()
+            .map(|s| &s.ids[..])
+            .unwrap_or_default();
         let alignment = align_segments(old_segments, &new_segments)?;
         let delta_segments = alignment
             .delta
@@ -501,92 +327,69 @@ impl SecondaryIndexRefresh {
         let delta = self.delta_blocks(ctx.clone(), &delta_segments).await?;
         let delta_ids = delta
             .iter()
-            .map(|(id, idx, _)| (*id, *idx))
+            .map(|(id, idx, pos, _)| (*id, *idx, *pos))
             .collect::<Vec<_>>();
-
-        let generator = hidden.meta_location_generator();
-        let segments_location = generator.gen_block_directory_location(self.timestamps);
-        // Write `segments` first so any error while writing `blocks` can cleanly abort its
-        // multipart upload and delete the unpublished `segments` file without racing cancellation.
-        if let Err(e) = write_segments(&operator, segments_location.clone(), &new_segments).await {
-            self.cleanup_unpublished(ctx.clone()).await;
-            return Err(e);
-        }
-        let merge_result = async {
-            let mut writer = BlocksWriter::create(
+        let mut merger = DirectoryMerger::new(&manifest.directory, &alignment, &delta_ids);
+        if let Some(meta) = previous {
+            let reader = BlocksReader::open(
                 &operator,
-                generator.gen_block_directory_location(self.timestamps),
+                &meta.blocks_location(),
+                meta.blocks_footer_offset,
+                Some(cache),
             )
             .await?;
-            let build = async {
-                let mut merger = DirectoryMerger::new(&alignment.old_to_new, &delta_ids)?;
-                let mut rows = Vec::new();
-                if let Some((directory, _)) = &old {
-                    let reader = BlocksReader::open(
-                        &operator,
-                        &directory.blocks_location,
-                        directory.blocks_footer_offset,
-                        Some(cache.clone()),
-                    )
-                    .await?;
-                    for group in 0..reader.num_row_groups() {
-                        ctx.check_aborting()
-                            .map_err(|e| e.with_context("refreshing a SECONDARY index"))?;
-                        let old_rows = reader.read_row_group(group).await?;
-                        merger.merge_old(&old_rows.ids, &old_rows.segment_idx, &mut rows)?;
-                        writer.push(&rows).await?;
-                        rows.clear();
-                    }
-                }
-                let added = merger.finish(&mut rows);
-                writer.push(&rows).await?;
-                Ok::<_, ErrorCode>(added)
+            for group in 0..reader.num_row_groups() {
+                ctx.check_aborting()
+                    .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
+                let rows = reader.read_row_group(group).await?;
+                merger.merge_old(&rows.ids, &rows.block_seq, &rows.segment_idx)?;
             }
-            .await;
-            let added = match build {
-                Ok(added) => added,
-                Err(e) => {
-                    writer.abort().await;
-                    return Err(e);
-                }
-            };
-            let num_rows = writer.num_rows();
-            let (blocks_location, blocks_footer_offset) = writer.finish().await?;
-            info!(
-                "block directory of index table {}: {} blocks in {} segments, {} to index",
-                hidden.get_table_info().desc,
-                num_rows,
-                new_segments.len(),
-                added.len()
-            );
-            Ok::<_, ErrorCode>((added, blocks_location, blocks_footer_offset))
         }
-        .await;
-        let (added, blocks_location, blocks_footer_offset) = match merge_result {
-            Ok(result) => result,
-            Err(e) => {
-                self.cleanup_unpublished(ctx.clone()).await;
-                return Err(e);
-            }
-        };
-
-        let mut delta = delta.into_iter().map(Some).collect::<Vec<_>>();
-        let blocks = added
+        let merged = merger.finish(manifest.next_block_seq)?;
+        manifest.directory = merged.directory;
+        manifest.next_block_seq = merged.next_block_seq;
+        let generator = self.base().meta_location_generator();
+        let segments_location =
+            generator.gen_secondary_index_location(self.write(), IndexObject::Segments);
+        write_segments(&operator, segments_location.clone(), &new_segments).await?;
+        created.push(segments_location.0.clone());
+        let mut writer = BlocksWriter::create(
+            &operator,
+            generator.gen_secondary_index_location(self.write(), IndexObject::Blocks),
+        )
+        .await?;
+        if let Err(e) = writer.push(&merged.rows).await {
+            writer.abort().await;
+            return Err(e);
+        }
+        let (blocks_location, blocks_footer_offset) = writer.finish().await?;
+        created.push(blocks_location.0.clone());
+        let blocks = merged
+            .added
             .into_iter()
-            .filter_map(|pos| delta[pos].take())
-            .map(|(block_id, _, meta)| IndexBlock { block_id, meta })
+            .map(|(i, seq)| IndexBlock {
+                seq,
+                meta: delta[i].3.clone(),
+            })
             .collect();
-        Ok(RefreshPlan::Changed {
-            directory: BlockDirectoryMeta {
-                segments_location,
-                blocks_location,
+        Ok(Some(Prepared {
+            manifest,
+            blocks,
+            moved: merged.moved,
+            removed: merged.removed,
+            directory: SecondaryIndexSnapshot {
+                format_version: SecondaryIndexSnapshot::VERSION,
+                manifest: generator
+                    .gen_secondary_index_location(self.write(), IndexObject::Manifest)
+                    .0,
+                segments: segments_location.0,
+                blocks: blocks_location.0,
                 blocks_footer_offset,
             },
-            blocks,
-        })
+        }))
     }
 
-    /// `(block_id, new segment_idx, meta)` of every block of `segments`, sorted by block ID,
+    /// `(block_id, new segment_idx, ordinal, meta)` of every block of `segments`, sorted by block ID,
     /// each meta cut to the indexed column (see [`index_read_meta`]).
     ///
     /// The block ID is the UUID of the file the indexed column is stored in, which a partial
@@ -596,7 +399,7 @@ impl SecondaryIndexRefresh {
         &self,
         ctx: Arc<dyn TableContext>,
         segments: &[(u32, &Location)],
-    ) -> Result<Vec<(Uuid, u32, Arc<BlockMeta>)>> {
+    ) -> Result<Vec<(Uuid, u32, u32, Arc<BlockMeta>)>> {
         let base = self.base();
         let column_id = self.field.column_id();
         let is_stored = matches!(self.field.computed_expr(), Some(ComputedExpr::Stored(_)));
@@ -625,7 +428,7 @@ impl SecondaryIndexRefresh {
             }))
             .await?;
             for (segment_idx, metas) in loaded {
-                for meta in metas {
+                for (position, meta) in metas.into_iter().enumerate() {
                     let Some(block_id) = index_block_id(&meta, column_id, is_stored)? else {
                         return Err(refresh_error(format!(
                             "STORED column {0} is not materialized in every block of table {1}, run REFRESH STORED COLUMN {0} ON {1} first",
@@ -636,17 +439,18 @@ impl SecondaryIndexRefresh {
                     blocks.push((
                         block_id,
                         segment_idx,
+                        u32::try_from(position)?,
                         Arc::new(index_read_meta(&meta, column_id)),
                     ));
                 }
             }
         }
-        blocks.sort_by_key(|(id, _, _)| *id);
+        blocks.sort_by_key(|(id, _, _, _)| *id);
         if let Some(pair) = blocks.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(ErrorCode::StorageOther(format!(
                 "blocks {} and {} of table {} have the same block id {}",
-                pair[0].2.location.0,
-                pair[1].2.location.0,
+                pair[0].3.location.0,
+                pair[1].3.location.0,
                 base.get_table_info().desc,
                 pair[0].0
             )));
@@ -654,308 +458,196 @@ impl SecondaryIndexRefresh {
         Ok(blocks)
     }
 
-    /// Best-effort removes all unpublished objects written by this attempt (`_bd/`, `_b/`,
-    /// `_i_b_v2/`, `_hs/`, `_sg/`, `_ss/`) after a confirmed non-commit (pre-Meta failure,
-    /// aborted build pipeline, or definite Meta rejection). Seals against late writes and
-    /// drains in-flight writes before deleting. Never call when the Meta commit outcome is
-    /// ambiguous.
-    pub async fn cleanup_unpublished(&self, ctx: Arc<dyn TableContext>) {
-        let operator = self.index_table().get_operator();
-        self.write_tracker
-            .cleanup_with(CLEANUP_DRAIN_TIMEOUT, |batch| {
-                let ctx = ctx.clone();
-                let operator = operator.clone();
-                async move {
-                    TableFiles::create(ctx, operator)
-                        .remove_file_in_batch(&batch)
-                        .await
+    /// None means that no commit was necessary. Some(0) is a directory-only
+    /// refresh and still schedules dead-file removal and scrub.
+    pub async fn execute(
+        self,
+        ctx: Arc<dyn TableContext>,
+        workers: Arc<dyn IndexWorkers>,
+    ) -> Result<Option<u64>> {
+        GlobalQueryRuntime::instance()
+            .runtime()
+            .spawn(async move {
+                let mut created = Vec::new();
+                let mut submitted = false;
+                let result = self
+                    .execute_inner(ctx.clone(), workers.as_ref(), &mut submitted, &mut created)
+                    .await;
+                if let Err(e) = &result
+                    && (!submitted || is_definite_meta_rejection(e))
+                {
+                    // Late worker outputs and ambiguous commits are left to VACUUM.
+                    let files = TableFiles::create(ctx, self.base().get_operator());
+                    for batch in created.chunks(1000) {
+                        if let Err(err) = files.remove_file_in_batch(batch).await {
+                            log::warn!("failed to remove unpublished SECONDARY index files: {err}");
+                        }
+                    }
                 }
+                result
             })
-            .await;
+            .await?
     }
 
-    /// Commits a snapshot of the hidden table with the index rows `written` adds, if any, and
-    /// `directory`, expecting the version of the hidden table the attempt started from.
-    ///
-    /// Automatic maintenance follows a commit that leaves enough imperfect blocks, as after
-    /// any write, or index rows whose `index_key` ranges overlap: of sorted runs that overlap
-    /// each other, or the rows the hidden table had. Full blocks do not count as imperfect,
-    /// so only the recluster of the maintenance merges such runs.
-    ///
-    /// Fails with `TableVersionMismatched` if another statement committed to the hidden table
-    /// meanwhile; DROP INDEX does too, as it drops the hidden table. The index is checked
-    /// again first, so an attempt that outlives its index ends with an error instead.
-    pub async fn commit(
+    async fn execute_inner(
         &self,
         ctx: Arc<dyn TableContext>,
-        directory: BlockDirectoryMeta,
-        written: Option<WrittenIndexRows>,
-    ) -> Result<()> {
-        let base_info = self.base.get_table_info();
-        let catalog = match ctx.get_catalog(base_info.catalog()).await {
-            Ok(c) => c,
-            Err(e) => {
-                self.cleanup_unpublished(ctx).await;
-                return Err(e);
-            }
+        workers: &dyn IndexWorkers,
+        submitted: &mut bool,
+        created: &mut Vec<String>,
+    ) -> Result<Option<u64>> {
+        let start = Instant::now();
+        let io = || {
+            ThreadTracker::io_stats()
+                .map(|s| s.snapshot())
+                .unwrap_or_default()
         };
-        let latest = match catalog.get_table_meta_by_id(base_info.ident.table_id).await {
-            Ok(latest) => latest,
-            Err(e) => {
-                self.cleanup_unpublished(ctx).await;
-                return Err(e);
-            }
+        let before = io();
+        let Some(Prepared {
+            directory,
+            mut manifest,
+            blocks,
+            moved,
+            removed,
+        }) = self.plan(ctx.clone(), created).await?
+        else {
+            info!(event = "secondary_index.refresh", refreshed_blocks = 0, moved_blocks = 0, removed_blocks = 0,
+                dir_merge_ms = start.elapsed().as_millis() as u64, scan_base_ms = 0, build_sst_ms = 0, commit_ms = 0,
+                sst_bytes_written = 0, sst_count = 0, s3_gets = io().delta_since(&before).read_count, s3_puts = 0;
+                "Secondary index unchanged");
+            return Ok(None);
         };
-        let rebound = latest
-            .as_ref()
-            .and_then(|meta| meta.data.indexes.get(&self.index.name))
-            .is_some_and(|index| {
-                index.version == self.index.version && index.options == self.index.options
-            });
-        if !rebound {
-            self.cleanup_unpublished(ctx).await;
-            return Err(refresh_error(format!(
-                "SECONDARY index {} was dropped or created again during the refresh",
-                self.index.name
-            )));
-        }
-
-        let hidden = self.index_table();
-        let cluster_key_info = hidden.cluster_key_info();
-        let seq = Some(hidden.get_table_info().ident.seq);
-        let previous = self.previous.clone();
-        let mut overlapping = false;
-        let snapshot_res = match written {
-            None => match &previous {
-                Some(previous) => TableSnapshot::try_from_previous(
-                    previous.clone(),
-                    cluster_key_info,
-                    seq,
-                    self.timestamps,
-                ),
-                None => TableSnapshot::try_new(
-                    seq,
-                    None,
-                    hidden.schema().as_ref().clone(),
-                    Default::default(),
-                    vec![],
-                    cluster_key_info,
-                    None,
-                    self.timestamps,
-                ),
-            },
-            Some(written) => {
-                let ConflictResolveContext::AppendOnly((merged, _)) =
-                    written.commit_meta.conflict_resolve_context
-                else {
-                    self.cleanup_unpublished(ctx).await;
-                    return Err(ErrorCode::Internal(
-                        "index rows of a SECONDARY index are not an append",
-                    ));
-                };
-                overlapping = written.sorted_runs > 1
-                    || previous.as_ref().is_some_and(|previous| {
-                        key_ranges_overlap(&previous.summary, &merged.merged_statistics)
-                    });
-                info!(
-                    "index rows of index table {}: {} rows in {} blocks of {} sorted runs, overlapping: {overlapping}",
-                    hidden.get_table_info().desc,
-                    merged.merged_statistics.row_count,
-                    merged.merged_statistics.block_count,
-                    written.sorted_runs
-                );
-                let mut segments = merged.merged_segments;
-                let mut summary = merged.merged_statistics;
-                let mut table_statistics_location = None;
-                if let Some(previous) = &previous {
-                    segments.extend(previous.segments.iter().cloned());
-                    merge_statistics_mut(
-                        &mut summary,
-                        &previous.summary,
-                        cluster_key_info.as_ref(),
-                    );
-                    table_statistics_location = previous.table_statistics_location();
+        let dir_merge_ms = start.elapsed().as_millis() as u64;
+        let refreshed = blocks.len() as u64;
+        let (mut runs, stats) = self.build(ctx.clone(), workers, blocks, created).await?;
+        let sst_bytes_written: u64 = runs
+            .iter()
+            .flat_map(|r| r.files.iter())
+            .map(|file| file.file_size)
+            .sum();
+        let sst_count: usize = runs.iter().map(|r| r.files.len()).sum();
+        if sst_count > 0 {
+            // An initial, single sorted non-overlapping run goes directly to the
+            // matching base level (handling >4 GiB seeds without an immediate
+            // L2->L3 promote/rewrite). Small first batches stay in L0.
+            if manifest.runs.is_empty()
+                && runs.len() == 1
+                && sst_bytes_written >= super::lsm::sst::SST_BYTES as u64
+            {
+                let mut bottom = manifest.base_level.max(2);
+                while sst_bytes_written > super::lsm::compaction::level_capacity(bottom) {
+                    bottom += 1;
                 }
-                TableSnapshot::try_new(
-                    seq,
-                    previous,
-                    hidden.schema().as_ref().clone(),
-                    summary,
-                    segments,
-                    cluster_key_info,
-                    table_statistics_location,
-                    self.timestamps,
-                )
+                manifest.base_level = bottom;
+                runs[0].level = bottom;
             }
-        };
-        let mut snapshot = match snapshot_res {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                self.cleanup_unpublished(ctx).await;
-                return Err(e);
-            }
-        };
-        snapshot.block_directory = Some(directory);
-        let imperfect_blocks = snapshot.summary.block_count - snapshot.summary.perfect_block_count;
-
-        // Write the snapshot and prepare Meta inputs before issuing the Meta RPC: any failure
-        // here is guaranteed unpublished and safe to clean up completely.
-        let hidden_info = hidden.get_table_info();
-        let location_generator = hidden.meta_location_generator();
-        let tracked_operator = self.tracked_operator();
-        let pre_meta = async {
-            let snapshot_location = location_generator
-                .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;
-            snapshot
-                .write_meta(&tracked_operator, &snapshot_location)
-                .await?;
-            let lvt_check = FuseTable::build_table_lvt_check(hidden_info, snapshot.timestamp)?;
-            let hidden_catalog = ctx.get_catalog(hidden_info.catalog()).await?;
-            Ok::<_, ErrorCode>((snapshot_location, lvt_check, hidden_catalog))
+            manifest.runs.extend(runs);
         }
-        .await;
-        let (snapshot_location, lvt_check, hidden_catalog) = match pre_meta {
-            Ok(prepared) => prepared,
-            Err(e) => {
-                self.cleanup_unpublished(ctx).await;
-                return Err(e);
-            }
-        };
-
-        if let Err(e) = hidden
-            .update_table_meta(
-                ctx.as_ref(),
-                hidden_catalog,
-                hidden_info,
-                location_generator,
-                snapshot,
-                snapshot_location,
-                &None,
-                &[],
-                &hidden.get_operator(),
-                lvt_check,
-            )
-            .await
-        {
-            // Clean up only when Meta definitely rejected the commit before applying writes.
-            if is_definite_meta_rejection(&e) {
-                self.cleanup_unpublished(ctx).await;
-            }
-            return Err(e);
-        }
-        set_maintenance_hint(
-            ctx.as_ref(),
-            hidden.get_table_info(),
-            imperfect_blocks,
-            overlapping,
-        );
-        self.purge_history(ctx).await;
-        Ok(())
+        let start = Instant::now();
+        created.push(directory.manifest.clone());
+        self.publication
+            .publish(ctx.as_ref(), self.base(), directory, &manifest, submitted)
+            .await?;
+        let io = io().delta_since(&before);
+        info!(event = "secondary_index.refresh", index = self.index.name.as_str(),
+            refreshed_blocks = refreshed, moved_blocks = moved, removed_blocks = removed,
+            dir_merge_ms = dir_merge_ms, scan_base_ms = stats.scan_base_ms, build_sst_ms = stats.build_sst_ms,
+            commit_ms = start.elapsed().as_millis() as u64, sst_bytes_written = sst_bytes_written, sst_count = sst_count,
+            s3_gets = io.read_count, s3_puts = io.write_count, runs = manifest.runs.len();
+            "Secondary index refreshed");
+        Ok(Some(refreshed))
     }
+}
 
-    /// Vacuums the hidden table after a commit, as a commit of any table does when auto
-    /// vacuum is on: its snapshots are kept for an hour.
-    async fn purge_history(&self, ctx: Arc<dyn TableContext>) {
-        let hidden = self.index_table();
-        let licensed = LicenseManagerSwitch::instance()
-            .check_enterprise_enabled(ctx.get_license_key(), Vacuum)
-            .is_ok();
-        if !licensed || !is_auto_vacuum_enabled(ctx.as_ref(), hidden).unwrap_or(false) {
-            return;
-        }
-        let table_info = hidden.get_table_info().clone();
-        {
-            let txn_mgr = ctx.txn_mgr();
-            let mut txn = txn_mgr.lock();
-            if txn.is_active() {
-                txn.defer_table_purge(table_info);
-                return;
+/// Reapply a completed merge only while every input still belongs to the
+/// latest manifest. Keep its directory and all concurrent new runs.
+pub async fn maintain_index(
+    ctx: Arc<dyn TableContext>,
+    workers: Arc<dyn IndexWorkers>,
+    table: Arc<dyn Table>,
+    version: String,
+) -> Result<()> {
+    GlobalQueryRuntime::instance()
+        .runtime()
+        .spawn(async move {
+            let budget = ctx
+                .get_settings()
+                .get_secondary_index_lsm_compact_budget_bytes()?;
+            if budget == 0 {
+                return Ok(());
             }
-        }
-        if let Err(e) = vacuum_tables_from_info(vec![table_info], ctx, get_vacuum_handler()).await {
-            warn!(
-                "skip vacuum of index table {}: {e}",
-                hidden.get_table_info().desc
-            );
-        }
-    }
+            let cache = FuseCaches::instance()
+                .secondary_index
+                .with_policy(CachePolicy::READ_ONLY.at_most(ctx.cache_policy()));
+            let base = FuseTable::try_from_table(table.as_ref())?;
+            let time = chrono::Utc::now();
+            let mut edits = None;
+            let mut backoff = crate::operations::set_backoff(None, None, None);
+            loop {
+                ctx.check_aborting()
+                    .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
+                let publication = Publication::load(ctx.as_ref(), base, &version, time).await?;
+                if time.timestamp_millis() < publication.previous.gc_before_ms {
+                    return Ok(());
+                }
+                let Some(mut meta) = publication.previous.snapshot.clone() else {
+                    return Ok(());
+                };
+                let op = base.get_operator();
+                let mut manifest = Manifest::read(&op, &meta, &cache).await?;
+                match &edits {
+                    None => {
+                        let changes = compaction::maintain(
+                            &mut manifest,
+                            budget,
+                            workers.as_ref(),
+                            base.get_table_info(),
+                            publication.write,
+                            ctx.get_settings().get_max_threads()? as usize,
+                        )
+                        .await?;
+                        if changes.is_empty() {
+                            return Ok(());
+                        }
+                        edits = Some(changes);
+                    }
+                    Some(changes) => {
+                        for change in changes {
+                            if !change.apply(&mut manifest)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                meta.manifest = base
+                    .meta_location_generator()
+                    .gen_secondary_index_location(publication.write, IndexObject::Manifest)
+                    .0;
+                match publication
+                    .publish(ctx.as_ref(), base, meta, &manifest, &mut false)
+                    .await
+                {
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            ErrorCode::TABLE_VERSION_MISMATCHED | ErrorCode::UNRESOLVABLE_CONFLICT
+                        ) =>
+                    {
+                        let Some(delay) = backoff.next_backoff() else {
+                            return Err(e);
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await?
 }
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::types::NumberScalar;
-    use databend_storages_common_table_meta::meta::ColumnStatistics;
-    use databend_storages_common_table_meta::meta::Compression;
-    use databend_storages_common_table_meta::meta::SingleColumnMeta;
-
     use super::*;
-
-    fn chunk(offset: u64) -> ColumnMeta {
-        ColumnMeta::Parquet(SingleColumnMeta::new(offset, 10, 100))
-    }
-
-    fn block(col_metas: HashMap<ColumnId, ColumnMeta>) -> BlockMeta {
-        let stats = (0..3)
-            .map(|id| {
-                let value = Scalar::Number(NumberScalar::Int32(1));
-                (id, ColumnStatistics::new(value.clone(), value, 0, 4, None))
-            })
-            .collect();
-        BlockMeta::new(
-            100,
-            400,
-            300,
-            stats,
-            col_metas,
-            None,
-            ("1/2/_b/a.parquet".to_string(), 0),
-            Some(("1/2/_i_b_v2/a.parquet".to_string(), 0)),
-            10,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Compression::Zstd,
-            None,
-        )
-    }
-
-    #[test]
-    fn test_index_read_meta_keeps_the_indexed_chunk() {
-        let meta = block((0..3).map(|id| (id, chunk(id as u64 * 10))).collect());
-        let slim = index_read_meta(&meta, 1);
-        assert!(slim.col_stats.is_empty());
-        assert_eq!(slim.col_metas.len(), 1);
-        assert_eq!(slim.column_meta(&1), meta.column_meta(&1));
-        assert_eq!(slim.row_count, meta.row_count);
-        assert_eq!(slim.location, meta.location);
-        assert_eq!(slim.bloom_filter_index_location, None);
-
-        // A split block: the chunk is in the second group, which stays where it is.
-        let mut meta = block(HashMap::new());
-        meta.column_groups = (0..2)
-            .map(|group| ColumnGroupFileMeta {
-                location: (format!("1/2/_b/g{group}.parquet"), 0),
-                file_size: 30,
-                leaf_column_metas: HashMap::from([(group, chunk(0)), (group + 2, chunk(10))]),
-                bloom: None,
-                compression: Compression::Zstd,
-            })
-            .collect();
-        let slim = index_read_meta(&meta, 1);
-        assert!(slim.is_split());
-        let chunk = slim.column_chunk(&1).unwrap();
-        assert_eq!(chunk.location, "1/2/_b/g1.parquet");
-        let files = slim.data_files();
-        assert_eq!(files.len(), 2);
-        assert!(files[0].col_metas.is_empty());
-        assert_eq!(files[1].col_metas.len(), 1);
-        assert!(slim.column_chunk(&3).is_none());
-    }
 
     #[test]
     fn test_definite_meta_rejection_classification() {

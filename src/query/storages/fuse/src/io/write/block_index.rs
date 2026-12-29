@@ -21,14 +21,12 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchemaRef;
-use databend_storages_common_index::BloomIndex;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
@@ -38,12 +36,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Buffer;
 use opendal::Operator;
 
-use super::SpatialIndexBuilder;
-use super::VectorIndexBuilder;
 use super::WriteSettings;
-use super::bloom_index_writer::BloomIndexWriteSpec;
-use super::create_inverted_index_builders;
-use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
 
 /// Shared construction context for block-index writers.
@@ -227,46 +220,6 @@ pub trait BlockIndexMerge: Send + Sync {
     fn apply_output(&self, block: &mut BlockMeta, output: WrittenBlockIndexOutput) -> Result<()>;
 }
 
-/// `vector_build_threshold` is the `vector_index_build_threshold` setting.
-pub fn create_block_index_specs(
-    table: &FuseTable,
-    schema: TableSchemaRef,
-    vector_build_threshold: usize,
-) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
-    let columns = table
-        .bloom_index_cols
-        .bloom_index_fields(schema.clone(), BloomIndex::supported_type)?;
-    let indexes = &table.table_info.meta.indexes;
-    let ngram_args = FuseTable::create_ngram_index_args(indexes, &table.schema(), true)?;
-    let mut specs: Vec<Arc<dyn BlockIndexSpec>> =
-        vec![Arc::new(BloomIndexWriteSpec::new(columns, ngram_args))];
-    for builder in create_inverted_index_builders(table)? {
-        specs.push(Arc::new(builder.into_write_spec()));
-    }
-    if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), true)? {
-        specs.push(Arc::new(builder.into_write_spec(
-            table.get_block_thresholds(),
-            vector_build_threshold,
-        )));
-    }
-    if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, true) {
-        specs.push(Arc::new(builder.into_write_spec()));
-    }
-    Ok(specs)
-}
-
-/// The indexes of a column group file that a partial UPDATE writes: the ordinary Bloom filters
-/// of the columns of `schema`. Partial UPDATE does not maintain the other indexes.
-pub fn create_column_group_index_specs(
-    table: &FuseTable,
-    schema: TableSchemaRef,
-) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
-    let columns = table
-        .bloom_index_cols
-        .bloom_index_fields(schema, BloomIndex::supported_type)?;
-    Ok(vec![Arc::new(BloomIndexWriteSpec::new(columns, vec![]))])
-}
-
 pub trait BlockIndexSpec: Send + Sync {
     fn index_name(&self) -> Option<&str> {
         None
@@ -301,6 +254,7 @@ pub trait BlockIndexWriter: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::BloomIndexWriteSpec;
 
     #[test]
     fn test_non_merge_spec_is_retained_for_rebuild() {

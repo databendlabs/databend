@@ -47,17 +47,12 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Operator;
 
-use super::recluster_inverted_index_merge::ReclusterIndexInput;
-use super::recluster_inverted_index_merge::ReclusterIndexOutput;
-use super::recluster_inverted_index_merge::ReclusterIndexRowRange;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
 use crate::io::JsonPathStatisticsBuilder;
 use crate::io::VirtualColumnBuilder;
-use crate::io::block_index::create_block_index_specs;
-use crate::io::block_index::create_column_group_index_specs;
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
@@ -65,6 +60,11 @@ use crate::operations::common::RewrittenColumnGroup;
 use crate::operations::mutation::ClusterStatsGenType;
 use crate::operations::mutation::CompactIndexTarget;
 use crate::operations::mutation::SerializeDataMeta;
+use crate::operations::recluster::ReclusterIndexInput;
+use crate::operations::recluster::ReclusterIndexOutput;
+use crate::operations::recluster::ReclusterIndexRowRange;
+use crate::operations::table_index::create_block_index_specs;
+use crate::operations::table_index::create_column_group_index_specs;
 use crate::statistics::ClusterStatsGenerator;
 
 #[allow(clippy::large_enum_variant)]
@@ -199,21 +199,26 @@ impl TransformSerializeBlock {
         fields: &[FieldIndex],
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<Self> {
-        let mut serializer = Self::do_create(
-            ctx,
+        let block_builder =
+            create_column_group_block_builder(ctx, table, fields, table_meta_timestamps, false)?;
+        Ok(TransformSerializeBlock {
+            state: State::Consume,
             input,
             output,
-            table,
-            ClusterStatsGenerator::default(),
-            MutationKind::Update,
-            false,
-            None,
-            table_meta_timestamps,
-        )?;
-        serializer.block_builder =
-            column_group_builder(serializer.block_builder.clone(), table, fields)?;
-        serializer.partial_update = Some(PartialUpdateOutput::ColumnGroup);
-        Ok(serializer)
+            output_data: None,
+            block_builder,
+            dal: table.get_operator(),
+            table_id: None,
+            kind: MutationKind::Update,
+            partial_update: Some(PartialUpdateOutput::ColumnGroup),
+            recluster_index_rows: None,
+            recluster_output_row: 0,
+            recluster_merged_names: Vec::new(),
+            compact_target: None,
+            pending_merge_hll: false,
+            pending_logical_change: (0, 0),
+            upstream_deleted_rows: None,
+        })
     }
 
     /// Writes each input block, which holds every field of `table.schema_with_stream()`, as a
@@ -295,8 +300,12 @@ impl TransformSerializeBlock {
         };
         let vector_build_threshold =
             ctx.get_settings().get_vector_index_build_threshold()? as usize;
-        let block_index_specs =
-            create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
+        let block_index_specs = create_block_index_specs(
+            table,
+            source_schema.clone(),
+            vector_build_threshold,
+            !kind.builds_async_indexes(),
+        )?;
 
         // Recluster/compact/refresh materialize virtual columns and reuse the
         // path frequencies collected by VirtualColumnBuilder. Other mutations
@@ -757,6 +766,61 @@ impl Processor for TransformSerializeBlock {
         }
         Ok(())
     }
+}
+
+/// Builds a [`BlockBuilder`] that writes only `fields` of `table.schema_with_stream()` as a
+/// column group file, with Bloom indexes for those fields and no unrelated table-wide index or
+/// virtual-column builders.
+pub(crate) fn create_column_group_block_builder(
+    ctx: Arc<dyn TableContext>,
+    table: &FuseTable,
+    fields: &[FieldIndex],
+    table_meta_timestamps: TableMetaTimestamps,
+    serialize_hll: bool,
+) -> Result<BlockBuilder> {
+    let schema_with_stream = table.schema_with_stream();
+    let column_ids = fields
+        .iter()
+        .map(|index| schema_with_stream.field(*index).column_id())
+        .collect::<HashSet<_>>();
+    let selected_fields = schema_with_stream
+        .fields()
+        .iter()
+        .filter(|field| {
+            !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                && column_ids.contains(&field.column_id())
+        })
+        .cloned()
+        .collect();
+    let source_schema = Arc::new(TableSchema {
+        fields: selected_fields,
+        ..table.schema().as_ref().clone()
+    });
+    let bloom_columns_map = table
+        .bloom_index_cols
+        .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
+    let ndv_columns_map = table
+        .approx_distinct_cols
+        .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
+    let block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
+    Ok(BlockBuilder {
+        ctx,
+        operator: table.get_operator(),
+        meta_locations: table.meta_location_generator().clone(),
+        source_schema,
+        write_settings: table.get_write_settings(),
+        cluster_stats_gen: ClusterStatsGenerator::default(),
+        bloom_columns_map,
+        ndv_columns_map,
+        top_n: None,
+        block_index_specs,
+        virtual_column_builder: None,
+        json_path_statistics_builder: None,
+        table_meta_timestamps,
+        serialize_hll,
+        column_group_file: true,
+        demote_partial_level: true,
+    })
 }
 
 /// `builder` changed to write `fields` of `table.schema_with_stream()` as a column group file,

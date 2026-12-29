@@ -34,7 +34,11 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Scalar;
+use databend_common_expression::arrow::and_validities;
+use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
@@ -346,30 +350,51 @@ impl MemoryTableSource {
         Ok(Some(data_block))
     }
 
+    /// The entry at `path`, taking only the fields on it. A field of a NULL tuple is NULL, as
+    /// `TableSchema::inner_project` types it: the NULLs of the tuples are applied once.
     fn traverse_paths(columns: &[BlockEntry], path: &[usize]) -> Result<BlockEntry> {
-        if path.is_empty() {
+        let not_found =
+            || ErrorCode::BadArguments(format!("Unable to get column by paths: {:?}", path));
+        let Some((first, path)) = path.split_first() else {
             return Err(ErrorCode::BadArguments("path should not be empty"));
-        }
-        let entry = &columns[path[0]];
-        if path.len() == 1 {
-            return Ok(entry.clone());
-        }
-
-        match entry.data_type() {
-            DataType::Tuple(inner_tys) => {
-                let col = entry.as_column().unwrap().clone();
-                let inner_columns = col.into_tuple().unwrap();
-                let mut values = Vec::with_capacity(inner_tys.len());
-                for col in inner_columns.iter() {
-                    values.push(col.clone().into());
+        };
+        let mut entry = columns.get(*first).ok_or_else(not_found)?.clone();
+        // The NULLs of the enclosing tuples of a column, `Some` below a nullable one.
+        let mut ancestors: Option<Bitmap> = None;
+        for &index in path {
+            let data_type = entry.data_type();
+            let nullable = data_type.is_nullable();
+            let DataType::Tuple(fields_type) = data_type.remove_nullable() else {
+                return Err(not_found());
+            };
+            let field_type = fields_type.get(index).ok_or_else(not_found)?;
+            entry = match entry {
+                BlockEntry::Const(scalar, _, num_rows) => {
+                    let value = match scalar {
+                        Scalar::Tuple(mut values) => values.swap_remove(index),
+                        _ => Scalar::Null,
+                    };
+                    let field_type = if nullable {
+                        field_type.wrap_nullable()
+                    } else {
+                        field_type.clone()
+                    };
+                    BlockEntry::new_const_column(field_type, value, num_rows)
                 }
-                Self::traverse_paths(&values[..], &path[1..])
-            }
-            _ => Err(ErrorCode::BadArguments(format!(
-                "Unable to get column by paths: {:?}",
-                path
-            ))),
+                BlockEntry::Column(Column::Nullable(column)) => {
+                    let validity = column.validity().clone();
+                    ancestors = and_validities(ancestors, Some(validity));
+                    column.column().as_tuple().unwrap()[index].clone().into()
+                }
+                BlockEntry::Column(column) => column.as_tuple().unwrap()[index].clone().into(),
+            };
         }
+        Ok(match (entry, ancestors) {
+            (BlockEntry::Column(column), Some(ancestors)) => {
+                column.wrap_nullable(Some(ancestors)).into()
+            }
+            (entry, _) => entry,
+        })
     }
 }
 
@@ -436,5 +461,43 @@ impl Sink for MemoryTableSink {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::BlockEntry;
+    use databend_common_expression::Column;
+    use databend_common_expression::FromData;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::types::Bitmap;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::MemoryTableSource;
+
+    /// A field of a NULL tuple is NULL, also read from a constant.
+    #[test]
+    fn test_traverse_paths_of_nullable_tuple() {
+        let int = DataType::Number(NumberDataType::Int32);
+        let tuple = DataType::Tuple(vec![int.clone()]).wrap_nullable();
+        let column = Column::Tuple(vec![Int32Type::from_data(vec![1, 0])])
+            .wrap_nullable(Some(Bitmap::from([true, false])));
+
+        let x = MemoryTableSource::traverse_paths(&[column.into()], &[0, 0]).unwrap();
+        assert_eq!(x.data_type(), int.wrap_nullable());
+        assert_eq!(
+            x.index(1),
+            Some(databend_common_expression::ScalarRef::Null)
+        );
+
+        let null = BlockEntry::new_const_column(tuple, Scalar::Null, 2);
+        let x = MemoryTableSource::traverse_paths(&[null], &[0, 0]).unwrap();
+        assert_eq!(x.data_type(), int.wrap_nullable());
+        assert_eq!(
+            x.index(0),
+            Some(databend_common_expression::ScalarRef::Null)
+        );
     }
 }

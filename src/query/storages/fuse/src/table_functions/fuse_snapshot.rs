@@ -36,7 +36,7 @@ use crate::io::SnapshotsIO;
 use crate::io::TableMetaLocationGenerator;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleTableFunc;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::check_table_select;
 use crate::table_functions::parse_db_tb_args;
 use crate::table_functions::string_literal;
 
@@ -207,7 +207,7 @@ impl SimpleTableFunc for FuseSnapshotFunc {
                 &self.args.table_name,
             )
             .await?;
-        check_shared_table_select(
+        check_table_select(
             ctx.as_ref(),
             &current_catalog,
             &self.args.database_name,
@@ -231,6 +231,12 @@ impl SimpleTableFunc for FuseSnapshotFunc {
                 .push_downs
                 .as_ref()
                 .and_then(|v| if v.order_by.is_empty() { v.limit } else { None });
+            // A consumer of a shared table sees only its current snapshot, see
+            // `FuseTable::check_shared_history`.
+            let limit = match table.table_info.is_shared() {
+                true => Some(limit.map_or(1, |limit| limit.min(1))),
+                false => limit,
+            };
             let snapshot_lite = if limit.is_none() {
                 info!("getting snapshots, using parallel strategy");
                 // Use SnapshotsIO::read_snapshot_lites only if limit is None

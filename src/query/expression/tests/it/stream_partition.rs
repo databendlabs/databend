@@ -17,14 +17,19 @@ use std::collections::HashSet;
 use databend_common_expression::BlockConcatStream;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::BlockPartitionStream;
+use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::F32;
 use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
+use databend_common_expression::types::VectorColumnBuilder;
+use databend_common_expression::types::VectorDataType;
+use databend_common_expression::types::VectorScalarRef;
 
 fn nullable_int64() -> DataType {
     DataType::Number(NumberDataType::Int64).wrap_nullable()
@@ -223,6 +228,41 @@ fn test_partition_preserves_timezone_representations() {
             }
         }
     }
+}
+
+/// A row of a vector column takes as many values as the vector has dimensions.
+#[test]
+fn test_partition_copies_whole_vectors() {
+    let vectors = |ids: &[i32]| {
+        let mut int8 = VectorColumnBuilder::with_capacity(&VectorDataType::Int8(2), ids.len());
+        let mut float32 =
+            VectorColumnBuilder::with_capacity(&VectorDataType::Float32(3), ids.len());
+        for &id in ids {
+            int8.push(&VectorScalarRef::Int8(&[id as i8, -id as i8]));
+            let values = [id as f32, id as f32 + 0.25, id as f32 + 0.5].map(F32::from);
+            float32.push(&VectorScalarRef::Float32(&values));
+        }
+        DataBlock::new_from_columns(vec![
+            Int32Type::from_data(ids.to_vec()),
+            Column::Vector(int8.build()),
+            Column::Vector(float32.build()),
+        ])
+    };
+    let mut stream = BlockPartitionStream::create(0, 0, 2);
+    for ids in [[0, 1, 2, 3], [4, 5, 6, 7]] {
+        let indices = ids.iter().map(|id| (id % 2) as u64).collect();
+        assert!(
+            stream
+                .partition(indices, vectors(&ids), false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let mut output = stream.take_partitions(&HashSet::new());
+    output.sort_by_key(|(id, _)| *id);
+    assert_eq!(output.len(), 2);
+    assert_same_values(&output[0].1, &vectors(&[0, 2, 4, 6]));
+    assert_same_values(&output[1].1, &vectors(&[1, 3, 5, 7]));
 }
 
 #[test]

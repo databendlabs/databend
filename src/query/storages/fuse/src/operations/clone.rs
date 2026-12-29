@@ -49,7 +49,7 @@ impl FuseTable {
         // inherited by the target table.
         table_meta.part_prefix.clear();
         table_meta.drop_on = None;
-        // Each secondary index owns a hidden table bound to the source table ID.
+        // A SECONDARY publication belongs to the source table ID.
         table_meta
             .indexes
             .retain(|_, index| index.index_type != TableIndexType::Secondary);

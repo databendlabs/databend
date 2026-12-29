@@ -65,6 +65,8 @@ use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedInde
 use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
 use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
 use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
+use databend_common_meta_app::schema::secondary_index::HeadIdent;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::kvapi;
@@ -93,7 +95,6 @@ use super::index_api::IndexApi;
 use super::lock_api2::LockApi2;
 use super::materialized_view_api::MVSourceChanges;
 use super::materialized_view_api::MaterializedViewApi;
-use super::secondary_index_util::set_index_table_drop_on;
 use super::security_api::SecurityApi;
 use super::table_api::TableApi;
 use crate::error_util::db_id_has_to_exist;
@@ -176,38 +177,6 @@ pub async fn get_history_table_metas(
 pub(crate) struct VersionedTable {
     pub id: TableId,
     pub meta: SeqV<TableMeta>,
-}
-
-/// Guard the table's current name and database. A staged replacement or DROP DATABASE
-/// can retire a table without changing its own meta sequence.
-pub(crate) async fn pin_table_database(
-    kv_api: &(impl KVPbApi<Error = MetaError> + ?Sized),
-    table_id: u64,
-    context: &str,
-    txn: &mut TxnRequest,
-) -> Result<(DatabaseId, DatabaseMeta), KVAppError> {
-    let not_visible = || AppError::UnknownTableId(UnknownTableId::new(table_id, context));
-    let name = kv_api
-        .get_pb(&TableIdToName { table_id })
-        .await?
-        .ok_or_else(not_visible)?
-        .data;
-    let binding = kv_api
-        .get_pb(&name)
-        .await?
-        .filter(|binding| binding.data.table_id == table_id)
-        .ok_or_else(not_visible)?;
-    let db_id = DatabaseId::new(name.db_id);
-    let db = kv_api
-        .get_pb(&db_id)
-        .await?
-        .filter(|db| db.drop_on.is_none())
-        .ok_or_else(not_visible)?;
-    txn.condition.extend([
-        txn_cond_eq_seq(&name, binding.seq),
-        txn_cond_eq_seq(&db_id, db.seq),
-    ]);
-    Ok((db_id, db.data))
 }
 
 pub(crate) async fn construct_drop_table_txn_operations(
@@ -359,13 +328,6 @@ pub(crate) async fn construct_table_reference_cleanup_operations(
     txn: &mut TxnRequest,
     mv_changes: &mut MVSourceChanges,
 ) -> Result<(), KVAppError> {
-    // GC uses updated_on for the predecessor of a staged replacement.
-    let drop_marker = tb_meta.drop_on.unwrap_or(tb_meta.updated_on);
-    for index in tb_meta.indexes.values() {
-        set_index_table_drop_on(kv_api, Some(db_id), table_id, index, Some(drop_marker), txn)
-            .await?;
-    }
-
     // Delete table-policy references when dropping table
     //
     // Concurrency safety:
@@ -619,12 +581,6 @@ pub async fn handle_undrop_table(
                 AppError::from(UnknownTableId::new(tbid.table_id, "when undrop table")).into(),
             );
         };
-        // The hidden table of a SECONDARY index lives and dies with its index.
-        if seq_table_meta.data.is_secondary_index_table() {
-            return Err(KVAppError::AppError(AppError::UndropTableHasNoHistory(
-                UndropTableHasNoHistory::new(&tenant_dbname_tbname.table_name),
-            )));
-        }
 
         debug!(
             ident :% =(&tbid),
@@ -671,7 +627,7 @@ pub async fn handle_undrop_table(
             // Prepare conditions for concurrent safety
             let vacuum_seq = seq_vacuum_retention.as_ref().map(|sr| sr.seq).unwrap_or(0);
 
-            let mut txn = TxnRequest::new(
+            let txn = TxnRequest::new(
                 [
                     vec![
                         // db has not to change, i.e., no new table is created.
@@ -702,10 +658,6 @@ pub async fn handle_undrop_table(
                 .concat(),
             );
 
-            for index in seq_table_meta.data.indexes.values() {
-                set_index_table_drop_on(kv_api, Some(db_id), table_id, index, None, &mut txn)
-                    .await?;
-            }
             let (succ, _responses) = send_txn(kv_api, txn).await?;
 
             debug!(
@@ -836,33 +788,39 @@ pub fn mark_index_as_deleted(
     ))
 }
 
-/// DROP INDEX and replacement use the same cleanup for the previous definition.
-/// A secondary index is collected by VACUUM DROP with its hidden table.
-pub(crate) async fn append_drop_table_index(
-    kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
+/// Removing the head invalidates every in-flight publication, including the first.
+pub(crate) fn append_drop_table_index(
     tenant: &Tenant,
     table_id: u64,
     index: &TableIndex,
     txn: &mut TxnRequest,
-) -> Result<(), KVAppError> {
-    let index_type = match index.index_type {
+) {
+    let marked_deleted_table_index_id_ident = MarkedDeletedTableIndexIdIdent::new_generic(
+        tenant,
+        MarkedDeletedTableIndexId::new(table_id, index.name.clone(), index.version.clone()),
+    );
+    let deleted_index_type = match index.index_type {
         TableIndexType::Inverted => MarkedDeletedIndexType::INVERTED,
         TableIndexType::Ngram => MarkedDeletedIndexType::NGRAM,
         TableIndexType::Vector => MarkedDeletedIndexType::VECTOR,
         TableIndexType::Spatial => MarkedDeletedIndexType::SPATIAL,
         TableIndexType::Bloom => MarkedDeletedIndexType::BLOOM,
         TableIndexType::Secondary => {
-            return set_index_table_drop_on(kv_api, None, table_id, index, Some(Utc::now()), txn)
-                .await;
+            txn.if_then
+                .push(txn_del(&HeadIdent::new_generic(tenant, SecondaryIndexId {
+                    table_id,
+                    version: index.version.clone(),
+                })));
+            MarkedDeletedIndexType::SECONDARY
         }
     };
-    let key = MarkedDeletedTableIndexIdIdent::new_generic(
-        tenant,
-        MarkedDeletedTableIndexId::new(table_id, index.name.clone(), index.version.clone()),
-    );
-    txn.if_then.push(txn_put_pb(&key, &MarkedDeletedIndexMeta {
+    let marked_deleted_table_index_meta = MarkedDeletedIndexMeta {
         dropped_on: Utc::now(),
-        index_type,
-    }));
-    Ok(())
+        index_type: deleted_index_type,
+    };
+
+    txn.if_then.push(txn_put_pb(
+        &marked_deleted_table_index_id_ident,
+        &marked_deleted_table_index_meta,
+    ));
 }

@@ -44,7 +44,6 @@ use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_expression::types::number::Int32Type;
 use databend_common_expression::types::number::Int64Type;
 use databend_common_expression::types::string::StringColumnBuilder;
-use databend_common_license::license_manager::LicenseManager;
 use databend_common_license::license_manager::OssLicenseManager;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
@@ -287,7 +286,7 @@ impl TestFixture {
         }
 
         GlobalServices::init_with(config, version, false).await?;
-        OssLicenseManager::init(config.query.tenant_id.tenant_name().to_string())?;
+        OssLicenseManager::init();
 
         // Cluster register.
         {

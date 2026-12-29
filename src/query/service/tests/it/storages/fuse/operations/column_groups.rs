@@ -476,16 +476,9 @@ async fn test_compact_split_blocks() -> anyhow::Result<()> {
 async fn test_recluster_split_blocks() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     setup(&fixture, &[]).await?;
-    for multiway_merge in [0, 1] {
-        fixture
-            .execute_command(&format!(
-                "set enable_recluster_multiway_merge = {multiway_merge}"
-            ))
-            .await?;
-        execute_on_both(&fixture, "alter table {t} cluster by (a)").await?;
-        execute_on_both(&fixture, "alter table {t} recluster final").await?;
-        assert_same(&fixture, "select * from {t} order by id").await?;
-    }
+    execute_on_both(&fixture, "alter table {t} cluster by (a)").await?;
+    execute_on_both(&fixture, "alter table {t} recluster final").await?;
+    assert_same(&fixture, "select * from {t} order by id").await?;
     Ok(())
 }
 

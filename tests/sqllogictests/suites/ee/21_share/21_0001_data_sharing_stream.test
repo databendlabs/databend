@@ -145,6 +145,11 @@ SELECT count(*) FROM stream_local.at_stream
 ----
 2
 
+# A stream cannot start at a point in the history of the shared table: a consumer cannot
+# travel back on it.
+statement error (?s).*Time travel is not supported on shared table.*
+CREATE STREAM stream_local.history ON TABLE stream_shared.t AT (TIMESTAMP => NOW())
+
 statement ok
 INSERT INTO stream_local.sink SELECT id, value FROM stream_local.s
 

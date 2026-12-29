@@ -17,7 +17,7 @@ CREATE TABLE t (a INT, b INT, payload STRING) ENABLE_PARTIAL_UPDATE = true
 statement ok
 CREATE INDEX idx_b ON t (b)
 
-# The hidden index table is not listed, and the index shows no internal option.
+# An index adds no table and its definition has no internal options.
 query T
 SHOW TABLES
 ----
@@ -163,7 +163,7 @@ REFRESH INDEX idx_p ON t
 statement error 1005
 REFRESH INDEX idx_b ON t LIMIT 1
 
-# An index created again starts from scratch, with a new hidden table.
+# Reusing a name starts an independent index version.
 statement ok
 DROP INDEX idx_b ON t
 
@@ -228,6 +228,51 @@ query I
 REFRESH INDEX idx_c ON t
 ----
 0
+
+# One transaction publishes the base write and both versions together.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (8, 80, 'p', 2)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+# Refreshing idx_b twice must preserve the original commit condition.
+statement ok
+INSERT INTO t VALUES (9, 90, 'q', 2)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+query I
+REFRESH INDEX idx_c ON t
+----
+2
+
+statement ok
+COMMIT
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+query I
+REFRESH INDEX idx_c ON t
+----
+0
+
+query I
+SELECT a FROM t WHERE b IN (80, 90) AND c = 2 ORDER BY a
+----
+8
+9
 
 # Columns added without an explicit DEFAULT index their implicit NULL / type default on older blocks.
 statement ok
@@ -298,7 +343,7 @@ SELECT a FROM t_add WHERE b = 10 AND c = 20 AND d = 'hi'
 statement ok
 DROP TABLE t_add
 
-# Dropped hidden tables are not listed either (dropped user table `t_add` still is).
+# Only user tables are in table history.
 query T
 SELECT name FROM system.tables_with_history WHERE database = 'test_secondary_index_refresh' ORDER BY name
 ----
@@ -319,7 +364,7 @@ USE default
 statement ok
 DROP DATABASE test_secondary_index_refresh
 
-# Secondary indexes work in databases whose names contain dots.
+# The binding survives rename and UNDROP, even when the database name contains a dot.
 statement ok
 CREATE DATABASE `test_si_dot.db`
 
@@ -337,13 +382,22 @@ REFRESH INDEX idx_dot ON `test_si_dot.db`.t_dot
 ----
 1
 
+statement ok
+RENAME TABLE `test_si_dot.db`.t_dot TO `test_si_dot.db`.renamed
+
+statement ok
+DROP TABLE `test_si_dot.db`.renamed
+
+statement ok
+UNDROP TABLE `test_si_dot.db`.renamed
+
 query I
-REFRESH INDEX idx_dot ON `test_si_dot.db`.t_dot
+REFRESH INDEX idx_dot ON `test_si_dot.db`.renamed
 ----
 0
 
 query T
-SELECT v FROM `test_si_dot.db`.t_dot WHERE x = 2
+SELECT v FROM `test_si_dot.db`.renamed WHERE x = 2
 ----
 b
 

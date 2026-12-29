@@ -45,9 +45,10 @@ SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM 
 ----
 4 1
 
-# Some rows of every block (internal column forces CoW scan path without join).
+# Some rows of every block (`_row_id` forces the scan path without join; a DELETE on
+# `_block_name` or `_segment_name` alone runs directly).
 statement ok
-DELETE FROM t WHERE _block_name != '' AND a % 7 = 0
+DELETE FROM t WHERE _row_id >= 0 AND a % 7 = 0
 
 query II
 SELECT count(*), sum(a) FROM t
@@ -56,7 +57,7 @@ SELECT count(*), sum(a) FROM t
 
 # Whole blocks of one segment.
 statement ok
-DELETE FROM t WHERE _segment_name != '' AND a >= 100 AND a < 200
+DELETE FROM t WHERE _row_id >= 0 AND a >= 100 AND a < 200
 
 query II
 SELECT count(*), sum(a) FROM t
@@ -324,7 +325,7 @@ SELECT count(*) FROM ct AS c JOIN ct_row_id AS r ON c.a = r.a WHERE c.change$row
 150
 
 statement ok
-DELETE FROM ct WHERE _segment_name != '' AND a >= 50 AND a < 100
+DELETE FROM ct WHERE _row_id >= 0 AND a >= 50 AND a < 100
 
 query III
 SELECT count(*), sum(a), count(DISTINCT change$row_id) FROM ct
@@ -371,7 +372,7 @@ SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM 
 4 1
 
 statement ok
-DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
+DELETE FROM t_dist WHERE _row_id >= 0 AND a % 3 = 0
 
 query II
 SELECT count(*), sum(v) FROM t_dist
@@ -407,7 +408,7 @@ SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM 
 4 1
 
 statement ok
-DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
+DELETE FROM t_dist WHERE _row_id >= 0 AND a % 3 = 0
 
 query II
 SELECT count(*), sum(v) FROM t_dist
@@ -446,7 +447,7 @@ SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM 
 4 1
 
 statement ok
-DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
+DELETE FROM t_dist WHERE _row_id >= 0 AND a % 3 = 0
 
 query II
 SELECT count(*), sum(v) FROM t_dist
@@ -454,7 +455,7 @@ SELECT count(*), sum(v) FROM t_dist
 266 53067
 
 statement ok
-DELETE FROM t_dist WHERE _segment_name != '' AND a >= 100 AND a < 200
+DELETE FROM t_dist WHERE _row_id >= 0 AND a >= 100 AND a < 200
 
 query II
 SELECT count(*), sum(v) FROM t_dist

@@ -18,7 +18,6 @@ use std::sync::atomic::Ordering;
 use databend_common_base::hints::assume;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_hashtable::RowPtr;
-use databend_common_hashtable::hash_join_fast_string_hash;
 
 use super::HashJoinHashtableLike;
 use super::hashjoin_hashtable::BucketPrefetcher;
@@ -62,10 +61,6 @@ impl<const UNIQUE: bool> HashJoinStringHashTable<UNIQUE> {
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn insert(&self, key: &[u8], entry_ptr: *mut StringRawEntry) {
-        unsafe { self.insert_hashed(hash_join_fast_string_hash(key), entry_ptr) };
-    }
-
     pub(crate) fn bucket_prefetcher<I: Iterator<Item = u64>>(
         &self,
         ahead: I,
@@ -282,87 +277,5 @@ impl<const UNIQUE: bool> HashJoinHashtableLike for HashJoinStringHashTable<UNIQU
             ptr = raw_entry.next;
         }
         false
-    }
-
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    fn next_probe(
-        &self,
-        key: &Self::Key,
-        mut ptr: u64,
-        vec_ptr: *mut RowPtr,
-        mut occupied: usize,
-        capacity: usize,
-    ) -> (usize, u64) {
-        let origin = occupied;
-        loop {
-            if ptr == 0 || occupied >= capacity {
-                break;
-            }
-            let raw_entry = unsafe { &*(ptr as *mut StringRawEntry) };
-            // Compare `early` and the length of the string, the size of `early` is 4.
-            let min_len = std::cmp::min(STRING_EARLY_SIZE, key.len());
-            if raw_entry.length as usize == key.len()
-                && key[0..min_len] == raw_entry.early[0..min_len]
-            {
-                let key_ref = unsafe {
-                    std::slice::from_raw_parts(
-                        raw_entry.key as *const u8,
-                        raw_entry.length as usize,
-                    )
-                };
-                if key == key_ref {
-                    // # Safety
-                    // occupied is less than the capacity of vec_ptr.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            &raw_entry.row_ptr as *const RowPtr,
-                            vec_ptr.add(occupied),
-                            1,
-                        )
-                    };
-                    occupied += 1;
-
-                    if UNIQUE {
-                        ptr = 0;
-                        break;
-                    }
-                }
-            }
-            ptr = raw_entry.next;
-        }
-        if occupied > origin {
-            (occupied - origin, ptr)
-        } else {
-            (0, 0)
-        }
-    }
-
-    fn next_matched_ptr(&self, key: &Self::Key, mut ptr: u64) -> u64 {
-        loop {
-            if ptr == 0 {
-                break;
-            }
-            let raw_entry = unsafe { &*(ptr as *mut StringRawEntry) };
-            // Compare `early` and the length of the string, the size of `early` is 4.
-            let min_len = std::cmp::min(
-                STRING_EARLY_SIZE,
-                std::cmp::min(key.len(), raw_entry.length as usize),
-            );
-            if raw_entry.length as usize == key.len()
-                && key[0..min_len] == raw_entry.early[0..min_len]
-            {
-                let key_ref = unsafe {
-                    std::slice::from_raw_parts(
-                        raw_entry.key as *const u8,
-                        raw_entry.length as usize,
-                    )
-                };
-                if key == key_ref {
-                    return ptr;
-                }
-            }
-            ptr = raw_entry.next;
-        }
-        0
     }
 }

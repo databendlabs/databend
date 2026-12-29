@@ -26,6 +26,8 @@ use databend_common_catalog::plan::Projection;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
 use databend_common_catalog::runtime_filter_info::*;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_column::bitmap::compress;
+use databend_common_column::bitmap::expand;
 use databend_common_column::bitmap::utils::SlicesIterator;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -653,12 +655,12 @@ impl ReadState {
         &mut self,
         block: &DataBlock,
         num_rows: usize,
-    ) -> Result<(MutableBitmap, Bitmap)> {
+    ) -> Result<(Bitmap, Bitmap)> {
         let leading = self.leading.as_mut().unwrap();
         let conjunct: Bitmap = leading.conjunct.select_to_bitmap(block)?.into();
         let selected = num_rows - conjunct.null_count();
         if selected == 0 {
-            return Ok((MutableBitmap::from_len_zeroed(num_rows), conjunct));
+            return Ok((Bitmap::new_zeroed(num_rows), conjunct));
         }
         let rows = if selected == num_rows {
             block.clone()
@@ -666,8 +668,7 @@ impl ReadState {
             block.clone().filter_with_bitmap(&conjunct)?
         };
         let rest: Bitmap = leading.rest.select_to_bitmap(&rows)?.into();
-        let filter = expand_selection(&conjunct, &rest);
-        Ok((filter.iter().collect(), conjunct))
+        Ok((expand(&conjunct, &rest), conjunct))
     }
 
     pub fn filter(&mut self, block: &DataBlock) -> Result<Option<MutableBitmap>> {
@@ -760,9 +761,9 @@ impl ReadState {
                             leading_bits.extend_from_bitmap(&leading);
                             bitmap
                         } else {
-                            self.filter(&batch)?.unwrap()
+                            self.filter(&batch)?.unwrap().into()
                         };
-                        bits.extend_from_bitmap(&bitmap.into());
+                        bits.extend_from_bitmap(&bitmap);
                     }
                     let bitmap: Bitmap = bits.into();
                     if let Some(key) = record {
@@ -868,9 +869,8 @@ impl ReadState {
             condition_cache::insert(key, part, &leading);
             Some(bitmap)
         } else {
-            self.filter(&preread_block)?
-        }
-        .map(Bitmap::from);
+            self.filter(&preread_block)?.map(Bitmap::from)
+        };
         if let Some(key) = record
             && (self.early.is_none() || unpruned)
         {
@@ -879,7 +879,7 @@ impl ReadState {
                 .clone()
                 .unwrap_or_else(|| MutableBitmap::from_len_set(num_rows).into());
             let bitmap = match &candidates {
-                Some(candidates) => expand_selection(candidates, &bitmap),
+                Some(candidates) => expand(candidates, &bitmap),
                 None => bitmap,
             };
             condition_cache::insert(key, part, &bitmap);
@@ -890,7 +890,7 @@ impl ReadState {
             Some(filter_bitmap) if !self.runtime_filters.is_empty() => {
                 let filtered_block = preread_block.clone().filter_with_bitmap(filter_bitmap)?;
                 self.runtime_filter(&filtered_block, filtered_block.num_rows())?
-                    .map(|bitmap| expand_selection(filter_bitmap, &bitmap.into()))
+                    .map(|bitmap| expand(filter_bitmap, &bitmap.into()))
             }
             // Also called without Bloom filters, to preserve the profile entry emitted before
             // expression probes were supported.
@@ -905,7 +905,7 @@ impl ReadState {
             && let Some(rows) = selected_rows(part)
         {
             let rows = match &candidates {
-                Some(candidates) => compress_selection(candidates, &rows),
+                Some(candidates) => compress(candidates, &rows),
                 None => rows,
             };
             bitmap_selection = and_selection(bitmap_selection, Some(rows));
@@ -916,7 +916,7 @@ impl ReadState {
         }
         // Back to the rows of the block.
         let bitmap_selection = match (candidates, bitmap_selection) {
-            (Some(candidates), Some(later)) => Some(expand_selection(&candidates, &later)),
+            (Some(candidates), Some(later)) => Some(expand(&candidates, &later)),
             (Some(candidates), None) => Some(candidates),
             (None, selection) => selection,
         };
@@ -1144,7 +1144,7 @@ impl ReadState {
                         let pre_bytes = pre_stage.scan_bytes(part.nums_rows);
                         let selection: Option<Bitmap> = match pre_stage.early_selection {
                             Some(early_sel) => Some(if any_late_filtered {
-                                expand_selection(&early_sel, &late_bits.into())
+                                expand(&early_sel, &late_bits.into())
                             } else {
                                 early_sel
                             }),
@@ -1343,7 +1343,7 @@ fn filter_early_stage(
         };
         let bitmap = and_selection(
             Some(bitmap),
-            selected_rows(part).map(|rows| compress_selection(candidates, &rows)),
+            selected_rows(part).map(|rows| compress(candidates, &rows)),
         )
         .unwrap();
         let retained = (!early.retained_indices.is_empty() && bitmap.null_count() < bitmap.len())
@@ -1354,7 +1354,7 @@ fn filter_early_stage(
             })
             .transpose()?;
         return Ok(EarlyStageOutput {
-            selection: expand_selection(candidates, &bitmap),
+            selection: expand(candidates, &bitmap),
             retained,
             bytes,
         });
@@ -1405,25 +1405,6 @@ fn filter_early_stage(
         retained,
         bytes,
     })
-}
-
-/// Sets the rows of `outer` to the bits of `inner`, which has a bit per row `outer` sets.
-fn expand_selection(outer: &Bitmap, inner: &Bitmap) -> Bitmap {
-    debug_assert_eq!(outer.len() - outer.null_count(), inner.len());
-    let mut inner = inner.iter();
-    outer
-        .iter()
-        .map(|set| set && inner.next().unwrap())
-        .collect()
-}
-
-/// The bits of `selection` at the rows `outer` sets: the inverse of [`expand_selection`].
-fn compress_selection(outer: &Bitmap, selection: &Bitmap) -> Bitmap {
-    outer
-        .iter()
-        .zip(selection.iter())
-        .filter_map(|(set, selected)| set.then_some(selected))
-        .collect()
 }
 
 fn runtime_filter_column_is_projectable(
@@ -2177,7 +2158,7 @@ impl FilterEvaluator<'_> {
                     &filtered_block,
                     filtered_block.num_rows(),
                 )?
-                .map(|runtime_bitmap| expand_selection(filter_bitmap, &runtime_bitmap.into()))
+                .map(|runtime_bitmap| expand(filter_bitmap, &runtime_bitmap.into()))
             }
             // Preserve the profile entry even when there is no Bloom filter to evaluate.
             _ => eval_runtime_filters(self.runtime_filters, self.func_ctx, block, num_rows)?
@@ -2225,7 +2206,7 @@ fn eval_runtime_filters(
                 filter
                     .filter_columns(&cols, num_rows)?
                     .into_mut()
-                    .right_or_else(|b| b.iter().collect())
+                    .right_or_else(Bitmap::make_mut)
             }
         };
         runtime_filter.stats.record_bloom(
@@ -2605,18 +2586,6 @@ mod tests {
         let sparse_bitmap: Bitmap = sparse_bitmap.into();
 
         assert!(!should_push_down_row_selection(&sparse_bitmap, 0));
-    }
-
-    #[test]
-    fn test_expand_and_compress_selection() {
-        let outer: Bitmap = [false, true, true, false, true].into_iter().collect();
-        let inner: Bitmap = [true, false, true].into_iter().collect();
-
-        let expanded = expand_selection(&outer, &inner);
-        assert_eq!(expanded.iter().collect::<Vec<_>>(), vec![
-            false, true, false, false, true
-        ]);
-        assert_eq!(compress_selection(&outer, &expanded), inner);
     }
 
     #[test]

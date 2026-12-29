@@ -78,7 +78,6 @@ impl TransformMergeCommitMeta {
                             &r.merged_statistics,
                             cluster_key_info,
                         ),
-                        filtered_rows: l.filtered_rows + r.filtered_rows,
                     },
                 ))
             }

@@ -1,0 +1,12 @@
+=== GET without global GRANT: only the caller ===
+users_api_0036_plain
+=== GET with global GRANT: every user ===
+users_api_0036_plain,users_api_0036_temp_admin
+=== POST without account_admin is forbidden ===
+403
+=== MUST_CHANGE_PASSWORD: GET and POST are forbidden ===
+403
+403
+=== POST as account_admin ===
+200
+users_api_0036_created,users_api_0036_plain,users_api_0036_temp_admin

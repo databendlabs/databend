@@ -54,6 +54,34 @@ select count(*) from t_str t1 join t_str t2 on t1.id = t2.id;
 ----
 1000
 
+# Repeated VARCHAR keys: a scan may return them dictionary encoded, and the encoded probe keys must
+# reach the same partitions as the plain build keys. Every tenth key is NULL.
+statement ok
+create or replace table t_dict_probe as select if(number % 10 = 0, null, 'key_' || (number % 10)::varchar) as id from numbers(10000);
+
+statement ok
+create or replace table t_dict_build as select if(number % 12 = 0, null, 'key_' || number::varchar) as id from numbers(12);
+
+query III
+select count(*), count(p.id), count(b.id) from t_dict_probe p join t_dict_build b on p.id = b.id;
+----
+9000 9000 9000
+
+query III
+select count(*), count(p.id), count(b.id) from t_dict_probe p left join t_dict_build b on p.id = b.id;
+----
+10000 9000 9000
+
+query III
+select count(*), count(p.id), count(b.id) from t_dict_probe p right join t_dict_build b on p.id = b.id;
+----
+9003 9000 9002
+
+query III
+select count(*), count(p.id), count(b.id) from t_dict_probe p full join t_dict_build b on p.id = b.id;
+----
+10003 9000 9002
+
 statement ok
 unset force_join_data_spill;
 
@@ -74,3 +102,9 @@ drop table if exists t_ts;
 
 statement ok
 drop table if exists t_str;
+
+statement ok
+drop table if exists t_dict_probe;
+
+statement ok
+drop table if exists t_dict_build;

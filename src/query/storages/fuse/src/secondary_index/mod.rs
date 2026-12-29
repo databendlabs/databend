@@ -12,60 +12,103 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Storage of a SECONDARY index: index rows in a hidden Fuse table and its block directory.
-//!
-//! The hidden table holds one row `(index_key, block_id)` per distinct key of every indexed
-//! block of the base table, clustered by `index_key`. `block_id` is the UUID of the file the
-//! indexed column of the block is stored in. The block directory, two parquet files that a
-//! snapshot of the hidden table points to (see `BlockDirectoryMeta`), records which segments
-//! and blocks of the base table the index rows of that snapshot cover:
-//!
-//! ```text
-//! index table            blocks                  segments
-//! index_key  block_id    block_id  segment_idx   row  segment_id
-//!    42         A           A           0         0      G1
-//!    42         C           B           0         1      G3
-//!    73         B           C           1
-//! ```
-//!
-//! `REFRESH INDEX` ([`SecondaryIndexRefresh`]) builds index rows only for blocks of segments
-//! the directory does not cover yet, merges the old directory with them in one ordered pass
-//! ([`merge`]), and commits the rows and the new directory in one snapshot of the hidden
-//! table. Rows of blocks no longer in the base table stay until a rewrite of the hidden table
-//! drops them: block compaction and recluster, which automatic maintenance runs after the
-//! refresh, keep only the rows of blocks the directory of their snapshot covers ([`rewrite`]).
+//! Immutable posting runs and block directories live under the owning
+//! Fuse table. Only the per-version Meta head changes on publication.
 
-mod build;
-mod directory;
-mod merge;
+mod lsm;
 mod predicate;
 mod prune;
 mod refresh;
-mod rewrite;
-mod sorted_runs;
-mod write_tracker;
-
-pub use build::IndexRowsSlot;
-pub use build::WrittenIndexRows;
+mod vacuum;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::try_extract_uuid_str_from_path;
+pub use lsm::build::IndexTask;
+pub use lsm::build::IndexTaskResult;
+pub use lsm::build::IndexWorkers;
 pub use prune::KeptBlock;
+pub use prune::RuntimeSecondaryIndexes;
 pub use prune::SecondaryIndexPruner;
 pub use prune::SegmentCoverage;
 pub use prune::pin_secondary_indexes;
 pub use prune::prune_cache_key;
-pub use refresh::IndexBlock;
-pub use refresh::RefreshPlan;
 pub use refresh::SecondaryIndexRefresh;
-pub use refresh::bind_index_table;
-pub use refresh::bind_index_table_by_id;
-pub use refresh::bound_index_tables;
-pub use rewrite::IndexRowFilter;
-pub(crate) use rewrite::validate_index_table_binding;
+pub use refresh::maintain_index;
 use uuid::Uuid;
+pub use vacuum::protected_secondary_index_files;
+
+#[derive(Clone, Copy)]
+pub(crate) enum IndexObject {
+    Manifest,
+    Segments,
+    Blocks,
+    Posting,
+}
+
+impl IndexObject {
+    pub(crate) fn parts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Manifest => ("manifest", "manifest"),
+            Self::Segments => ("directory", "segments.parquet"),
+            Self::Blocks => ("directory", "blocks.parquet"),
+            Self::Posting => ("posting", "sst"),
+        }
+    }
+
+    fn matches(self, root: &str, path: &str) -> bool {
+        let (dir, extension) = self.parts();
+        path.strip_prefix(root)
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(d, file)| {
+                d == dir
+                    && !file.contains(['/', '\\'])
+                    && !file.contains("..")
+                    && file
+                        .split_once('.')
+                        .is_some_and(|(_, suffix)| suffix == extension)
+            })
+    }
+}
+
+/// Shared by all local and remote writers of one publication. Using a
+/// single timestamp gives GC a lower bound for every new object.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct IndexWrite {
+    pub version: Uuid,
+    pub time: chrono::DateTime<chrono::Utc>,
+}
+
+pub(crate) fn index_version(version: &str) -> Result<Uuid> {
+    Uuid::parse_str(version)
+        .ok()
+        .filter(|id| id.simple().to_string() == version)
+        .ok_or_else(|| ErrorCode::StorageOther("invalid SECONDARY index version"))
+}
+
+fn validate_snapshot(
+    base: &crate::FuseTable,
+    version: &str,
+    snapshot: &SecondaryIndexSnapshot,
+) -> Result<()> {
+    let prefix = base
+        .meta_location_generator()
+        .secondary_index_prefix(&index_version(version)?);
+    for (path, kind) in [
+        (&snapshot.manifest, IndexObject::Manifest),
+        (&snapshot.segments, IndexObject::Segments),
+        (&snapshot.blocks, IndexObject::Blocks),
+    ] {
+        if !kind.matches(&prefix, path) {
+            return Err(ErrorCode::StorageOther(
+                "invalid SECONDARY index snapshot location",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// The UUID in the file name of `path`, a segment or a data file of a block.
 fn file_uuid(path: &str) -> Result<Uuid> {

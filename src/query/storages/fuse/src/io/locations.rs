@@ -17,7 +17,6 @@ use std::marker::PhantomData;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_storages_common_index::VECTOR_BUNDLE_VERSION;
-use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
@@ -33,11 +32,11 @@ use uuid::Uuid;
 use uuid::Version;
 
 use crate::FUSE_TBL_AGG_INDEX_PREFIX;
-use crate::FUSE_TBL_BLOCK_DIRECTORY_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_DICT_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_PREFIX_V2;
 use crate::FUSE_TBL_LAST_SNAPSHOT_HINT_V2;
+use crate::FUSE_TBL_SECONDARY_INDEX_PREFIX;
 use crate::FUSE_TBL_SEGMENT_STATISTICS_PREFIX;
 use crate::FUSE_TBL_SEGMENT_ZONE_MAP_PREFIX;
 use crate::FUSE_TBL_SPATIAL_INDEX_PREFIX;
@@ -52,6 +51,8 @@ use crate::constants::FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1;
 use crate::index::filters::BlockFilter;
+use crate::secondary_index::IndexObject;
+use crate::secondary_index::IndexWrite;
 
 static SNAPSHOT_V0: SnapshotVersion = SnapshotVersion::V0(PhantomData);
 static SNAPSHOT_V1: SnapshotVersion = SnapshotVersion::V1(PhantomData);
@@ -90,7 +91,6 @@ pub struct TableMetaLocationGenerator {
     virtual_block_location_prefix: String,
     segment_statistics_location_prefix: String,
     segment_zone_map_location_prefix: String,
-    block_directory_location_prefix: String,
 }
 
 impl TableMetaLocationGenerator {
@@ -125,8 +125,6 @@ impl TableMetaLocationGenerator {
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_STATISTICS_PREFIX);
         let segment_zone_map_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_ZONE_MAP_PREFIX);
-        let block_directory_location_prefix =
-            format!("{}/{}/", prefix, FUSE_TBL_BLOCK_DIRECTORY_PREFIX);
         Self {
             prefix,
             block_location_prefix,
@@ -145,7 +143,6 @@ impl TableMetaLocationGenerator {
             virtual_block_location_prefix,
             segment_statistics_location_prefix,
             segment_zone_map_location_prefix,
-            block_directory_location_prefix,
         }
     }
 
@@ -202,10 +199,6 @@ impl TableMetaLocationGenerator {
         &self.segment_zone_map_location_prefix
     }
 
-    pub fn block_directory_location_prefix(&self) -> &str {
-        &self.block_directory_location_prefix
-    }
-
     pub fn gen_block_location(
         &self,
         table_meta_timestamps: TableMetaTimestamps,
@@ -246,6 +239,26 @@ impl TableMetaLocationGenerator {
                 "{}{}_v{}.parquet",
                 self.block_bloom_index_prefix(),
                 block_id.as_simple(),
+                BlockFilter::VERSION,
+            ),
+            BlockFilter::VERSION,
+        )
+    }
+
+    /// A new location for a bloom index that is written after its block, with ngram filters
+    /// added. The file it replaces may be referenced by other snapshots and by clones of the
+    /// table, and be cached by other nodes, so it must not be overwritten.
+    ///
+    /// Vacuum tells these files from those written along with a block, which have no
+    /// `VACUUM2_OBJECT_KEY_PREFIX` and are removed with the block.
+    pub fn gen_bloom_index_location(&self, table_meta_timestamps: TableMetaTimestamps) -> Location {
+        let uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
+        (
+            format!(
+                "{}{}{}_v{}.parquet",
+                self.block_bloom_index_prefix(),
+                VACUUM2_OBJECT_KEY_PREFIX,
+                uuid.as_simple(),
                 BlockFilter::VERSION,
             ),
             BlockFilter::VERSION,
@@ -332,19 +345,29 @@ impl TableMetaLocationGenerator {
         )
     }
 
-    /// A new location of a block directory file, named like a segment zone map: vacuum keeps
-    /// the file while a retained snapshot points to it, and while it is newer than the gc root.
-    pub fn gen_block_directory_location(
+    pub fn secondary_index_prefix(&self, version: &Uuid) -> String {
+        format!(
+            "{}/{}/{}/",
+            self.prefix,
+            FUSE_TBL_SECONDARY_INDEX_PREFIX,
+            version.simple()
+        )
+    }
+
+    pub(crate) fn gen_secondary_index_location(
         &self,
-        table_meta_timestamps: TableMetaTimestamps,
+        write: IndexWrite,
+        kind: IndexObject,
     ) -> Location {
-        let uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
-        let version = BlockDirectoryMeta::VERSION;
-        let prefix = &self.block_directory_location_prefix;
+        let (dir, extension) = kind.parts();
+        let root = self.secondary_index_prefix(&write.version);
+        let id = uuid_from_date_time(write.time);
+        let version =
+            databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot::VERSION;
         (
             format!(
-                "{prefix}{VACUUM2_OBJECT_KEY_PREFIX}{}_v{version}.parquet",
-                uuid.as_simple()
+                "{root}{dir}/{VACUUM2_OBJECT_KEY_PREFIX}{}_v{version}.{extension}",
+                id.simple()
             ),
             version,
         )

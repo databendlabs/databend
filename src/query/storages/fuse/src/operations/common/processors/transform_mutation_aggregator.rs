@@ -194,7 +194,10 @@ impl PendingSegmentBlock {
             .collect::<HashSet<_>>();
         let bm = Arc::make_mut(&mut self.block_meta);
         bm.append_rewritten_column_group(group, col_stats)?;
-        if bm.invalidate_virtual_metadata_if_variant_rewritten(schema, &rewritten) {
+        let keep_fresh_virtual_draft = matches!(self.virtual_input, VirtualBlockInput::Draft(_));
+        if bm.invalidate_virtual_metadata_if_variant_rewritten(schema, &rewritten)
+            && !keep_fresh_virtual_draft
+        {
             self.virtual_input = VirtualBlockInput::None;
         }
 
@@ -239,7 +242,6 @@ pub struct TableMutationAggregator {
     appended_statistics: Statistics,
     removed_segment_indexes: Vec<SegmentIndex>,
     removed_statistics: Statistics,
-    filtered_rows: u64,
     hll: BlockHLL,
     top_n: BlockTopN,
     logical_updated_rows: u64,
@@ -337,7 +339,6 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
                     replaced_segments,
                     removed_statistics: self.removed_statistics.clone(),
                     merged_statistics: std::mem::take(&mut self.appended_statistics),
-                    filtered_rows: self.filtered_rows,
                 })
             }
             _ => self.apply_mutation(&mut new_segment_locs).await?,
@@ -412,7 +413,6 @@ impl TableMutationAggregator {
             appended_statistics: Statistics::default(),
             removed_segment_indexes,
             removed_statistics,
-            filtered_rows: 0,
             hll: HashMap::new(),
             top_n: HashMap::new(),
             logical_updated_rows: 0,
@@ -604,7 +604,6 @@ impl TableMutationAggregator {
                     self.write_segment_ctx.cluster_key_info.as_ref(),
                 );
             }
-            MutationLogEntry::FilteredRows { rows } => self.filtered_rows += rows,
             MutationLogEntry::DoNothing => (),
         }
         Ok(())
@@ -796,7 +795,6 @@ impl TableMutationAggregator {
                 removed_segment_indexes: std::mem::take(&mut self.removed_segment_indexes),
                 merged_statistics,
                 removed_statistics: std::mem::take(&mut self.removed_statistics),
-                filtered_rows: self.filtered_rows,
             },
         ))
     }
@@ -1253,9 +1251,7 @@ fn generate_segment_stats(
 
 #[cfg(test)]
 mod tests {
-    use databend_storages_common_table_meta::meta::ColumnTopN;
     use databend_storages_common_table_meta::meta::Compression;
-    use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
     use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 
     use super::*;
@@ -1395,5 +1391,48 @@ mod tests {
             s1_idx_refresh.virtual_input,
             VirtualBlockInput::Existing { schema: Some(_) }
         ));
+
+        // 6. Single-pass fused StoredColumn(VARIANT) + VirtualColumn keeps fresh Draft while invalidating Existing.
+        use databend_common_expression::*;
+        use databend_storages_common_table_meta::meta::*;
+        let f_id = TableField::new("id", TableDataType::String);
+        let f_v = TableField::new("v", TableDataType::Variant);
+        let schema = TableSchema::new(vec![f_id, f_v]);
+        let (id_col, var_col) = (
+            schema.fields()[0].column_id(),
+            schema.fields()[1].column_id(),
+        );
+        let cm = ColumnMeta::Parquet(SingleColumnMeta::new(4, 64, 10));
+        let mut legacy_bm = (*dummy_block_meta(None)).clone();
+        legacy_bm.col_metas.insert(id_col, cm.clone());
+        let cg = RewrittenColumnGroup {
+            group: ColumnGroupFileMeta {
+                location: ("1/_cg/cg1.parquet".into(), 0),
+                file_size: 128,
+                leaf_column_metas: HashMap::from([(var_col, cm)]),
+                bloom: None,
+                compression: Compression::Lz4,
+            },
+            col_stats: HashMap::new(),
+            column_hlls: None,
+        };
+        let mk_blk = |virtual_input| PendingSegmentBlock {
+            block_meta: Arc::new(legacy_bm.clone()),
+            hll: None,
+            top_n: None,
+            virtual_input,
+            merge_existing_hll: false,
+        };
+        let mut ex = mk_blk(VirtualBlockInput::Existing {
+            schema: old_vschema,
+        });
+        ex.append_rewritten_column_group(cg.clone(), &schema)
+            .unwrap();
+        assert!(matches!(ex.virtual_input, VirtualBlockInput::None));
+        let mut fused = mk_blk(VirtualBlockInput::Draft(
+            DraftVirtualBlockMeta::empty_paths(),
+        ));
+        fused.append_rewritten_column_group(cg, &schema).unwrap();
+        assert!(matches!(fused.virtual_input, VirtualBlockInput::Draft(_)));
     }
 }

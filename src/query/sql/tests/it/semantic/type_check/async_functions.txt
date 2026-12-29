@@ -46,3 +46,38 @@ sql: nextval(db.seq)
 status: error
 code: 1065
 message: nextval function argument identifier should only contain one part
+
+=== get_presigned_url_bare_stage ===
+description: get_presigned_url should accept bare @stage syntax and resolve stage info.
+sql: get_presigned_url(@stage, 'dir/file.xlsx')
+status: ok
+scalar: get_presigned_url(@stage, 'dir/file.xlsx')
+type: String
+
+=== get_presigned_url_with_expire ===
+description: get_presigned_url should accept quoted @stage and an expiration duration in seconds.
+sql: get_presigned_url('@stage', 'dir/file.xlsx', 600)
+status: ok
+scalar: get_presigned_url('@stage', 'dir/file.xlsx', 600)
+type: String
+
+=== get_presigned_url_rejects_invalid_arity ===
+description: get_presigned_url should require two or three arguments.
+sql: get_presigned_url('@stage')
+status: error
+code: 1065
+message: get_presigned_url function need two or three arguments but got 1
+
+=== get_presigned_url_rejects_non_positive_expire ===
+description: get_presigned_url should reject zero or negative constant expiration.
+sql: get_presigned_url(@stage, 'file.xlsx', 0)
+status: error
+code: 1065
+message: get_presigned_url expiration time must be positive, got 0
+
+=== get_presigned_url_rejects_stage_subpath ===
+description: get_presigned_url stage argument must be a stage name without a subpath.
+sql: get_presigned_url(@stage/sub, 'file.xlsx')
+status: error
+code: 1065
+message: stage argument must be a stage name, but got @stage/sub

@@ -13,41 +13,47 @@
 // limitations under the License.
 
 use databend_common_catalog::table::CompactionLimits;
-use databend_common_meta_app::schema::SecondaryIndexBinding;
+use databend_common_expression::DataSchemaRef;
 
-use crate::plans::Operator;
-use crate::plans::PhysicalOperator;
-use crate::plans::RelOp;
+use crate::plans::MaintenanceAuthPin;
+use crate::plans::PinnedTableTarget;
+use crate::plans::Plan;
+use crate::plans::maintenance_report_schema;
+
+/// The maintenance of one table in several stages, run in order.
+///
+/// A stage is the plan its action has on its own, so that each keeps its own access check and
+/// interpreter. The stages that rewrite blocks come first and build all derived data of the
+/// blocks they write; a refresh comes last and fills in only the blocks they left alone.
+#[derive(Clone, Debug)]
+pub struct OptimizePlan {
+    pub catalog: String,
+    pub database: String,
+    pub table: String,
+    pub pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
+    pub stages: Vec<Plan>,
+}
+
+impl OptimizePlan {
+    pub fn schema(&self) -> DataSchemaRef {
+        maintenance_report_schema()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct OptimizeCompactSegmentPlan {
     pub catalog: String,
     pub database: String,
     pub table: String,
+    pub pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
     pub num_segment_limit: Option<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct OptimizeCompactBlock {
+#[derive(Clone, Debug)]
+pub struct OptimizeCompactBlockPlan {
     pub catalog: String,
     pub database: String,
     pub table: String,
-    /// Automatic maintenance must not follow a name reused by another table.
-    pub expected_table_id: Option<u64>,
-    /// Set when the table is the hidden table of a SECONDARY index: it has no name to look
-    /// up and is reached through this binding.
-    pub secondary_index: Option<SecondaryIndexBinding>,
+    pub pinned_target: MaintenanceAuthPin<PinnedTableTarget>,
     pub limit: CompactionLimits,
 }
-
-impl Operator for OptimizeCompactBlock {
-    fn rel_op(&self) -> RelOp {
-        RelOp::CompactBlock
-    }
-
-    fn arity(&self) -> usize {
-        0
-    }
-}
-
-impl PhysicalOperator for OptimizeCompactBlock {}

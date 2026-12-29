@@ -111,30 +111,27 @@ impl TableInfo {
         matches!(self.db_type, DatabaseType::SharedDB)
     }
 
-    /// The database name extracted from `desc` (`'<db_name>'.'<table_name>'`).
-    ///
-    /// Strips the known table name from the end rather than splitting on `.`,
-    /// because the database name itself may contain `.`.
-    pub fn database_name_from_desc(&self) -> Option<&str> {
-        self.desc
-            .strip_suffix(&format!(".'{}'", self.name))?
-            .strip_prefix('\'')?
-            .strip_suffix('\'')
-    }
-
     pub fn database_name(&self) -> Result<&str> {
-        if self.engine() != "FUSE" && !crate::schema::is_materialized_view_engine(self.engine()) {
+        if self.engine() != "FUSE" {
             return Err(ErrorCode::Internal(format!(
                 "Invalid engine: {}",
                 self.engine()
             )));
         }
-        self.database_name_from_desc().ok_or_else(|| {
-            ErrorCode::Internal(format!(
-                "unexpected desc format: {} in table {}",
-                self.desc, self.name
-            ))
-        })
+        // desc format is "'db_name'.'table_name'"
+        let raw = self
+            .desc
+            .split('.')
+            .next()
+            .ok_or_else(|| ErrorCode::Internal(format!("empty desc in table {}", self.name)))?;
+        raw.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "unexpected desc format: {} in table {}",
+                    raw, self.name
+                ))
+            })
     }
 }
 
@@ -299,9 +296,7 @@ pub enum TableIndexType {
     /// This release only decodes the variant so table metadata that carries it
     /// remains readable; creating or refreshing such an index is rejected.
     Bloom = 4,
-    /// Table-level index on one column. Its data lives in a hidden Fuse table bound to the
-    /// index, see [`crate::schema::secondary_index`]; dropping the index drops that table, so
-    /// no index data is marked for vacuum.
+    /// Table-wide posting index with its own publication sequence.
     Secondary = 5,
 }
 
@@ -925,6 +920,7 @@ pub struct UpdateTempTableReq {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct UpdateMultiTableMetaReq {
+    pub secondary_indexes: Vec<super::secondary_index::SecondaryIndexUpdate>,
     pub update_table_metas: Vec<(UpdateTableMetaReq, TableInfo)>,
     pub copied_files: Vec<(u64, UpsertTableCopiedFileReq)>,
     pub update_stream_metas: Vec<UpdateStreamMetaReq>,
@@ -933,7 +929,8 @@ pub struct UpdateMultiTableMetaReq {
 
 impl UpdateMultiTableMetaReq {
     pub fn is_empty(&self) -> bool {
-        self.update_table_metas.is_empty()
+        self.secondary_indexes.is_empty()
+            && self.update_table_metas.is_empty()
             && self.copied_files.is_empty()
             && self.update_stream_metas.is_empty()
             && self.update_temp_tables.is_empty()
@@ -941,7 +938,8 @@ impl UpdateMultiTableMetaReq {
 
     /// Temporary table updates are not persistent work.
     pub fn has_persistent_updates(&self) -> bool {
-        !self.update_table_metas.is_empty()
+        !self.secondary_indexes.is_empty()
+            || !self.update_table_metas.is_empty()
             || !self.update_stream_metas.is_empty()
             || self
                 .copied_files
@@ -1027,10 +1025,6 @@ pub struct CreateTableIndexReq {
     pub column_ids: Vec<u32>,
     pub sync_creation: bool,
     pub options: BTreeMap<String, String>,
-    /// The hidden table a SECONDARY index stores its data in, created in the same
-    /// transaction; `None` for every other index type. Meta assigns its ID and name,
-    /// and the options that bind it to the index.
-    pub index_table: Option<TableMeta>,
 }
 
 impl Display for CreateTableIndexReq {
@@ -1392,7 +1386,7 @@ mod kvapi_key_impl {
 mod tests {
     use databend_meta_client::kvapi;
     use databend_meta_client::kvapi::StructKey;
-    use databend_meta_client::kvapi::testing::assert_round_trip;
+    use structkey::testing::assert_round_trip;
 
     use crate::schema::TableCopiedFileNameIdent;
     use crate::schema::TableIdToName;

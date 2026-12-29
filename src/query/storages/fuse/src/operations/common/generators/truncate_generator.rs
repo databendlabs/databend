@@ -73,9 +73,8 @@ impl SnapshotGenerator for TruncateGenerator {
             None,
             table_meta_timestamps,
         )?;
-        // No segment survives a truncate, and no index row of a SECONDARY index.
+        // No segment survives a truncate.
         snapshot.segment_zone_map = None;
-        snapshot.block_directory = None;
         Ok(snapshot)
     }
 }

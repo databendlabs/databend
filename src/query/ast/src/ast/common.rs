@@ -42,6 +42,8 @@ pub enum IdentifierType {
     None,
     Hole,
     Variable,
+    /// A column reference that a script marks as a script variable reference.
+    ScriptVarRef,
 }
 
 impl Identifier {
@@ -55,6 +57,10 @@ impl Identifier {
 
     pub fn is_variable(&self) -> bool {
         self.ident_type == IdentifierType::Variable
+    }
+
+    pub fn is_script_var_ref(&self) -> bool {
+        self.ident_type == IdentifierType::ScriptVarRef
     }
 
     /// The identifier that `IDENTIFIER(..)` stands for once its variable holds `name`,

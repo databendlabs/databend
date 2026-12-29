@@ -407,7 +407,7 @@ impl Binder {
         // are resolved before they are bound.
         let aggregates = self.analyze_select_aggregates(&from_context, &clauses)?;
         let grouped = clauses.group_by().is_some() || aggregates.contains_aggregate;
-        self.resolve_select_names(&from_context, &mut clauses, &aggregates.udaf_names, grouped);
+        self.resolve_select_names(&from_context, &mut clauses, &aggregates.udaf_names, grouped)?;
         let preparation =
             self.prepare_select_binding(s_expr, from_context, &clauses, aggregates)?;
         let AnalyzedSelect {

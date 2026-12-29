@@ -337,8 +337,13 @@ impl ParquetVariantSource {
                 start_row += rg.num_rows() as u64;
                 continue;
             }
-            let mut row_group =
-                InMemoryRowGroup::new(&part.file, op.clone(), rg, None, ReadSettings::default());
+            let mut row_group = InMemoryRowGroup::new(
+                &part.file,
+                op.clone(),
+                rg.clone(),
+                None,
+                ReadSettings::default(),
+            );
             row_group.fetch(&ProjectionMask::all(), None).await?;
             let reader = ParquetRecordBatchReader::try_new_with_row_groups(
                 &field_levels,

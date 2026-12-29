@@ -54,15 +54,28 @@ fn traverse_column_recursive(
     leaves: &mut Vec<(ColumnId, Value<AnyType>, DataType)>,
 ) -> databend_common_exception::Result<()> {
     match data_type.remove_nullable() {
+        // A field of a NULL tuple is NULL, as `TableSchema::inner_project` reads it, whatever it
+        // stores there.
         DataType::Tuple(inner_types) => {
-            let inner_columns = if data_type.is_nullable() {
+            let (inner_columns, validity) = if data_type.is_nullable() {
                 let nullable_column = column.as_nullable().unwrap();
-                nullable_column.column().as_tuple().unwrap()
+                let validity = Some(nullable_column.validity()).filter(|v| v.null_count() > 0);
+                (nullable_column.column().as_tuple().unwrap(), validity)
             } else {
-                column.as_tuple().unwrap()
+                (column.as_tuple().unwrap(), None)
             };
             for (inner_column, inner_type) in inner_columns.iter().zip(inner_types.iter()) {
-                traverse_column_recursive(inner_column, inner_type, next_column_id, leaves)?;
+                match validity {
+                    Some(validity) => traverse_column_recursive(
+                        &inner_column.clone().wrap_nullable(Some(validity.clone())),
+                        &inner_type.wrap_nullable(),
+                        next_column_id,
+                        leaves,
+                    )?,
+                    None => {
+                        traverse_column_recursive(inner_column, inner_type, next_column_id, leaves)?
+                    }
+                }
             }
         }
         DataType::Array(inner_type) => {
@@ -140,13 +153,16 @@ fn traverse_scalar_recursive(
 ) -> databend_common_exception::Result<()> {
     match data_type.remove_nullable() {
         DataType::Tuple(inner_types) => {
-            let inner_scalars = if data_type.is_nullable() && *scalar == Scalar::Null {
-                inner_types.iter().map(Scalar::default_value).collect()
+            if data_type.is_nullable() && *scalar == Scalar::Null {
+                for inner_type in inner_types.iter() {
+                    let inner_type = inner_type.wrap_nullable();
+                    traverse_scalar_recursive(&Scalar::Null, &inner_type, next_column_id, leaves)?;
+                }
             } else {
-                scalar.as_tuple().unwrap().clone()
-            };
-            for (inner_scalar, inner_type) in inner_scalars.iter().zip(inner_types.iter()) {
-                traverse_scalar_recursive(inner_scalar, inner_type, next_column_id, leaves)?;
+                let inner_scalars = scalar.as_tuple().unwrap();
+                for (inner_scalar, inner_type) in inner_scalars.iter().zip(inner_types.iter()) {
+                    traverse_scalar_recursive(inner_scalar, inner_type, next_column_id, leaves)?;
+                }
             }
         }
         DataType::Array(inner_type) => {
@@ -194,4 +210,47 @@ fn traverse_scalar_recursive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_column::bitmap::Bitmap;
+    use databend_common_expression::BlockEntry;
+    use databend_common_expression::Column;
+    use databend_common_expression::FromData;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::Value;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::traverse_values_dfs;
+
+    /// A field of a NULL tuple is NULL, whatever it stores there.
+    #[test]
+    fn test_fields_of_null_tuples_are_null() {
+        let int = TableDataType::Number(NumberDataType::Int32);
+        let tuple = TableDataType::Tuple {
+            fields_name: vec!["x".to_string()],
+            fields_type: vec![int.clone()],
+        }
+        .wrap_nullable();
+        let field = TableField::new("v", tuple.clone());
+        let column = Column::Tuple(vec![Int32Type::from_data(vec![1, 0, 3])])
+            .wrap_nullable(Some(Bitmap::from([true, false, true])));
+
+        let leaves = traverse_values_dfs(&[column.into()], std::slice::from_ref(&field)).unwrap();
+        let (_, Value::Column(x), data_type) = &leaves[0] else {
+            panic!()
+        };
+        assert_eq!(*data_type, DataType::from(&int.wrap_nullable()));
+        assert_eq!(x.validity().1.map(|v| v.null_count()), Some(1));
+
+        let null = BlockEntry::new_const_column(DataType::from(&tuple), Scalar::Null, 3);
+        let leaves = traverse_values_dfs(&[null], &[field]).unwrap();
+        assert_eq!(leaves[0].1, Value::Scalar(Scalar::Null));
+        assert_eq!(leaves[0].2, DataType::from(&int.wrap_nullable()));
+    }
 }

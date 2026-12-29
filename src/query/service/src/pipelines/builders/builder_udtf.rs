@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::fmt::Formatter;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +30,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_expression::udf_client::UDFFlightClient;
 use databend_common_expression::udf_client::error_kind;
+use databend_common_meta_app::principal::masked_headers_for_debug;
 use databend_common_metrics::external_server::record_retry_external;
 use databend_common_pipeline::sources::AsyncSource;
 use tokio::sync::Semaphore;
@@ -118,7 +121,6 @@ impl UdtfServerSource {
         let args = func
             .args
             .into_iter()
-            .filter(|(_, ty)| ty.remove_nullable() != DataType::StageLocation)
             .map(|(scalar, ty)| BlockEntry::Const(scalar, ty, 1))
             .collect();
 
@@ -132,7 +134,7 @@ impl UdtfServerSource {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct UdtfFunctionDesc {
     pub name: String,
     pub func_name: String,
@@ -140,6 +142,19 @@ pub struct UdtfFunctionDesc {
     pub args: Vec<(Scalar, DataType)>,
     pub headers: BTreeMap<String, String>,
     pub server: String,
+}
+
+impl Debug for UdtfFunctionDesc {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdtfFunctionDesc")
+            .field("name", &self.name)
+            .field("func_name", &self.func_name)
+            .field("return_ty", &self.return_ty)
+            .field("args", &self.args)
+            .field("headers", &masked_headers_for_debug(&self.headers))
+            .field("server", &self.server)
+            .finish()
+    }
 }
 
 fn retry_on(err: &databend_common_exception::ErrorCode) -> bool {
@@ -198,5 +213,29 @@ impl AsyncSource for UdtfServerSource {
 
         self.done = true;
         Ok(Some(data_block))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_udtf_function_desc_debug_masks_headers() {
+        let desc = UdtfFunctionDesc {
+            name: "f".to_string(),
+            func_name: "h".to_string(),
+            return_ty: DataType::Tuple(vec![DataType::String]),
+            args: vec![],
+            headers: BTreeMap::from([(
+                "X-Authorization".to_string(),
+                "secret-udtf-token".to_string(),
+            )]),
+            server: "https://udf.example.com".to_string(),
+        };
+        let dbg = format!("{desc:?}");
+        assert!(dbg.contains("X-Authorization"), "{dbg}");
+        assert!(dbg.contains("***"), "{dbg}");
+        assert!(!dbg.contains("secret-udtf-token"), "{dbg}");
     }
 }

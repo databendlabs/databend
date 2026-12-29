@@ -156,6 +156,7 @@ impl StorageHttpClient {
                 // window) and IP-literal endpoints (closing a 30x
                 // bounce-to-internal bypass), since check_url_with_dns now
                 // populates resolved_addrs for IP literals as well.
+                databend_common_base::tls::ensure_crypto_provider();
                 let mut builder = storage_http_client_builder()
                     .http1_only()
                     .use_rustls_tls()

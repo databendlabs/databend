@@ -35,10 +35,10 @@ const PARQUET_META_ITEMS: u64 = 3000;
 const ZONE_MAP_META_ITEMS: u64 = 1024;
 const ZONE_MAP_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
 /// SECONDARY index caches came after the options too: directory footers bounded by count,
-/// decoded directory rows and hits by bytes.
+/// decoded directory rows and LSM regions by bytes.
 const SECONDARY_INDEX_DIRECTORY_META_ITEMS: u64 = 1024;
 const SECONDARY_INDEX_DIRECTORY_ROWS_BYTES: u64 = 256 * 1024 * 1024;
-const SECONDARY_INDEX_HITS_BYTES: u64 = 64 * 1024 * 1024;
+const SECONDARY_INDEX_LSM_BYTES: u64 = 64 * 1024 * 1024;
 /// Inverted index searchers and the term infos of their searches came after the options too:
 /// bounded by bytes.
 const INVERTED_INDEX_SEARCHER_BYTES: u64 = 1024 * 1024 * 1024;
@@ -108,8 +108,11 @@ impl LegacyKinds {
             .register::<table::TopNBoundary>(LegacyKind::bytes("", |_, _| {
                 table::TOP_N_BOUNDARY_CACHE_BYTES as u64
             }))
-            .register::<secondary_index::Hits>(LegacyKind::bytes("", |_, _| {
-                SECONDARY_INDEX_HITS_BYTES
+            .register::<secondary_index::LsmMeta>(LegacyKind::bytes("", |_, _| {
+                SECONDARY_INDEX_LSM_BYTES / 8
+            }))
+            .register::<secondary_index::Lsm>(LegacyKind::bytes("", |_, _| {
+                7 * SECONDARY_INDEX_LSM_BYTES / 8
             }))
             .register::<bloom::Filter>(LegacyKind::bytes(
                 "table_bloom_index_filter_size",

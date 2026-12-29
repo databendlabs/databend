@@ -24,18 +24,20 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransformer;
+use databend_storages_common_pruner::RuntimeFilterPruneContext;
 use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractSegment;
 
 use super::PrunedSegmentMeta;
-use super::RuntimeFilterPruneContext;
 use crate::pruning::PruningContext;
 use crate::pruning::SegmentPruner;
 use crate::pruning_pipeline::LazySegmentMeta;
+use crate::secondary_index::RuntimeSecondaryIndexes;
 
 pub struct SegmentPruneTransform<T: PrunedSegmentMeta> {
     pub segment_pruner: Arc<SegmentPruner>,
     pub pruning_ctx: Arc<PruningContext>,
     runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+    runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
     pub _marker: std::marker::PhantomData<T>,
 }
 
@@ -46,6 +48,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
         segment_pruner: Arc<SegmentPruner>,
         pruning_context: Arc<PruningContext>,
         runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+        runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
@@ -54,6 +57,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
                 segment_pruner,
                 pruning_ctx: pruning_context,
                 runtime_filter_prune_context,
+                runtime_indexes,
                 _marker: std::marker::PhantomData,
             },
         )))
@@ -85,7 +89,8 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
                 if let Some(pruner) = self
                     .runtime_filter_prune_context
                     .as_ref()
-                    .and_then(RuntimeFilterPruneContext::secondary_index_pruner)
+                    .filter(|ctx| ctx.filters_ready())
+                    .and_then(|_| self.runtime_indexes.as_ref()?.pruner())
                     && !pruner
                         .keep_segment(&self.pruning_ctx, &location.location.0)
                         .await?

@@ -19,7 +19,7 @@ def test_data_types():
     assert row.values() == (timedelta(microseconds=1),), f"Interval: {row.values()}"
 
     # Decimal
-    row = conn.query_row("SELECT 15.7563::Decimal(8,4), 2.0+3.0", params=[8, 4])
+    row = conn.query_row("SELECT 15.7563::Decimal(8,4), 2.0+3.0")
     assert row.values() == (
         Decimal("15.7563"),
         Decimal("5.0"),

@@ -598,28 +598,38 @@ impl DataBlockVec {
             .expect("column view storage type mismatch")
     }
 
-    /// The constant of the taken rows, if every block they are taken from holds
-    /// the same constant in this column.
+    /// The constant of the taken rows, if every block they are taken from stores
+    /// the same constant in this column. Equal values may differ in what they store,
+    /// e.g. the offset of a `TIMESTAMP_TZ`.
     fn const_scalar_typed<T: ValueType>(
         storage: &ColumnStorage,
         indices: &ChunkIndex,
     ) -> Option<Scalar> {
         let views = Self::column_views::<T>(storage);
+        let upcast =
+            |scalar: &T::Scalar| T::upcast_scalar_with_type(scalar.clone(), &storage.data_type);
+
         let mut chunks = indices.iter_chunk();
-        let ColumnView::Const(first, _) = &views[chunks.next()?.block() as usize] else {
+        let first_block = chunks.next()?.block() as usize;
+        let ColumnView::Const(first, _) = &views[first_block] else {
             return None;
         };
+        let first = upcast(first);
+        let mut checked = vec![false; views.len()];
+        checked[first_block] = true;
         for chunk in chunks {
-            match &views[chunk.block() as usize] {
+            let block = chunk.block() as usize;
+            if checked[block] {
+                continue;
+            }
+            match &views[block] {
                 ColumnView::Const(scalar, _)
-                    if T::equal(T::to_scalar_ref(scalar), T::to_scalar_ref(first)) => {}
+                    if upcast(scalar).as_ref().same_stored_value(&first.as_ref()) => {}
                 _ => return None,
             }
+            checked[block] = true;
         }
-        Some(T::upcast_scalar_with_type(
-            first.clone(),
-            &storage.data_type,
-        ))
+        Some(first)
     }
 
     fn take_typed<T: ValueType>(storage: &ColumnStorage, indices: &ChunkIndex) -> BlockEntry {

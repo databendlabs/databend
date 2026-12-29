@@ -33,15 +33,10 @@ use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::cast_scalar;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::principal::UDTFServer;
 use databend_common_meta_app::schema::TableInfo;
-use databend_common_meta_app::storage::StorageParams;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::AsyncSourcer;
-use databend_common_sql::StageLocationParam;
-use databend_common_sql::binder::StagePathAccess;
-use databend_common_sql::binder::StageResolver;
 
 use crate::pipelines::builders::UdtfFunctionDesc;
 use crate::pipelines::builders::UdtfServerSource;
@@ -54,11 +49,11 @@ pub struct UDTFTable {
 
 impl UDTFTable {
     pub fn create(
-        ctx: &dyn TableContext,
+        _ctx: &dyn TableContext,
         database_name: &str,
         table_func_name: &str,
         table_args: &TableArgs,
-        mut udtf: UDTFServer,
+        udtf: UDTFServer,
     ) -> Result<Arc<dyn TableFunction>> {
         let schema = Self::schema(&udtf)?;
 
@@ -72,56 +67,12 @@ impl UDTFTable {
             },
             ..Default::default()
         };
-        let mut stage_locations = Vec::new();
-        for (i, (argument, dest_type)) in table_args
-            .positioned
-            .iter()
-            .zip(udtf.arg_types.iter())
-            .enumerate()
-        {
+        for dest_type in &udtf.arg_types {
             if dest_type.remove_nullable() == TableDataType::StageLocation {
-                let Some(location) = argument.as_string() else {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "invalid parameter {argument} for udf function, expected constant string",
-                    )));
-                };
-                let stage_resolver = StageResolver::from_table_context_for_stage(
-                    ctx,
-                    databend_common_users::UserApiProvider::instance(),
-                    databend_common_config::GlobalConfig::instance()
-                        .storage
-                        .allow_insecure,
-                )?;
-                let (stage_info, relative_path) = databend_common_base::runtime::block_on(
-                    stage_resolver.resolve_stage_location(location, StagePathAccess::Read),
-                )?;
-
-                if !matches!(stage_info.stage_type, StageType::External) {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "stage {} type is {}, UDF only support External Stage",
-                        stage_info.stage_name, stage_info.stage_type,
-                    )));
-                }
-                if let StorageParams::S3(config) = &stage_info.stage_params.storage {
-                    if !config.security_token.is_empty() || !config.role_arn.is_empty() {
-                        return Err(ErrorCode::SemanticError(format!(
-                            "StageLocation: @{} must use a separate credential",
-                            location
-                        )));
-                    }
-                }
-
-                stage_locations.push(StageLocationParam {
-                    param_name: udtf.arg_names[i].clone(),
-                    relative_path,
-                    stage_info,
-                });
+                return Err(ErrorCode::InvalidArgument(
+                    "Unsupported UDTF argument type: STAGE_LOCATION",
+                ));
             }
-        }
-        if !stage_locations.is_empty() {
-            let stage_location_value = serde_json::to_string(&stage_locations)?;
-            udtf.headers
-                .insert("databend-stage-mapping".to_string(), stage_location_value);
         }
 
         if table_args.positioned.len() != udtf.arg_types.len() {

@@ -97,3 +97,35 @@ select segment_count , block_count , row_count from fuse_snapshot('multi_table_i
 3 3 3
 2 2 2
 1 1 1
+
+# Refresh both targets at COMMIT without relying on compaction to rewrite the blocks.
+statement ok
+set auto_compaction_imperfect_blocks_threshold = 0;
+
+statement ok
+create table a (s string, async inverted index inv(s));
+
+statement ok
+create table b (s string, async inverted index inv(s));
+
+statement ok
+begin;
+
+statement ok
+insert all into a into b select 'alpha';
+
+statement ok
+commit;
+
+query II
+select count_if(inverted_index_size > 0), count(*) from fuse_block('multi_table_insert_auto_compact', 'a');
+----
+1 1
+
+query II
+select count_if(inverted_index_size > 0), count(*) from fuse_block('multi_table_insert_auto_compact', 'b');
+----
+1 1
+
+statement ok
+unset (enable_compact_after_multi_table_insert, auto_compaction_imperfect_blocks_threshold);

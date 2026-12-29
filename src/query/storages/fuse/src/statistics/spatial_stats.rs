@@ -102,7 +102,16 @@ impl SpatialStatsBuilder {
                 is_valid,
             }
         } else {
-            SpatialStatistics::default()
+            SpatialStatistics {
+                min_x: 1.0.into(),
+                min_y: 1.0.into(),
+                max_x: (-1.0).into(),
+                max_y: (-1.0).into(),
+                srid: UNKNOWN_SRID,
+                has_null: self.has_null,
+                has_empty_rect: self.has_empty_rect,
+                is_valid: false,
+            }
         }
     }
 
@@ -159,6 +168,7 @@ mod tests {
         assert!(builder.is_srid_mixed());
         let stat = builder.finalize();
         assert!(!stat.is_valid);
+        assert!(stat.is_unindexable());
         assert_eq!(stat.srid, 0);
         Ok(())
     }
@@ -171,6 +181,13 @@ mod tests {
         assert!(!builder.is_srid_mixed());
         let stat = builder.finalize();
         assert!(!stat.is_valid);
+        assert!(stat.is_unindexable());
+        assert!(stat.has_empty_rect);
+        assert!(
+            !databend_storages_common_table_meta::meta::SpatialStatistics::default()
+                .is_unindexable(),
+            "legacy SRID-0 POINT(0 0) defaultable bounds must not look proven-unindexable"
+        );
         assert_eq!(stat.srid, 0);
         Ok(())
     }

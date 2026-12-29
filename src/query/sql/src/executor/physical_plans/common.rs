@@ -86,6 +86,15 @@ pub enum MutationKind {
     Refresh,
 }
 
+impl MutationKind {
+    /// Whether the blocks written get every index of the table. New data leaves the `ASYNC`
+    /// indexes to a later refresh; maintenance has read all columns already, so building them
+    /// along saves the refresh from reading its output again.
+    pub fn builds_async_indexes(&self) -> bool {
+        matches!(self, MutationKind::Compact | MutationKind::Recluster)
+    }
+}
+
 impl Display for MutationKind {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         match self {

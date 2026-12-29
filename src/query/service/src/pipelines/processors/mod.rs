@@ -12,10 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod horizontal_recluster;
-pub mod recluster_lineage;
 pub mod transforms;
 
-pub use transforms::HashJoinBuildState;
 pub use transforms::HashJoinDesc;
-pub use transforms::HashJoinState;

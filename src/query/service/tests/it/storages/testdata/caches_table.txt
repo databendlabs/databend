@@ -19,7 +19,8 @@
 | 'test-node' | 'memory_cache_prune_partitions'               | 18446744073709551615 | 'bytes'  |
 | 'test-node' | 'memory_cache_secondary_index_directory_meta' | 18446744073709551615 | 'bytes'  |
 | 'test-node' | 'memory_cache_secondary_index_directory_rows' | 18446744073709551615 | 'bytes'  |
-| 'test-node' | 'memory_cache_secondary_index_hits'           | 18446744073709551615 | 'bytes'  |
+| 'test-node' | 'memory_cache_secondary_index_lsm'            | 18446744073709551615 | 'bytes'  |
+| 'test-node' | 'memory_cache_secondary_index_lsm_meta'       | 18446744073709551615 | 'bytes'  |
 | 'test-node' | 'memory_cache_segment_statistics'             | 18446744073709551615 | 'bytes'  |
 | 'test-node' | 'memory_cache_segment_zone_map_chunk'         | 18446744073709551615 | 'bytes'  |
 | 'test-node' | 'memory_cache_segment_zone_map_meta_data'     | 18446744073709551615 | 'bytes'  |

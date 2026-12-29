@@ -14,7 +14,7 @@
 
 use std::fmt::Debug;
 
-use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::secondary_index::PinnedSecondaryIndex;
 
 use crate::plan::PruningStatistics;
 
@@ -33,9 +33,8 @@ pub struct PartStatistics {
     pub is_exact: bool,
     /// Pruning stats.
     pub pruning_stats: PruningStatistics,
-    /// The hidden tables of the SECONDARY indexes that the pruning of the scan uses, each
-    /// pinned to one snapshot for every node.
-    pub secondary_index_tables: Vec<TableInfo>,
+    /// Pinned once per scan and shared across pruning workers.
+    pub secondary_indexes: Vec<PinnedSecondaryIndex>,
 }
 
 impl PartStatistics {
@@ -54,7 +53,7 @@ impl PartStatistics {
             partitions_total,
             is_exact: false,
             pruning_stats: Default::default(),
-            secondary_index_tables: vec![],
+            secondary_indexes: vec![],
         }
     }
 
@@ -72,7 +71,7 @@ impl PartStatistics {
             is_exact: true,
             snapshot: None,
             pruning_stats: Default::default(),
-            secondary_index_tables: vec![],
+            secondary_indexes: vec![],
         }
     }
 

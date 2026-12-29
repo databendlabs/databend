@@ -286,14 +286,15 @@ impl<'a> Evaluator<'a> {
         let Some(property) = self.fn_registry.properties.get(&function.signature.name) else {
             return;
         };
-        if !property.non_deterministic {
+        if property.is_deterministic() {
             return;
         }
         let values = &self.func_ctx.query_specific_values;
-        if property.context_deps.is_empty() {
+        let deps = property.context_deps();
+        if deps.is_empty() {
             values.record();
         } else {
-            values.record_deps(property.context_deps);
+            values.record_deps(deps);
         }
     }
 
@@ -720,7 +721,7 @@ impl<'a> Evaluator<'a> {
                 .fn_registry
                 .properties
                 .get(&function.signature.name)
-                .is_some_and(|property| property.dictionary_eval && !property.non_deterministic);
+                .is_some_and(|property| property.dictionary_eval && property.is_deterministic());
         (accepts_encoded_args, dictionary_eval)
     }
 

@@ -53,7 +53,9 @@ use databend_common_users::is_role_owner;
 use log::trace;
 use log::warn;
 
-pub(crate) async fn has_global_grant(ctx: &dyn TableContext) -> Result<bool> {
+/// Whether the session holds the global GRANT privilege, which lets it see every user and
+/// role of the tenant (`system.users`, `system.roles`, `SHOW GRANTS OF ROLE`).
+pub async fn has_global_grant(ctx: &dyn TableContext) -> Result<bool> {
     match ctx
         .validate_privilege(&GrantObject::Global, UserPrivilegeType::Grant, false)
         .await

@@ -555,20 +555,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
-                ("join_spilling_partition_bits", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(4),
-                    desc: "Set the number of partitions for join spilling. Default value is 4, it means 2^4 partitions.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=16)),
-                }),
-                ("join_spilling_buffer_threshold_per_proc_mb", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512),
-                    desc: "Set the spilling buffer threshold (MB) for each join processor.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
                 ("spill_writer_memory_pool_size_mb", DefaultSettingValue {
                     value: UserSettingValue::UInt64(20),
                     desc: "Set the memory pool size (MB) for each spill writer.",
@@ -996,6 +982,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("secondary_index_lsm_compact_budget_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1 << 30),
+                    desc: "Maximum SST input bytes per secondary index maintenance round. Set to zero to disable maintenance.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: None,
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
@@ -1051,27 +1044,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("enable_recluster_multiway_merge", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Enable streaming multiway merge for horizontal recluster MergeBlocks tasks.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("enable_range_recluster", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enable range-partitioned streaming execution for linear RECLUSTER FINAL.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("recluster_depth_reduction", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Percentage of the overlap depth a recluster MergeBlocks task must still remove when it writes several ordered runs in parallel instead of one; 0 disables parallel runs.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=100)),
                 }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
@@ -1190,8 +1162,8 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
                 ("enable_encoded_columns", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Experimental. Fuse scans keep columns in compact encoded forms (frame of reference for integers, Date, Timestamp and Decimal; dictionary, reusing the Parquet dictionary for String) in memory and in the column array cache. Intended for use with the deserialized column cache; without it, only the Parquet dictionaries of String columns are kept, as building the other encodings for a single use costs more than it saves.",
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Fuse scans keep columns in compact encoded forms (frame of reference for integers, Date, Timestamp and Decimal; dictionary, reusing the Parquet dictionary for String) in memory and in the column array cache. Intended for use with the deserialized column cache; without it, only the Parquet dictionaries of String columns are kept, as building the other encodings for a single use costs more than it saves.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1815,13 +1787,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                ("enable_experimental_new_join", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables the experimental new join implement",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("experimental_s3_storage_class", DefaultSettingValue {
                     value: {

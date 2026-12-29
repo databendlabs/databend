@@ -22,20 +22,41 @@ use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::UserPrivilegeType;
 
-/// Table function arguments are not query table sources, so their shared tables
-/// need the same SELECT and ownership checks as a direct table read.
-pub async fn check_shared_table_select(
+/// Physical statistics and snapshots cannot apply row filters or column masks.
+pub(super) async fn check_raw_table_access(
     ctx: &dyn TableContext,
     catalog_name: &str,
     database_name: &str,
     table: &dyn Table,
 ) -> Result<()> {
-    if !table.get_table_info().is_shared() {
+    check_table_select(ctx, catalog_name, database_name, table).await?;
+    if table.get_table_info().meta.has_security_policy() {
+        return Err(ErrorCode::PermissionDenied(
+            "Raw table metadata is unavailable on tables with security policies",
+        ));
+    }
+    Ok(())
+}
+
+/// Table function arguments are not query table sources, so both shared and
+/// regular tables need the same SELECT and ownership checks as a direct table read.
+pub async fn check_table_select(
+    ctx: &dyn TableContext,
+    catalog_name: &str,
+    database_name: &str,
+    table: &dyn Table,
+) -> Result<()> {
+    // Session-local temporary tables have no persistent grants. Check the
+    // resolved object, not the name, which may also refer to a permanent table.
+    if table.is_temp() {
         return Ok(());
     }
 
-    LicenseManagerSwitch::instance()
-        .check_enterprise_enabled(ctx.get_license_key(), Feature::DataSharing)?;
+    let is_shared = table.get_table_info().is_shared();
+    if is_shared {
+        LicenseManagerSwitch::instance()
+            .check_enterprise_enabled(ctx.get_license_key(), Feature::DataSharing)?;
+    }
 
     let named_object = GrantObject::Table(
         catalog_name.to_string(),
@@ -87,8 +108,9 @@ pub async fn check_shared_table_select(
         }
     }
 
+    let table_kind = if is_shared { "shared table" } else { "table" };
     Err(ErrorCode::PermissionDenied(format!(
-        "SELECT privilege is required on shared table {catalog_name}.{database_name}.{}",
+        "SELECT privilege is required on {table_kind} {catalog_name}.{database_name}.{}",
         table.name()
     )))
 }

@@ -28,6 +28,7 @@ use databend_storages_common_pruner::IndexMatches;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangeResult;
+use databend_storages_common_pruner::RuntimeStatsPruner;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::column_oriented_segment::BlockReadInfo;
@@ -38,7 +39,6 @@ use super::SegmentLocation;
 use crate::pruning::BloomIndexFile;
 use crate::pruning::PruningContext;
 use crate::pruning::PruningCostKind;
-use crate::pruning::RuntimeStatsPruner;
 use crate::secondary_index::SecondaryIndexPruner;
 
 pub struct BlockPruner {

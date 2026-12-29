@@ -757,6 +757,14 @@ SELECT * from s;"#,
         r#"drop role if exists 'test'"#,
         r#"OPTIMIZE TABLE catalog.db.t COMPACT SEGMENT LIMIT 10;"#,
         r#"OPTIMIZE TABLE t COMPACT LIMIT 10;"#,
+        r#"OPTIMIZE TABLE t;"#,
+        r#"OPTIMIZE TABLE db.t REFRESH WHERE c1 > 0 LIMIT 10, COMPACT SEGMENT LIMIT 2, RECLUSTER FINAL WHERE c1 IN (1, 2) LIMIT 3;"#,
+        r#"OPTIMIZE TABLE t REFRESH INDEX;"#,
+        r#"OPTIMIZE TABLE t REFRESH INDEX (idx1, idx2);"#,
+        r#"OPTIMIZE TABLE t REFRESH STORED COLUMN (s1) WHERE c1 > 0;"#,
+        r#"OPTIMIZE TABLE t REFRESH VIRTUAL COLUMN OVERWRITE LIMIT 1;"#,
+        r#"OPTIMIZE TABLES REFRESH;"#,
+        r#"OPTIMIZE TABLES FROM catalog.db REFRESH LIMIT 10;"#,
         r#"OPTIMIZE TABLE t PURGE;"#,
         r#"OPTIMIZE TABLE db.t PURGE;"#,
         r#"ALTER TABLE t CLUSTER BY(c1);"#,
@@ -1813,6 +1821,27 @@ fn test_removed_syntax() {
 }
 
 #[test]
+fn test_invalid_optimize_syntax() {
+    let cases = [
+        "OPTIMIZE TABLE t PURGE, REFRESH",
+        "OPTIMIZE TABLE t LIMIT 10",
+        "OPTIMIZE TABLE t COMPACT,",
+        "OPTIMIZE TABLE t REFRESH INDEX ()",
+        "OPTIMIZE TABLES",
+        "OPTIMIZE TABLES COMPACT",
+        "OPTIMIZE TABLES FROM db RECLUSTER",
+    ];
+
+    for case in cases {
+        let tokens = tokenize_sql(case).unwrap();
+        assert!(
+            parse_sql(&tokens, Dialect::PostgreSQL).is_err(),
+            "should fail to parse: {case}"
+        );
+    }
+}
+
+#[test]
 fn test_vacuum_drop_table_legacy_limit_ignored() {
     let cases = [
         ("VACUUM DROP TABLE LIMIT 1000", "VACUUM DROP TABLE"),
@@ -2078,7 +2107,7 @@ fn test_reserved_error() {
     let mut mint = Mint::new("tests/it/testdata");
     let file = &mut mint.new_goldenfile("reserved-error.txt").unwrap();
     let cases = &[r#"CREATE OR
-            REPLACE FUNCTION ai_list_files (data_stage STAGE_LOCATION, l INT) RETURNS TABLE (
+            REPLACE FUNCTION list_files (file_url VARCHAR, l INT) RETURNS TABLE (
             stage VARCHAR,
             relative_path VARCHAR,
             path VARCHAR,
@@ -2088,7 +2117,7 @@ fn test_reserved_error() {
             content_type VARCHAR,
             etag VARCHAR,
             truncated BOOLEAN
-           ) LANGUAGE python HANDLER='ai_list_files' address='https://api.bendml.com'"#];
+           ) LANGUAGE python HANDLER='list_files' address='https://example.com'"#];
 
     for case in cases {
         run_parser(file, statement_body, case);

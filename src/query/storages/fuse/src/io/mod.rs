@@ -80,6 +80,7 @@ pub use write::BlockStatsBuilder;
 pub use write::BlockWriter;
 pub use write::BloomIndexRebuilder;
 pub use write::BloomIndexState;
+pub(crate) use write::BloomIndexWriteSpec;
 pub use write::CachedMetaWriter;
 pub use write::InvertedIndexBuilder;
 pub use write::InvertedIndexWriter;

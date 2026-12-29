@@ -60,21 +60,7 @@ fn test_decode_v196_table_index_secondary() -> anyhow::Result<()> {
     common::test_pb_from_to(func_name!(), want())?;
     common::test_load_old(func_name!(), table_meta_v196.as_slice(), 196, want())?;
 
-    // Both a base table carrying SECONDARY indexes and a hidden SECONDARY index table
-    // require reader version 196, blocking v195 readers from opening hidden tables or
-    // reading `IndexType::SECONDARY` in `indexes`.
-    let base_pb = want().to_pb();
-    assert_eq!(base_pb.min_reader_ver, 196);
-
-    let hidden = mt::TableMeta {
-        options: btreemap! {
-            mt::OPT_KEY_SECONDARY_INDEX_OF.to_string() => "42".to_string(),
-        },
-        ..Default::default()
-    };
-    let hidden_pb = hidden.to_pb();
-    assert_eq!(hidden_pb.min_reader_ver, 196);
-    assert_eq!(mt::TableMeta::from_pb(hidden_pb)?, hidden);
+    assert_eq!(want().to_pb().min_reader_ver, 197);
 
     // Ordinary tables without SECONDARY indexes keep the baseline min_reader_ver.
     let mut ordinary = want();

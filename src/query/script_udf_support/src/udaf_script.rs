@@ -186,6 +186,8 @@ impl AggregateEval for AggregateUdfScript {
             .runtime
             .finish(&state)
             .map_err(|e| ErrorCode::UDFRuntimeError(format!("failed to merge_result: {e}")))?;
+        // The runtime builds it from the field of the return type (`arrow_field_from_data_type`),
+        // so it has the layout Databend writes for the type.
         let result = Column::from_arrow_rs(array, &self.runtime.return_type())?;
         input.builder.append_column(&result);
         Ok(())
@@ -550,12 +552,12 @@ pub fn create_udaf_script_function(
             vec![StateSerdeItem::Binary(None)],
         )
         .with_manual_drop(true),
-        AggregateUdfScript {
+        Box::new(AggregateUdfScript {
             display_name,
             runtime,
             argument_schema,
             init_state,
-        },
+        }),
     )))
 }
 

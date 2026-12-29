@@ -14,10 +14,7 @@
 
 mod adapter;
 mod async_buffer;
-mod block_reader;
-mod block_writer;
 mod inner;
-mod partition_buffer;
 mod serialize;
 mod sort;
 #[cfg(test)]
@@ -29,10 +26,7 @@ pub use async_buffer::SpillTarget;
 pub use async_buffer::SpillsBufferPool;
 pub use async_buffer::SpillsDataReader;
 pub use async_buffer::SpillsDataWriter;
-pub use block_writer::*;
 pub use databend_common_pipeline_transforms::traits::Location;
 pub use inner::*;
-pub use partition_buffer::PartitionBuffer;
-pub use partition_buffer::PartitionBufferFetchOption;
 pub use serialize::Layout;
 pub use sort::SortSpillerImpl;

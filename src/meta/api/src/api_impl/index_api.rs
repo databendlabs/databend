@@ -23,7 +23,6 @@ use databend_common_meta_app::app_error::DuplicatedIndexColumnId;
 use databend_common_meta_app::app_error::IndexColumnIdNotFound;
 use databend_common_meta_app::app_error::TableVersionMismatched;
 use databend_common_meta_app::app_error::UnknownTableId;
-use databend_common_meta_app::id_generator::IdGenerator;
 use databend_common_meta_app::schema::CreateIndexReply;
 use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateOption;
@@ -49,6 +48,12 @@ use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedInde
 use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
 use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
 use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
+use databend_common_meta_app::schema::secondary_index::HeadIdent;
+use databend_common_meta_app::schema::secondary_index::HistoryIdent;
+use databend_common_meta_app::schema::secondary_index::RetiredIndex;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexHead;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::tenant_key::errors::UnknownError;
 use databend_meta_client::kvapi;
@@ -69,8 +74,6 @@ use uuid::Uuid;
 
 use super::schema_api::append_drop_table_index;
 use super::schema_api::mark_index_as_deleted;
-use super::secondary_index_util::append_create_index_table;
-use crate::fetch_id;
 use crate::kv_app_error::KVAppError;
 use crate::kv_pb_api::KVPbApi;
 use crate::meta_txn_error::MetaTxnError;
@@ -269,6 +272,58 @@ where
         Ok(GetMarkedDeletedIndexesReply { table_indexes })
     }
 
+    async fn get_secondary_indexes(
+        &self,
+        tenant: &Tenant,
+        ids: &[SecondaryIndexId],
+    ) -> Result<Vec<Option<SeqV<SecondaryIndexHead>>>, KVAppError> {
+        Ok(self
+            .get_pb_vec(
+                ids.iter()
+                    .cloned()
+                    .map(|id| HeadIdent::new_generic(tenant, id)),
+            )
+            .await?
+            .into_iter()
+            .map(|(_, head)| head)
+            .collect())
+    }
+
+    async fn begin_secondary_index_gc(
+        &self,
+        tenant: &Tenant,
+        id: &SecondaryIndexId,
+        before_ms: i64,
+    ) -> Result<Option<Vec<SecondaryIndexSnapshot>>, KVAppError> {
+        let key = HeadIdent::new_generic(tenant, id.clone());
+        let Some(mut current) = self.get_pb(&key).await? else {
+            return Ok(None);
+        };
+        if before_ms > current.data.gc_before_ms {
+            current.data.gc_before_ms = before_ms;
+            let txn = TxnRequest::new(vec![txn_cond_eq_seq(&key, current.seq)], vec![txn_put_pb(
+                &key,
+                &current.data,
+            )]);
+            if !send_txn(self, txn).await?.0 {
+                // A concurrent publication won. Do not sweep with stale roots.
+                return Ok(None);
+            }
+        }
+
+        // After this fence, a writer can only inherit from this snapshot
+        // or publish new objects at or beyond the cutoff.
+        let mut roots = current.data.snapshot.into_iter().collect::<Vec<_>>();
+        let dir = DirName::new(HistoryIdent::new_generic(tenant, RetiredIndex {
+            table_id: id.table_id,
+            version: id.version.clone(),
+            seq: 0,
+        }));
+        let history = self.list_pb_vec(ListOptions::unlimited(&dir)).await?;
+        roots.extend(history.into_iter().filter_map(|(_, old)| old.data.snapshot));
+        Ok(Some(roots))
+    }
+
     #[logcall::logcall]
     #[fastrace::trace]
     async fn create_table_index(&self, req: CreateTableIndexReq) -> Result<(), KVAppError> {
@@ -277,17 +332,6 @@ where
         let tbid = TableId {
             table_id: req.table_id,
         };
-        if (req.index_type == TableIndexType::Secondary) != req.index_table.is_some() {
-            return Err(KVAppError::AppError(AppError::UnknownIndex(
-                UnknownError::<IndexName>::new(
-                    req.name.clone(),
-                    "create_table_index: a SECONDARY index, and only it, has an index table",
-                ),
-            )));
-        }
-        // Like a table id, the id of the index table does not change across retries.
-        let mut index_table_id = None;
-
         let mut trials = txn_backoff(None, func_name!());
         loop {
             trials.next().unwrap()?.await;
@@ -351,19 +395,13 @@ where
                 {
                     old_version = Some(old_index.version.clone());
                 } else {
-                    append_drop_table_index(
-                        self,
-                        &req.tenant,
-                        req.table_id,
-                        old_index,
-                        &mut txn_req,
-                    )
-                    .await?;
+                    append_drop_table_index(&req.tenant, req.table_id, old_index, &mut txn_req);
                 }
             }
+            let create_head = req.index_type == TableIndexType::Secondary && old_version.is_none();
             let version = old_version.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
 
-            let mut index = TableIndex {
+            let index = TableIndex {
                 index_type: req.index_type.clone(),
                 name: req.name.clone(),
                 column_ids: req.column_ids.clone(),
@@ -371,47 +409,39 @@ where
                 version,
                 options: req.options.clone(),
             };
-            if let Some(template) = &req.index_table {
-                // Re-check the base table schema on every retry: a concurrent ALTER COLUMN or
-                // segment_format change may have invalidated the pre-built hidden-table template.
-                let valid = req
+            if create_head {
+                // Revalidate the current schema on every DDL retry.
+                let field = req
                     .column_ids
                     .first()
                     .filter(|_| req.column_ids.len() == 1)
-                    .and_then(|cid| table_meta.schema.field_of_column_id(*cid).ok())
-                    .is_some_and(|field| {
+                    .and_then(|id| table_meta.schema.field_of_column_id(*id).ok())
+                    .filter(|field| {
                         !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
                             && TableIndex::is_supported_secondary_key_type(field.data_type())
-                            && template.schema.fields().first().map(|f| f.data_type())
-                                == Some(&field.data_type().wrap_nullable())
+                            && !table_meta
+                                .options
+                                .get("segment_format")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("column_oriented"))
                     })
-                    && !table_meta
-                        .options
-                        .get("segment_format")
-                        .is_some_and(|v| v.eq_ignore_ascii_case("column_oriented"));
-                if !valid {
-                    return Err(KVAppError::AppError(AppError::TableVersionMismatched(
-                        TableVersionMismatched::new(
+                    .ok_or_else(|| {
+                        AppError::TableVersionMismatched(TableVersionMismatched::new(
                             req.table_id,
-                            MatchSeq::Exact(0),
+                            MatchSeq::Exact(tb_meta_seq),
                             tb_meta_seq,
-                            "creating SECONDARY index: base table schema or options changed",
-                        ),
-                    )));
-                }
-                let id = match index_table_id {
-                    Some(id) => id,
-                    None => *index_table_id.insert(fetch_id(self, IdGenerator::table_id()).await?),
-                };
-                append_create_index_table(
-                    self,
-                    req.table_id,
-                    &mut index,
-                    template,
-                    id,
-                    &mut txn_req,
-                )
-                .await?;
+                            "invalid SECONDARY index column or segment format",
+                        ))
+                    })?;
+                let key = HeadIdent::new_generic(&req.tenant, SecondaryIndexId {
+                    table_id: req.table_id,
+                    version: index.version.clone(),
+                });
+                txn_req.condition.push(txn_cond_eq_seq(&key, 0));
+                txn_req.if_then.push(txn_put_pb(&key, &SecondaryIndexHead {
+                    key_type: field.data_type().wrap_nullable(),
+                    gc_before_ms: 0,
+                    snapshot: None,
+                }));
             }
             table_meta.indexes.insert(req.name.clone(), index);
             // tb_id -> tb_meta
@@ -489,7 +519,7 @@ where
                 ],
                 vec![txn_put_pb(&tbid, &table_meta)], // tb_id -> tb_meta
             );
-            append_drop_table_index(self, &req.tenant, req.table_id, &index, &mut txn_req).await?;
+            append_drop_table_index(&req.tenant, req.table_id, &index, &mut txn_req);
 
             let (succ, _responses) = send_txn(self, txn_req).await?;
             debug!(id :? =(&tbid),succ = succ;"drop_table_index");

@@ -38,6 +38,7 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::IndexType;
+use databend_storages_common_pruner::RuntimeFilterExpr;
 
 use super::condition_cache;
 use super::condition_cache::ConditionKeys;
@@ -52,7 +53,6 @@ use crate::io::BlockReader;
 use crate::operations::read::block_partition_meta::BlockPartitionMeta;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
 use crate::pruning::ExprRuntimePruner;
-use crate::pruning::RuntimeFilterExpr;
 
 enum TwoPhaseStage {
     Idle,

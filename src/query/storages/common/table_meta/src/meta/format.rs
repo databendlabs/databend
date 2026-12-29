@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Read;
@@ -88,9 +89,13 @@ pub fn compress(compression: &MetaCompression, data: Vec<u8>) -> Result<Vec<u8>>
     }
 }
 
-pub fn decompress(compression: &MetaCompression, data: Vec<u8>) -> Result<Vec<u8>> {
+pub fn decompress<'a>(
+    compression: &MetaCompression,
+    data: impl Into<Cow<'a, [u8]>>,
+) -> Result<Vec<u8>> {
+    let data = data.into();
     match compression {
-        MetaCompression::None => Ok(data),
+        MetaCompression::None => Ok(data.into_owned()),
         MetaCompression::Zstd => {
             // The size comes from the file, so bound the allocation it implies.
             // Older writers streamed frames without a size. Decode those, and any

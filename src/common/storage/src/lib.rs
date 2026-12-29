@@ -41,6 +41,12 @@ pub use azblob_presign::AzblobPresignOp;
 pub use azblob_presign::azblob_user_delegation_presign;
 pub use azblob_presign::azblob_user_delegation_presign_config;
 
+mod presign;
+pub use presign::DEFAULT_PRESIGN_EXPIRE_SECS;
+pub use presign::StagePresignOp;
+pub use presign::presign_stage_object;
+pub use presign::resolve_presign_expire;
+
 mod config;
 mod endpoint_policy;
 pub use config::EndpointPolicyScope;
@@ -95,7 +101,6 @@ pub use operator::check_operator;
 pub use operator::init_operator;
 pub use operator::init_operator_observed;
 pub use operator::init_operator_with_policy_scope;
-pub use operator::total_opendal_retries;
 
 mod operator_cache;
 

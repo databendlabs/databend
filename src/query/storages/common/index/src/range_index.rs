@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod in_list;
-
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -57,8 +55,6 @@ use databend_storages_common_table_meta::meta::supported_stat_type;
 use geo::Point;
 use geo::Rect;
 
-use self::in_list::InList;
-use self::in_list::in_list_conjuncts;
 use super::eliminate_cast::*;
 use crate::Index;
 use crate::SpatialPredicate;
@@ -87,8 +83,6 @@ pub struct RangeIndex {
     /// Whether the expression contains any pattern that the cast-elimination
     /// rewrite could apply to. When false, `apply` skips the rewrite pass.
     has_rewrite_candidates: bool,
-    /// The top-level `x IN (...)` conjuncts, checked against the exact list of values.
-    in_lists: Vec<InList>,
 }
 
 /// The precomputed domain source for one column referenced by the pruning
@@ -100,6 +94,8 @@ struct ColumnDomainSlot {
     /// Leaf column ids resolved from the table schema. `None` for
     /// internal/stream columns and virtual columns.
     leaf_column_ids: Option<Vec<ColumnId>>,
+    /// See [`stored_column_domain`].
+    has_nullable_ancestor: bool,
     /// Whether a slot without leaf IDs may consume block-local virtual-column
     /// statistics. Internal and stream columns must always use full domains.
     virtual_stats_eligible: bool,
@@ -156,21 +152,23 @@ impl RangeIndex {
         for (name, data_type) in expr.column_refs() {
             // Internal/stream columns are not stored; virtual columns have no leaf IDs.
             let virtual_stats_eligible = !is_internal_column(&name) && !is_stream_column(&name);
-            let leaf_column_ids = if virtual_stats_eligible {
-                let column_ids = schema.leaf_columns_of(&name);
-                (!column_ids.is_empty()).then_some(column_ids)
-            } else {
-                None
-            };
+            let column = virtual_stats_eligible
+                .then(|| schema.inner_column(&name))
+                .flatten();
+            let leaf_column_ids = column
+                .as_ref()
+                .map(|column| column.leaf_column_ids())
+                .filter(|column_ids| !column_ids.is_empty());
+            let has_nullable_ancestor = column.is_some_and(|column| column.has_nullable_ancestor());
             column_slots.push(ColumnDomainSlot {
                 name,
                 data_type,
                 leaf_column_ids,
+                has_nullable_ancestor,
                 virtual_stats_eligible,
             });
         }
         let has_rewrite_candidates = has_rewrite_candidates(&func_ctx, &expr);
-        let in_lists = in_list_conjuncts(&expr);
         Self {
             expr,
             func_ctx,
@@ -178,7 +176,6 @@ impl RangeIndex {
             predicates,
             column_slots,
             has_rewrite_candidates,
-            in_lists,
         }
     }
 
@@ -304,7 +301,12 @@ impl RangeIndex {
                     for (position, null_default) in &null_defaults {
                         column_stats[*position] = null_default;
                     }
-                    statistics_to_domain(column_stats, &slot.data_type, row_count)
+                    stored_column_domain(
+                        column_stats,
+                        &slot.data_type,
+                        row_count,
+                        slot.has_nullable_ancestor,
+                    )
                 }
             };
             input_domains.insert(slot.name.clone(), domain);
@@ -343,25 +345,13 @@ impl RangeIndex {
             &BUILTIN_FUNCTIONS,
         );
 
-        let folded = match new_expr.as_ref() {
+        Ok(match new_expr.as_ref() {
             Expr::Constant(Constant {
                 scalar: Scalar::Boolean(value),
                 ..
             }) => Some(*value),
             _ => None,
-        };
-        // The domain of a virtual column may be of its physical type, not the type the
-        // conjunct reads.
-        if folded.is_none()
-            && virtual_column_types.is_empty()
-            && self
-                .in_lists
-                .iter()
-                .any(|list| !list.may_match(&input_domains, &self.func_ctx))
-        {
-            return Ok(Some(false));
-        }
-        Ok(folded)
+        })
     }
 
     pub fn supported_table_type(data_type: &TableDataType) -> bool {
@@ -411,6 +401,25 @@ impl RangeIndex {
         }
         domains
     }
+}
+
+/// The domain of a column stored in a block, from [`statistics_to_domain`].
+///
+/// `has_nullable_ancestor` is whether the column is a field of a nullable tuple
+/// (`TableSchema::has_nullable_ancestor`). Blocks written before such a field read as NULL
+/// where the tuple is NULL counted no NULL for those rows, so its statistics cannot show
+/// that it has none.
+pub fn stored_column_domain(
+    stats: Vec<&ColumnStatistics>,
+    data_type: &DataType,
+    row_count: Option<u64>,
+    has_nullable_ancestor: bool,
+) -> Domain {
+    let mut domain = statistics_to_domain(stats, data_type, row_count);
+    if has_nullable_ancestor && let Domain::Nullable(domain) = &mut domain {
+        domain.has_null = true;
+    }
+    domain
 }
 
 /// The domain of a column over `row_count` rows, from the statistics of its
