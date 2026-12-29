@@ -229,6 +229,13 @@ struct DecodedColumnLineage {
     target_to_source: BTreeMap<String, Vec<String>>,
 }
 
+#[derive(Default)]
+pub(crate) struct DecodedEdges {
+    pub edges: Vec<RawLineageEdge>,
+    /// Lineage kinds that could not be decoded, grouped by the matched frontier key.
+    pub skipped_kinds_by_key: BTreeMap<String, BTreeSet<String>>,
+}
+
 pub(crate) struct LineageEdgeReader {
     ctx: Arc<dyn TableContext>,
     table: Arc<dyn Table>,
@@ -256,12 +263,8 @@ impl LineageEdgeReader {
         &mut self,
         match_column: &str,
         frontier: &BTreeSet<String>,
-    ) -> Result<Vec<RawLineageEdge>> {
-        if frontier.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let mut edges = Vec::new();
+    ) -> Result<DecodedEdges> {
+        let mut decoded = DecodedEdges::default();
         let keys = frontier.iter().cloned().collect::<Vec<_>>();
         for chunk in keys.chunks(FRONTIER_BATCH_SIZE) {
             let scan_id = self.next_scan_id;
@@ -269,9 +272,10 @@ impl LineageEdgeReader {
                 .next_scan_id
                 .checked_add(1)
                 .ok_or_else(|| ErrorCode::Internal("lineage scan id overflow"))?;
-            edges.extend(self.read_batch(match_column, chunk, scan_id).await?);
+            self.read_batch(match_column, chunk, scan_id, &mut decoded)
+                .await?;
         }
-        Ok(edges)
+        Ok(decoded)
     }
 
     async fn read_batch(
@@ -279,7 +283,8 @@ impl LineageEdgeReader {
         match_column: &str,
         keys: &[String],
         scan_id: usize,
-    ) -> Result<Vec<RawLineageEdge>> {
+        decoded: &mut DecodedEdges,
+    ) -> Result<()> {
         let parent_ctx = self
             .ctx
             .as_any()
@@ -338,17 +343,17 @@ impl LineageEdgeReader {
         let mut stream = PullingExecutorStream::create(pulling_executor)?;
         let abort = abort_notify.notified();
         tokio::pin!(abort);
-        let mut edges = Vec::new();
         loop {
             tokio::select! {
                 block = stream.try_next() => match block? {
-                    Some(block) => edges.extend(decode_edges(
+                    Some(block) => decode_edges(
                         &block,
                         &output_schema,
                         &match_column,
                         &frontier,
-                    )?),
-                    None => return Ok(edges),
+                        decoded,
+                    )?,
+                    None => return Ok(()),
                 },
                 () = &mut abort => {
                     let cause = ErrorCode::AbortedQuery(
@@ -447,9 +452,9 @@ pub(super) fn decode_edges(
     schema: &TableSchema,
     match_column: &str,
     frontier: &BTreeSet<String>,
-) -> Result<Vec<RawLineageEdge>> {
+    decoded: &mut DecodedEdges,
+) -> Result<()> {
     let offset = |name: &str| schema.index_of(name);
-    let mut edges = Vec::with_capacity(block.num_rows());
     let mut unknown = UnknownValues::default();
     for row in 0..block.num_rows() {
         let match_key = required_string(block, offset(match_column)?, row)?;
@@ -457,12 +462,21 @@ pub(super) fn decode_edges(
             continue;
         }
         match decode_edge(block, schema, row, &mut unknown)? {
-            Some(edge) => edges.push(edge),
-            None => unknown.skipped_edges += 1,
+            Some(edge) => decoded.edges.push(edge),
+            None => {
+                unknown.skipped_edges += 1;
+                if let Some(kind) = optional_string(block, offset("lineage_kind")?, row)? {
+                    decoded
+                        .skipped_kinds_by_key
+                        .entry(match_key)
+                        .or_default()
+                        .insert(kind);
+                }
+            }
         }
     }
     unknown.warn_skipped();
-    Ok(edges)
+    Ok(())
 }
 
 /// `None` if the edge holds a value this version does not know.
@@ -787,8 +801,16 @@ mod tests {
         let (schema, block) = edge_block(&rows);
         let frontier = BTreeSet::from(["TABLE::ID::1".to_string()]);
 
-        let edges = decode_edges(&block, &schema, "source_lineage_key", &frontier)?;
-        let kept = edges
+        let mut decoded = DecodedEdges::default();
+        decode_edges(
+            &block,
+            &schema,
+            "source_lineage_key",
+            &frontier,
+            &mut decoded,
+        )?;
+        let kept = decoded
+            .edges
             .iter()
             .map(|edge| edge.target.object_type)
             .collect::<Vec<_>>();
@@ -796,6 +818,30 @@ mod tests {
             LineageObjectType::Table,
             LineageObjectType::View
         ]);
+        assert_eq!(
+            decoded.skipped_kinds_by_key,
+            BTreeMap::from([(
+                "TABLE::ID::1".to_string(),
+                BTreeSet::from(["CREATE_VIEW".to_string()]),
+            )])
+        );
+
+        // REFRESH scans by target key. A skipped row is still visible to that caller as
+        // an existing definition kind, not an absent edge.
+        let mut decoded = DecodedEdges::default();
+        let target = "VIEW::ID::2".to_string();
+        decode_edges(
+            &block,
+            &schema,
+            "target_lineage_key",
+            &BTreeSet::from([target.clone()]),
+            &mut decoded,
+        )?;
+        assert_eq!(decoded.edges.len(), 2);
+        assert_eq!(
+            decoded.skipped_kinds_by_key,
+            BTreeMap::from([(target, BTreeSet::from(["CREATE_VIEW".to_string()]),)])
+        );
         Ok(())
     }
 
@@ -836,7 +882,8 @@ mod tests {
                 name => {
                     let value = |row: &(&str, &str, Option<Vec<u8>>)| match name {
                         "source_lineage_key" => "TABLE::ID::1".to_string(),
-                        "target_lineage_key" => "TABLE::ID::2".to_string(),
+                        "target_lineage_key" => "VIEW::ID::2".to_string(),
+                        "lineage_kind" => "CREATE_VIEW".to_string(),
                         "source_object_type" => "TABLE".to_string(),
                         "target_object_type" => row.0.to_string(),
                         "source_address_kind" => "ID".to_string(),

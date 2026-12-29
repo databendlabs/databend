@@ -169,6 +169,33 @@ impl ViewEntry {
             self.table_id
         )
     }
+
+    fn skipped_for_unknown_definition(
+        &self,
+        skipped_kinds: Option<&BTreeSet<String>>,
+    ) -> Option<RefreshResult> {
+        let skipped_kinds = skipped_kinds?;
+        skipped_kinds.contains(self.kind.lineage_kind()).then(|| {
+            self.skipped_result(
+                "existing definition lineage uses an unsupported format; existing lineage kept"
+                    .to_string(),
+            )
+        })
+    }
+
+    fn skipped_result(&self, reason: String) -> RefreshResult {
+        RefreshResult {
+            object_domain: self.kind.object_type(),
+            catalog: Some(DEFAULT_CATALOG.to_string()),
+            database: Some(self.database.clone()),
+            object_name: self.name.clone(),
+            status: "SKIPPED",
+            edge_count: 0,
+            upsert_count: 0,
+            delete_count: 0,
+            error: Some(reason),
+        }
+    }
 }
 
 struct RefreshResult {
@@ -647,11 +674,11 @@ impl Interpreter for RefreshLineageInterpreter {
                 .collect::<BTreeSet<_>>();
             let mut reader: LineageEdgeReader =
                 LineageEdgeReader::try_create(self.ctx.clone()).await?;
-            let existing_edges = reader
+            let existing = reader
                 .read_frontier("target_lineage_key", &target_keys)
                 .await?;
             let mut existing_by_target = BTreeMap::<String, Vec<RawLineageEdge>>::new();
-            for edge in existing_edges {
+            for edge in existing.edges {
                 existing_by_target
                     .entry(edge.target.lineage_key.clone())
                     .or_default()
@@ -665,23 +692,23 @@ impl Interpreter for RefreshLineageInterpreter {
             let mut results = Vec::new();
             let mut pending_logs = Vec::new();
             for view in views {
+                let target_key = view.target_key();
+                // Reconciliation treats missing edges as absent, so it needs a complete set of
+                // this object's definition edges. Unrelated lineage kinds are not reconciled.
+                if let Some(result) = view
+                    .skipped_for_unknown_definition(existing.skipped_kinds_by_key.get(&target_key))
+                {
+                    results.push(result);
+                    continue;
+                }
+
                 match self.extract_view_lineage(catalog.as_ref(), &view).await {
                     Ok(ViewLineageOutcome::InvalidSourceBinding(reason)) => {
-                        results.push(RefreshResult {
-                            object_domain: view.kind.object_type(),
-                            catalog: Some(DEFAULT_CATALOG.to_string()),
-                            database: Some(view.database),
-                            object_name: view.name,
-                            status: "SKIPPED",
-                            edge_count: 0,
-                            upsert_count: 0,
-                            delete_count: 0,
-                            error: Some(reason),
-                        })
+                        results.push(view.skipped_result(reason));
                     }
                     Ok(ViewLineageOutcome::Lineage(lineage)) => {
                         let existing = existing_by_target
-                            .get(&view.target_key())
+                            .get(&target_key)
                             .into_iter()
                             .flatten()
                             .filter_map(|edge| Self::existing_edge(view.kind, edge))
@@ -763,6 +790,41 @@ mod tests {
     use databend_common_sql::QueryLineageKind;
 
     use super::*;
+
+    #[test]
+    fn test_refresh_skips_only_targets_with_unknown_definition_edges() {
+        let view = |table_id, name: &str| ViewEntry {
+            kind: ViewKind::View,
+            database: "db".to_string(),
+            name: name.to_string(),
+            table_id,
+            created_on: 0,
+            query: None,
+            definition_scope: DefinitionScope::from_stored_options(&Default::default()),
+            logical_schema: None,
+            source_table_id: None,
+        };
+        let unsupported = view(42, "unsupported");
+        let unrelated = view(43, "unrelated");
+        let readable = view(44, "readable");
+        let skipped_kinds_by_key = BTreeMap::from([
+            (
+                unsupported.target_key(),
+                BTreeSet::from(["CREATE_VIEW".to_string()]),
+            ),
+            (unrelated.target_key(), BTreeSet::from(["DML".to_string()])),
+        ]);
+        let skipped = |view: &ViewEntry| {
+            view.skipped_for_unknown_definition(skipped_kinds_by_key.get(&view.target_key()))
+        };
+
+        let result = skipped(&unsupported).expect("cannot reconcile an incomplete definition");
+        assert_eq!(result.object_name, "unsupported");
+        assert_eq!(result.status, "SKIPPED");
+        assert_eq!((result.upsert_count, result.delete_count), (0, 0));
+        assert!(skipped(&unrelated).is_none());
+        assert!(skipped(&readable).is_none());
+    }
 
     #[test]
     fn test_reconcile_unchanged_missing_and_hash_change() {
