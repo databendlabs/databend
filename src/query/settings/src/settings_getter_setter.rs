@@ -727,6 +727,10 @@ impl Settings {
         Ok(self.try_get_u64(crate::ENABLE_EXPERIMENTAL_SEQUENCE_PRIVILEGE_CHECK)? != 0)
     }
 
+    pub fn get_enable_task_owner_role_execution(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_task_owner_role_execution")? != 0)
+    }
+
     pub fn get_enable_expand_roles(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_expand_roles")? != 0)
     }

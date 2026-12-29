@@ -16,9 +16,11 @@ use std::sync::Arc;
 
 use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table_context::TableContextCluster;
+use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_management::WarehouseInfo;
+use databend_common_meta_app::principal::RoleInfo;
 use databend_query_task_support::TaskContext;
 
 use crate::ee_features::ResourcesManagement;
@@ -30,11 +32,12 @@ use crate::sessions::TableContextTableAccess;
 
 #[async_trait::async_trait]
 impl TaskContext for QueryContext {
-    fn current_role_identity(&self) -> String {
+    fn current_role(&self) -> Option<RoleInfo> {
         self.get_current_role()
-            .unwrap_or_default()
-            .identity()
-            .to_string()
+    }
+
+    fn task_owner_role_execution_enabled(&self) -> Result<bool> {
+        self.get_settings().get_enable_task_owner_role_execution()
     }
 
     fn current_user_display(&self) -> Result<String> {

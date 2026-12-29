@@ -202,6 +202,8 @@ async fn test_task_client_success_cases() -> anyhow::Result<()> {
         when_condition: None,
         session_parameters: Default::default(),
         script_sql: None,
+        execution_version: None,
+        owner_role_created_on: None,
     });
 
     let response = client.create_task(request).await?;
