@@ -21,8 +21,9 @@
 //!    parallelizing the four giant monomorphized crate families across 8 codegen units.
 //! 2. Native ELF `.rlib` emission (`-C lto=off -C embed-bitcode=no`, 100% `sccache`-cacheable,
 //!    zero link-time LTO overhead) for all other crates: `-C opt-level=3` on storage/codec/kernel
-//!    libraries (`storages-fuse`, Arrow/Parquet/ORC, Tantivy/Roaring, codecs, regex/chrono/geo)
-//!    and `-C opt-level=s -C codegen-units=16` on the ~700+ control-plane, SDK, RPC, and WASM crates.
+//!    libraries (`storages-fuse`, Arrow/Parquet/ORC, Tantivy/Roaring, codecs, regex/chrono/geo) and
+//!    on every Databend crate that is not listed as control plane, and
+//!    `-C opt-level=s -C codegen-units=16` on the ~700+ control-plane, SDK, RPC, and WASM crates.
 //! 3. Parallel, cached `rust-lld` final linking (`--thinlto-jobs`, `--thinlto-cache-dir`) while
 //!    preserving uncompressed `line-tables-only` DWARF on `databend_*` crates for Databend's
 //!    in-process ELF symbolizer (`src/common/exception/src/elf/dwarf.rs`) and `origin/main`
@@ -63,18 +64,62 @@ fn is_core_lto_crate(name: &str) -> bool {
         .any(|prefix| name == *prefix || name.starts_with(prefix))
 }
 
+/// Databend crates that process no rows, compiled for size (`-C opt-level=s`). A Databend crate in
+/// no list is compiled at `-C opt-level=3`, so that a new one is never slow unnoticed. A name ending
+/// in `_` is a prefix, and so is `databend_meta`, for the crates of the `databend-meta` repository.
+fn is_control_plane_crate(name: &str) -> bool {
+    const CONTROL_PLANE: &[&str] = &[
+        "databend_base",
+        "databend_codegen",
+        "databend_common_ast",
+        "databend_common_building",
+        "databend_common_cache",
+        "databend_common_catalog",
+        "databend_common_cloud_control",
+        "databend_common_component",
+        "databend_common_config",
+        "databend_common_exception",
+        "databend_common_grpc",
+        "databend_common_http",
+        "databend_common_license",
+        "databend_common_management",
+        "databend_common_meta_",
+        "databend_common_metrics",
+        "databend_common_proto_conv",
+        "databend_common_protos",
+        "databend_common_script",
+        "databend_common_settings",
+        "databend_common_sql",
+        "databend_common_storage",
+        "databend_common_storages_basic",
+        "databend_common_storages_factory",
+        "databend_common_storages_iceberg",
+        "databend_common_storages_information_schema",
+        "databend_common_storages_paimon",
+        "databend_common_storages_stream",
+        "databend_common_storages_system",
+        "databend_common_tracing",
+        "databend_common_users",
+        "databend_common_version",
+        "databend_enterprise_",
+        "databend_meta",
+        "databend_sqllogictests",
+        "databend_storages_common_session",
+    ];
+    CONTROL_PLANE.iter().any(|entry| {
+        let is_prefix = entry.ends_with('_') || *entry == "databend_meta";
+        name == *entry || (is_prefix && name.starts_with(entry))
+    })
+}
+
 /// CPU-intensive storage, codec, index, and scalar kernel libraries compiled at `-C opt-level=3`
 /// directly to native ELF `.rlib`s (`embed-bitcode=no`, 100% `sccache`-cacheable).
+/// `scripts/ci/ci-check-build-tiers.py` checks the lists against the dependency graph.
 fn is_hot_native_crate(name: &str) -> bool {
+    if name.starts_with("databend_") {
+        return !is_control_plane_crate(name);
+    }
     const HOT_NATIVE_EXACT_OR_PREFIX: &[&str] = &[
-        "databend_common_storages_fuse",
-        "databend_common_storages_parquet",
-        "databend_common_storages_orc",
-        "databend_common_storages_stage",
-        "databend_storages_common_parquet",
-        "databend_common_compress",
-        "databend_common_statistics",
-        "databend_common_timezone",
         "arrow",
         "parquet",
         "orc_rust",
@@ -123,6 +168,30 @@ fn is_hot_native_crate(name: &str) -> bool {
         "jiff",
         "geo",
         "h3o",
+        "bitvec",
+        "borsh",
+        "dtparse",
+        "encoding_rs",
+        "glob",
+        "half",
+        "hex",
+        "libm",
+        "md5",
+        "ndarray",
+        "num_bigint",
+        "ordered_float",
+        "proj4rs",
+        "rand",
+        "rayon",
+        "sha1",
+        "sha2",
+        "siphasher",
+        "strength_reduce",
+        "stringslice",
+        "unicase",
+        "uuid",
+        "wkt",
+        "zmij",
     ];
     HOT_NATIVE_EXACT_OR_PREFIX
         .iter()
@@ -474,10 +543,19 @@ fn main() {
             allow_sccache,
             ensure_cache_dir,
         } => {
-            if let Some(dir) = ensure_cache_dir {
+            let cache_dir = ensure_cache_dir.map(PathBuf::from);
+            if let Some(dir) = &cache_dir {
                 let _ = fs::create_dir_all(dir);
             }
+            #[cfg(target_os = "linux")]
+            let reads = cache_dir
+                .as_deref()
+                .and_then(cache_reads::CacheReads::watch);
             let code = invoke_maybe_sccache(real_rustc, &args, allow_sccache);
+            #[cfg(target_os = "linux")]
+            if let Some(reads) = reads {
+                reads.mark_accessed();
+            }
             std::process::exit(code);
         }
         PlannedAction::MissingRustLld => {
@@ -485,6 +563,96 @@ fn main() {
                 "databend-rustc-wrapper: failed to locate rust-lld (`gcc-ld/ld.lld`) in toolchain sysroot for {real_rustc}"
             );
             std::process::exit(1);
+        }
+    }
+}
+
+/// Sets the access time of the ThinLTO objects that a link reads from the cache.
+///
+/// lld evicts objects by access time, and CI saves the objects accessed during the build, but a
+/// file system mounted with `noatime` does not record the reads.
+#[cfg(target_os = "linux")]
+mod cache_reads {
+    use std::collections::BTreeSet;
+    use std::ffi::c_char;
+    use std::ffi::c_int;
+    use std::ffi::CString;
+    use std::ffi::OsStr;
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::fs::FileTimes;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    const IN_NONBLOCK: c_int = 0o4000;
+    const IN_CLOEXEC: c_int = 0o2000000;
+    const IN_OPEN: u32 = 0x20;
+    /// `struct inotify_event` without its name: `wd`, `mask`, `cookie` and `len`, 4 bytes each.
+    const EVENT_HEADER_LEN: usize = 16;
+
+    extern "C" {
+        fn inotify_init1(flags: c_int) -> c_int;
+        fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
+    }
+
+    pub struct CacheReads {
+        dir: PathBuf,
+        /// The kernel queues the events until they are read after the link.
+        events: File,
+    }
+
+    impl CacheReads {
+        /// Returns `None` if the directory cannot be watched: the link does not depend on it.
+        pub fn watch(dir: &Path) -> Option<Self> {
+            let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+            // SAFETY: a new descriptor is owned by `events` only, and `path` outlives the call.
+            unsafe {
+                let fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                if fd < 0 {
+                    return None;
+                }
+                let events = File::from_raw_fd(fd);
+                (inotify_add_watch(fd, path.as_ptr(), IN_OPEN) >= 0).then(|| Self {
+                    dir: dir.to_path_buf(),
+                    events,
+                })
+            }
+        }
+
+        pub fn mark_accessed(mut self) {
+            let now = FileTimes::new().set_accessed(SystemTime::now());
+            for name in self.opened_objects() {
+                // Another link may have evicted the object.
+                if let Ok(object) = File::open(self.dir.join(name)) {
+                    let _ = object.set_times(now);
+                }
+            }
+        }
+
+        fn opened_objects(&mut self) -> BTreeSet<OsString> {
+            let mut objects = BTreeSet::new();
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(len) = self.events.read(&mut buf) {
+                if len == 0 {
+                    break;
+                }
+                let mut rest = &buf[..len];
+                while rest.len() >= EVENT_HEADER_LEN {
+                    let (header, tail) = rest.split_at(EVENT_HEADER_LEN);
+                    let name_len = u32::from_ne_bytes(header[12..].try_into().unwrap()) as usize;
+                    let (name, tail) = tail.split_at(name_len);
+                    let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+                    if name.starts_with(b"llvmcache-") {
+                        objects.insert(OsStr::from_bytes(name).to_os_string());
+                    }
+                    rest = tail;
+                }
+            }
+            objects
         }
     }
 }
@@ -789,6 +957,33 @@ mod tests {
     }
 
     #[test]
+    fn optimizes_unlisted_databend_crates() {
+        for (name, opt_level) in [
+            ("databend_storages_common_stage", "opt-level=3"),
+            ("databend_common_storages_new", "opt-level=3"),
+            ("databend_common_storage", "opt-level=s"),
+            ("databend_common_meta_app", "opt-level=s"),
+            ("databend_meta_client", "opt-level=s"),
+            ("some_new_dependency", "opt-level=s"),
+        ] {
+            let lib = to_vec(&[
+                "--crate-name",
+                name,
+                "--crate-type",
+                "lib",
+                "-C",
+                "lto=thin",
+            ]);
+            let PlannedAction::Rewrite { args, .. } =
+                plan_invocation("rustc", &lib, &test_env(), || None)
+            else {
+                panic!("expected Rewrite for {name}");
+            };
+            assert!(args.contains(&opt_level.to_string()), "{name}");
+        }
+    }
+
+    #[test]
     fn rewrites_final_links_with_parallel_cached_lld_and_uncompressed_dwarf() {
         let env_cfg = test_env();
         let bin_in = to_vec(&[
@@ -820,6 +1015,34 @@ mod tests {
             .iter()
             .any(|x| x.contains("--compress-debug-sections")));
         assert!(!link_out.iter().any(|x| x.contains("--lto-")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn marks_only_the_cache_objects_read() {
+        use std::time::Duration;
+        use std::time::SystemTime;
+
+        let dir = env::temp_dir().join(format!("databend-wrapper-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for name in ["llvmcache-hit", "llvmcache-unused"] {
+            let object = fs::File::create(dir.join(name)).unwrap();
+            let times = fs::FileTimes::new().set_accessed(old).set_modified(old);
+            object.set_times(times).unwrap();
+        }
+
+        // Opening a file without reading it does not change its access time by itself.
+        let reads = cache_reads::CacheReads::watch(&dir).unwrap();
+        fs::File::open(dir.join("llvmcache-hit")).unwrap();
+        reads.mark_accessed();
+
+        let hit = fs::metadata(dir.join("llvmcache-hit")).unwrap();
+        let unused = fs::metadata(dir.join("llvmcache-unused")).unwrap();
+        assert!(hit.accessed().unwrap() > old + Duration::from_secs(1800));
+        assert_eq!(hit.modified().unwrap(), old);
+        assert_eq!(unused.accessed().unwrap(), old);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

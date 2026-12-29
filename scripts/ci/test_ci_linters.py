@@ -31,6 +31,7 @@ DOC_LINKS = load_script("ci-check-doc-links.py", "ci_check_doc_links")
 OPT_RULES = load_script(
     "ci-check-optimizer-rule-patterns.py", "ci_check_optimizer_rule_patterns"
 )
+BUILD_TIERS = load_script("ci-check-build-tiers.py", "ci_check_build_tiers")
 
 
 class TestModuleLayoutTests(unittest.TestCase):
@@ -188,6 +189,51 @@ if filter.depends_on_other_rows() {
     def test_early_return_ok_passes(self):
         src = "if filter.depends_on_other_rows() { return Ok(()); }\n"
         self.assertEqual(OPT_RULES.find_self_transforms(src), [])
+
+
+class BuildTierTests(unittest.TestCase):
+    WRAPPER = """
+const CORE_EXACT_OR_PREFIX: &[&str] = &["databend_core"];
+const HOT_NATIVE_EXACT_OR_PREFIX: &[&str] = &["codec"];
+const CONTROL_PLANE: &[&str] = &["databend_control"];
+"""
+
+    @staticmethod
+    def metadata(dependencies: list[str]) -> dict:
+        names = ["databend-core", "databend-control", "codec", "kernel"]
+        deps = [{"pkg": d, "dep_kinds": [{"kind": None}]} for d in dependencies]
+        return {
+            "packages": [
+                {"id": n, "targets": [{"name": n, "kind": ["lib"]}]} for n in names
+            ],
+            "workspace_members": ["databend-core", "databend-control"],
+            "resolve": {
+                "nodes": [
+                    {"id": n, "deps": deps if n == "databend-core" else []}
+                    for n in names
+                ]
+            },
+        }
+
+    def test_listed_dependencies_pass(self):
+        self.assertEqual(
+            BUILD_TIERS.check(self.WRAPPER, self.metadata(["codec"]), set()), []
+        )
+        self.assertEqual(
+            BUILD_TIERS.check(self.WRAPPER, self.metadata(["kernel"]), {"kernel"}), []
+        )
+
+    def test_unlisted_dependency_fails(self):
+        errors = BUILD_TIERS.check(self.WRAPPER, self.metadata(["kernel"]), set())
+        self.assertEqual(len(errors), 1)
+        self.assertIn("`kernel`, a dependency of `databend_core`", errors[0])
+
+    def test_stale_entries_fail(self):
+        wrapper = self.WRAPPER.replace('"codec"', '"codec", "removed"')
+        errors = BUILD_TIERS.check(wrapper, self.metadata(["codec"]), {"kernel"})
+        self.assertEqual(len(errors), 2)
+        self.assertIn("`removed` matches no crate", errors[0])
+        self.assertIn("remove `kernel`", errors[1])
 
 
 if __name__ == "__main__":
