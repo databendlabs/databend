@@ -28,6 +28,7 @@ mod session_mgr_metrics;
 mod session_mgr_status;
 mod session_privilege_mgr;
 mod session_status;
+mod task_owner_role;
 
 pub use databend_common_base::base::BuildInfoRef;
 pub use databend_common_catalog::table_context::prelude::*;
@@ -43,12 +44,15 @@ pub use queue_mgr::QueueData;
 pub use queue_mgr::QueueManager;
 pub use session::Session;
 pub(crate) use session::temporary_table_session_prefix;
+pub use session_ctx::AuthRole;
 pub use session_ctx::SessionContext;
 pub use session_info::ProcessInfo;
 pub use session_mgr::SessionManager;
 pub use session_mgr_status::SessionManagerStatus;
 pub use session_privilege_mgr::SessionPrivilegeManager;
 pub use session_status::SessionStatus;
+pub use task_owner_role::TaskOwnerRole;
+pub use task_owner_role::run_as_task_owner_role;
 
 /// Prefix for server-generated internal session ids exposed by `system.processes.id`.
 /// A SQL KILL lookup-order hint, not a reserved client query-id namespace.

@@ -136,6 +136,7 @@ opensrv-mysql = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
 parquet = { workspace = true }
 petgraph = { workspace = true }
 pin-project-lite = { workspace = true }

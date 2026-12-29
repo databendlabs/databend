@@ -227,6 +227,7 @@ pub(crate) mod util;
 
 pub(crate) use access::Accessor;
 pub use access::ManagementModeAccess;
+pub(crate) use access::PrivilegeAccess;
 pub(crate) use access::validate_stage_write_access;
 pub use common::InterpreterQueryLog;
 pub use common::QueryFinishHooks;

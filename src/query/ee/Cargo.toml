@@ -58,6 +58,7 @@ databend-query = { workspace = true, features = ["test-util", "mock-s3"] }
 databend-storages-common-io = { workspace = true }
 http = { workspace = true }
 parking_lot = { workspace = true }
+poem = { workspace = true }
 reqsign = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }

@@ -45,6 +45,8 @@ use databend_query::sessions::QueryContext;
 use databend_query::sessions::Session;
 use databend_query::sessions::TableContextAuthorization;
 use databend_query::sessions::TableContextTableAccess;
+use databend_query::sessions::TaskOwnerRole;
+use databend_query::sessions::run_as_task_owner_role;
 use databend_query::sql::Planner;
 use databend_query::test_kits::TestFixture;
 use fastrace::Span;
@@ -872,6 +874,114 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
         "SELECT * FROM select_access.t",
     )
     .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_bound_auth_role_scope_and_lifetime() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let tenant = fixture.default_tenant();
+    let api = UserApiProvider::instance();
+    let cache = RoleCacheManager::instance();
+    let grant = GrantObject::Stage("bound_stage".into());
+    let object = OwnershipObject::Stage {
+        name: "bound_stage".into(),
+    };
+    let mut reader = RoleInfo::new("reader", None);
+    reader
+        .grants
+        .grant_privileges(&grant, UserPrivilegeType::Read.into());
+    api.create_role(&tenant, reader, &CreateOption::Create)
+        .await?;
+    api.grant_ownership_to_role(&tenant, &object, "reader")
+        .await?;
+    let mut owner = RoleInfo::new("owner", None);
+    owner.grants.grant_role("reader".into());
+    api.create_role(&tenant, owner, &CreateOption::Create)
+        .await?;
+    cache.force_reload(&tenant).await?;
+    let owner = api.get_role(&tenant, "owner".into()).await?;
+    let session = fixture.new_session_with_type(SessionType::Dummy).await?;
+    let binding = TaskOwnerRole::new(owner.name.clone(), Some(owner.created_on.to_rfc3339()));
+    run_as_task_owner_role(&session, &binding).await?;
+    assert_eq!(session.get_current_role().unwrap().name, "owner");
+    session.set_secondary_roles_checked(Some(vec![])).await?;
+    // The owner inherits reader, but current-only must not include inherited roles.
+    for current_only in [true, false] {
+        assert_eq!(
+            session
+                .has_privilege(&grant, UserPrivilegeType::Read, current_only)
+                .await?,
+            !current_only
+        );
+        assert_eq!(
+            session.has_ownership(&object, current_only).await?,
+            !current_only
+        );
+    }
+    session.set_current_role_checked("reader").await?;
+    assert!(
+        session
+            .has_privilege(&grant, UserPrivilegeType::Read, true)
+            .await?
+    );
+    assert!(session.has_ownership(&object, true).await?);
+    let names = session.get_all_effective_roles().await?;
+    assert!(!names.iter().any(|r| r.name == "owner"));
+    session
+        .set_secondary_roles_checked(Some(vec!["owner".into()]))
+        .await?;
+    assert!(
+        session
+            .get_all_effective_roles()
+            .await?
+            .iter()
+            .any(|r| r.name == "owner")
+    );
+    let derived = session.create_internal_session().await?;
+    api.revoke_privileges_from_role(
+        &tenant,
+        "reader",
+        grant.clone(),
+        UserPrivilegeType::Read.into(),
+    )
+    .await?;
+    cache.force_reload(&tenant).await?;
+    assert!(
+        !session
+            .has_privilege(&grant, UserPrivilegeType::Read, true)
+            .await?
+    );
+
+    // Change just the identity, keeping the same name and inheritance graph.
+    let mut replacement = owner;
+    replacement.created_on += chrono::Duration::seconds(1);
+    api.create_role(&tenant, replacement, &CreateOption::CreateOrReplace)
+        .await?;
+    cache.force_reload(&tenant).await?;
+    for session in [&session, &derived] {
+        for current_only in [true, false] {
+            let err = session
+                .has_privilege(&grant, UserPrivilegeType::Read, current_only)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INVALID_ROLE);
+            let err = session
+                .has_ownership(&object, current_only)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INVALID_ROLE);
+        }
+        assert_eq!(
+            session.get_all_effective_roles().await.unwrap_err().code(),
+            ErrorCode::INVALID_ROLE
+        );
+        session.set_secondary_roles_checked(None).await?;
+        assert_eq!(
+            session.get_all_effective_roles().await.unwrap_err().code(),
+            ErrorCode::INVALID_ROLE
+        );
+    }
     Ok(())
 }
 

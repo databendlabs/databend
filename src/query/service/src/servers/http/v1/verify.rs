@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_base::headers::HEADER_TASK_OWNER_ROLE;
+use databend_common_exception::ErrorCode;
 use databend_common_users::UserApiProvider;
+use http::StatusCode;
 use poem::IntoResponse;
+use poem::Request;
 use poem::error::Result as PoemResult;
 use poem::web::Json;
 use serde::Serialize;
@@ -34,7 +38,10 @@ pub struct VerifyResponse {
 
 #[poem::handler]
 #[async_backtrace::framed]
-pub async fn verify_handler(ctx: &HttpQueryContext) -> PoemResult<impl IntoResponse> {
+pub async fn verify_handler(
+    ctx: &HttpQueryContext,
+    req: &Request,
+) -> PoemResult<impl IntoResponse> {
     let tenant = ctx.session.get_current_tenant();
     let user = ctx
         .session
@@ -50,7 +57,7 @@ pub async fn verify_handler(ctx: &HttpQueryContext) -> PoemResult<impl IntoRespo
         .session
         .get_all_effective_roles()
         .await
-        .map_err(HttpErrorCode::server_error)?
+        .map_err(|err| role_error(err, req.headers().contains_key(HEADER_TASK_OWNER_ROLE)))?
         .into_iter()
         .map(|r| r.name)
         .collect();
@@ -63,4 +70,46 @@ pub async fn verify_handler(ctx: &HttpQueryContext) -> PoemResult<impl IntoRespo
         default_warehouse,
         roles,
     }))
+}
+
+// Match task authentication: a denial is definitive, not a verifier outage.
+fn role_error(err: ErrorCode, task_owner: bool) -> HttpErrorCode {
+    if task_owner
+        && matches!(
+            err.code(),
+            ErrorCode::INVALID_ROLE | ErrorCode::PERMISSION_DENIED
+        )
+    {
+        HttpErrorCode::new(err, StatusCode::FORBIDDEN)
+    } else {
+        HttpErrorCode::server_error(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poem::error::ResponseError;
+
+    use super::*;
+
+    #[test]
+    fn test_verify_role_error_status() {
+        for err in [
+            ErrorCode::InvalidRole("owner"),
+            ErrorCode::PermissionDenied("owner"),
+        ] {
+            assert_eq!(
+                role_error(err.clone(), true).status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                role_error(err, false).status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+        assert_eq!(
+            role_error(ErrorCode::Internal("backend"), true).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 }

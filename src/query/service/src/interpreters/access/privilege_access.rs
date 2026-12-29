@@ -1088,6 +1088,48 @@ impl PrivilegeAccess {
         Ok(())
     }
 
+    /// Check the SELECT privileges of a stream without planning a data query. Management
+    /// Query can read the stream metadata but cannot access the tenant's data storage.
+    pub(crate) async fn validate_stream_select_access(
+        ctx: Arc<QueryContext>,
+        db_name: &str,
+        stream_name: &str,
+    ) -> Result<Arc<dyn Table>> {
+        let checker = Self::new(ctx);
+        let catalog = checker.ctx.get_catalog(CATALOG_DEFAULT).await?;
+        let tenant = checker.ctx.get_tenant();
+        let (stream, db_id) = catalog
+            .get_table_with_db_id(&tenant, db_name, stream_name)
+            .await?;
+        if !stream.is_stream() {
+            return Err(ErrorCode::UnknownTable(format!(
+                "'{db_name}.{stream_name}' is not a stream"
+            )));
+        }
+        let db_id = match db_id {
+            Some(id) => id,
+            None => checker.get_database_id(&tenant, &catalog, db_name).await?,
+        };
+        checker
+            .validate_table_access_by_id(
+                CATALOG_DEFAULT,
+                db_id,
+                stream.get_id(),
+                UserPrivilegeType::Select,
+                || async { Ok((db_name.to_string(), stream_name.to_string())) },
+            )
+            .await?;
+        if let Some(source) = checker
+            .check_stream_source_grants(CATALOG_DEFAULT, stream.as_ref())
+            .await?
+        {
+            checker
+                .validate_table_ownership(&source, UserPrivilegeType::Select)
+                .await?;
+        }
+        Ok(stream)
+    }
+
     /// Reading a stream reads its base table, so it needs SELECT on that table too: the table the
     /// stream records by ID, whatever its current name.
     async fn check_stream_source_grants<'a>(

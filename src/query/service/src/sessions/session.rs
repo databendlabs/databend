@@ -48,6 +48,7 @@ use parking_lot::RwLock;
 use uuid::Uuid;
 
 use crate::clusters::ClusterDiscovery;
+use crate::sessions::AuthRole;
 use crate::sessions::BuildInfoRef;
 use crate::sessions::QueryContext;
 use crate::sessions::QueryContextShared;
@@ -170,6 +171,7 @@ impl Session {
         session.set_temp_tbl_mgr(self.temp_tbl_mgr());
         let session = manager.register_session(session)?;
         session
+            .privilege_mgr()
             .set_authed_user(
                 self.get_current_user()?,
                 self.privilege_mgr().get_auth_role(),
@@ -376,9 +378,11 @@ impl Session {
         user: UserInfo,
         restricted_role: Option<String>,
     ) -> Result<()> {
-        self.privilege_mgr()
-            .set_authed_user(user, restricted_role)
-            .await
+        let auth_role = restricted_role.map(|name| AuthRole {
+            name,
+            expected_created_on: None,
+        });
+        self.privilege_mgr().set_authed_user(user, auth_role).await
     }
 
     #[async_backtrace::framed]

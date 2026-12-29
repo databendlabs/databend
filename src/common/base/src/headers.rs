@@ -34,3 +34,8 @@ pub const HEADER_WAREHOUSE: &str = "X-DATABEND-WAREHOUSE";
 pub const HEADER_AUTH_METHOD: &str = "X-DATABEND-AUTH-METHOD";
 pub const HEADER_CLIENT_CAPABILITIES: &str = "X-DATABEND-CLIENT-CAPS";
 pub const HEADER_QUERY_CONTEXT: &str = "X-DATABEND-QUERY-CONTEXT";
+
+/// The owner role of the cloud task a request runs, from the service that runs cloud tasks.
+pub const HEADER_TASK_OWNER_ROLE: &str = "X-DATABEND-TASK-OWNER-ROLE";
+/// The `created_on` of the owner role, RFC 3339; omitted for `account_admin`.
+pub const HEADER_TASK_OWNER_ROLE_CREATED_ON: &str = "X-DATABEND-TASK-OWNER-ROLE-CREATED-ON";
