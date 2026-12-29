@@ -35,7 +35,7 @@ fn concat_data_blocks(data_blocks: Vec<DataBlock>, target_size: usize) -> Result
 
     for data_block in data_blocks.into_iter() {
         num_rows += data_block.num_rows();
-        num_bytes += data_block.memory_size();
+        num_bytes += written_size(std::slice::from_ref(&data_block));
         current_blocks.push(data_block);
         if num_rows >= target_size || num_bytes >= MAX_CONCAT_BYTES {
             result.push(DataBlock::concat(&current_blocks)?);
@@ -52,8 +52,9 @@ fn concat_data_blocks(data_blocks: Vec<DataBlock>, target_size: usize) -> Result
     Ok(result)
 }
 
-/// Bytes the blocks take once written: constant columns are expanded to full
-/// columns, though memory_size() counts them once.
+/// Bytes the blocks take once written, unlike memory_size(): it counts a constant column once, and
+/// a dictionary in full for every small block that shares it, so that a few rows would pass for a
+/// large spill.
 fn written_size(blocks: &[DataBlock]) -> usize {
     blocks
         .iter()
@@ -90,7 +91,7 @@ impl PartitionSlot {
     }
 
     fn add_block(&mut self, block: DataBlock) {
-        self.buffered_size += block.memory_size();
+        self.buffered_size += written_size(std::slice::from_ref(&block));
         self.buffered_blocks.push(block);
     }
 
