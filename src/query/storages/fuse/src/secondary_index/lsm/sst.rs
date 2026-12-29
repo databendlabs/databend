@@ -77,6 +77,14 @@ impl Handle {
         Ok(handle)
     }
 
+    fn fits(self, size: u64) -> bool {
+        self.len != 0
+            && self
+                .offset
+                .checked_add(u64::from(self.len))
+                .is_some_and(|end| end <= size)
+    }
+
     fn range(self) -> Range<u64> {
         self.offset..self.offset + u64::from(self.len)
     }
@@ -101,6 +109,42 @@ struct Index {
 }
 
 impl Index {
+    // All probe and merge paths rely on a nonempty fence index and one
+    // filter per group of data blocks, including the final partial group.
+    fn decode(bytes: &[u8], meta: &SstMeta) -> Result<Self> {
+        let index: Self = deserialize(bytes)?;
+        let blocks = &index.blocks;
+        let page_count = if blocks.len() > PAGE_BLOCKS {
+            blocks.len().div_ceil(PAGE_BLOCKS)
+        } else {
+            0
+        };
+        if blocks.last().is_none_or(|f| f.last != meta.max_key)
+            || index.pages.len() != page_count
+            || index.filters.len() != blocks.len().div_ceil(FILTER_BLOCKS)
+        {
+            return Err(invalid("inconsistent SST fence or filter count"));
+        }
+        let overflow_len = meta
+            .filter_offset
+            .checked_sub(meta.overflow_offset)
+            .ok_or_else(|| invalid("overflow region"))?;
+        if meta.filter_offset.checked_add(meta.filter_len) != Some(meta.index_offset)
+            || index.filters.iter().any(|f| !f.fits(meta.filter_len))
+            || blocks
+                .iter()
+                .any(|f| !f.handle.fits(meta.overflow_offset) || f.overflow_end > overflow_len)
+            || blocks.windows(2).any(|pair| {
+                pair[0].handle.offset >= pair[1].handle.offset
+                    || pair[0].overflow_end > pair[1].overflow_end
+                    || pair[0].last >= pair[1].last
+            })
+        {
+            return Err(invalid("invalid SST block layout"));
+        }
+        Ok(index)
+    }
+
     fn lower_bound(&self, key: &[u8]) -> usize {
         let page = self.pages.partition_point(|last| last.as_slice() < key);
         let start = (page * PAGE_BLOCKS).min(self.blocks.len());
@@ -677,6 +721,11 @@ impl Probe<'_> {
         } else {
             meta.index_offset
         };
+        let end = meta
+            .index_offset
+            .checked_add(meta.index_len)
+            .filter(|end| start < *end && end.checked_add(FOOTER as u64) == Some(meta.file_size))
+            .ok_or_else(|| invalid("invalid SST index bounds"))?;
         let bytes = self
             .region(
                 if packed {
@@ -685,7 +734,7 @@ impl Probe<'_> {
                     &self.cache.lsm_meta
                 },
                 path,
-                start..meta.index_offset + meta.index_len,
+                start..end,
                 false,
                 &mut hits,
             )
@@ -698,7 +747,7 @@ impl Probe<'_> {
         let (filters, encoded) = bytes
             .split_at_checked(off)
             .ok_or_else(|| invalid("short index tail"))?;
-        let index: Index = deserialize(encoded)?;
+        let index = Index::decode(encoded, meta)?;
         let mut targets: BTreeMap<usize, Vec<&Key>> = BTreeMap::new();
         match &self.query.plan {
             Plan::Points(keys) => {
@@ -717,10 +766,7 @@ impl Probe<'_> {
                 }
                 if packed {
                     for (chunk, points) in groups {
-                        let h = index
-                            .filters
-                            .get(chunk)
-                            .ok_or_else(|| invalid("missing filter"))?;
+                        let h = index.filters[chunk];
                         let b = filters
                             .get(h.offset as usize..h.range().end as usize)
                             .ok_or_else(|| invalid("short filter"))?;
@@ -731,7 +777,7 @@ impl Probe<'_> {
                     let mut reads = FuturesUnordered::new();
                     let mut it = targets.into_iter().peekable();
                     while let Some(&(first, _)) = it.peek() {
-                        let limit = index.blocks[first].handle.offset + (4 << 20);
+                        let limit = index.blocks[first].handle.offset.saturating_add(4 << 20);
                         let mut part = BTreeMap::new();
                         while let Some((i, keys)) =
                             it.next_if(|(i, _)| index.blocks[*i].handle.offset < limit)
@@ -885,6 +931,10 @@ impl Probe<'_> {
                 Posting::Inline(seqs) => seqs,
                 Posting::Saturated => saturated(meta, self.live),
                 Posting::Overflow { offset, len, count } => {
+                    let handle = Handle { offset, len };
+                    if !handle.fits(meta.filter_offset - meta.overflow_offset) {
+                        return Err(invalid("overflow bounds"));
+                    }
                     let start = meta.overflow_offset + offset;
                     let bytes = self
                         .region(
@@ -931,14 +981,12 @@ impl Cursor {
         if bytes.len() as u64 != meta.file_size || !bytes.ends_with(&footer(&meta)) {
             return Err(invalid("SST footer"));
         }
-        let index: Index = deserialize(
+        let index = Index::decode(
             bytes
                 .get(meta.index_offset as usize..bytes.len() - FOOTER)
                 .ok_or_else(|| invalid("SST index"))?,
+            &meta,
         )?;
-        if meta.overflow_offset > meta.filter_offset || meta.filter_offset > meta.index_offset {
-            return Err(invalid("overflow region"));
-        }
         Ok(Self {
             overflow: bytes.slice(meta.overflow_offset as usize..meta.filter_offset as usize),
             overflow_start: 0,
@@ -971,7 +1019,7 @@ impl Cursor {
         if !bytes.ends_with(&footer(&meta)) {
             return Err(invalid("SST footer"));
         }
-        let mut index: Index = deserialize(&bytes[..bytes.len() - FOOTER])?;
+        let mut index = Index::decode(&bytes[..bytes.len() - FOOTER], &meta)?;
         let first = index.lower_bound(lo);
         let end = (index.lower_bound(hi) + 1).min(index.blocks.len());
         let overflow_start = first
@@ -1026,7 +1074,7 @@ impl Cursor {
                             as usize;
                         let bytes = self
                             .overflow
-                            .get(start..start + len as usize)
+                            .get(start..start.saturating_add(len as usize))
                             .ok_or_else(|| invalid("overflow bounds"))?;
                         read_overflow(bytes, count, self.meta.zstd)?
                     }
@@ -1106,6 +1154,25 @@ mod tests {
 
     fn key(s: &str) -> Key {
         encode(Scalar::String(s.into()).as_ref()).unwrap()
+    }
+
+    #[test]
+    fn reject_incomplete_fence_and_filter_indexes() -> Result<()> {
+        let mut builder = Builder::default();
+        builder.push(&key("k"), &[1], false);
+        let (meta, data) = builder.finish(("bad".into(), 1))?;
+        let mut index = Index::decode(
+            &data[meta.index_offset as usize..data.len() - FOOTER],
+            &meta,
+        )?;
+        // The malformed payloads still have valid checksums.
+        index.filters[0].offset = u64::MAX;
+        assert!(Index::decode(&serialize(&index)?, &meta).is_err());
+        index.filters.clear();
+        assert!(Index::decode(&serialize(&index)?, &meta).is_err());
+        index.blocks.clear();
+        assert!(Index::decode(&serialize(&index)?, &meta).is_err());
+        Ok(())
     }
 
     #[tokio::test]

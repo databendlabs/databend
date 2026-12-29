@@ -21,6 +21,7 @@ use bytes::Buf;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableIndex;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableMeta;
 use log::info;
 use log::warn;
@@ -94,7 +95,14 @@ pub async fn load_last_snapshot_hint(
             }
         }
 
-        Ok(buf) => Ok(Some(SnapshotHint::unmarshall(buf.to_bytes().reader())?)),
+        Ok(buf) => {
+            let mut hint = SnapshotHint::unmarshall(buf.to_bytes().reader())?;
+            // ATTACH shares the snapshot, but the secondary index head belongs to
+            // the source table ID. This also applies when reloading an attachment.
+            hint.indexes
+                .retain(|_, index| index.index_type != TableIndexType::Secondary);
+            Ok(Some(hint))
+        }
     }
 }
 

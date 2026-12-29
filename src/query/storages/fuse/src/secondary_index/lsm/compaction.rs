@@ -58,6 +58,7 @@ use super::sst::Cursor;
 use super::sst::SST_BYTES;
 use crate::FuseTable;
 use crate::secondary_index::IndexWrite;
+use crate::secondary_index::check_index_worker;
 
 const FAN_IN: usize = 4;
 const CAPACITY_RATIO: u64 = 8;
@@ -95,6 +96,7 @@ impl Merge {
         let mut heap = BinaryHeap::new();
         let mut heads = Vec::new();
         while let Some((mut cursor, bytes)) = reads.try_next().await? {
+            check_index_worker(ctx.as_ref())?;
             result.read_bytes += bytes;
             if let Some(entry) = cursor.next(&self.live)? {
                 heap.push(Reverse((entry.key, cursors.len())));
@@ -133,13 +135,11 @@ impl Merge {
                 seqs.clear();
                 approximate = false;
                 if builder.full() {
-                    ctx.check_aborting()
-                        .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
-                    flush(&mut builder, table, write, &mut result).await?;
+                    flush(ctx.as_ref(), &mut builder, table, write, &mut result).await?;
                 }
             }
         }
-        flush(&mut builder, table, write, &mut result).await?;
+        flush(ctx.as_ref(), &mut builder, table, write, &mut result).await?;
         Ok(result)
     }
 }
@@ -205,7 +205,26 @@ pub struct Edit {
 impl Edit {
     pub fn apply(&self, manifest: &mut Manifest) -> Result<bool> {
         let names: HashSet<_> = self.plan.inputs.iter().map(|f| &f.location).collect();
-        if manifest
+        // Promotion moves the same immutable files to a new level. A stale
+        // bottom edit must not collapse what is now an overlapping tier.
+        if self.plan.bottom && manifest.base_level > self.plan.target {
+            return Ok(false);
+        }
+        let rewrites_run = matches!(self.plan.reason, Reason::Scrub | Reason::Split);
+        if rewrites_run {
+            // Only splice the replacement into the original run at its planned level.
+            if !manifest.runs.iter().any(|run| {
+                run.level == self.plan.target
+                    && run
+                        .files
+                        .iter()
+                        .filter(|f| names.contains(&f.location))
+                        .count()
+                        == names.len()
+            }) {
+                return Ok(false);
+            }
+        } else if manifest
             .files()
             .filter(|f| names.contains(&f.location))
             .count()
@@ -237,8 +256,7 @@ impl Edit {
         for run in &mut manifest.runs {
             let size = run.files.len();
             run.files.retain(|f| !names.contains(&f.location));
-            if (matches!(self.plan.reason, Reason::Scrub | Reason::Split)
-                && size != run.files.len())
+            if (rewrites_run && size != run.files.len())
                 || (matches!(self.plan.reason, Reason::BaseSlice | Reason::PromoteBase)
                     && run.level == self.plan.target)
             {
@@ -744,18 +762,6 @@ fn select_scrub_batch(
     chosen
 }
 
-/// Pick the highest-reclaim contiguous dirty span within one run up to `budget`.
-fn select_batched_scrub(
-    manifest: &Manifest,
-    bottom: u32,
-    budget: u64,
-    min_dead_pct: usize,
-) -> Option<Plan> {
-    select_scrub_batch(manifest, bottom, budget, min_dead_pct)
-        .into_iter()
-        .next()
-}
-
 /// Deterministic canonical fence grid derived solely from `base_files` so that
 /// multiple upper runs split or merged into `bottom - 1` land on identical base
 /// boundaries, enabling a single `BaseSlice` to co-retire stacked upper slices.
@@ -867,7 +873,7 @@ fn select_split_plan(
     })
 }
 
-fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) -> Option<Plan> {
+fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) -> Vec<Plan> {
     let dir = &manifest.directory;
 
     // Priority 1: Zero-I/O dead file drop.
@@ -877,7 +883,7 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
         .cloned()
         .collect();
     if !dead.is_empty() {
-        return Some(Plan::new(Reason::DeadDrop, dead, 0, false));
+        return vec![Plan::new(Reason::DeadDrop, dead, 0, false)];
     }
 
     // Priority 2: Dynamic bottom level & zero-I/O base promotion when live base exceeds capacity.
@@ -888,12 +894,12 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
         if let Some(run) = base_run
             && !manifest.runs.iter().any(|r| r.level == bottom + 1)
         {
-            return Some(Plan::new(
+            return vec![Plan::new(
                 Reason::PromoteBase,
                 run.files.clone(),
                 bottom + 1,
                 true,
-            ));
+            )];
         }
         bottom += 1;
     } else if base_run.is_none() {
@@ -908,12 +914,13 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
         && full_budget >= 2 * SST_BYTES as u64
         && budget < (full_budget / 4).min(2 * SST_BYTES as u64)
     {
-        return None;
+        return vec![];
     }
 
     // Priority 3: Urgent severe-dead scrub (>= 80% dead).
-    if let Some(plan) = select_batched_scrub(manifest, bottom, budget, SEVERE_DEAD_PCT) {
-        return Some(plan);
+    let severe = select_scrub_batch(manifest, bottom, budget, SEVERE_DEAD_PCT);
+    if !severe.is_empty() {
+        return severe;
     }
 
     let base_run = manifest.runs.iter().find(|r| r.level == bottom);
@@ -930,7 +937,7 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
     if l0_runs.len() >= FAN_IN
         && let Some(inputs) = pick_disjoint_coalesce(&l0_runs)
     {
-        return Some(Plan::new(Reason::Coalesce, inputs, 0, false));
+        return vec![Plan::new(Reason::Coalesce, inputs, 0, false)];
     }
 
     if l0_overlap == 1 && l0_live > MIN_L1_CAP {
@@ -945,7 +952,7 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
         {
             let mut inputs: Vec<SstMeta> = src_b.into_iter().cloned().collect();
             inputs.extend(ov_b.into_iter().cloned());
-            return Some(Plan::new(Reason::BaseSlice, inputs, bottom, true));
+            return vec![Plan::new(Reason::BaseSlice, inputs, bottom, true)];
         }
     }
 
@@ -981,13 +988,13 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
                     let mut inputs: Vec<SstMeta> = src_b.into_iter().cloned().collect();
                     inputs.extend(mid_ov.into_iter().cloned());
                     inputs.extend(n_ov.iter().cloned());
-                    return Some(Plan::new(Reason::BaseSlice, inputs, bottom, true));
+                    return vec![Plan::new(Reason::BaseSlice, inputs, bottom, true)];
                 }
             }
             if ratio_le_pct(ov_sz, src_sz, DIRECT_BASE_R_PCT) && (src_b.len() >= 2 || ov_sz == 0) {
                 let mut inputs: Vec<SstMeta> = src_b.into_iter().cloned().collect();
                 inputs.extend(ov_b.into_iter().cloned());
-                return Some(Plan::new(Reason::BaseSlice, inputs, bottom, true));
+                return vec![Plan::new(Reason::BaseSlice, inputs, bottom, true)];
             }
         }
         let (src, _) = pick_hotspot_slice(&l0_runs, &[], false, budget);
@@ -1009,7 +1016,7 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
                 let target_chunk = (full_budget * 55 / 100).max(1);
                 plan.split_cuts = canonical_base_cuts(base_files, lo, hi, target_chunk, max_cuts);
             }
-            return Some(plan);
+            return vec![plan];
         }
     }
 
@@ -1022,7 +1029,7 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
         if runs.len() >= FAN_IN
             && let Some(inputs) = pick_disjoint_coalesce(&runs)
         {
-            return Some(Plan::new(Reason::Coalesce, inputs, level, false));
+            return vec![Plan::new(Reason::Coalesce, inputs, level, false)];
         }
 
         let lv_live = sum_run_live(runs.iter().copied(), dir);
@@ -1051,17 +1058,17 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
                 if !src_b.is_empty() && !poor_base_yield {
                     let mut inputs: Vec<SstMeta> = src_b.into_iter().cloned().collect();
                     inputs.extend(ov_b.into_iter().cloned());
-                    return Some(Plan::new(Reason::BaseSlice, inputs, bottom, true));
+                    return vec![Plan::new(Reason::BaseSlice, inputs, bottom, true)];
                 }
                 if !spent_io
                     && let Some(split) = select_split_plan(&sources, base_files, level, budget)
                 {
-                    return Some(split);
+                    return vec![split];
                 }
                 if !src_b.is_empty() {
                     let mut inputs: Vec<SstMeta> = src_b.into_iter().cloned().collect();
                     inputs.extend(ov_b.into_iter().cloned());
-                    return Some(Plan::new(Reason::BaseSlice, inputs, bottom, true));
+                    return vec![Plan::new(Reason::BaseSlice, inputs, bottom, true)];
                 }
                 if spent_io {
                     continue;
@@ -1071,24 +1078,24 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
                 {
                     let (src, _) = pick_hotspot_slice(&grp, &[], false, budget);
                     if src.len() >= 2 {
-                        return Some(Plan::new(
+                        return vec![Plan::new(
                             Reason::SameTier,
                             src.into_iter().cloned().collect(),
                             level,
                             false,
-                        ));
+                        )];
                     }
                 }
             }
         } else if lv_live > tcap {
             let (src, _) = pick_hotspot_slice(&runs, &[], false, budget);
             if !src.is_empty() {
-                return Some(Plan::new(
+                return vec![Plan::new(
                     Reason::TierMerge,
                     src.into_iter().cloned().collect(),
                     level + 1,
                     false,
-                ));
+                )];
             }
         }
 
@@ -1097,12 +1104,12 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
         {
             let (src, _) = pick_hotspot_slice(&grp, &[], false, budget);
             if src.len() >= 2 {
-                return Some(Plan::new(
+                return vec![Plan::new(
                     Reason::SameTier,
                     src.into_iter().cloned().collect(),
                     level,
                     false,
-                ));
+                )];
             }
         }
     }
@@ -1157,13 +1164,13 @@ fn select(manifest: &Manifest, budget: u64, full_budget: u64, spent_io: bool) ->
                 }
             }
             if let Some((plan, _, _)) = best {
-                return Some(plan);
+                return vec![plan];
             }
         }
     }
 
     // Priority 7: Background batched scrub (>= 35% dead).
-    select_batched_scrub(manifest, bottom, budget, SCRUB_DEAD_PCT)
+    select_scrub_batch(manifest, bottom, budget, SCRUB_DEAD_PCT)
 }
 
 fn ranges_from_cuts(cuts: &[Key]) -> Vec<(Key, Key)> {
@@ -1218,6 +1225,71 @@ fn merge_ranges(plan: &Plan, dir: &Directory, max_conc: usize) -> Vec<(Key, Key)
     partitions(weighted_samples(&plan.inputs), parts)
 }
 
+#[derive(Default)]
+struct MergeResult {
+    files: Vec<SstMeta>,
+    partitions: usize,
+    dropped: u64,
+    read_bytes: u64,
+}
+
+/// Independent scrubs share a single concurrency limit across runs and partitions.
+/// Build each task (including its live bitmap) only when a worker slot is free.
+async fn execute_plans(
+    plans: &[Plan],
+    directory: &Directory,
+    workers: &dyn IndexWorkers,
+    info: &TableInfo,
+    write: IndexWrite,
+    max_conc: usize,
+) -> Result<Vec<MergeResult>> {
+    let mut results = Vec::with_capacity(plans.len());
+    let mut tasks = Vec::new();
+    for (i, plan) in plans.iter().enumerate() {
+        let mut result = MergeResult::default();
+        if plan.reason == Reason::DeadDrop {
+            result.dropped = plan.inputs.iter().map(|f| f.num_postings).sum();
+        } else if plan.reason.is_zero_io() {
+            result.files = plan.inputs.clone();
+        } else {
+            let ranges = merge_ranges(plan, directory, max_conc);
+            result.partitions = ranges.len();
+            tasks.extend(ranges.into_iter().map(|(lo, hi)| (i, lo, hi)));
+        }
+        results.push(result);
+    }
+    let mut pending = futures::stream::iter(tasks.into_iter().enumerate())
+        .map(|(slot, (i, lo, hi))| async move {
+            let files = plans[i]
+                .inputs
+                .iter()
+                .filter(|f| f.max_key >= lo && f.min_key < hi)
+                .cloned()
+                .collect();
+            let result = workers
+                .execute(slot, IndexTask {
+                    table: info.clone(),
+                    write,
+                    work: Work::Merge(Merge {
+                        files,
+                        live: directory.live_seqs.clone(),
+                        lo,
+                        hi,
+                    }),
+                })
+                .await?;
+            Result::Ok((i, result))
+        })
+        .buffer_unordered(max_conc);
+    while let Some((i, part)) = pending.try_next().await? {
+        let result = &mut results[i];
+        result.files.extend(part.files);
+        result.dropped += part.dropped;
+        result.read_bytes += part.read_bytes;
+    }
+    Ok(results)
+}
+
 pub async fn maintain(
     manifest: &mut Manifest,
     mut budget: u64,
@@ -1230,186 +1302,63 @@ pub async fn maintain(
     let max_conc = (threads.clamp(1, 8) * workers.nodes()).max(1);
     let mut edits = Vec::new();
     let mut spent_io = false;
-    while budget > 0
-        && let Some(plan) = select(manifest, budget, full_budget, spent_io)
-    {
+    while budget > 0 {
+        let plans = select(manifest, budget, full_budget, spent_io);
+        if plans.is_empty() {
+            break;
+        }
         let start = Instant::now();
         let overlap_before = max_key_overlap(&manifest.runs);
-
-        // Execute disjoint per-run scrub plans in one concurrent wave instead
-        // of serializing many small single-partition scrubs across runs.
-        if plan.reason == Reason::Scrub {
+        let results =
+            execute_plans(&plans, &manifest.directory, workers, info, write, max_conc).await?;
+        let duration_ms = start.elapsed().as_millis() as u64 / plans.len() as u64;
+        for (plan, result) in plans.into_iter().zip(results) {
+            if !plan.reason.is_zero_io() {
+                budget = budget.saturating_sub(sum_bytes(&plan.inputs).max(1));
+                spent_io = true;
+            }
+            let MergeResult {
+                files: outputs,
+                partitions: part_count,
+                read_bytes,
+                dropped,
+            } = result;
+            let written = sum_bytes(&outputs);
+            let trigger_reason = plan.reason.name();
+            let input_ssts = plan.inputs.len();
+            let output_ssts = outputs.len();
+            let target_level = plan.target;
+            let edit = Edit { plan, outputs };
+            if !edit.apply(manifest)? {
+                return Err(invalid("maintenance input disappeared"));
+            }
+            let overlap_after = max_key_overlap(&manifest.runs);
             let bottom = manifest.base_level.max(2);
-            let severe = select_scrub_batch(manifest, bottom, budget, SEVERE_DEAD_PCT);
-            let batch = if !severe.is_empty() {
-                severe
-            } else {
-                select_scrub_batch(manifest, bottom, budget, SCRUB_DEAD_PCT)
-            };
-            let plans = if batch.is_empty() { vec![plan] } else { batch };
-            let batch_size: u64 = plans.iter().map(|p| sum_bytes(&p.inputs)).sum();
-            budget = budget.saturating_sub(batch_size.max(1));
-            spent_io = true;
-
-            let mut tasks = Vec::new();
-            let mut per_plan_parts = Vec::with_capacity(plans.len());
-            let mut task_idx = 0usize;
-            for (pi, p) in plans.iter().enumerate() {
-                let ranges = merge_ranges(p, &manifest.directory, max_conc);
-                per_plan_parts.push(ranges.len());
-                for (lo, hi) in ranges {
-                    let files = p
-                        .inputs
-                        .iter()
-                        .filter(|f| f.max_key >= lo && f.min_key < hi)
-                        .cloned()
-                        .collect();
-                    let worker_slot = task_idx;
-                    task_idx += 1;
-                    tasks.push((pi, worker_slot, Merge {
-                        files,
-                        live: manifest.directory.live_seqs.clone(),
-                        lo,
-                        hi,
-                    }));
-                }
-            }
-            let mut per_plan_out: Vec<(Vec<SstMeta>, u64, u64)> =
-                (0..plans.len()).map(|_| (Vec::new(), 0, 0)).collect();
-            let mut results = futures::stream::iter(tasks)
-                .map(|(pi, slot, merge)| async move {
-                    let res = workers
-                        .execute(slot, IndexTask {
-                            table: info.clone(),
-                            write,
-                            work: Work::Merge(merge),
-                        })
-                        .await?;
-                    Ok::<_, databend_common_exception::ErrorCode>((pi, res))
-                })
-                .buffer_unordered(max_conc);
-            while let Some((pi, res)) = results.try_next().await? {
-                per_plan_out[pi].0.extend(res.files);
-                per_plan_out[pi].1 += res.dropped;
-                per_plan_out[pi].2 += res.read_bytes;
-            }
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let plan_count = plans.len() as u64;
-            for ((p, (outputs, dropped, read_bytes)), part_count) in
-                plans.into_iter().zip(per_plan_out).zip(per_plan_parts)
-            {
-                let written = sum_bytes(&outputs);
-                let input_ssts = p.inputs.len();
-                let output_ssts = outputs.len();
-                let target_level = p.target;
-                let edit = Edit { plan: p, outputs };
-                if !edit.apply(manifest)? {
-                    return Err(invalid("maintenance input disappeared"));
-                }
-                let overlap_after = max_key_overlap(&manifest.runs);
-                let dir = &manifest.directory;
-                let upper_live_bytes =
-                    sum_run_live(manifest.runs.iter().filter(|r| r.level < bottom), dir);
-                let base_live_bytes =
-                    sum_run_live(manifest.runs.iter().filter(|r| r.level == bottom), dir);
-                info!(
-                    event = "secondary_index.maintenance",
-                    trigger_reason = "scrub",
-                    target_level = target_level,
-                    partitions = part_count,
-                    input_ssts = input_ssts,
-                    output_ssts = output_ssts,
-                    read_bytes = read_bytes,
-                    written_bytes = written,
-                    dead_postings_dropped = dropped,
-                    duration_ms = elapsed_ms / plan_count.max(1),
-                    write_amplification = written as f64 / read_bytes.max(1) as f64,
-                    max_overlap_before = overlap_before,
-                    max_overlap_after = overlap_after,
-                    upper_live_bytes = upper_live_bytes,
-                    base_live_bytes = base_live_bytes;
-                    "Secondary index maintenance"
-                );
-                edits.push(edit);
-            }
-            continue;
+            let dir = &manifest.directory;
+            let upper_live_bytes =
+                sum_run_live(manifest.runs.iter().filter(|r| r.level < bottom), dir);
+            let base_live_bytes =
+                sum_run_live(manifest.runs.iter().filter(|r| r.level == bottom), dir);
+            info!(
+                event = "secondary_index.maintenance",
+                trigger_reason = trigger_reason,
+                target_level = target_level,
+                partitions = part_count,
+                input_ssts = input_ssts,
+                output_ssts = output_ssts,
+                read_bytes = read_bytes,
+                written_bytes = written,
+                dead_postings_dropped = dropped,
+                duration_ms = duration_ms,
+                write_amplification = written as f64 / read_bytes.max(1) as f64,
+                max_overlap_before = overlap_before,
+                max_overlap_after = overlap_after,
+                upper_live_bytes = upper_live_bytes,
+                base_live_bytes = base_live_bytes;
+                "Secondary index maintenance"
+            );
+            edits.push(edit);
         }
-
-        let mut outputs = Vec::new();
-        let mut dropped = 0u64;
-        let mut read_bytes = 0u64;
-        let mut part_count = 0usize;
-
-        if plan.reason == Reason::DeadDrop {
-            dropped = plan.inputs.iter().map(|f| f.num_postings).sum();
-        } else if plan.reason.is_zero_io() {
-            outputs = plan.inputs.clone();
-        } else {
-            let size = sum_bytes(&plan.inputs);
-            budget = budget.saturating_sub(size.max(1));
-            spent_io = true;
-            let ranges = merge_ranges(&plan, &manifest.directory, max_conc);
-            part_count = ranges.len();
-            let mut results = futures::stream::iter(ranges.into_iter().enumerate())
-                .map(|(i, (lo, hi))| {
-                    let files = plan
-                        .inputs
-                        .iter()
-                        .filter(|f| f.max_key >= lo && f.min_key < hi)
-                        .cloned()
-                        .collect();
-                    workers.execute(i, IndexTask {
-                        table: info.clone(),
-                        write,
-                        work: Work::Merge(Merge {
-                            files,
-                            live: manifest.directory.live_seqs.clone(),
-                            lo,
-                            hi,
-                        }),
-                    })
-                })
-                .buffer_unordered(max_conc);
-            while let Some(result) = results.try_next().await? {
-                outputs.extend(result.files);
-                dropped += result.dropped;
-                read_bytes += result.read_bytes;
-            }
-        }
-
-        let written = sum_bytes(&outputs);
-        let trigger_reason = plan.reason.name();
-        let input_ssts = plan.inputs.len();
-        let output_ssts = outputs.len();
-        let target_level = plan.target;
-        let edit = Edit { plan, outputs };
-        if !edit.apply(manifest)? {
-            return Err(invalid("maintenance input disappeared"));
-        }
-        let overlap_after = max_key_overlap(&manifest.runs);
-        let bottom = manifest.base_level.max(2);
-        let dir = &manifest.directory;
-        let upper_live_bytes = sum_run_live(manifest.runs.iter().filter(|r| r.level < bottom), dir);
-        let base_live_bytes = sum_run_live(manifest.runs.iter().filter(|r| r.level == bottom), dir);
-        info!(
-            event = "secondary_index.maintenance",
-            trigger_reason = trigger_reason,
-            target_level = target_level,
-            partitions = part_count,
-            input_ssts = input_ssts,
-            output_ssts = output_ssts,
-            read_bytes = read_bytes,
-            written_bytes = written,
-            dead_postings_dropped = dropped,
-            duration_ms = start.elapsed().as_millis() as u64,
-            write_amplification = written as f64 / read_bytes.max(1) as f64,
-            max_overlap_before = overlap_before,
-            max_overlap_after = overlap_after,
-            upper_live_bytes = upper_live_bytes,
-            base_live_bytes = base_live_bytes;
-            "Secondary index maintenance"
-        );
-        edits.push(edit);
     }
     Ok(edits)
 }
@@ -1418,6 +1367,7 @@ pub async fn maintain(
 mod tests {
     use super::*;
     use crate::secondary_index::lsm::directory::Directory;
+    use crate::secondary_index::lsm::serialize;
 
     fn file(id: u8) -> SstMeta {
         SstMeta {
@@ -1461,12 +1411,18 @@ mod tests {
         }
     }
 
+    fn select_one(manifest: &Manifest, budget: u64) -> Plan {
+        let mut plans = select(manifest, budget, budget, false);
+        assert_eq!(plans.len(), 1);
+        plans.pop().unwrap()
+    }
+
     #[test]
     fn fan_in_budget_base_slices_and_occ() -> Result<()> {
         let mut current = manifest(0);
-        assert!(select(&current, 99, 99, false).is_none());
-        assert_eq!(select(&current, 200, 200, false).unwrap().inputs.len(), 2);
-        let plan = select(&current, 400, 400, false).unwrap();
+        assert!(select(&current, 99, 99, false).is_empty());
+        assert_eq!(select_one(&current, 200).inputs.len(), 2);
+        let plan = select_one(&current, 400);
         assert_eq!(plan.reason, Reason::BaseSlice);
         assert_eq!(plan.target, 2);
         let edit = Edit {
@@ -1494,14 +1450,14 @@ mod tests {
         big_base.max_key = vec![255];
         big_base.file_size = 10_000;
         high_r.runs.push(Run::new(2, vec![big_base])?);
-        let plan = select(&high_r, 400, 400, false).unwrap();
+        let plan = select_one(&high_r, 400);
         assert_eq!(plan.reason, Reason::L0Merge);
         assert_eq!(plan.target, 1);
 
         // Base slice prefers lowest overlap ratio and respects untouched base gaps.
         let mut base = manifest(1);
         base.runs.push(Run::new(2, vec![file(0), file(8)])?);
-        let plan = select(&base, 500, 500, false).unwrap();
+        let plan = select_one(&base, 500);
         assert_eq!(plan.reason, Reason::BaseSlice);
         assert_eq!(plan.inputs.len(), 3);
         assert!(
@@ -1510,12 +1466,12 @@ mod tests {
                 .all(|f| f.location.0 != "0" && f.location.0 != "8")
         );
         base.runs[4].files[0].max_key = vec![5];
-        let plan = select(&base, 500, 500, false).unwrap();
+        let plan = select_one(&base, 500);
         assert_eq!(plan.reason, Reason::BaseSlice);
         assert_eq!(plan.inputs.len(), 5);
         assert!(plan.inputs.iter().all(|f| f.location.0 != "8"));
         base.runs[3].files = vec![file(16)];
-        let slice = select(&base, u64::MAX, u64::MAX, false).unwrap();
+        let slice = select_one(&base, u64::MAX);
         assert!(slice.inputs.iter().all(|f| f.location.0 != "8"));
         // Must not span across untouched base file(8) (`[8..=9]`).
         assert!(
@@ -1527,7 +1483,7 @@ mod tests {
         // Tier growth advances base_level when non-L0 exceeds capacity(2).
         let mut tier = manifest(1);
         tier.runs[0].files[0].file_size = capacity(2);
-        let plan = select(&tier, u64::MAX, u64::MAX, false).unwrap();
+        let plan = select_one(&tier, u64::MAX);
         assert_eq!(plan.reason, Reason::TierMerge);
         assert!(
             Edit {
@@ -1556,7 +1512,7 @@ mod tests {
             ])?,
         ];
         let budget = 1u64 << 30;
-        let plan = select(&m, budget, budget, false).unwrap();
+        let plan = select_one(&m, budget);
         assert_eq!(plan.reason, Reason::SameTier);
         assert_eq!(plan.target, 1);
         assert_eq!(plan.inputs.len(), 3);
@@ -1580,7 +1536,7 @@ mod tests {
             ])?,
         ];
         let budget = 256 * mb;
-        let plan = select(&m, budget, budget, false).unwrap();
+        let plan = select_one(&m, budget);
         assert_eq!(plan.reason, Reason::Split);
         assert_eq!(plan.inputs.len(), 1);
         assert_eq!(plan.inputs[0].location.0, "wide");
@@ -1604,7 +1560,7 @@ mod tests {
             Run::new(0, vec![sized_file("d3", 60, 70, 32 * mb)])?,
         ];
         let budget = 1u64 << 30;
-        let plan = select(&m, budget, budget, false).unwrap();
+        let plan = select_one(&m, budget);
         assert_eq!(plan.reason, Reason::Coalesce);
         let outputs = plan.inputs.clone();
         assert!(Edit { plan, outputs }.apply(&mut m)?);
@@ -1617,13 +1573,26 @@ mod tests {
             200,
             capacity(2) + 1,
         )])?];
-        let plan = select(&m, budget, budget, false).unwrap();
+        let plan = select_one(&m, budget);
         assert_eq!(plan.reason, Reason::PromoteBase);
         assert_eq!(plan.target, 3);
         let outputs = plan.inputs.clone();
         assert!(Edit { plan, outputs }.apply(&mut m)?);
         assert_eq!(m.base_level, 3);
         assert_eq!(m.runs[0].level, 3);
+
+        // Promotion retains the SST paths. The old L2 can now have overlapping runs.
+        m.runs.push(Run::new(2, vec![file(1)])?);
+        m.runs.push(Run::new(2, vec![file(2)])?);
+        let before = serialize(&m)?;
+        for reason in [Reason::BaseSlice, Reason::Scrub, Reason::Split] {
+            let stale = Edit {
+                plan: Plan::new(reason, m.runs[0].files.clone(), 2, reason != Reason::Split),
+                outputs: vec![file(10)],
+            };
+            assert!(!stale.apply(&mut m)?);
+            assert_eq!(serialize(&m)?, before);
+        }
         Ok(())
     }
 
@@ -1634,7 +1603,7 @@ mod tests {
         current.runs[0].files[0].max_block_seq = 1;
         current.directory.live_seqs.remove(1);
         current.runs[1].files[0].block_sample[23..].fill(2);
-        let plan = select(&current, 1, 1, false).unwrap();
+        let plan = select_one(&current, 1);
         assert_eq!(plan.reason, Reason::DeadDrop);
         assert!(
             Edit {
@@ -1643,26 +1612,27 @@ mod tests {
             }
             .apply(&mut current)?
         );
-        assert_eq!(
-            select(&current, 100, 100, false).unwrap().reason,
-            Reason::Scrub
-        );
+        assert_eq!(select_one(&current, 100).reason, Reason::Scrub);
         current.runs[0].files[0].block_sample[22] = 2;
-        assert!(select(&current, 100, 100, false).is_none());
+        assert!(select(&current, 100, 100, false).is_empty());
 
         let mut severe = manifest(0);
         severe.directory.live_seqs.remove(1);
         severe.runs[0].files[0].block_sample = vec![1; 64];
-        let plan = select(&severe, 1000, 1000, false).unwrap();
-        assert_eq!(plan.reason, Reason::Scrub);
-        assert_eq!(plan.inputs.len(), 1);
+        let plans = select(&severe, 1000, 1000, false);
+        assert_eq!(plans.len(), 4);
+        assert!(
+            plans
+                .iter()
+                .all(|p| p.reason == Reason::Scrub && p.inputs.len() == 1)
+        );
         Ok(())
     }
 
     #[test]
     fn occ_concurrent_base_slice_conflict_returns_false() -> Result<()> {
         let mut m = manifest(0);
-        let plan = select(&m, 400, 400, false).unwrap();
+        let plan = select_one(&m, 400);
         assert_eq!(plan.reason, Reason::BaseSlice);
         let edit = Edit {
             plan,
@@ -1691,7 +1661,7 @@ mod tests {
             ])?,
         ];
         let budget = 144 * mb;
-        let plan = select(&m, budget, budget, false).unwrap();
+        let plan = select_one(&m, budget);
         assert_eq!(plan.reason, Reason::SameTier);
         assert_eq!(plan.inputs.len(), 2);
         assert_eq!(plan.split_cuts.len(), 3);
@@ -1704,7 +1674,7 @@ mod tests {
         let mut r1 = sized_file("d1", 0, 50, 30 * mb);
         r1.block_sample = (1..=64).collect();
         dirty.runs = vec![Run::new(1, vec![r0])?, Run::new(1, vec![r1])?];
-        let batch = select_scrub_batch(&dirty, 2, 100 * mb, SCRUB_DEAD_PCT);
+        let batch = select(&dirty, 100 * mb, 100 * mb, false);
         assert_eq!(batch.len(), 2);
         Ok(())
     }

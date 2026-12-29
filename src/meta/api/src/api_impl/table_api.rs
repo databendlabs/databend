@@ -223,6 +223,40 @@ fn validate_index_columns(meta: &TableMeta) -> Result<(), KVAppError> {
     Ok(())
 }
 
+/// Pin the live name binding and database. A staged replacement or DROP DATABASE
+/// can make a table invisible without changing its TableMeta sequence.
+pub(super) async fn pin_table_visibility(
+    kv: &(impl KVPbApi<Error = MetaError> + ?Sized),
+    table_id: u64,
+    txn: &mut TxnRequest,
+) -> Result<(), KVAppError> {
+    let not_visible =
+        || AppError::UnknownTableId(UnknownTableId::new(table_id, "table is no longer visible"));
+    let name = kv
+        .get_pb(&TableIdToName { table_id })
+        .await?
+        .ok_or_else(not_visible)?
+        .data;
+    // A concurrent RENAME can invalidate the old binding too. The caller can
+    // resolve the new name, but must never publish against a replacement.
+    let binding = kv
+        .get_pb(&name)
+        .await?
+        .filter(|binding| binding.data.table_id == table_id)
+        .ok_or_else(not_visible)?;
+    let db = DatabaseId { db_id: name.db_id };
+    let db_meta = kv
+        .get_pb(&db)
+        .await?
+        .filter(|db| db.drop_on.is_none())
+        .ok_or_else(not_visible)?;
+    txn.condition.extend([
+        txn_cond_eq_seq(&name, binding.seq),
+        txn_cond_eq_seq(&db, db_meta.seq),
+    ]);
+    Ok(())
+}
+
 /// Build the Meta side of `CREATE TABLE ... CLONE` in the staged-create transaction.
 ///
 /// Every source state that can make the clone unsafe is pinned by a transaction condition, so the
@@ -260,34 +294,9 @@ async fn build_create_table_clone_txn(
     if source_meta.drop_on.is_some() {
         return Err(not_visible());
     }
-    let source_name = kv_api
-        .get_pb(&TableIdToName {
-            table_id: clone.source_table_id,
-        })
-        .await?
-        .ok_or_else(not_visible)?
-        .data;
-    // A concurrent RENAME between reading TableIdToName and this name binding can make the old
-    // binding disappear. We may then reject a still-visible source; the caller can retry using
-    // its new name. Do not weaken this check: it also rejects replaced sources before commit.
-    let name_binding = kv_api
-        .get_pb(&source_name)
-        .await?
-        .filter(|binding| binding.data.table_id == clone.source_table_id)
-        .ok_or_else(not_visible)?;
-    let source_db_id = DatabaseId {
-        db_id: source_name.db_id,
-    };
-    let source_db = kv_api
-        .get_pb(&source_db_id)
-        .await?
-        .filter(|db| db.drop_on.is_none())
-        .ok_or_else(not_visible)?;
-    txn.condition.extend([
-        txn_cond_seq(&source_id, Eq, source_meta.seq),
-        txn_cond_seq(&source_name, Eq, name_binding.seq),
-        txn_cond_seq(&source_db_id, Eq, source_db.seq),
-    ]);
+    txn.condition
+        .push(txn_cond_eq_seq(&source_id, source_meta.seq));
+    pin_table_visibility(kv_api, clone.source_table_id, txn).await?;
 
     // 2. Group: the source's own group option, else its table ID as a new group root. The
     // request must carry the same value in the target's options.

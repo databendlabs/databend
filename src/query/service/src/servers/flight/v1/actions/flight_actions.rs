@@ -129,14 +129,15 @@ impl FlightActions {
         self
     }
 
-    pub async fn do_action(&self, path: &str, data: &[u8]) -> Result<Vec<u8>> {
-        match self.actions.get(path) {
-            Some(fun) => fun(data).await,
-            None => Err(ErrorCode::Unimplemented(format!(
-                "{} action is unimplemented in flight service",
-                path
-            ))),
-        }
+    pub fn do_action(
+        &self,
+        path: &str,
+        data: &[u8],
+    ) -> Result<BoxFuture<'static, Result<Vec<u8>>>> {
+        let action = self.actions.get(path).ok_or_else(|| {
+            ErrorCode::Unimplemented(format!("{path} action is unimplemented in flight service"))
+        })?;
+        Ok(action(data))
     }
 }
 

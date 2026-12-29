@@ -20,10 +20,14 @@ mod predicate;
 mod prune;
 mod refresh;
 mod vacuum;
+use databend_common_base::runtime::GlobalQueryRuntime;
+use databend_common_base::runtime::defer;
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::try_extract_uuid_str_from_path;
 pub use lsm::build::IndexTask;
@@ -39,6 +43,45 @@ pub use refresh::SecondaryIndexRefresh;
 pub use refresh::maintain_index;
 use uuid::Uuid;
 pub use vacuum::protected_secondary_index_files;
+
+/// Dropping a shard, including one discarded by a failed sibling, must
+/// abort its children instead of detaching them on the global runtime.
+async fn run_index_task<T: Send + 'static>(
+    task: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let handle = GlobalQueryRuntime::instance().runtime().spawn(task);
+    let abort = handle.abort_handle();
+    let _abort_on_drop = defer(move || abort.abort());
+    handle.await?
+}
+
+fn check_index_worker(ctx: &dyn TableContext) -> Result<()> {
+    ctx.check_aborting()
+        .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
+    // Query limits are enforced by the allocator. An index shard cannot spill
+    // its retained keys or merge cursors, so stop at the group's spill threshold.
+    if MemorySettings::builder().build().check_spill() {
+        return Err(ErrorCode::MemoryExceedsLimit(
+            "SECONDARY index worker exceeded the workload group's memory budget",
+        ));
+    }
+    Ok(())
+}
+
+async fn until_aborted<T>(
+    ctx: &dyn TableContext,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let abort = ctx.get_abort_notify();
+    tokio::select! {
+        biased;
+        _ = abort.notified() => {
+            ctx.check_aborting().map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
+            Err(ErrorCode::aborting())
+        },
+        result = work => result,
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum IndexObject {

@@ -33,12 +33,10 @@ use crate::servers::flight::v1::packets::DataflowDiagramBuilder;
 use crate::servers::flight::v1::packets::QueryEnv;
 use crate::servers::flight::v1::packets::QueryFragment;
 use crate::servers::flight::v1::packets::QueryFragments;
+use crate::servers::flight::v1::packets::QuerySession;
 use crate::sessions::QueryContext;
-use crate::sessions::TableContextAuthorization;
-use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextPerf;
-use crate::sessions::TableContextQueryInfo;
 use crate::sessions::TableContextSettings;
 
 // Query plan fragment with executor name
@@ -193,20 +191,13 @@ impl QueryFragmentsActions {
     }
 
     pub fn get_query_env(&self) -> Result<QueryEnv> {
-        let workload_group = self.ctx.get_current_session().get_current_workload_group();
         let mut builder = DataflowDiagramBuilder::create(self.ctx.get_cluster().nodes.clone());
 
         self.fragments_connections(&mut builder)?;
         self.statistics_connections(&mut builder)?;
 
         Ok(QueryEnv {
-            query_created_time: self.ctx.get_query_created_time(),
-            workload_group,
-            query_id: self.ctx.get_exchange_query_id(),
-            cluster: self.ctx.get_cluster(),
-            settings: self.ctx.get_settings(),
-
-            query_kind: self.ctx.get_query_kind(),
+            session: QuerySession::capture(&self.ctx, self.ctx.get_exchange_query_id())?,
             dataflow_diagram: Arc::new(builder.build()),
             request_server_id: GlobalConfig::instance().query.node_id.clone(),
             create_rpc_clint_with_current_rt: self
@@ -214,9 +205,6 @@ impl QueryFragmentsActions {
                 .get_settings()
                 .get_create_query_flight_client_with_current_rt()?,
             perf_config: self.ctx.get_perf_config(),
-            user: self.ctx.get_current_user()?,
-            audit_role_name: self.ctx.audit_role_name(),
-            cache_policy: self.ctx.cache_policy(),
         })
     }
 

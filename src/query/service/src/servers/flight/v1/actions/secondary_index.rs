@@ -15,36 +15,44 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use databend_common_base::runtime::IoStats;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
-use databend_common_config::GlobalConfig;
+use databend_common_base::runtime::defer;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_fuse::secondary_index::IndexTask;
 use databend_common_storages_fuse::secondary_index::IndexTaskResult;
 use databend_common_storages_fuse::secondary_index::IndexWorkers;
 
-use super::create_session;
+use super::init_query_env::tracking_payload;
 use crate::clusters::ClusterHelper;
 use crate::clusters::FlightParams;
+use crate::servers::flight::v1::packets::QuerySession;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
+use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 
-pub(super) const SECONDARY_INDEX: &str = "/actions/secondary_index";
+pub(crate) const SECONDARY_INDEX: &str = "/actions/secondary_index";
 
-pub(super) async fn secondary_index(task: IndexTask) -> Result<IndexTaskResult> {
-    let session = create_session()?;
-    let ctx = session
-        .create_query_context(GlobalConfig::version())
-        .await?;
-    let mut payload = ThreadTracker::new_tracking_payload();
-    let io = Arc::new(IoStats::default());
-    payload.io_stats = Some(io.clone());
-    let mut result = payload.tracking(task.run(ctx)).await?;
-    result.io = io.snapshot();
-    Ok(result)
+pub(super) async fn secondary_index(
+    (session, task): (QuerySession, IndexTask),
+) -> Result<IndexTaskResult> {
+    tracking_payload(&session)
+        .await?
+        .tracking(async move {
+            let ctx = session.create_query_ctx()?;
+            // The RPC owns this session. Signal any CPU work still running when
+            // the client drops the response, including a sibling task's failure.
+            let kill = ctx.weak_killer();
+            let _guard = defer(move || kill(ErrorCode::aborting()));
+            let mut result = task.run(ctx).await?;
+            if let Some(io) = ThreadTracker::io_stats() {
+                result.io = io.snapshot();
+            }
+            Ok(result)
+        })
+        .await
 }
 
 pub struct IndexCluster(pub Arc<QueryContext>);
@@ -72,7 +80,8 @@ impl IndexWorkers for IndexCluster {
             keep_alive: settings.get_flight_keep_alive_params()?,
             reuse_control_channel: false,
         };
-        let messages = HashMap::from([(node.id.clone(), task)]);
+        let session = QuerySession::capture(&self.0, self.0.get_id())?;
+        let messages = HashMap::from([(node.id.clone(), (session, task))]);
         let result = cluster
             .do_action::<_, IndexTaskResult>(SECONDARY_INDEX, messages, params)
             .await?

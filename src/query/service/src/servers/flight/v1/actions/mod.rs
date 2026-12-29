@@ -45,6 +45,7 @@ pub use perf::PerfState;
 pub use perf::PerfTarget;
 pub use ping::PING;
 pub use secondary_index::IndexCluster;
+pub(crate) use secondary_index::SECONDARY_INDEX;
 pub use start_prepared_query::START_PREPARED_QUERY;
 pub use system_action::SYSTEM_ACTION;
 pub use truncate_table::TRUNCATE_TABLE;

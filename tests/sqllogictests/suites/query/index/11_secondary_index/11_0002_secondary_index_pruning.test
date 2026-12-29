@@ -12,7 +12,7 @@ statement ok
 SET enable_partial_update_dual_write = 0
 
 statement ok
-CREATE TABLE t (a INT, b INT, s STRING) ENABLE_PARTIAL_UPDATE = true
+CREATE TABLE t (a INT, b INT, s STRING DEFAULT uuid()) ENABLE_PARTIAL_UPDATE = true
 
 # Each INSERT writes one block in its own segment: A = [42, 42], B = [73], C = [42].
 statement ok
@@ -22,7 +22,7 @@ statement ok
 INSERT INTO t VALUES (3, 73, 'z')
 
 statement ok
-INSERT INTO t VALUES (4, 42, 'w')
+INSERT INTO t (a, b) VALUES (4, 42)
 
 statement ok
 CREATE INDEX idx_b ON t (b)

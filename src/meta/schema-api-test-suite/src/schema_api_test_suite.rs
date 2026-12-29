@@ -9410,6 +9410,17 @@ impl SchemaApiTestSuite {
         update.previous = current.data;
         update.seq = current.seq;
         update.first_write_ms = 103;
+        // The head and table metadata survive DROP DATABASE. Retrying this
+        // publication as a head conflict cannot make the owner visible.
+        util.drop_db().await?;
+        assert!(matches!(
+            mt.update_multi_table_meta(&tenant, request(&update)).await,
+            Err(KVAppError::AppError(AppError::UnknownTableId(_)))
+        ));
+        mt.undrop_database(UndropDatabaseReq {
+            name_ident: DatabaseNameIdent::new(&tenant, util.db_name()),
+        })
+        .await?;
         mt.drop_table_index(DropTableIndexReq {
             table_id,
             tenant: tenant.clone(),

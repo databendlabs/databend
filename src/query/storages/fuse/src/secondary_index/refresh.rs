@@ -17,7 +17,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
@@ -44,6 +43,8 @@ use uuid::Uuid;
 use super::IndexObject;
 use super::IndexWrite;
 use super::index_version;
+use super::run_index_task;
+use super::until_aborted;
 use super::validate_snapshot;
 use crate::FuseSegmentFormat;
 use crate::FuseTable;
@@ -133,6 +134,8 @@ impl Publication {
             snapshot,
             first_write_ms: self.write.time.timestamp_millis(),
         };
+        ctx.check_aborting()
+            .map_err(|e| e.with_context("publishing a SECONDARY index"))?;
         *submitted = true;
         catalog
             .update_multi_table_meta(&ctx.get_tenant(), UpdateMultiTableMetaReq {
@@ -205,6 +208,12 @@ impl SecondaryIndexRefresh {
         // directory of that snapshot covers, unless a FLASHBACK of the base table made it so.
         let base = base.refresh(ctx.as_ref()).await?;
         let fuse = FuseTable::try_from_table(base.as_ref())?;
+        if fuse.get_table_info().meta.drop_on.is_some() {
+            return Err(ErrorCode::UnknownTableId(format!(
+                "Table {} was dropped",
+                fuse.get_id()
+            )));
+        }
         if fuse.get_table_info().meta.indexes.get(index_name) != Some(&index) {
             return Err(refresh_error(
                 "SECONDARY index definition changed during refresh",
@@ -465,28 +474,28 @@ impl SecondaryIndexRefresh {
         ctx: Arc<dyn TableContext>,
         workers: Arc<dyn IndexWorkers>,
     ) -> Result<Option<u64>> {
-        GlobalQueryRuntime::instance()
-            .runtime()
-            .spawn(async move {
-                let mut created = Vec::new();
-                let mut submitted = false;
-                let result = self
-                    .execute_inner(ctx.clone(), workers.as_ref(), &mut submitted, &mut created)
-                    .await;
-                if let Err(e) = &result
-                    && (!submitted || is_definite_meta_rejection(e))
-                {
-                    // Late worker outputs and ambiguous commits are left to VACUUM.
-                    let files = TableFiles::create(ctx, self.base().get_operator());
-                    for batch in created.chunks(1000) {
-                        if let Err(err) = files.remove_file_in_batch(batch).await {
-                            log::warn!("failed to remove unpublished SECONDARY index files: {err}");
-                        }
+        run_index_task(async move {
+            let mut created = Vec::new();
+            let mut submitted = false;
+            let result = until_aborted(
+                ctx.as_ref(),
+                self.execute_inner(ctx.clone(), workers.as_ref(), &mut submitted, &mut created),
+            )
+            .await;
+            if let Err(e) = &result
+                && (!submitted || is_definite_meta_rejection(e))
+            {
+                // Late worker outputs and ambiguous commits are left to VACUUM.
+                let files = TableFiles::create(ctx, self.base().get_operator());
+                for batch in created.chunks(1000) {
+                    if let Err(err) = files.remove_file_in_batch(batch).await {
+                        log::warn!("failed to remove unpublished SECONDARY index files: {err}");
                     }
                 }
-                result
-            })
-            .await?
+            }
+            result
+        })
+        .await
     }
 
     async fn execute_inner(
@@ -567,9 +576,10 @@ pub async fn maintain_index(
     table: Arc<dyn Table>,
     version: String,
 ) -> Result<()> {
-    GlobalQueryRuntime::instance()
-        .runtime()
-        .spawn(async move {
+    let coordinator = ctx.clone();
+    until_aborted(
+        coordinator.as_ref(),
+        run_index_task(async move {
             let budget = ctx
                 .get_settings()
                 .get_secondary_index_lsm_compact_budget_bytes()?;
@@ -623,10 +633,20 @@ pub async fn maintain_index(
                     .meta_location_generator()
                     .gen_secondary_index_location(publication.write, IndexObject::Manifest)
                     .0;
-                match publication
+                let path = meta.manifest.clone();
+                let result = publication
                     .publish(ctx.as_ref(), base, meta, &manifest, &mut false)
-                    .await
+                    .await;
+                // Each rebase writes a new manifest, but reuses the merged SSTs.
+                if let Err(e) = &result
+                    && is_definite_meta_rejection(e)
+                    && let Err(err) = op.delete(&path).await
                 {
+                    log::warn!(
+                        "failed to remove unpublished SECONDARY index manifest {path}: {err}"
+                    );
+                }
+                match result {
                     Err(e)
                         if matches!(
                             e.code(),
@@ -641,8 +661,9 @@ pub async fn maintain_index(
                     result => return result,
                 }
             }
-        })
-        .await?
+        }),
+    )
+    .await
 }
 
 #[cfg(test)]

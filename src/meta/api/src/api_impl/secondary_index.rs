@@ -14,8 +14,6 @@
 
 use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::app_error::MultiStmtTxnCommitFailed;
-use databend_common_meta_app::schema::DatabaseId;
-use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::secondary_index::HISTORY_RETENTION;
 use databend_common_meta_app::schema::secondary_index::HeadIdent;
 use databend_common_meta_app::schema::secondary_index::HistoryIdent;
@@ -25,6 +23,7 @@ use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::TxnRequest;
 
+use super::table_api::pin_table_visibility;
 use crate::kv_app_error::KVAppError;
 use crate::kv_pb_api::KVPbApi;
 use crate::txn_condition_util::txn_cond_eq_seq;
@@ -47,32 +46,14 @@ pub(super) async fn append_publication(
         first_write_ms,
     } = update;
     let table_id = id.table_id;
-    let conflict = || {
-        AppError::from(MultiStmtTxnCommitFailed::new(format!(
+    if seq == 0 || first_write_ms < previous.gc_before_ms {
+        return Err(AppError::from(MultiStmtTxnCommitFailed::new(format!(
             "secondary index of table {table_id} no longer writable"
         )))
-    };
-    if seq == 0 || first_write_ms < previous.gc_before_ms {
-        return Err(conflict().into());
+        .into());
     }
 
-    // DROP DATABASE and staged replacement can leave the TableMeta intact.
-    let name = kv
-        .get_pb(&TableIdToName { table_id })
-        .await?
-        .ok_or_else(conflict)?
-        .data;
-    let binding = kv
-        .get_pb(&name)
-        .await?
-        .filter(|b| b.data.table_id == table_id)
-        .ok_or_else(conflict)?;
-    let db = DatabaseId { db_id: name.db_id };
-    let db_meta = kv
-        .get_pb(&db)
-        .await?
-        .filter(|v| v.data.drop_on.is_none())
-        .ok_or_else(conflict)?;
+    pin_table_visibility(kv, table_id, txn).await?;
     let key = HeadIdent::new_generic(tenant, id.clone());
     // A VACUUM may have advanced only the fence. Keep the new fence and
     // condition on its sequence if every new object is still publishable.
@@ -86,11 +67,7 @@ pub(super) async fn append_publication(
         seq = head.seq;
         previous = head.data;
     }
-    txn.condition.extend([
-        txn_cond_eq_seq(&name, binding.seq),
-        txn_cond_eq_seq(&db, db_meta.seq),
-        txn_cond_eq_seq(&key, seq),
-    ]);
+    txn.condition.push(txn_cond_eq_seq(&key, seq));
     if previous.snapshot.is_some() {
         let retired = HistoryIdent::new_generic(tenant, RetiredIndex {
             table_id,

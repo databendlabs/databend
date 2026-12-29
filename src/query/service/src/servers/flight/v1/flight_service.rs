@@ -44,6 +44,7 @@ use tonic::Streaming;
 
 use crate::servers::flight::request_builder::RequestGetter;
 use crate::servers::flight::v1::actions::FlightActions;
+use crate::servers::flight::v1::actions::SECONDARY_INDEX;
 use crate::servers::flight::v1::actions::flight_actions;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::flight::v1::network::MAX_FRAMES_IN_FLIGHT;
@@ -188,7 +189,7 @@ impl FlightService for DatabendQueryFlightService {
         Ok(RawResponse::new(Box::pin(rx)))
     }
 
-    type DoActionStream = FlightStream<FlightResult>;
+    type DoActionStream = Pin<Box<dyn Stream<Item = Result<FlightResult, Status>> + Send>>;
 
     #[async_backtrace::framed]
     async fn do_action(&self, request: Request<Action>) -> Response<Self::DoActionStream> {
@@ -205,18 +206,24 @@ impl FlightService for DatabendQueryFlightService {
         }
 
         let action = request.into_inner();
-        match self
+        let work = self
             .actions
-            .do_action(&action.r#type, &action.body)
-            .in_span(root)
-            .await
-        {
-            Err(cause) => Err(cause.into()),
-            Ok(body) => Ok(RawResponse::new(
-                Box::pin(tokio_stream::once(Ok(FlightResult { body: body.into() })))
-                    as FlightStream<FlightResult>,
-            )),
+            .do_action(&action.r#type, &action.body)?
+            .in_span(root);
+        if action.r#type == SECONDARY_INDEX {
+            // Reply with headers before doing the shard work. The Flight
+            // request deadline covers dispatch, and the response stream owns
+            // the work until completion or client cancellation.
+            return Ok(RawResponse::new(Box::pin(stream::once(async move {
+                Ok(FlightResult {
+                    body: work.await?.into(),
+                })
+            }))));
         }
+        let body = work.await?;
+        Ok(RawResponse::new(Box::pin(tokio_stream::once(Ok(
+            FlightResult { body: body.into() },
+        )))))
     }
 
     type ListActionsStream = FlightStream<ActionType>;

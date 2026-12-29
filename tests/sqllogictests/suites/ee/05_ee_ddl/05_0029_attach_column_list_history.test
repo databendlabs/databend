@@ -12,6 +12,9 @@ CREATE TABLE attach_vc_source(id INT, v JSON, secret JSON, hidden INT)
 's3://testbucket/attach_virtual_column_metadata/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true;
 
 statement ok
+CREATE INDEX idx_hidden ON attach_vc_source(hidden);
+
+statement ok
 INSERT INTO attach_vc_source VALUES
     (1, '{"a":1}', '{"pin":1111}', 10),
     (2, '{"a":2}', '{"pin":2222}', 20),
@@ -47,6 +50,11 @@ SET VARIABLE attach_vc_sql = (
 
 statement ok
 EXECUTE IMMEDIATE $attach_vc_sql;
+
+query I
+SELECT count(*) FROM system.indexes WHERE database = 'default' AND table = 'attach_vc_target' AND type = 'SECONDARY';
+----
+0
 
 ## Time travel reads the snapshot through the column list: the snapshot schema has every
 ## column of the source.

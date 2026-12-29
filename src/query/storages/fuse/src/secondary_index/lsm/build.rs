@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_base::base::ProgressValues;
-use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
@@ -56,7 +55,10 @@ use super::sst::SST_BYTES;
 use crate::FuseTable;
 use crate::secondary_index::IndexObject;
 use crate::secondary_index::IndexWrite;
+use crate::secondary_index::check_index_worker;
 use crate::secondary_index::refresh::SecondaryIndexRefresh;
+use crate::secondary_index::run_index_task;
+use crate::secondary_index::until_aborted;
 
 /// A block of the base table to scan for new keys.
 #[derive(Clone, Serialize, Deserialize)]
@@ -221,11 +223,10 @@ impl Keys {
 
 impl IndexTask {
     pub async fn run(self, ctx: Arc<dyn TableContext>) -> Result<IndexTaskResult> {
-        GlobalQueryRuntime::instance()
-            .runtime()
-            .spawn(async move {
-                ctx.check_aborting()
-                    .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
+        let worker = ctx.clone();
+        until_aborted(
+            worker.as_ref(),
+            run_index_task(async move {
                 let version = self.write.version.simple().to_string();
                 if !self.table.meta.indexes.values().any(|index| {
                     index.index_type == TableIndexType::Secondary
@@ -248,8 +249,9 @@ impl IndexTask {
                     }
                     Work::Merge(merge) => merge.execute(ctx, table, self.write).await,
                 }
-            })
-            .await?
+            }),
+        )
+        .await
     }
 }
 
@@ -288,7 +290,7 @@ async fn scan(
         let reader = base.create_block_reader(
             ctx.clone(),
             Projection::Columns(vec![position]),
-            CachePolicy::READ_ONLY,
+            CachePolicy::READ_ONLY.at_most(ctx.cache_policy()),
         )?;
         let settings = ReadSettings::from_ctx(&ctx)?;
         let files = meta.data_files();
@@ -319,6 +321,7 @@ async fn scan(
 }
 
 pub(super) async fn flush(
+    ctx: &dyn TableContext,
     builder: &mut Builder,
     table: &FuseTable,
     write: IndexWrite,
@@ -327,10 +330,13 @@ pub(super) async fn flush(
     if builder.is_empty() {
         return Ok(());
     }
+    check_index_worker(ctx)?;
     let location = table
         .meta_location_generator()
         .gen_secondary_index_location(write, IndexObject::Posting);
     let (file, data) = std::mem::take(builder).finish(location)?;
+    // Encoding can outlive the request. Check again before issuing the PUT.
+    check_index_worker(ctx)?;
     table.get_operator().write(&file.location.0, data).await?;
     result.files.push(file);
     Ok(())
@@ -468,15 +474,10 @@ async fn build_blocks_local(
         .map(|block| {
             let ctx = ctx.clone();
             let base_tbl = base_tbl.clone();
-            async move {
-                GlobalQueryRuntime::instance()
-                    .runtime()
-                    .spawn(async move {
-                        let base = FuseTable::try_from_table(base_tbl.as_ref())?;
-                        scan(ctx, base, column_id, block).await
-                    })
-                    .await?
-            }
+            run_index_task(async move {
+                let base = FuseTable::try_from_table(base_tbl.as_ref())?;
+                scan(ctx, base, column_id, block).await
+            })
         })
         .buffer_unordered(scan_conc);
     let mut columns = Vec::new();
@@ -484,6 +485,7 @@ async fn build_blocks_local(
     let mut bytes = 0usize;
     let mut total_postings = 0usize;
     while let Some(col) = scans.try_next().await? {
+        check_index_worker(ctx.as_ref())?;
         let len = col.offsets.len().saturating_sub(1);
         if len == 0 {
             continue;
@@ -532,61 +534,49 @@ async fn build_blocks_local(
             let columns = columns.clone();
             let samples = samples.clone();
             let base_tbl = base_tbl.clone();
-            async move {
-                GlobalQueryRuntime::instance()
-                    .runtime()
-                    .spawn(async move {
-                        ctx.check_aborting()
-                            .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
-                        let table = FuseTable::try_from_table(base_tbl.as_ref())?;
-                        let sub_ranges = if sub_per_sst > 1 {
-                            let sub_samples: Vec<Key> = samples
-                                .iter()
-                                .filter(|k| {
-                                    k.as_slice() >= lo.as_slice() && k.as_slice() < hi.as_slice()
-                                })
-                                .cloned()
-                                .collect();
-                            partitions_bounded(sub_samples, lo, hi, sub_per_sst)
-                        } else {
-                            vec![(lo, hi)]
-                        };
-                        let builders: Vec<Builder> = if sub_ranges.len() > 1 {
-                            sub_ranges
-                                .into_par_iter()
-                                .flat_map(|(slo, shi)| {
-                                    merge_range_into_builders(&columns, &slo, &shi)
-                                })
-                                .collect()
-                        } else {
-                            let (slo, shi) = &sub_ranges[0];
-                            merge_range_into_builders(&columns, slo, shi)
-                        };
-                        // Pack ordered disjoint sub-builders into full SSTs without
-                        // exceeding `2 * SST_BYTES` per SST.
-                        let mut packed = Vec::new();
-                        let mut cur = Builder::default();
-                        for b in builders {
-                            if !cur.is_empty()
-                                && cur.estimated_bytes() + b.estimated_bytes() >= 2 * SST_BYTES
-                            {
-                                packed.push(std::mem::take(&mut cur));
-                            }
-                            cur.append_sorted(b);
-                        }
-                        if !cur.is_empty() {
-                            packed.push(cur);
-                        }
-                        let mut res = IndexTaskResult::default();
-                        for mut b in packed {
-                            ctx.check_aborting()
-                                .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
-                            flush(&mut b, table, write, &mut res).await?;
-                        }
-                        Ok::<_, ErrorCode>(res.files)
-                    })
-                    .await?
-            }
+            run_index_task(async move {
+                check_index_worker(ctx.as_ref())?;
+                let table = FuseTable::try_from_table(base_tbl.as_ref())?;
+                let sub_ranges = if sub_per_sst > 1 {
+                    let sub_samples: Vec<Key> = samples
+                        .iter()
+                        .filter(|k| k.as_slice() >= lo.as_slice() && k.as_slice() < hi.as_slice())
+                        .cloned()
+                        .collect();
+                    partitions_bounded(sub_samples, lo, hi, sub_per_sst)
+                } else {
+                    vec![(lo, hi)]
+                };
+                let builders: Vec<Builder> = if sub_ranges.len() > 1 {
+                    sub_ranges
+                        .into_par_iter()
+                        .flat_map(|(slo, shi)| merge_range_into_builders(&columns, &slo, &shi))
+                        .collect()
+                } else {
+                    let (slo, shi) = &sub_ranges[0];
+                    merge_range_into_builders(&columns, slo, shi)
+                };
+                // Pack ordered disjoint sub-builders into full SSTs without
+                // exceeding `2 * SST_BYTES` per SST.
+                let mut packed = Vec::new();
+                let mut cur = Builder::default();
+                for b in builders {
+                    if !cur.is_empty()
+                        && cur.estimated_bytes() + b.estimated_bytes() >= 2 * SST_BYTES
+                    {
+                        packed.push(std::mem::take(&mut cur));
+                    }
+                    cur.append_sorted(b);
+                }
+                if !cur.is_empty() {
+                    packed.push(cur);
+                }
+                let mut res = IndexTaskResult::default();
+                for mut b in packed {
+                    flush(ctx.as_ref(), &mut b, table, write, &mut res).await?;
+                }
+                Ok::<_, ErrorCode>(res.files)
+            })
         })
         .buffer_unordered(write_conc);
 

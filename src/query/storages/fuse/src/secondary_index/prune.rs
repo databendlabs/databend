@@ -56,7 +56,6 @@ use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::secondary_index::PinnedSecondaryIndex;
 use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
-use databend_common_sql::DefaultExprBinder;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
@@ -150,17 +149,6 @@ pub async fn pin_secondary_indexes(
         let Some(column) = indexed_field(index, &snapshot.schema) else {
             continue;
         };
-        // Negative segment decisions skip the BlockMeta, including any
-        // missing column. Resolve the same initial default as REFRESH.
-        if field.computed_expr().is_none() && field.default_expr().is_some() {
-            let value = DefaultExprBinder::try_new(ctx.clone()).and_then(|mut binder| {
-                binder.get_session_independent_missing_scalar(&schema, field)
-            });
-            if !matches!(value, Ok(Some(_))) {
-                check_pruning_aborted(ctx.as_ref())?;
-                continue;
-            }
-        }
         if column.data_type().remove_nullable() == field.data_type().remove_nullable() {
             candidates.push((index, field));
         }

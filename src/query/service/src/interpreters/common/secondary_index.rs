@@ -31,6 +31,7 @@ use log::warn;
 use crate::servers::flight::v1::actions::IndexCluster;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSession;
 use crate::sessions::TableContextTableAccess;
 
@@ -66,7 +67,11 @@ pub(crate) async fn refresh_secondary_index(
                 let Some(delay) = backoff.next_backoff() else {
                     return Err(e);
                 };
-                tokio::time::sleep(delay).await;
+                let abort = ctx.get_abort_notify();
+                tokio::select! {
+                    _ = abort.notified() => return Err(ErrorCode::aborting()),
+                    _ = tokio::time::sleep(delay) => {},
+                }
             }
             Err(e) => return Err(e),
         }
