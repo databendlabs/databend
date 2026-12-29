@@ -24,7 +24,6 @@ use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::processors::AccumulatingTransform;
 use databend_common_pipeline_transforms::sorts::core::RowConverter;
 use databend_common_pipeline_transforms::sorts::core::Rows;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::operations::read::top_n_boundary_cache::insert_top_n_boundary;
 use databend_common_storages_parquet::ReadSettings;
@@ -33,8 +32,6 @@ use super::SpilledCandidates;
 use super::TopNCandidates;
 use super::split_block;
 use crate::sessions::QueryContext;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 
@@ -159,8 +156,7 @@ impl<R: Rows> TransformPartialTopN<R> {
         writer.write(block.consume_convert_to_full())?;
         let (written, row_groups) = writer.close()?;
 
-        self.ctx
-            .add_spill_file(Location::Remote(path.clone()), Layout::Parquet, written);
+        self.ctx.add_spill_file(path.clone(), written);
 
         if !row_groups.is_empty() {
             self.spilled.push(SpilledCandidates { path, row_groups });

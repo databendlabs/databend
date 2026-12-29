@@ -57,7 +57,6 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
 use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 use log::info;
@@ -71,8 +70,6 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataWriter;
@@ -979,12 +976,7 @@ impl<K: RouteKey> Route<K> {
         };
         let (bytes, row_groups) = writer.writer.close()?;
         // Counts the file and its bytes in the spill statistics, and deletes it at the end.
-        SpillAdapter::add_spill_file(
-            &spill.ctx,
-            Location::Remote(writer.path.clone()),
-            Layout::Aggregate,
-            bytes,
-        );
+        spill.ctx.add_spill_file(writer.path.clone(), bytes);
         spill
             .ctx
             .get_aggregate_spill_progress()

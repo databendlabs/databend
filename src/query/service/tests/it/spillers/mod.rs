@@ -12,6 +12,5 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod spill_fallback;
 mod spill_profile;
 mod spill_target;

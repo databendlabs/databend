@@ -44,6 +44,11 @@
 
 extern crate core;
 
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: databend_common_base::mem_allocator::TrackingGlobalAllocator =
+    databend_common_base::mem_allocator::TrackingGlobalAllocator::create();
+
 pub mod auth;
 pub mod builtin;
 pub mod catalogs;
