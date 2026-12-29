@@ -1,3 +1,21 @@
+# Like openpyxl, initialize the MIME database during module import. The
+# installed MIME database may or may not contain an entry for .xlsx.
+statement ok
+CREATE OR REPLACE FUNCTION mime_repro() RETURNS STRING LANGUAGE python HANDLER='h' AS $$
+import mimetypes
+mimetypes.guess_type('a.xlsx')
+def h():
+    return mimetypes.guess_type('a.txt')[0]
+$$;
+
+query T
+SELECT mime_repro();
+----
+text/plain
+
+statement ok
+DROP FUNCTION mime_repro;
+
 ## enable it when compiled with ee feature
 ## statement ok
 ## CREATE OR REPLACE FUNCTION gcd_py (INT, INT) RETURNS BIGINT LANGUAGE python HANDLER = 'gcd' AS $$
