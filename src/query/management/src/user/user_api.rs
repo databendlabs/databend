@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::tenant_user_ident::Resource as UserIdentResource;
-use databend_common_meta_app::tenant_key::errors::ExistError;
 use databend_common_meta_app::tenant_key::errors::UnknownError;
 use databend_meta_client::kvapi::ListKVReply;
 use databend_meta_client::types::MetaError;
@@ -25,12 +25,13 @@ use databend_meta_client::types::SeqV;
 pub trait UserApi: Sync + Send {
     /// Create a user.
     /// Returns `Ok(Ok(()))` on success.
-    /// Returns `Ok(Err(ExistError))` if the user already exists and `overriding` is false.
+    /// A name above the byte limit may be replaced, but cannot be created anew.
+    /// Returns `USER_ALREADY_EXISTS` for an existing user when `overriding` is false.
     async fn create_user(
         &self,
         user_info: UserInfo,
         overriding: bool,
-    ) -> Result<Result<(), ExistError<UserIdentResource, UserIdentity>>, MetaError>;
+    ) -> Result<Result<(), ErrorCode>, MetaError>;
 
     /// Get a user by identity.
     /// Returns `Some(SeqV)` if the user exists, `None` otherwise.

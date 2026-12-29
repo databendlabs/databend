@@ -263,20 +263,19 @@ impl UserApiProvider {
                 user_info.name
             )));
         }
-        let client = self.user_api(tenant);
-        let overriding = create_option.is_overriding();
-        let res = client
-            .create_user(user_info.clone(), overriding)
+        let result = self
+            .user_api(tenant)
+            .create_user(user_info, create_option.is_overriding())
             .await
             .map_err(meta_service_error)?;
 
-        match (res, create_option) {
-            (Ok(_), _) => Ok(()),
-            (Err(_), CreateOption::CreateIfNotExists) => Ok(()),
-            (Err(_), _) => Err(ErrorCode::UserAlreadyExists(format!(
-                "User {} already exists.",
-                user_info.identity().display()
-            ))),
+        match (result, create_option) {
+            (Err(err), CreateOption::CreateIfNotExists)
+                if err.code() == ErrorCode::USER_ALREADY_EXISTS =>
+            {
+                Ok(())
+            }
+            (result, _) => result,
         }
     }
 

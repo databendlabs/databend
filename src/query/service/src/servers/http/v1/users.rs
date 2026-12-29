@@ -78,7 +78,7 @@ fn ensure_password_changed(user: &UserInfo) -> Result<()> {
 fn to_poem_error(e: ErrorCode) -> poem::Error {
     match e.code() {
         ErrorCode::PERMISSION_DENIED | ErrorCode::NEED_CHANGE_PASSWORD_DENIED => Forbidden(e),
-        ErrorCode::INVALID_ARGUMENT => BadRequest(e),
+        ErrorCode::INVALID_ARGUMENT | ErrorCode::ILLEGAL_USER => BadRequest(e),
         _ => InternalServerError(e),
     }
 }

@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
 use databend_common_meta_api::kv_pb_api::UpsertPB;
 use databend_common_meta_api::kv_pb_api::decode_seqv;
@@ -25,7 +26,6 @@ use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::tenant_user_ident::Resource as UserIdentResource;
 use databend_common_meta_app::tenant::Tenant;
-use databend_common_meta_app::tenant_key::errors::ExistError;
 use databend_common_meta_app::tenant_key::errors::UnknownError;
 use databend_meta_client::ClientHandle;
 use databend_meta_client::kvapi;
@@ -116,26 +116,40 @@ impl UserApi for UserMgr {
         &self,
         user_info: UserInfo,
         overriding: bool,
-    ) -> Result<Result<(), ExistError<UserIdentResource, UserIdentity>>, MetaError> {
-        let ident = TenantUserIdent::new_user_host(
-            self.tenant.clone(),
-            &user_info.name,
-            &user_info.hostname,
-        );
+    ) -> Result<Result<(), ErrorCode>, MetaError> {
+        const MAX_USERNAME_BYTES: usize = 255;
+        let ident = self.user_ident(&user_info.identity());
+        let too_long = user_info.name.len() > MAX_USERNAME_BYTES;
+        let name_too_long = || {
+            ErrorCode::IllegalUser(format!(
+                "New user names must not exceed {MAX_USERNAME_BYTES} UTF-8 bytes"
+            ))
+        };
+        let already_exists = || ErrorCode::from(ident.exist_error(func_name!()));
 
-        let seq = if overriding {
-            MatchSeq::GE(0)
-        } else {
-            MatchSeq::Exact(0)
+        let seq = match (overriding, too_long) {
+            (false, false) => MatchSeq::Exact(0),
+            (true, false) => MatchSeq::GE(0),
+            // A replacement may keep an existing long name, but must not recreate it
+            // after a concurrent DROP USER.
+            (true, true) => MatchSeq::GE(1),
+            (false, true) => {
+                return Ok(Err(if self.kv_api.get_pb(&ident).await?.is_some() {
+                    already_exists()
+                } else {
+                    name_too_long()
+                }));
+            }
         };
 
         let req = UpsertPB::insert(ident.clone(), user_info).with(seq);
         let res = self.kv_api.upsert_pb(&req).await?;
-
         if !overriding && res.prev.is_some() {
-            return Ok(Err(ident.exist_error(func_name!())));
+            return Ok(Err(already_exists()));
         }
-
+        if res.result.is_none() {
+            return Ok(Err(name_too_long()));
+        }
         Ok(Ok(()))
     }
 
