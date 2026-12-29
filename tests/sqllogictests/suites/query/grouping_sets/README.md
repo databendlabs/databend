@@ -39,7 +39,8 @@ are checklists by `##` section.
 - `clauses.test`: which side of the aggregate each clause and node is on, and
   binding after it.
 - `aggregation.test`: what makes a SELECT aggregate, columns outside
-  aggregates, `grouping()`.
+  aggregates, `grouping()`. For aggregates inside SQL UDFs, see the
+  [SQL UDF matrices](../sql_udf/README.md).
 - `null_injection.test`: values under every execution strategy.
 - `correlated.test`: correlated subqueries and grouping sets.
 - `cte_consumers.test`, `cte_local_plan.test`: CTE readers of the UNION
