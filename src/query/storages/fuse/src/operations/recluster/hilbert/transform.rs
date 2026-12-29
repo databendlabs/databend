@@ -31,7 +31,6 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_spill::SpilledBlock;
 use databend_common_spill::Spiller;
-use databend_common_spill::SpillsDataReader;
 use databend_storages_common_table_meta::table::HILBERT_CLUSTER_DIMENSIONS;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
@@ -72,7 +71,7 @@ impl HilbertWorkerPhase {
 /// One buffered input chunk, either resident in memory or spilled to storage.
 enum PendingChunk {
     Memory(DataBlock),
-    Spilled(Vec<SpilledBlock>),
+    Spilled(SpilledBlock),
 }
 
 /// Maintains the original block order across in-memory and spilled chunks.
@@ -143,13 +142,26 @@ impl SequentialSpillBuffer {
         }
         Some(chunk)
     }
+
+    /// Merges a batch into one block, so that it is read back in one step instead of one request
+    /// per small block.
+    fn write(&self, blocks: Vec<DataBlock>) -> Result<SpilledBlock> {
+        let block = DataBlock::concat(&blocks)?;
+        drop(blocks);
+        let spilled = self.spiller.write([Ok(block)])?.pop();
+        spilled.ok_or_else(|| ErrorCode::Internal("Spilled an empty Hilbert batch"))
+    }
+
+    fn read(&self, spilled: SpilledBlock) -> Result<DataBlock> {
+        let block = self.spiller.read(vec![spilled])?.read()?;
+        block.ok_or_else(|| ErrorCode::Internal("Restored an empty Hilbert batch"))
+    }
 }
 
 /// A spill/restore to run next.
 enum PendingIo {
     Spill(usize, Vec<DataBlock>),
-    /// Reads the next block of a spilled chunk.
-    Restore(SpillsDataReader),
+    Restore(SpilledBlock),
 }
 
 /// Samples one input stream, waits for all streams, then replays its buffered blocks.
@@ -187,13 +199,6 @@ impl TransformHilbertCluster {
             worker_id,
             exchange,
         })
-    }
-
-    fn restore(&self, blocks: Vec<SpilledBlock>) -> Result<PendingIo> {
-        let reader = self.buffer.spiller.read(blocks);
-        Ok(PendingIo::Restore(
-            reader.map_err(|error| self.exchange.fail(error))?,
-        ))
     }
 }
 
@@ -280,13 +285,8 @@ impl Processor for TransformHilbertCluster {
             self.input.set_not_need_data();
             return Ok(Event::NeedConsume);
         }
-        // Run the pending spill/restore before advancing the phase, except that a restored block is
-        // sent before the next one is read.
-        let has_output = matches!(&self.phase, HilbertWorkerPhase::Replay {
-            output_data: Some(_),
-            ..
-        });
-        if self.io.is_some() && !has_output {
+        // Run the pending spill/restore before advancing the phase.
+        if self.io.is_some() {
             self.input.set_not_need_data();
             return Ok(Event::Sync);
         }
@@ -347,11 +347,11 @@ impl Processor for TransformHilbertCluster {
                             *cursor += 1;
                             continue;
                         }
-                        Some(PendingChunk::Spilled(blocks)) => Some(blocks.clone()),
+                        Some(PendingChunk::Spilled(spilled)) => Some(spilled.clone()),
                         None => None,
                     };
-                    if let Some(blocks) = next {
-                        self.io = Some(self.restore(blocks)?);
+                    if let Some(spilled) = next {
+                        self.io = Some(PendingIo::Restore(spilled));
                         return Ok(Event::Sync);
                     }
                     break;
@@ -385,8 +385,8 @@ impl Processor for TransformHilbertCluster {
                             self.output.push_data(Ok(block));
                             return Ok(Event::NeedConsume);
                         }
-                        PendingChunk::Spilled(blocks) => {
-                            self.io = Some(self.restore(blocks)?);
+                        PendingChunk::Spilled(spilled) => {
+                            self.io = Some(PendingIo::Restore(spilled));
                             return Ok(Event::Sync);
                         }
                     }
@@ -402,8 +402,7 @@ impl Processor for TransformHilbertCluster {
             match io {
                 PendingIo::Spill(index, blocks) => {
                     let bytes = blocks.iter().map(DataBlock::memory_size).sum();
-                    let blocks = blocks.into_iter().map(Ok);
-                    let spilled = self.buffer.spiller.write(blocks).map_err(|error| {
+                    let spilled = self.buffer.write(blocks).map_err(|error| {
                         self.exchange.fail(ErrorCode::from_string(format!(
                             "Hilbert recluster failed to spill buffered input: {error}"
                         )))
@@ -418,22 +417,19 @@ impl Processor for TransformHilbertCluster {
                         .chunks
                         .insert(index, PendingChunk::Spilled(spilled));
                 }
-                PendingIo::Restore(mut reader) => {
-                    let block = reader.read().map_err(|error| self.exchange.fail(error))?;
+                PendingIo::Restore(spilled) => {
+                    let block = self
+                        .buffer
+                        .read(spilled)
+                        .map_err(|error| self.exchange.fail(error))?;
                     // A peer may fail while restore is in flight. In particular, replay must not
                     // expose a restored block after the shared task has already failed.
                     self.exchange.check_error()?;
-                    let Some(block) = block else {
-                        if let HilbertWorkerPhase::Resample { cursor, .. } = &mut self.phase {
-                            *cursor += 1;
-                        }
-                        return Ok(());
-                    };
-                    self.io = Some(PendingIo::Restore(reader));
                     match &mut self.phase {
-                        HilbertWorkerPhase::Resample { sampler, .. } => {
+                        HilbertWorkerPhase::Resample { cursor, sampler } => {
                             sample_block(sampler, self.exchange.dimension_offsets(), &block)
                                 .map_err(|error| self.exchange.fail(error))?;
+                            *cursor += 1;
                         }
                         HilbertWorkerPhase::Replay {
                             next_salt_row,
@@ -614,8 +610,9 @@ mod tests {
         );
         let spilled = |rows: i32| {
             let rows = (0..rows).collect::<Vec<_>>();
-            let blocks = test_spiller(Default::default()).write([Ok(block(rows.clone(), rows))]);
-            blocks.map(PendingChunk::Spilled)
+            let mut blocks =
+                test_spiller(Default::default()).write([Ok(block(rows.clone(), rows))])?;
+            Ok::<_, ErrorCode>(PendingChunk::Spilled(blocks.remove(0)))
         };
         buffer.chunks.push_back(spilled(10)?);
         buffer.push(first);
@@ -641,7 +638,7 @@ mod tests {
             .chunks
             .iter()
             .map(|chunk| match chunk {
-                PendingChunk::Spilled(blocks) => blocks[0].num_rows(),
+                PendingChunk::Spilled(spilled) => spilled.num_rows(),
                 PendingChunk::Memory(block) => block.num_rows(),
             })
             .collect::<Vec<_>>();
@@ -814,8 +811,8 @@ mod tests {
         let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
         let (_ports, mut processor) = test_processor(exchange.clone(), 0);
         let processor = hilbert_processor(&mut processor);
-        let spilled = processor.buffer.spiller.write([Ok(spill_block)])?;
-        processor.io = Some(processor.restore(spilled)?);
+        let spilled = processor.buffer.write(vec![spill_block])?;
+        processor.io = Some(PendingIo::Restore(spilled));
         processor.phase = HilbertWorkerPhase::Replay {
             next_salt_row: Some(0),
             output_data: None,
