@@ -237,7 +237,42 @@ description: A pre-aggregate argument in HAVING cannot read an alias without a s
 sql: SELECT a AS k FROM t GROUP BY a HAVING sql_sum(k) > 0
 status: error
 code: 1065
-message: SELECT alias `k` cannot be used in a pre-aggregate SQL UDF argument in HAVING
+message: column k doesn't exist
+
+=== sql_udf_unused_argument_must_bind ===
+description: A constant body still checks the argument in the caller's scope.
+sql: SELECT sql_constant(missing_arg)
+status: error
+code: 1065
+message: column missing_arg doesn't exist
+
+=== sql_udf_unused_argument_with_aggregate ===
+description: Only the unused argument must bind in the current phase; the aggregate input need not be grouped.
+sql: SELECT sql_first(b, missing_arg) FROM t GROUP BY a
+status: error
+code: 1065
+message: column missing_arg doesn't exist
+
+=== sql_udf_order_by_argument_phases ===
+description: Through a nested UDF, ORDER BY reads the input column inside sum and the SELECT alias outside it.
+sql: SELECT a AS b FROM t GROUP BY a ORDER BY sql_mix(b, b)
+status: ok
+Sort
+├── sort keys: [sql_mix(b, b) (#3) ASC NULLS LAST]
+├── limit: [NONE]
+└── EvalScalar
+    ├── scalars: [t.a (#0) AS (#0), sql_mix(plus(sql_sum(sum(x) (#2)), t.a (#0))) AS (#3)]
+    └── Aggregate(Initial)
+        ├── group items: [t.a (#0) AS (#0)]
+        ├── aggregate functions: [sum(t.b (#1)) AS (#2)]
+        └── EvalScalar
+            ├── scalars: [t.a (#0) AS (#0), t.b (#1) AS (#1)]
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
 
 === sql_udf_body_cannot_read_a_table ===
 description: A subquery in a SQL UDF cannot bind a catalog table, including when the body aggregates.

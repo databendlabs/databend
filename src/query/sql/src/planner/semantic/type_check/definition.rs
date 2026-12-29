@@ -50,10 +50,12 @@ use std::sync::Arc;
 use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::parser::Dialect;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_expression::types::DataType;
+use databend_common_meta_app::principal::UserDefinedFunction;
 
 use super::AstPool;
 use super::CoreExpr;
@@ -203,6 +205,21 @@ impl<'a> CoreDefinition<'a> {
         })
     }
 
+    pub(super) fn aggregates(
+        &self,
+        dialect: Dialect,
+        load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
+    ) -> Result<bool> {
+        super::udf::lowered_udf_aggregates(
+            &self.arena,
+            self.root,
+            self.signature.names(),
+            dialect,
+            load,
+            0,
+        )
+    }
+
     /// The implicit parameters of a compatible definition, which stand for
     /// the columns of the table it is applied to, after the declared ones.
     pub(crate) fn implicit_params(&self) -> &[ImplicitParam] {
@@ -304,9 +321,9 @@ pub(super) enum DefinitionArgument {
     /// call.
     Expr(Box<(ScalarExpr, DataType)>),
     /// A SQL UDF argument bound at the call site. A use in a grouped
-    /// aggregate reads `before`; other uses read `current`. If the call
-    /// itself is already an aggregate argument, both read `current`.
-    /// A binding error is reported only if the body reads that form.
+    /// aggregate reads `before`; other uses read `current`. Only an
+    /// aggregating body called outside an aggregate needs both forms.
+    /// Unused arguments must still bind in the caller's current phase.
     Phased {
         before: Option<PhasedArgument>,
         current: PhasedArgument,
@@ -359,7 +376,7 @@ impl DefinitionBinding {
     }
 
     fn selected_argument_uses(&self) -> Result<Vec<ParameterUse>> {
-        if self.parameter_uses.is_empty() {
+        if !self.signature.sql_udf {
             return Ok(Vec::new());
         }
         let mut phases = vec![None; self.signature.params.len()];
@@ -374,17 +391,22 @@ impl DefinitionBinding {
                 )));
             }
         }
-        Ok(self
-            .arguments
-            .iter()
-            .zip(phases)
-            .flat_map(|(argument, phase)| {
-                phase
-                    .and_then(|before| argument.as_ref().ok()?.phased_value(before))
-                    .into_iter()
-                    .flat_map(|argument| argument.parameter_uses.iter().copied())
-            })
-            .collect())
+        let mut uses = Vec::new();
+        for (argument, phase) in self.arguments.iter().zip(phases) {
+            let argument = argument
+                .as_ref()
+                .map_err(Clone::clone)?
+                .phased_value(phase.unwrap_or(false))
+                .expect("SQL UDF uses phased arguments");
+            if phase.is_some() {
+                uses.extend_from_slice(&argument.parameter_uses);
+            } else {
+                // Validate an unused argument without recording a read of
+                // any caller parameters it mentions.
+                argument.value.as_ref().map_err(Clone::clone)?;
+            }
+        }
+        Ok(uses)
     }
 }
 

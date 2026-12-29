@@ -92,7 +92,6 @@ where A: TypeCheckAdapter
             select_items: None,
             in_aggregate_function: false,
             sql_udf_depth,
-            sql_udf_having_argument: false,
             in_window_function: false,
             apply_masking_policy: true,
             masking_where_aliases: None,

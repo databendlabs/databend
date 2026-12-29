@@ -875,7 +875,7 @@ where A: super::TypeCheckAdapter
                 "SQL UDF nesting exceeds the maximum depth of {MAX_SQL_UDF_DEPTH} at `{}`, the UDFs may call each other recursively", udf.name,
             )).set_span(span));
         }
-        let body = parse_sql_udf_body(&text, self.adapter.sql_dialect()?)?;
+        let body = parse_sql_udf_body(&text, self.dialect)?;
         let signature = DefinitionSignature::sql_udf(
             params.iter().map(|(name, _)| name.clone()).collect(),
             self.object_names().clone(),
@@ -885,6 +885,12 @@ where A: super::TypeCheckAdapter
         if !self.lambda_params.is_empty() {
             definition.reject_lambda_body_nodes()?;
         }
+        // Only an aggregate in this definition (possibly through another
+        // UDF) can change the phase at which an argument is read.
+        let needs_before = !args.is_empty()
+            && !self.in_aggregate_argument()
+            && definition
+                .aggregates(self.dialect, &mut |name| self.resolve_udf_from_cache(name))?;
         let arguments = params
             .iter()
             .zip(args)
@@ -899,7 +905,7 @@ where A: super::TypeCheckAdapter
                     })
                 };
                 let current = self.bind_argument_form(bind);
-                let before = (!self.in_aggregate_argument()).then(|| {
+                let before = needs_before.then(|| {
                     self.bind_argument_form(|this| this.as_sql_udf_aggregate_argument(bind))
                 });
                 Ok(DefinitionArgument::Phased { before, current })
@@ -1239,6 +1245,17 @@ pub(crate) fn sql_udf_aggregates(
     let ast_pool = AstPool::new();
     let mut arena = CoreExprArena::new(&ast_pool, 0, name_resolution_ctx);
     let root = arena.lower_ast_expr(body)?;
+    lowered_udf_aggregates(&arena, root, name_resolution_ctx, dialect, load, depth)
+}
+
+pub(super) fn lowered_udf_aggregates(
+    arena: &CoreExprArena<'_>,
+    root: CoreExprId,
+    name_resolution_ctx: &NameResolutionContext,
+    dialect: Dialect,
+    load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
+    depth: usize,
+) -> Result<bool> {
     let mut aggregating = HashSet::new();
     for name in arena.udf_call_names(root) {
         let name = normalize_identifier(name, name_resolution_ctx).name;

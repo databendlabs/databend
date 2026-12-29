@@ -454,6 +454,26 @@ async fn test_server_udf_requires_config_enablement() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_nested_scalar_udf_binds_argument_once() -> Result<()> {
+    let identity =
+        UserDefinedFunction::create_lambda_udf("sql_identity", vec!["x".into()], "x", "");
+    let wrapper = scalar_udf(
+        "sql_wrapper",
+        vec![("x".into(), DataType::String)],
+        DataType::String,
+        "sql_identity(x)",
+    );
+    let (adapter, udf_adapter) = adapter_with_udfs([identity, wrapper, script_udf()]);
+    let mut bind_context = test_bind_context(ExprContext::SelectClause);
+
+    resolve_type_check_sql("sql_wrapper(script_udf(text))", adapter, &mut bind_context)?;
+
+    assert_eq!(udf_adapter.code_load_count(), 1);
+    assert_eq!(udf_adapter.stage_load_count(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_script_udf_loads_code_and_marks_runtime_state() -> Result<()> {
     let (adapter, udf_adapter) = adapter_with_udfs([script_udf()]);
     let result_cache = adapter.clone();

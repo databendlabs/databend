@@ -396,6 +396,22 @@ DROP FUNCTION IF EXISTS wrap_script_add_one
 statement ok
 DROP FUNCTION IF EXISTS script_add_one
 
+## Even unused arguments must bind at the call site.
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_constant(x INT) RETURNS INT AS $$ 1 $$
+
+query I
+SELECT udf_constant(42)
+----
+1
+
+statement error (?s)1065.*column missing_arg doesn't exist
+SELECT udf_constant(missing_arg)
+
+statement ok
+DROP FUNCTION udf_constant
+
 ## a subquery in the body of a SQL UDF is rejected
 
 statement ok

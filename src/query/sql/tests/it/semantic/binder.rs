@@ -731,6 +731,31 @@ async fn test_binder_nested_udf_rewrite() -> Result<()> {
             sql: "SELECT a AS k FROM t GROUP BY a HAVING sql_sum(k) > 0",
         },
         SqlTestCase {
+            name: "sql_udf_unused_argument_must_bind",
+            description: "A constant body still checks the argument in the caller's scope.",
+            setup_sqls: &["CREATE OR REPLACE FUNCTION sql_constant(x INT) RETURNS INT AS $$ 1 $$"],
+            sql: "SELECT sql_constant(missing_arg)",
+        },
+        SqlTestCase {
+            name: "sql_udf_unused_argument_with_aggregate",
+            description: "Only the unused argument must bind in the current phase; the aggregate input need not be grouped.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_first(x INT, y INT) RETURNS BIGINT AS $$ sum(x) $$",
+            ],
+            sql: "SELECT sql_first(b, missing_arg) FROM t GROUP BY a",
+        },
+        SqlTestCase {
+            name: "sql_udf_order_by_argument_phases",
+            description: "Through a nested UDF, ORDER BY reads the input column inside sum and the SELECT alias outside it.",
+            setup_sqls: &[
+                "CREATE TABLE t(a INT, b INT)",
+                "CREATE OR REPLACE FUNCTION sql_sum AS (x) -> sum(x)",
+                "CREATE OR REPLACE FUNCTION sql_mix AS (x, y) -> sql_sum(x) + y",
+            ],
+            sql: "SELECT a AS b FROM t GROUP BY a ORDER BY sql_mix(b, b)",
+        },
+        SqlTestCase {
             name: "sql_udf_body_cannot_read_a_table",
             description: "A subquery in a SQL UDF cannot bind a catalog table, including when the body aggregates.",
             setup_sqls: &[

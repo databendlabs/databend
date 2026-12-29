@@ -58,20 +58,23 @@ where A: TypeCheckAdapter
                 )));
             }
         };
-        if self.sql_udf_having_argument
+        // SQL UDF arguments are resolved at the call site before we know
+        // which parameters feed an aggregate. In the pre-aggregate form,
+        // an alias may hide the input column a direct aggregate would read.
+        if self.bind_context.expr_context.name_order() == NameOrder::ColumnsOnly
             && matches!(reference, ResolvedRef::Items(_))
             && let ColumnID::Name(name) = &column_ref.column
         {
             let names = self.column_names();
             let name = normalize_identifier(name, names);
-            // HAVING normally prefers aliases. When the UDF reads this
-            // argument before grouping, allow only a same-named input column.
-            reference = self.bind_context.try_resolve_name_in(
-                NameOrder::ColumnsOnly, None, None, &name, AliasLookup::all(&[]), names,
-            )?.ok_or_else(|| ErrorCode::SemanticError(format!(
-                "SELECT alias `{name}` cannot be used in a pre-aggregate SQL UDF argument in HAVING",
-                name = name.name,
-            )).set_span(span))?;
+            reference = self.bind_context.resolve_name_in(
+                NameOrder::ColumnsOnly,
+                None,
+                None,
+                &name,
+                AliasLookup::all(&[]),
+                names,
+            )?;
         }
         let values = self.item_values;
         self.bind_reference(span, column_ref, reference, values)
