@@ -94,7 +94,7 @@ fn shuffle_block(blocks: Vec<DataBlock>) -> DataBlock {
 }
 
 impl AccumulatingTransform for LocalScatterTransform {
-    const NAME: &'static str = "LocalScatterTransform";
+    const NAME: &'static str = "LocalScatterTransform(Aggregate)";
 
     fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
         let rows = data.num_rows();
