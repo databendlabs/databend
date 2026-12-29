@@ -88,7 +88,7 @@ use crate::servers::flight::v1::scatter::FlightScatter;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
-use crate::spillers::ReclusterSpiller;
+use crate::spillers::SortSpillerImpl;
 
 #[derive(Clone)]
 struct FlightFrameCodec {
@@ -954,8 +954,7 @@ impl IPhysicalPlan for Recluster {
         match self.layout {
             ReclusterTaskLayout::MetadataOnly => unreachable!(),
             ReclusterTaskLayout::Hilbert => {
-                let spiller = ReclusterSpiller::create(builder.ctx.clone())?;
-                let memory_settings = spiller.memory_settings().clone();
+                let spiller = SortSpillerImpl::new(builder.ctx.clone())?;
                 build_hilbert_task_pipeline(
                     builder.ctx.clone(),
                     &mut builder.main_pipeline,
@@ -966,7 +965,6 @@ impl IPhysicalPlan for Recluster {
                     max_threads,
                     max_io,
                     spiller,
-                    memory_settings,
                     &sorter,
                 )
             }

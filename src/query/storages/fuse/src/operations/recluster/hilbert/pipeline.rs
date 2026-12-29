@@ -41,14 +41,13 @@ use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_row_nums_to_read;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::OrderedBlockCompactBuilder;
 use databend_common_pipeline_transforms::TransformCompactBlock;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddStreamColumns;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
-use databend_common_pipeline_transforms::traits::DataBlockSpill;
+use databend_common_pipeline_transforms::traits::SortSpiller;
 use databend_common_sql::StreamContext;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
@@ -63,7 +62,7 @@ use crate::operations::recluster::base::append_recluster_serialize_and_index_mer
 
 /// Builds the full local execution pipeline for a single Hilbert recluster task.
 #[allow(clippy::too_many_arguments)]
-pub fn build_hilbert_task_pipeline<S: DataBlockSpill>(
+pub fn build_hilbert_task_pipeline<S: SortSpiller>(
     ctx: Arc<dyn TableContext>,
     pipeline: &mut Pipeline,
     table: &FuseTable,
@@ -73,7 +72,6 @@ pub fn build_hilbert_task_pipeline<S: DataBlockSpill>(
     max_threads: usize,
     max_io_requests: usize,
     spiller: S,
-    memory_settings: MemorySettings,
     sorter: &dyn ReclusterSortRunner,
 ) -> Result<()> {
     if task.parts.is_empty() {
@@ -200,7 +198,6 @@ pub fn build_hilbert_task_pipeline<S: DataBlockSpill>(
             exchange.clone(),
             id,
             spiller.clone(),
-            memory_settings.clone(),
         )))
     })?;
     pipeline.try_resize(num_collectors)?;

@@ -3741,7 +3741,6 @@ dependencies = [
  "databend-common-pipeline",
  "databend-common-sql",
  "databend-common-tracing",
- "databend-storages-common-cache",
  "divan",
  "enum-as-inner",
  "fastrace",

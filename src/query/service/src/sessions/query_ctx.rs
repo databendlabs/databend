@@ -183,7 +183,6 @@ use crate::sessions::SessionManager;
 use crate::sessions::query_affect::QueryAffect;
 use crate::sessions::query_ctx_shared::MemoryUpdater;
 use crate::sessions::query_status::Work;
-use crate::spillers;
 use crate::sql::binder::StageResolver;
 use crate::storages::Table;
 
@@ -844,9 +843,10 @@ impl QueryContext {
         self.shared.cluster_spill_progress.write().clear();
     }
 
-    pub fn add_spill_file(&self, location: spillers::Location, layout: spillers::Layout) {
-        let mut w = self.shared.spilled_files.write();
-        w.insert(location, layout);
+    /// Counts a spill file in the statistics of the query, which deletes the file when it ends.
+    pub fn add_spill_file(&self, path: String, bytes: usize) {
+        self.incr_spill_progress(1, bytes);
+        self.shared.spilled_files.write().insert(path);
     }
 
     pub fn set_cluster_spill_progress(&self, source_target: &str, stats: SpillProgress) {
@@ -875,14 +875,9 @@ impl QueryContext {
         total
     }
 
-    pub fn get_spill_layout(&self, location: &spillers::Location) -> Option<spillers::Layout> {
+    pub fn get_spilled_files(&self) -> Vec<String> {
         let r = self.shared.spilled_files.read();
-        r.get(location).cloned()
-    }
-
-    pub fn get_spilled_files(&self) -> Vec<spillers::Location> {
-        let r = self.shared.spilled_files.read();
-        r.keys().cloned().collect()
+        r.iter().cloned().collect()
     }
 
     pub fn query_tenant_spill_prefix(&self) -> String {
@@ -1134,26 +1129,11 @@ impl QueryContext {
 
     pub fn unload_spill_meta(&self) {
         const SPILL_META_SUFFIX: &str = ".list";
-        let r = self.shared.spilled_files.read();
-        let mut remote_spill_files = r
-            .iter()
-            .map(|(k, _)| k)
-            .filter_map(|l| match l {
-                spillers::Location::Remote(r) => Some(r),
-                _ => None,
-            })
-            .cloned()
+        let mut remote_spill_files = std::mem::take(&mut *self.shared.spilled_files.write())
+            .into_iter()
             .collect::<Vec<_>>();
-
-        drop(r);
-
         if remote_spill_files.is_empty() {
             return;
-        }
-
-        {
-            let mut w = self.shared.spilled_files.write();
-            w.clear();
         }
 
         let location_prefix = self.query_tenant_spill_prefix();

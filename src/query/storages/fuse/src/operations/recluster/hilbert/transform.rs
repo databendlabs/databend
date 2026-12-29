@@ -28,9 +28,8 @@ use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
-use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_pipeline_transforms::traits::DataBlockSpill;
-use databend_common_pipeline_transforms::traits::Location;
+use databend_common_pipeline_transforms::traits::SortSpiller;
+use databend_common_pipeline_transforms::traits::SpillReader;
 use databend_storages_common_table_meta::table::HILBERT_CLUSTER_DIMENSIONS;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
@@ -71,7 +70,7 @@ impl HilbertWorkerPhase {
 /// One buffered input chunk, either resident in memory or spilled to storage.
 enum PendingChunk {
     Memory(DataBlock),
-    Spilled(Location),
+    Spilled(String),
 }
 
 /// Maintains the original block order across in-memory and spilled chunks.
@@ -80,20 +79,18 @@ enum PendingChunk {
 /// spilling and enough resident input has accumulated to form one spill unit. Each batch merges
 /// consecutive leading memory chunks until their uncompressed size reaches that unit; a single
 /// input block may exceed the target.
-struct SequentialSpillBuffer<S: DataBlockSpill> {
+struct SequentialSpillBuffer<S: SortSpiller> {
     spiller: S,
     chunks: VecDeque<PendingChunk>,
     memory_bytes: usize,
-    memory_settings: MemorySettings,
 }
 
-impl<S: DataBlockSpill> SequentialSpillBuffer<S> {
-    fn new(spiller: S, memory_settings: MemorySettings) -> Self {
+impl<S: SortSpiller> SequentialSpillBuffer<S> {
+    fn new(spiller: S) -> Self {
         Self {
             spiller,
             chunks: VecDeque::new(),
             memory_bytes: 0,
-            memory_settings,
         }
     }
 
@@ -106,8 +103,9 @@ impl<S: DataBlockSpill> SequentialSpillBuffer<S> {
     /// every spilled chunk is recorded at the position its memory chunks occupied, so the chunk
     /// sequence always reflects the original input order.
     fn take_spill_batch(&mut self) -> Option<(usize, Vec<DataBlock>)> {
-        let spill_unit_size = self.memory_settings.spill_unit_size.max(1);
-        if self.memory_bytes < spill_unit_size || !self.memory_settings.check_spill() {
+        let memory_settings = self.spiller.memory_settings();
+        let spill_unit_size = memory_settings.spill_unit_size.max(1);
+        if self.memory_bytes < spill_unit_size || !memory_settings.check_spill() {
             return None;
         }
         let start = self
@@ -144,17 +142,17 @@ impl<S: DataBlockSpill> SequentialSpillBuffer<S> {
     }
 }
 
-/// A single in-flight async spill/restore operation.
+/// A spill/restore to run next.
 enum PendingIo {
     Spill(usize, Vec<DataBlock>),
-    Restore(Location),
+    Restore(String),
 }
 
 /// Samples one input stream, waits for all streams, then replays its buffered blocks.
 /// Buffered blocks follow the standard memory-pressure spill policy; sampling is value-based so
 /// spilling never changes the resulting sketch, and replay always follows the original input
 /// order so routing salts stay deterministic.
-pub struct TransformHilbertCluster<S: DataBlockSpill> {
+pub struct TransformHilbertCluster<S: SortSpiller> {
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
     exchange: Arc<HilbertRangeExchange>,
@@ -164,19 +162,18 @@ pub struct TransformHilbertCluster<S: DataBlockSpill> {
     phase: HilbertWorkerPhase,
 }
 
-impl<S: DataBlockSpill> TransformHilbertCluster<S> {
+impl<S: SortSpiller> TransformHilbertCluster<S> {
     pub fn create(
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
         exchange: Arc<HilbertRangeExchange>,
         worker_id: usize,
         spiller: S,
-        memory_settings: MemorySettings,
     ) -> Box<dyn Processor> {
         Box::new(Self {
             input,
             output,
-            buffer: SequentialSpillBuffer::new(spiller, memory_settings),
+            buffer: SequentialSpillBuffer::new(spiller),
             io: None,
             phase: HilbertWorkerPhase::Sampling(FixedSizeSampler::new(
                 exchange.local_sample_size(),
@@ -249,7 +246,7 @@ fn sample_block(
 }
 
 #[async_trait::async_trait]
-impl<S: DataBlockSpill> Processor for TransformHilbertCluster<S> {
+impl<S: SortSpiller> Processor for TransformHilbertCluster<S> {
     fn name(&self) -> String {
         "TransformHilbertCluster".to_string()
     }
@@ -271,17 +268,17 @@ impl<S: DataBlockSpill> Processor for TransformHilbertCluster<S> {
             self.input.set_not_need_data();
             return Ok(Event::NeedConsume);
         }
-        // An async spill/restore is in flight; drain it before advancing the phase.
+        // Run the pending spill/restore before advancing the phase.
         if self.io.is_some() {
             self.input.set_not_need_data();
-            return Ok(Event::Async);
+            return Ok(Event::Sync);
         }
         match &mut self.phase {
             HilbertWorkerPhase::Sampling(sampler) => {
                 // Finish reducing an oversized resident buffer before accepting more input.
                 if let Some((index, blocks)) = self.buffer.take_spill_batch() {
                     self.io = Some(PendingIo::Spill(index, blocks));
-                    return Ok(Event::Async);
+                    return Ok(Event::Sync);
                 }
                 if self.input.has_data() {
                     let Some(block) = self.input.pull_data() else {
@@ -338,7 +335,7 @@ impl<S: DataBlockSpill> Processor for TransformHilbertCluster<S> {
                     };
                     if let Some(location) = next {
                         self.io = Some(PendingIo::Restore(location));
-                        return Ok(Event::Async);
+                        return Ok(Event::Sync);
                     }
                     break;
                 }
@@ -373,7 +370,7 @@ impl<S: DataBlockSpill> Processor for TransformHilbertCluster<S> {
                         }
                         PendingChunk::Spilled(location) => {
                             self.io = Some(PendingIo::Restore(location));
-                            return Ok(Event::Async);
+                            return Ok(Event::Sync);
                         }
                     }
                 }
@@ -384,29 +381,15 @@ impl<S: DataBlockSpill> Processor for TransformHilbertCluster<S> {
     }
 
     fn process(&mut self) -> Result<()> {
-        if matches!(&self.phase, HilbertWorkerPhase::WaitPlan) {
-            self.exchange.publish_plan();
-        }
-        Ok(())
-    }
-
-    async fn async_process(&mut self) -> Result<()> {
-        // A task-wide failure (e.g. another worker's spill error) wakes every waiter.
-        self.exchange.check_error()?;
         if let Some(io) = self.io.take() {
             match io {
                 PendingIo::Spill(index, blocks) => {
                     let bytes = blocks.iter().map(DataBlock::memory_size).sum();
-                    let location =
-                        self.buffer
-                            .spiller
-                            .merge_and_spill(blocks)
-                            .await
-                            .map_err(|error| {
-                                self.exchange.fail(ErrorCode::from_string(format!(
-                                    "Hilbert recluster failed to spill buffered input: {error}"
-                                )))
-                            })?;
+                    let location = self.buffer.spiller.spill(blocks).map_err(|error| {
+                        self.exchange.fail(ErrorCode::from_string(format!(
+                            "Hilbert recluster failed to spill buffered input: {error}"
+                        )))
+                    })?;
                     // Another worker may have failed while this I/O was in flight. Do not advance
                     // local state after the task has entered its terminal failure state.
                     self.exchange.check_error()?;
@@ -421,8 +404,8 @@ impl<S: DataBlockSpill> Processor for TransformHilbertCluster<S> {
                     let block = self
                         .buffer
                         .spiller
-                        .restore(&location)
-                        .await
+                        .reader(&location)
+                        .and_then(SpillReader::read)
                         .map_err(|error| self.exchange.fail(error))?;
                     // A peer may fail while restore is in flight. In particular, replay must not
                     // expose a restored block after the shared task has already failed.
@@ -450,6 +433,15 @@ impl<S: DataBlockSpill> Processor for TransformHilbertCluster<S> {
             }
             return Ok(());
         }
+        if matches!(&self.phase, HilbertWorkerPhase::WaitPlan) {
+            self.exchange.publish_plan();
+        }
+        Ok(())
+    }
+
+    async fn async_process(&mut self) -> Result<()> {
+        // A task-wide failure (e.g. another worker's spill error) wakes every waiter.
+        self.exchange.check_error()?;
         match &self.phase {
             HilbertWorkerPhase::WaitSketches => {
                 self.exchange.wait_sketches().await?;
@@ -496,77 +488,112 @@ mod tests {
     use databend_common_expression::types::Int32Type;
     use databend_common_pipeline::basic::Exchange;
     use databend_common_pipeline::core::port::connect;
-    use databend_common_pipeline_transforms::traits::Location as SpillLocation;
+    use databend_common_pipeline_transforms::MemorySettings;
 
     use super::*;
 
-    #[derive(Clone, Default)]
+    struct MockReader(DataBlock);
+
+    impl SpillReader for MockReader {
+        fn read(self) -> Result<DataBlock> {
+            Ok(self.0)
+        }
+    }
+
+    #[derive(Clone)]
     struct MockSpiller {
         files: Arc<Mutex<HashMap<String, DataBlock>>>,
+        memory_settings: MemorySettings,
     }
 
-    #[derive(Clone)]
-    struct FailingSpiller;
-
-    #[derive(Clone)]
-    struct PeerFailingSpiller {
-        exchange: Arc<HilbertRangeExchange>,
-        restored: DataBlock,
-    }
-
-    #[async_trait::async_trait]
-    impl DataBlockSpill for PeerFailingSpiller {
-        async fn merge_and_spill(&self, _blocks: Vec<DataBlock>) -> Result<SpillLocation> {
-            self.exchange
-                .fail(ErrorCode::Internal("peer failed during I/O"));
-            Ok(SpillLocation::Remote("completed-spill".to_string()))
-        }
-
-        async fn restore(&self, _location: &SpillLocation) -> Result<DataBlock> {
-            self.exchange
-                .fail(ErrorCode::Internal("peer failed during I/O"));
-            Ok(self.restored.clone())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl DataBlockSpill for FailingSpiller {
-        async fn merge_and_spill(&self, _blocks: Vec<DataBlock>) -> Result<SpillLocation> {
-            Err(ErrorCode::Internal("forced spill failure"))
-        }
-
-        async fn restore(&self, _location: &SpillLocation) -> Result<DataBlock> {
-            Err(ErrorCode::Internal("forced restore failure"))
+    impl Default for MockSpiller {
+        fn default() -> Self {
+            Self::new(no_spill_settings())
         }
     }
 
     impl MockSpiller {
+        fn new(memory_settings: MemorySettings) -> Self {
+            MockSpiller {
+                files: Default::default(),
+                memory_settings,
+            }
+        }
+
         fn spilled_count(&self) -> usize {
             self.files.lock().unwrap().len()
         }
     }
 
-    #[async_trait::async_trait]
-    impl DataBlockSpill for MockSpiller {
-        async fn merge_and_spill(&self, blocks: Vec<DataBlock>) -> Result<SpillLocation> {
+    impl SortSpiller for MockSpiller {
+        type Reader = MockReader;
+
+        fn spill(&self, blocks: Vec<DataBlock>) -> Result<String> {
             let path = format!("mock/{}", self.spilled_count());
             self.files
                 .lock()
                 .unwrap()
                 .insert(path.clone(), DataBlock::concat(&blocks)?);
-            Ok(SpillLocation::Remote(path))
+            Ok(path)
         }
 
-        async fn restore(&self, location: &SpillLocation) -> Result<DataBlock> {
-            let SpillLocation::Remote(path) = location else {
-                return Err(ErrorCode::Internal("unexpected local mock spill"));
-            };
-            self.files
-                .lock()
-                .unwrap()
+        fn reader(&self, path: &str) -> Result<MockReader> {
+            let files = self.files.lock().unwrap();
+            let block = files
                 .get(path)
                 .cloned()
-                .ok_or_else(|| ErrorCode::Internal("missing mock spill"))
+                .ok_or_else(|| ErrorCode::Internal("missing mock spill"))?;
+            Ok(MockReader(block))
+        }
+
+        fn memory_settings(&self) -> &MemorySettings {
+            &self.memory_settings
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingSpiller(MemorySettings);
+
+    impl SortSpiller for FailingSpiller {
+        type Reader = MockReader;
+
+        fn spill(&self, _blocks: Vec<DataBlock>) -> Result<String> {
+            Err(ErrorCode::Internal("forced spill failure"))
+        }
+
+        fn reader(&self, _path: &str) -> Result<MockReader> {
+            Err(ErrorCode::Internal("forced restore failure"))
+        }
+
+        fn memory_settings(&self) -> &MemorySettings {
+            &self.0
+        }
+    }
+
+    #[derive(Clone)]
+    struct PeerFailingSpiller {
+        exchange: Arc<HilbertRangeExchange>,
+        restored: DataBlock,
+        memory_settings: MemorySettings,
+    }
+
+    impl SortSpiller for PeerFailingSpiller {
+        type Reader = MockReader;
+
+        fn spill(&self, _blocks: Vec<DataBlock>) -> Result<String> {
+            self.exchange
+                .fail(ErrorCode::Internal("peer failed during I/O"));
+            Ok("completed-spill".to_string())
+        }
+
+        fn reader(&self, _path: &str) -> Result<MockReader> {
+            self.exchange
+                .fail(ErrorCode::Internal("peer failed during I/O"));
+            Ok(MockReader(self.restored.clone()))
+        }
+
+        fn memory_settings(&self) -> &MemorySettings {
+            &self.memory_settings
         }
     }
 
@@ -603,7 +630,7 @@ mod tests {
         DataBlock::new_from_columns(vec![Int32Type::from_data(x), Int32Type::from_data(y)])
     }
 
-    fn test_processor<S: DataBlockSpill + 'static>(
+    fn test_processor<S: SortSpiller + 'static>(
         exchange: Arc<HilbertRangeExchange>,
         worker_id: usize,
         spiller: S,
@@ -615,7 +642,6 @@ mod tests {
             exchange,
             worker_id,
             spiller,
-            no_spill_settings(),
         );
         (ports, processor)
     }
@@ -629,13 +655,13 @@ mod tests {
         (ports, processor)
     }
 
-    fn hilbert_processor<S: DataBlockSpill + 'static>(
+    fn hilbert_processor<S: SortSpiller + 'static>(
         processor: &mut Box<dyn Processor>,
     ) -> &mut TransformHilbertCluster<S> {
         processor.as_any().downcast_mut().unwrap()
     }
 
-    fn processor_with_io<S: DataBlockSpill + 'static>(
+    fn processor_with_io<S: SortSpiller + 'static>(
         exchange: Arc<HilbertRangeExchange>,
         spiller: S,
         io: PendingIo,
@@ -652,25 +678,20 @@ mod tests {
         let trailing = block(vec![3], vec![30]);
         let batch_bytes = first.memory_size() + second.memory_size();
         let trailing_bytes = trailing.memory_size();
-        let mut buffer = SequentialSpillBuffer::new(
-            MockSpiller::default(),
+        let mut buffer = SequentialSpillBuffer::new(MockSpiller::new(
             MemorySettings::builder()
                 .with_max_memory_usage(0)
                 .with_spill_unit_size(batch_bytes)
                 .build(),
-        );
+        ));
         buffer
             .chunks
-            .push_back(PendingChunk::Spilled(SpillLocation::Remote(
-                "before".to_string(),
-            )));
+            .push_back(PendingChunk::Spilled("before".to_string()));
         buffer.push(first);
         buffer.push(second);
         buffer
             .chunks
-            .push_back(PendingChunk::Spilled(SpillLocation::Remote(
-                "middle".to_string(),
-            )));
+            .push_back(PendingChunk::Spilled("middle".to_string()));
         buffer.push(trailing);
 
         let (index, batch) = buffer.take_spill_batch().unwrap();
@@ -686,16 +707,14 @@ mod tests {
         assert_eq!(buffer.memory_bytes, batch_bytes + trailing_bytes);
 
         buffer.memory_bytes -= batch_bytes;
-        buffer.chunks.insert(
-            index,
-            PendingChunk::Spilled(SpillLocation::Remote("replacement".to_string())),
-        );
+        buffer
+            .chunks
+            .insert(index, PendingChunk::Spilled("replacement".to_string()));
         let locations = buffer
             .chunks
             .iter()
             .map(|chunk| match chunk {
-                PendingChunk::Spilled(SpillLocation::Remote(path)) => path.as_str(),
-                PendingChunk::Spilled(SpillLocation::Local(_)) => "local",
+                PendingChunk::Spilled(path) => path.as_str(),
                 PendingChunk::Memory(_) => "memory",
             })
             .collect::<Vec<_>>();
@@ -707,7 +726,12 @@ mod tests {
     #[tokio::test]
     async fn test_spill_replay_preserves_order_and_rows() -> Result<()> {
         let ports = TestPorts::new();
-        let spiller = MockSpiller::default();
+        let spiller = MockSpiller::new(
+            MemorySettings::builder()
+                .with_max_memory_usage(0)
+                .with_spill_unit_size(1)
+                .build(),
+        );
         let exchange = HilbertRangeExchange::create([0, 1], 12, 1, 1, 1);
         let mut processor = TransformHilbertCluster::create(
             ports.input,
@@ -715,10 +739,6 @@ mod tests {
             exchange,
             0,
             spiller.clone(),
-            MemorySettings::builder()
-                .with_max_memory_usage(0)
-                .with_spill_unit_size(1)
-                .build(),
         );
         let blocks = [
             [(0, 100), (10, 90)],
@@ -845,8 +865,8 @@ mod tests {
         assert!(!ports.downstream.has_data());
     }
 
-    #[tokio::test]
-    async fn test_peer_failure_during_io_stops_local_progress() {
+    #[test]
+    fn test_peer_failure_during_io_stops_local_progress() {
         let spill_block = block(vec![1], vec![1]);
         let spill_bytes = spill_block.memory_size();
         let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
@@ -855,6 +875,7 @@ mod tests {
             PeerFailingSpiller {
                 exchange,
                 restored: DataBlock::empty(),
+                memory_settings: no_spill_settings(),
             },
             PendingIo::Spill(0, vec![spill_block]),
         );
@@ -862,7 +883,7 @@ mod tests {
         processor.buffer.memory_bytes = spill_bytes;
 
         assert_eq!(
-            processor.async_process().await.unwrap_err().message(),
+            processor.process().unwrap_err().message(),
             "peer failed during I/O"
         );
         assert_eq!(processor.buffer.memory_bytes, spill_bytes);
@@ -874,8 +895,9 @@ mod tests {
             PeerFailingSpiller {
                 exchange,
                 restored: block(vec![1], vec![1]),
+                memory_settings: no_spill_settings(),
             },
-            PendingIo::Restore(SpillLocation::Remote("completed-restore".to_string())),
+            PendingIo::Restore("completed-restore".to_string()),
         );
         let processor = hilbert_processor::<PeerFailingSpiller>(&mut processor);
         processor.phase = HilbertWorkerPhase::Replay {
@@ -884,7 +906,7 @@ mod tests {
         };
 
         assert_eq!(
-            processor.async_process().await.unwrap_err().message(),
+            processor.process().unwrap_err().message(),
             "peer failed during I/O"
         );
         let HilbertWorkerPhase::Replay {
@@ -906,12 +928,13 @@ mod tests {
                 "forced spill failure",
             ),
             (
-                PendingIo::Restore(SpillLocation::Remote("missing".to_string())),
+                PendingIo::Restore("missing".to_string()),
                 "forced restore failure",
             ),
         ] {
             let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
-            let (_, mut processor) = processor_with_io(exchange.clone(), FailingSpiller, io);
+            let (_, mut processor) =
+                processor_with_io(exchange.clone(), FailingSpiller(no_spill_settings()), io);
             let processor = hilbert_processor::<FailingSpiller>(&mut processor);
             if matches!(&processor.io, Some(PendingIo::Restore(_))) {
                 processor.phase = HilbertWorkerPhase::Resample {
@@ -920,7 +943,7 @@ mod tests {
                 };
             }
 
-            let processor_error = processor.async_process().await.unwrap_err();
+            let processor_error = processor.process().unwrap_err();
             assert!(processor_error.message().contains(expected_cause));
             assert_eq!(
                 exchange.wait_sketches().await.unwrap_err().message(),
