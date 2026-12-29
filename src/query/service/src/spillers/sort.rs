@@ -35,6 +35,7 @@ use super::record_write_profile;
 use super::serialize::Layout;
 use super::serialize::deserialize_block;
 use super::serialize::serialize_blocks;
+use super::upload::SpillFile;
 use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
@@ -49,10 +50,9 @@ struct SortStorage {
     buffer_pool: Arc<SpillsBufferPool>,
     memory_settings: MemorySettings,
     use_parquet: bool,
-    writer_pool_bytes: usize,
     target: SpillTarget,
     /// By path.
-    layouts: Mutex<HashMap<String, Layout>>,
+    files: Mutex<HashMap<String, (SpillFile, Layout)>>,
 }
 
 impl SortSpillerImpl {
@@ -62,13 +62,10 @@ impl SortSpillerImpl {
         Ok(Self(Arc::new(SortStorage {
             memory_settings: MemorySettings::from_sort_settings(&ctx)?,
             use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-            writer_pool_bytes: settings
-                .get_spill_writer_memory_pool_size_mb()?
-                .saturating_mul(1024 * 1024),
             operator: data_operator.spill_operator(),
             target: SpillTarget::from_storage_params(data_operator.spill_params()),
             buffer_pool: SpillsBufferPool::instance(),
-            layouts: Default::default(),
+            files: Default::default(),
             ctx,
         })))
     }
@@ -85,32 +82,29 @@ impl SortSpiller for SortSpillerImpl {
             storage.ctx.query_id_spill_prefix(),
             GlobalUniq::unique()
         );
-        let mut writer = storage.buffer_pool.buffer_writer(
-            storage.operator.clone(),
-            path.clone(),
-            storage.writer_pool_bytes,
-        )?;
+        let mut writer = storage
+            .buffer_pool
+            .buffer_writer(storage.operator.clone(), path.clone());
         let (layout, size) = serialize_blocks(blocks, storage.use_parquet, &mut writer)?;
-        writer.close()?;
-        // Publish only after the background writer has closed the complete file.
-        storage.layouts.lock().insert(path.clone(), layout);
-        storage.ctx.add_spill_file(path.clone(), size);
+        let file = writer.finish();
+        file.register(&storage.ctx);
+        storage.files.lock().insert(path.clone(), (file, layout));
         record_write_profile(storage.target, start.elapsed(), size);
         Ok(path)
     }
 
     fn reader(&self, path: &str) -> Result<SortReader> {
         let storage = &self.0;
-        let layout = storage
-            .layouts
+        let (file, layout) = storage
+            .files
             .lock()
             .get(path)
             .cloned()
-            .ok_or_else(|| ErrorCode::Internal(format!("Missing sort spill layout: {path}")))?;
+            .ok_or_else(|| ErrorCode::Internal(format!("Missing sort spill file: {path}")))?;
         Ok(SortReader {
             receiver: storage
                 .buffer_pool
-                .read_buffer(storage.operator.clone(), path.to_owned()),
+                .read_buffer(storage.operator.clone(), file),
             layout,
             target: storage.target,
         })

@@ -21,17 +21,17 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataBlockVec;
 use databend_common_expression::Scalar;
 use databend_common_pipeline_transforms::sorts::core::Rows;
-use parquet::file::metadata::RowGroupMetaData;
 pub use transform_final_top_n::TransformFinalTopN;
 pub use transform_partial_top_n::TransformPartialTopN;
+
+use crate::spillers::SpilledRowGroup;
 
 /// Metadata of one spilled candidate file, written by
 /// [`TransformPartialTopN`] under memory pressure and restored at the end
 /// of its input.
 #[derive(Debug)]
 pub struct SpilledCandidates {
-    pub path: String,
-    pub row_groups: Vec<RowGroupMetaData>,
+    pub row_groups: Vec<SpilledRowGroup>,
 }
 
 /// The candidate set of a TopN stage.

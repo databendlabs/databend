@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
 
 use databend_base::uniq_id::GlobalUniq;
 use databend_common_base::base::ProgressValues;
@@ -23,20 +21,18 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
-use parquet::file::metadata::RowGroupMetaData;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSpillProgress;
 use crate::spillers::SpillTarget;
+use crate::spillers::SpilledRowGroup;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataReader;
-use crate::spillers::SpillsDataWriter;
 
-/// Row groups of one spill file.
+/// Row groups spilled by one join processor, which one processor reads back.
 #[derive(Clone, Debug)]
 pub struct SpillMetadata {
-    pub path: String,
-    pub row_groups: Vec<RowGroupMetaData>,
+    pub row_groups: Vec<SpilledRowGroup>,
 }
 
 impl SpillMetadata {
@@ -45,7 +41,6 @@ impl SpillMetadata {
         let data_operator = DataOperator::instance();
         SpillsBufferPool::instance().reader(
             data_operator.spill_operator(),
-            self.path,
             schema,
             self.row_groups,
             SpillTarget::from_storage_params(data_operator.spill_params()),
@@ -54,60 +49,52 @@ impl SpillMetadata {
     }
 }
 
-/// Writes the blocks spilled by one join processor to one file.
+/// Writes the blocks spilled by one join processor, each to a file of its own.
 pub struct JoinSpillWriter {
-    path: String,
-    /// Never locked: a `Join` must be `Sync`, which the Parquet writer is not.
-    writer: Mutex<SpillsDataWriter>,
+    location_prefix: String,
+    row_groups: Vec<SpilledRowGroup>,
+    written: usize,
 }
 
 impl JoinSpillWriter {
-    pub fn create(location_prefix: &str, writer_pool_bytes: usize) -> Result<JoinSpillWriter> {
+    pub fn create(location_prefix: &str) -> JoinSpillWriter {
+        JoinSpillWriter {
+            location_prefix: location_prefix.to_string(),
+            row_groups: vec![],
+            written: 0,
+        }
+    }
+
+    pub fn write(&mut self, ctx: &Arc<QueryContext>, block: DataBlock) -> Result<()> {
         let data_operator = DataOperator::instance();
-        let path = format!("{}/{}", location_prefix, GlobalUniq::unique());
-        let writer = SpillsBufferPool::instance().writer(
+        let path = format!("{}/{}", self.location_prefix, GlobalUniq::unique());
+        let mut writer = SpillsBufferPool::instance().writer(
             data_operator.spill_operator(),
-            path.clone(),
-            writer_pool_bytes,
-            SpillTarget::from_storage_params(data_operator.spill_params()),
-        )?;
-
-        Ok(JoinSpillWriter {
             path,
-            writer: Mutex::new(writer),
-        })
-    }
-
-    /// Writes `block` as one row group.
-    pub fn write(&mut self, block: DataBlock) -> Result<()> {
-        let writer = self
-            .writer
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
+            SpillTarget::from_storage_params(data_operator.spill_params()),
+        );
         writer.write(block)?;
-        writer.flush()
+        let (written, row_groups) = writer.close()?;
+        if let Some(row_group) = row_groups.first() {
+            row_group.file.register(ctx);
+        }
+        self.written += written;
+        self.row_groups.extend(row_groups);
+        Ok(())
     }
 
-    /// Closes the file and records it in the query. `None` if nothing was written.
-    pub fn close(self, ctx: &Arc<QueryContext>) -> Result<Option<SpillMetadata>> {
-        let writer = self
-            .writer
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (written, row_groups) = writer.close()?;
-        ctx.add_spill_file(self.path.clone(), written);
-
-        if row_groups.is_empty() {
-            return Ok(None);
+    /// `None` if nothing was written.
+    pub fn finish(self, ctx: &Arc<QueryContext>) -> Option<SpillMetadata> {
+        if self.row_groups.is_empty() {
+            return None;
         }
 
         ctx.get_join_spill_progress().incr(&ProgressValues {
-            rows: row_groups.iter().map(|rg| rg.num_rows() as usize).sum(),
-            bytes: written,
+            rows: self.row_groups.iter().map(SpilledRowGroup::num_rows).sum(),
+            bytes: self.written,
         });
-        Ok(Some(SpillMetadata {
-            path: self.path,
-            row_groups,
-        }))
+        Some(SpillMetadata {
+            row_groups: self.row_groups,
+        })
     }
 }

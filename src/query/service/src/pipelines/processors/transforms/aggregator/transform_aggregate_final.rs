@@ -537,7 +537,7 @@ impl TransformFinalAggregate {
             let task_id = self.next_task_id();
             let rows = chunk
                 .iter()
-                .map(|payload| payload.row_group.num_rows() as usize)
+                .map(|payload| payload.row_group.num_rows())
                 .sum::<usize>();
             log::info!(
                 "Spill finish emitted task: task_id={}, processor={}, spill_depth={}, bucket={}, payloads={}, rows={}",

@@ -40,15 +40,12 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 use crate::spillers::SpillsDataReader;
 
-const BYTES_PER_MIB: usize = 1024 * 1024;
-
 pub struct GraceHashJoin {
     pub(crate) desc: Arc<HashJoinDesc>,
     pub(crate) hash_method_kind: HashMethodKind,
     pub(crate) function_context: FunctionContext,
 
     pub(crate) location_prefix: String,
-    pub(crate) writer_pool_bytes: usize,
     pub(crate) shift_bits: usize,
 
     pub(crate) stage: RestoreStage,
@@ -71,7 +68,7 @@ impl Join for GraceHashJoin {
 
         for (id, data_block) in ready_partitions {
             check_interrupt()?;
-            self.partitions[id].write(data_block)?;
+            self.partitions[id].write(&self.state.ctx, data_block)?;
         }
 
         Ok(())
@@ -83,8 +80,7 @@ impl Join for GraceHashJoin {
         let mut ready_partitions = Vec::with_capacity(self.partitions.len());
         for id in 0..self.partitions.len() {
             check_interrupt()?;
-            let mut partition =
-                JoinSpillWriter::create(&self.location_prefix, self.writer_pool_bytes)?;
+            let mut partition = JoinSpillWriter::create(&self.location_prefix);
 
             std::mem::swap(&mut self.partitions[id], &mut partition);
             ready_partitions.push(partition);
@@ -92,7 +88,7 @@ impl Join for GraceHashJoin {
 
         for (id, partition) in ready_partitions.into_iter().enumerate() {
             check_interrupt()?;
-            if let Some(metadata) = partition.close(&self.state.ctx)? {
+            if let Some(metadata) = partition.finish(&self.state.ctx) {
                 partitions_meta.push((id, metadata));
             }
         }
@@ -121,7 +117,7 @@ impl Join for GraceHashJoin {
 
         for (id, data_block) in ready_partitions {
             check_interrupt()?;
-            self.partitions[id].write(data_block)?;
+            self.partitions[id].write(&self.state.ctx, data_block)?;
         }
 
         Ok(Box::new(EmptyJoinStream))
@@ -189,17 +185,11 @@ impl GraceHashJoin {
         let rows = settings.get_max_block_size()? as usize;
         let bytes = settings.get_max_block_bytes()? as usize;
         let location_prefix = ctx.query_id_spill_prefix();
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(BYTES_PER_MIB);
 
         let mut partitions = Vec::with_capacity(16);
 
         for _ in 0..16 {
-            partitions.push(JoinSpillWriter::create(
-                &location_prefix,
-                writer_pool_bytes,
-            )?);
+            partitions.push(JoinSpillWriter::create(&location_prefix));
         }
 
         Ok(GraceHashJoin {
@@ -207,7 +197,6 @@ impl GraceHashJoin {
             state,
             shift_bits,
             location_prefix,
-            writer_pool_bytes,
             hash_method_kind,
             memory_hash_join,
             function_context: function_ctx,
@@ -319,7 +308,7 @@ impl GraceHashJoin {
         for id in ready_partitions_id {
             check_interrupt()?;
             if let Some(data_block) = self.probe_partition_stream.finalize_partition(id) {
-                self.partitions[id].write(data_block)?;
+                self.partitions[id].write(&self.state.ctx, data_block)?;
             }
         }
 
@@ -328,7 +317,7 @@ impl GraceHashJoin {
 
         for (id, partition) in ready_partitions.into_iter().enumerate() {
             check_interrupt()?;
-            if let Some(metadata) = partition.close(&self.state.ctx)? {
+            if let Some(metadata) = partition.finish(&self.state.ctx) {
                 partitions_meta.push((id, metadata));
             }
         }

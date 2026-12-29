@@ -557,7 +557,7 @@ impl DefaultSettings {
                 }),
                 ("spill_writer_memory_pool_size_mb", DefaultSettingValue {
                     value: UserSettingValue::UInt64(20),
-                    desc: "Set the memory pool size (MB) for each spill writer.",
+                    desc: "Has no effect: the memory of spill uploads is limited for all queries together.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),

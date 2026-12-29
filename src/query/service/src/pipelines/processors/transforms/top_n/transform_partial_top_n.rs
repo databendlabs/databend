@@ -58,7 +58,6 @@ pub struct TransformPartialTopN<R: Rows> {
     memory_settings: MemorySettings,
     spill_schema: DataSchemaRef,
     location_prefix: String,
-    writer_pool_bytes: usize,
     read_settings: ReadSettings,
     spilled: Vec<SpilledCandidates>,
     ctx: Arc<QueryContext>,
@@ -81,7 +80,6 @@ impl<R: Rows> TransformPartialTopN<R> {
         max_block_size: usize,
         memory_settings: MemorySettings,
         spill_schema: DataSchemaRef,
-        writer_pool_bytes: usize,
         read_settings: ReadSettings,
         runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
         boundary_cache_key: Option<String>,
@@ -94,7 +92,6 @@ impl<R: Rows> TransformPartialTopN<R> {
             memory_settings,
             spill_schema,
             location_prefix: ctx.query_id_spill_prefix(),
-            writer_pool_bytes,
             read_settings,
             spilled: vec![],
             ctx,
@@ -151,15 +148,13 @@ impl<R: Rows> TransformPartialTopN<R> {
         let buffer_pool = SpillsBufferPool::instance();
 
         let path = format!("{}/{}", self.location_prefix, GlobalUniq::unique());
-        let mut writer =
-            buffer_pool.writer(operator, path.clone(), self.writer_pool_bytes, target)?;
+        let mut writer = buffer_pool.writer(operator, path, target);
         writer.write(block.consume_convert_to_full())?;
-        let (written, row_groups) = writer.close()?;
+        let (_, row_groups) = writer.close()?;
 
-        self.ctx.add_spill_file(path.clone(), written);
-
-        if !row_groups.is_empty() {
-            self.spilled.push(SpilledCandidates { path, row_groups });
+        if let Some(row_group) = row_groups.first() {
+            row_group.file.register(&self.ctx);
+            self.spilled.push(SpilledCandidates { row_groups });
         }
         Ok(())
     }
@@ -182,7 +177,6 @@ impl<R: Rows> TransformPartialTopN<R> {
             self.absorb_runtime_top_n_boundary();
             let mut reader = buffer_pool.reader(
                 operator.clone(),
-                spilled.path,
                 self.spill_schema.clone(),
                 spilled.row_groups,
                 target,

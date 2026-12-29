@@ -185,10 +185,6 @@ impl IPhysicalPlan for PartialTopNPlan {
 
         let max_block_size = builder.settings.get_max_block_size()? as usize;
         let memory_settings = MemorySettings::from_sort_settings(&builder.ctx)?;
-        let writer_pool_bytes = builder
-            .settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1024 * 1024);
         let filter =
             runtime_top_n_filter.map(|filter| (key_desc.sort_column_desc()[0].offset, filter));
         let params = PartialTopNParams {
@@ -198,7 +194,6 @@ impl IPhysicalPlan for PartialTopNPlan {
             max_block_size,
             memory_settings,
             spill_schema,
-            writer_pool_bytes,
             read_settings: ReadSettings::from_settings(&builder.settings)?,
             enable_fixed_rows: self.enable_fixed_rows,
             runtime_top_n_filter: filter,
@@ -362,7 +357,6 @@ struct PartialTopNParams {
     max_block_size: usize,
     memory_settings: MemorySettings,
     spill_schema: DataSchemaRef,
-    writer_pool_bytes: usize,
     read_settings: ReadSettings,
     enable_fixed_rows: bool,
     runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
@@ -403,7 +397,6 @@ impl PartialTopNParams {
                     params.max_block_size,
                     params.memory_settings.clone(),
                     params.spill_schema.clone(),
-                    params.writer_pool_bytes,
                     params.read_settings,
                     params.runtime_top_n_filter.clone(),
                     params.boundary_cache_key.clone(),

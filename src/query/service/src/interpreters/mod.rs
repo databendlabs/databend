@@ -126,6 +126,7 @@ mod interpreter_worker_create;
 mod interpreter_worker_drop;
 mod interpreter_worker_show;
 pub use hook::vacuum_hook::hook_clear_m_cte_temp_table;
+pub use hook::vacuum_hook::wait_background_vacuums;
 mod interpreter_object_tag;
 mod interpreter_stream_drop;
 mod interpreter_suspend_warehouse;

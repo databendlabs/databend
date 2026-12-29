@@ -76,7 +76,6 @@ pub struct CrossJoin {
     /// [`MIN_BUILD_BYTES`], or 0 if the spill is forced.
     min_build_bytes: usize,
     writer: Option<JoinSpillWriter>,
-    writer_pool_bytes: usize,
     read_settings: ReadSettings,
     /// The build file being loaded. It stays open across rounds, as it reads ahead.
     build_reader: Option<SpillsDataReader>,
@@ -126,9 +125,6 @@ impl CrossJoin {
                 false => MIN_BUILD_BYTES,
             },
             writer: None,
-            writer_pool_bytes: settings
-                .get_spill_writer_memory_pool_size_mb()?
-                .saturating_mul(1024 * 1024),
             read_settings: ReadSettings::from_settings(&settings)?,
             build_reader: None,
             build_schema: project_schema(&desc.build_schema, &desc.build_projection),
@@ -153,12 +149,11 @@ impl CrossJoin {
     fn write(&mut self, block: DataBlock) -> Result<()> {
         let writer = match &mut self.writer {
             Some(writer) => writer,
-            None => self.writer.insert(JoinSpillWriter::create(
-                &self.ctx.query_id_spill_prefix(),
-                self.writer_pool_bytes,
-            )?),
+            None => self
+                .writer
+                .insert(JoinSpillWriter::create(&self.ctx.query_id_spill_prefix())),
         };
-        writer.write(block)
+        writer.write(&self.ctx, block)
     }
 
     fn spill_build_chunks(&mut self) -> Result<()> {
@@ -174,7 +169,7 @@ impl CrossJoin {
             self.write(block)?;
         }
         if let Some(writer) = self.writer.take()
-            && let Some(file) = writer.close(&self.ctx)?
+            && let Some(file) = writer.finish(&self.ctx)
         {
             self.replay_state.add_probe_source(ProbeSource::File(file));
         }
@@ -260,7 +255,7 @@ impl Join for CrossJoin {
             // Processors that finished before the spill started left their chunks in memory.
             self.spill_build_chunks()?;
             if let Some(writer) = self.writer.take()
-                && let Some(file) = writer.close(&self.ctx)?
+                && let Some(file) = writer.finish(&self.ctx)
             {
                 self.replay_state.add_build_file(file);
             }

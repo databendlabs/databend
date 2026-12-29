@@ -16,9 +16,10 @@ mod async_buffer;
 mod profile;
 mod serialize;
 mod sort;
+mod upload;
 
-pub use async_buffer::BufferWriter;
 pub use async_buffer::SpillTarget;
+pub use async_buffer::SpilledRowGroup;
 pub use async_buffer::SpillsBufferPool;
 pub use async_buffer::SpillsDataReader;
 pub use async_buffer::SpillsDataWriter;

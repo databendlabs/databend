@@ -17,8 +17,10 @@ databend_common_tracing::register_module_tag!("[VACUUM-HOOK]");
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_catalog::table_context::CheckAbort;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
@@ -28,6 +30,7 @@ use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_cache::TempDirManager;
 use log::warn;
 use rand::Rng;
+use tokio_util::task::TaskTracker;
 
 use crate::clusters::ClusterHelper;
 use crate::sessions::QueryContext;
@@ -36,6 +39,23 @@ use crate::sessions::TableContextCte;
 use crate::sessions::TableContextLicense;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
+
+/// The vacuums that run after their queries ended.
+static BACKGROUND_VACUUMS: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+
+pub async fn wait_background_vacuums() {
+    BACKGROUND_VACUUMS.close();
+    BACKGROUND_VACUUMS.wait().await;
+}
+
+/// The checker of the query would keep the finished query alive.
+struct NeverAborted;
+
+impl CheckAbort for NeverAborted {
+    fn try_check_aborting(&self) -> Result<()> {
+        Ok(())
+    }
+}
 
 pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
     let settings = query_ctx.get_settings();
@@ -70,10 +90,12 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
         log::info!("Cleaning temporary files from nodes: {:?}", node_files);
 
         let nodes = node_files.keys().cloned().collect::<Vec<usize>>();
-        let _ = GlobalIORuntime::instance().block_on::<(), ErrorCode, _>(async move {
+        // The query does not wait for it. What is left if the node exits first is still listed in
+        // the spill manifests, for `VACUUM TEMPORARY FILES`.
+        GlobalIORuntime::instance().spawn(BACKGROUND_VACUUMS.track_future(async move {
             let vacuumed = handler
                 .do_vacuum_temporary_files(
-                    abort_checker,
+                    Arc::new(NeverAborted),
                     spill_prefix.clone(),
                     &VacuumTempOptions::QueryHook(nodes, query_id),
                     vacuum_limit as usize,
@@ -83,9 +105,7 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
             if let Err(cause) = &vacuumed {
                 log::warn!("Failed to clean temporary files: {:?}", cause);
             }
-
-            Ok(())
-        });
+        }));
     }
 
     Ok(())

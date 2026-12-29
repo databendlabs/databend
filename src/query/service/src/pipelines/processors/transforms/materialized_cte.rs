@@ -35,13 +35,12 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_settings::Settings;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
-use parquet::file::metadata::RowGroupMetaData;
 
 use crate::sessions::QueryContext;
 use crate::spillers::SpillTarget;
+use crate::spillers::SpilledRowGroup;
 use crate::spillers::SpillsBufferPool;
 
 const MATERIALIZED_CTE_SPILL_UNIT_SIZE: usize = 8 * 1024 * 1024;
@@ -56,8 +55,7 @@ pub enum MaterializedCtePayload {
 
 #[derive(Clone)]
 pub struct MaterializedCteSpilledPayload {
-    path: String,
-    row_groups: Arc<Vec<RowGroupMetaData>>,
+    row_groups: Vec<SpilledRowGroup>,
     schema: DataSchemaRef,
 }
 
@@ -74,14 +72,8 @@ impl MaterializedCteSpilledPayload {
         let operator = data_operator.spill_operator();
         let buffer_pool = SpillsBufferPool::instance();
         let settings = ReadSettings::default();
-        let mut reader = buffer_pool.reader(
-            operator,
-            self.path,
-            self.schema,
-            (*self.row_groups).clone(),
-            target,
-            settings,
-        )?;
+        let mut reader =
+            buffer_pool.reader(operator, self.schema, self.row_groups, target, settings)?;
 
         let mut blocks = Vec::new();
         loop {
@@ -107,7 +99,6 @@ pub struct MaterializedCteSink {
     input: Arc<InputPort>,
     senders: Vec<Sender<MaterializedCtePayload>>,
     prefix: String,
-    writer_pool_bytes: usize,
     memory_settings: MemorySettings,
     input_data: Option<DataBlock>,
     pending_payloads: VecDeque<MaterializedCtePayload>,
@@ -121,19 +112,14 @@ impl MaterializedCteSink {
         ctx: Arc<QueryContext>,
         input: Arc<InputPort>,
         senders: Vec<Sender<MaterializedCtePayload>>,
-        settings: &Settings,
         memory_settings: MemorySettings,
     ) -> Result<ProcessorPtr> {
         let prefix = ctx.query_id_spill_prefix();
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1024 * 1024);
         Ok(ProcessorPtr::create(Box::new(Self {
             ctx,
             input,
             senders,
             prefix,
-            writer_pool_bytes,
             memory_settings,
             input_data: None,
             pending_payloads: VecDeque::new(),
@@ -158,8 +144,7 @@ impl MaterializedCteSink {
         let operator = data_operator.spill_operator();
         let buffer_pool = SpillsBufferPool::instance();
         let path = format!("{}/{}", self.prefix, GlobalUniq::unique());
-        let mut writer =
-            buffer_pool.writer(operator, path.clone(), self.writer_pool_bytes, target)?;
+        let mut writer = buffer_pool.writer(operator, path, target);
 
         let schema = Arc::new(data_blocks[0].infer_schema());
         let mut row_group_ranges = Vec::with_capacity(data_blocks.len());
@@ -171,16 +156,15 @@ impl MaterializedCteSink {
             row_group_ranges.push(next_row_group..row_group_count);
             next_row_group = row_group_count;
         }
-        let (bytes_written, row_groups) = writer.close()?;
-        if bytes_written > 0 {
-            self.ctx.add_spill_file(path.clone(), bytes_written);
+        let (_, row_groups) = writer.close()?;
+        if let Some(row_group) = row_groups.first() {
+            row_group.file.register(&self.ctx);
         }
         Ok(row_group_ranges
             .into_iter()
             .map(|range| {
                 MaterializedCtePayload::Spilled(MaterializedCteSpilledPayload {
-                    path: path.clone(),
-                    row_groups: Arc::new(row_groups[range].to_vec()),
+                    row_groups: row_groups[range].to_vec(),
                     schema: schema.clone(),
                 })
             })
