@@ -11,6 +11,9 @@ legacy=${user}_legacy
 legacy_replaced=${user}_legacy_replaced
 password=stage_test_password
 new_password=new_stage_test_password
+legacy_base="s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/stage/user"
+legacy_prefix="$legacy_base/$legacy/"
+legacy_replaced_prefix="$legacy_base/$legacy_replaced/"
 
 cleanup() {
 	bendsql_connect_root_null --query="
@@ -20,6 +23,9 @@ DROP USER IF EXISTS $legacy;
 DROP USER IF EXISTS $legacy_replaced;
 UNSET GLOBAL enable_stage_instance_id;
 "
+	# DROP leaves legacy files untouched, so remove only this test's prefixes.
+	aws_s3 rm "$legacy_prefix" --recursive
+	aws_s3 rm "$legacy_replaced_prefix" --recursive
 }
 
 write_stage_file() {
@@ -57,11 +63,9 @@ CREATE USER $legacy_replaced IDENTIFIED BY '$password';
 "
 write_stage_file "$legacy" "$password"
 write_stage_file "$legacy_replaced" "$password"
-legacy_base="s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/stage/user"
-legacy_prefix="$legacy_base/$legacy/"
-legacy_replaced_prefix="$legacy_base/$legacy_replaced/"
-printf 'Legacy S3 objects before drop with rollout off: '
-count_s3_objects "$legacy_prefix"
+bendsql_connect_root_null --query="CREATE OR REPLACE USER $legacy IDENTIFIED BY '$new_password';"
+printf 'Legacy stage after replacement with rollout off: '
+count_stage_files "$legacy" "$new_password"
 bendsql_connect_root_null --query="DROP USER $legacy;"
 printf 'Legacy S3 objects after drop with rollout off: '
 count_s3_objects "$legacy_prefix"
@@ -69,7 +73,6 @@ count_s3_objects "$legacy_prefix"
 bendsql_connect_root_null --query="CREATE USER $legacy IDENTIFIED BY '$password';"
 printf 'Recreated legacy stage with rollout off: '
 count_stage_files "$legacy" "$password"
-write_stage_file "$legacy" "$password"
 
 bendsql_connect_root_null --query="SET GLOBAL enable_stage_instance_id = 1;"
 printf 'Legacy stage after activation: '
@@ -79,7 +82,7 @@ post_user "$legacy" "$new_password"
 printf 'Legacy stage after HTTP password update: '
 count_stage_files "$legacy" "$new_password"
 bendsql_connect_root_null --query="DROP USER $legacy;"
-printf 'Legacy S3 objects after drop: '
+printf 'Legacy S3 objects after drop with rollout on: '
 count_s3_objects "$legacy_prefix"
 
 printf 'Legacy S3 objects before replacement: '
@@ -87,6 +90,8 @@ count_s3_objects "$legacy_replaced_prefix"
 bendsql_connect_root_null --query="CREATE OR REPLACE USER $legacy_replaced IDENTIFIED BY '$new_password';"
 replacement_prefix=$(stage_prefix "$legacy_replaced" "$new_password")
 [[ $replacement_prefix != "$legacy_replaced_prefix" ]]
+printf 'Replacement stage after leaving the legacy root: '
+count_stage_files "$legacy_replaced" "$new_password"
 printf 'Legacy S3 objects after replacement: '
 count_s3_objects "$legacy_replaced_prefix"
 

@@ -17,7 +17,6 @@ use std::sync::Arc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_management::meta_service_error;
-use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::schema::TaggableObject;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::DropUserPlan;
@@ -26,7 +25,7 @@ use databend_meta_client::types::MatchSeq;
 use log::debug;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::common::can_purge_user_stage;
+use crate::interpreters::common::isolated_user_stage;
 use crate::interpreters::common::purge_stage;
 use crate::interpreters::common::user_stage_cleanup_enabled;
 use crate::interpreters::interpreter_object_tag::cleanup_object_tags;
@@ -70,8 +69,7 @@ impl DropUserInterpreter {
             }
 
             // On storage failure leave the old account retryable.
-            if can_purge_user_stage(tenant, &existing.data, Some(&existing.data.hostname)).await? {
-                let stage = StageInfo::new_user_stage(&existing.data.name, stage_id);
+            if let Some(stage) = isolated_user_stage(&existing.data) {
                 purge_stage(self.ctx.clone(), &stage).await?;
             }
 

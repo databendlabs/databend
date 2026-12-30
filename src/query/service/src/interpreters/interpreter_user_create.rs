@@ -109,7 +109,7 @@ impl Interpreter for CreateUserInterpreter {
             let previous = user_mgr
                 .create_user(&tenant, user_info, &plan.create_option)
                 .await?;
-            purge_replaced_user_stage(async { Ok(self.ctx.clone()) }, &tenant, previous).await;
+            purge_replaced_user_stage(self.ctx.clone(), &tenant, previous).await;
 
             Ok(PipelineBuildResult::create())
         })
