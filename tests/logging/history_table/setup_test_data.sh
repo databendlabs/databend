@@ -62,12 +62,17 @@ run_for_query_id() {
   jq -er 'select(.state == "Succeeded") | .id' <<< "$response" || { echo "$response" >&2; return 1; }
 }
 
+# PIPELINE never runs the recursive input. Both it and normal execution
+# should count the eagerly pruned anchor once.
+recursive_sql="with recursive r as (select a from t where a < 3 union all select a + 1 from r where a < 3) select * from r"
 partition_query_ids=()
 for sql in \
     "settings (enable_distributed_pruning=1, enable_prune_cache=1) select sum(a) from t where a < 3" \
     "settings (enable_distributed_pruning=1, enable_prune_cache=1) select sum(a) from t where a < 3" \
     "settings (enable_distributed_pruning=0, enable_prune_cache=1) select sum(a) from t where a < 3" \
     "settings (enable_distributed_pruning=1, enable_prune_pipeline=0) select sum(a) from t where a < 3" \
+    "settings (enable_distributed_pruning=0, enable_prune_cache=0) explain pipeline $recursive_sql" \
+    "settings (enable_distributed_pruning=0, enable_prune_cache=0) $recursive_sql" \
     "update t set a = a + 1 where a = 1" \
     "delete from t where a = 3"; do
   id=$(run_for_query_id "$sql") || exit 1

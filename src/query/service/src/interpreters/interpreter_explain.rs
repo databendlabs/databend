@@ -64,6 +64,7 @@ use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::executor::PipelinePullingExecutor;
+use crate::schedulers::EXPLAIN_PIPELINE_CTX;
 use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentsActions;
 use crate::schedulers::build_query_pipeline;
@@ -279,7 +280,9 @@ impl Interpreter for ExplainInterpreter {
                             let result = async {
                                 let interpreter =
                                     InterpreterFactory::get(self.ctx.clone(), &self.plan).await?;
-                                interpreter.execute2().await
+                                EXPLAIN_PIPELINE_CTX
+                                    .scope(self.ctx.clone(), interpreter.execute2())
+                                    .await
                             }
                             .await;
                             self.ctx.attach_query_lineage(previous_query_lineage);
