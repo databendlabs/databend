@@ -28,7 +28,8 @@ use crate::TTLValue;
 use crate::size::btree_map;
 use crate::size::table_schema;
 
-/// Iceberg tables, by `{catalog}\u{1f}{database}\u{1f}{table}`; refreshed after a TTL.
+/// Iceberg tables, by `{catalog}\u{1f}{catalog_id}\u{1f}{database}\u{1f}{table}`; refreshed
+/// after a TTL.
 pub struct Table;
 
 impl CacheDef for Table {
