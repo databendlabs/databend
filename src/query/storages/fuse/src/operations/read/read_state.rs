@@ -60,7 +60,12 @@ use crate::io::RowSelection;
 use crate::pruning::ExprBloomFilter;
 
 type BatchChunks = HashMap<ColumnId, Buffer>;
-type EarlyPlan = (Vec<EarlyStagePlan>, Option<Expr<String>>);
+#[derive(Clone)]
+pub(super) struct EarlyPlan {
+    pub(super) stages: Vec<EarlyStagePlan>,
+    pub(super) first_stages: Option<usize>,
+    late: Option<Expr<String>>,
+}
 
 /// Fewest rows per block of [`ReadState::start_batches`]. A Parquet data page holds
 /// about 1 MiB, so smaller batches would share their pages anyway, while each batch costs
@@ -158,11 +163,11 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
 }
 
 mod early;
-use early::filter_early_stages;
-use early::split_early;
+pub(super) use early::filter_early_stages;
+use early::split_stages;
 
 /// Each early stage owns a disjoint set of columns.
-struct EarlyStage {
+pub(super) struct EarlyStage {
     reader: Arc<BlockReader>,
     field_levels: FieldLevelsCache,
     column_ids: HashSet<ColumnId>,
@@ -174,29 +179,50 @@ struct EarlyStage {
 }
 
 impl EarlyStage {
-    fn read_ids(&self) -> &HashSet<ColumnId> {
+    pub(super) fn create(
+        block_reader: &BlockReader,
+        plan: EarlyStagePlan,
+        func_ctx: &FunctionContext,
+        max_block_size: usize,
+    ) -> Result<Self> {
+        let reader = block_reader.change_projection(plan.projection)?;
+        let schema = reader.data_schema();
+        let filter = plan
+            .filter
+            .project_column_ref(|name| schema.index_of(name))?;
+        Ok(Self {
+            override_ids: None,
+            field_levels: reader.field_levels_cache(),
+            column_ids: reader.projected_schema.to_leaf_column_id_set(),
+            retained_indices: plan.retained_indices,
+            filter: prewhere_executor(&filter, func_ctx, max_block_size),
+            reader,
+        })
+    }
+
+    pub(super) fn read_ids(&self) -> &HashSet<ColumnId> {
         self.override_ids.as_ref().unwrap_or(&self.column_ids)
     }
 }
 
-struct EarlyStagePlan {
+#[derive(Clone)]
+pub(super) struct EarlyStagePlan {
     /// The columns of the early stage.
-    projection: Projection,
+    pub(super) projection: Projection,
     /// Offsets in `projection` of the early columns that are kept after the early stage.
     retained_indices: BTreeSet<FieldIndex>,
     filter: Expr<String>,
     conjuncts: usize,
 }
 
-/// The early stage of a prewhere, if it has one: the longest prefix of the conjuncts that
-/// leaves some prewhere columns to the later stage. `None` if the first conjunct already
-/// reads all of them.
-fn plan_early_stage(
+/// Group the sorted predicates before assigning the last decode group to Late.
+pub(super) fn plan_early_stage(
     prewhere_info: &PrewhereInfo,
     schema: &databend_common_expression::TableSchema,
     runtime_filter_columns: &[&String],
     preread_projection: &Projection,
     part: Option<&FuseBlockPartInfo>,
+    io: Option<(Option<&Projection>, &HashMap<ColumnId, u64>)>,
 ) -> Result<Option<EarlyPlan>> {
     let (
         Projection::Columns(pre_columns),
@@ -222,6 +248,15 @@ fn plan_early_stage(
     if !filter.is_deterministic(&BUILTIN_FUNCTIONS) {
         return Ok(None);
     }
+    // The decode reader may read only lengths for non-output filter columns.
+    // Do not split those columns into a different physical reader.
+    let io = io.filter(|_| {
+        !length_only::length_only_columns(&filter).any(|name| {
+            schema
+                .column_with_name(&name)
+                .is_some_and(|(i, _)| !output_columns.contains(&i))
+        })
+    });
 
     // The early conjuncts are a prefix, so that the conjuncts are evaluated in their order: a
     // conjunct may fail on rows an earlier one rejects (e.g. `b <> 0 AND 3 / b = 1`). Internal
@@ -232,51 +267,56 @@ fn plan_early_stage(
         let (index, _) = schema.column_with_name(name)?;
         pre_columns.contains(&index).then_some(index)
     };
-    let mut early_columns = BTreeSet::new();
-    let mut prefix = 0;
-    for conjunct in &conjuncts {
-        let refs = conjunct.column_refs();
-        let Some(new_columns) = refs.keys().try_fold(0, |count, name| {
-            let index = column_index(name)?;
-            Some(count + usize::from(!early_columns.contains(&index)))
-        }) else {
-            break;
-        };
-        // Stop before a conjunct that would leave no prewhere column to the later stage.
-        if refs.is_empty() || early_columns.len() + new_columns == pre_columns.len() {
-            break;
-        }
-        early_columns.extend(refs.keys().filter_map(column_index));
-        prefix += 1;
-    }
-    if prefix == 0 {
-        return Ok(None);
-    }
-
-    let mut late_conjuncts = conjuncts.split_off(prefix);
+    let prefix = conjuncts
+        .iter()
+        .take_while(|expr| {
+            let refs = expr.column_refs();
+            !refs.is_empty() && refs.keys().all(|name| column_index(name).is_some())
+        })
+        .count();
     let stats = |ids: &[ColumnId]| {
         let [id] = ids else { return None };
         part?.columns_stat.as_ref()?.get(id)
     };
-    // Sample the first block once per reader. Only sort within the eligible prefix.
+    if prefix == 0 {
+        return Ok(None);
+    }
+    let bytes = |ids: &[ColumnId]| {
+        ids.iter()
+            .map(|id| match io {
+                Some((_, sizes)) => sizes.get(id).copied(),
+                None => Some(part?.columns_meta.get(id)?.offset_length().1),
+            })
+            .sum::<Option<u64>>()
+    };
+    // Sort the complete safe prefix before choosing the Decode/Late boundary.
     if let Some(part) = part
         && prefix > 1
     {
-        early::sort_predicates(&mut conjuncts, part.nums_rows as u64, |name| {
+        early::sort_predicates(&mut conjuncts[..prefix], part.nums_rows as u64, |name| {
             let ids = schema.field(column_index(name)?).leaf_column_ids();
-            let bytes = ids
-                .iter()
-                .map(|id| Some(part.columns_meta.get(id)?.offset_length().1))
-                .sum::<Option<u64>>()?;
-            Some((bytes, stats(&ids)))
+            Some((bytes(&ids)?, stats(&ids)))
         });
     }
-    let late_columns: HashSet<_> = late_conjuncts
+
+    let mut tail = conjuncts.split_off(prefix);
+    let late_columns: HashSet<_> = tail
         .iter()
         .flat_map(|expr| expr.column_refs().into_keys())
         .collect();
+    let sizes = match (io, part) {
+        (Some((Some(Projection::Columns(indices)), _)), Some(part))
+            if tail.is_empty() && prefix > 1 && part.column_groups.is_empty() =>
+        {
+            indices
+                .iter()
+                .map(|&index| Some((index, bytes(&schema.field(index).leaf_column_ids())?)))
+                .collect::<Option<HashMap<_, _>>>()
+        }
+        _ => None,
+    };
     // `remain_columns` can contain physical sources of virtual output columns.
-    let stages = split_early(
+    let (mut stages, first_stages) = split_stages(
         conjuncts,
         column_index,
         |index| {
@@ -293,12 +333,24 @@ fn plan_early_stage(
                 })
             })
         },
-        &mut late_conjuncts,
+        sizes.as_ref(),
     )?;
-    let late_filter = (!late_conjuncts.is_empty())
-        .then(|| conjunction(late_conjuncts))
-        .transpose()?;
-    Ok(Some((stages, late_filter)))
+    // A runtime-filter-only column or an unstageable suffix may already need
+    // a separate decode. Otherwise the last group is the prewhere reader's.
+    let grouped_columns: usize = stages.iter().map(|stage| stage.projection.len()).sum();
+    if grouped_columns == pre_columns.len() {
+        let last = stages.pop().unwrap();
+        if stages.is_empty() {
+            return Ok(None);
+        }
+        tail.insert(0, last.filter);
+    }
+    let late_filter = (!tail.is_empty()).then(|| conjunction(tail)).transpose()?;
+    Ok(Some(EarlyPlan {
+        stages,
+        first_stages,
+        late: late_filter,
+    }))
 }
 
 /// Scan workload of one block, measured before prewhere and runtime filters
@@ -413,6 +465,7 @@ impl ReadState {
             condition_cache,
             block_reader,
             Some(part),
+            None,
         )
     }
 
@@ -426,16 +479,17 @@ impl ReadState {
         scan_id: usize,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, None, false, block_reader, None)
+        Self::new(ctx, scan_id, None, false, block_reader, None, None)
     }
 
-    fn new(
+    pub(super) fn new(
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         prewhere_info: Option<&PrewhereInfo>,
         condition_cache: bool,
         block_reader: Arc<BlockReader>,
         first_part: Option<&FuseBlockPartInfo>,
+        shared: Option<&EarlyPlan>,
     ) -> Result<Self> {
         let runtime_filters_on_read_columns = first_part.is_none();
         let prewhere_selectivity_threshold =
@@ -449,7 +503,12 @@ impl ReadState {
                 && (!runtime_filters_on_read_columns
                     || runtime_filter_column_is_read(&block_reader, n))
         };
-        let all_rf = ctx.get_runtime_filters(scan_id);
+        // A late runtime filter cannot change a projection already used for split IO.
+        let all_rf = if shared.is_some_and(|plan| plan.first_stages.is_some()) {
+            Vec::new()
+        } else {
+            ctx.get_runtime_filters(scan_id)
+        };
         let exact_usable = |e: &RuntimeFilterEntry| {
             e.exact.as_ref().is_some_and(|x| {
                 !x.probe_exprs.is_empty()
@@ -531,18 +590,25 @@ impl ReadState {
                 if !use_single_prewhere_reader
                     && matches!(block_reader.projection, Projection::Columns(_)) =>
             {
-                plan_early_stage(
-                    prewhere_info,
-                    original_schema,
-                    &runtime_filter_column_names,
-                    &preread_projection,
-                    first_part,
-                )?
+                if let Some(plan) = shared
+                    && runtime_filter_entries.is_empty()
+                {
+                    Some(plan.clone())
+                } else {
+                    plan_early_stage(
+                        prewhere_info,
+                        original_schema,
+                        &runtime_filter_column_names,
+                        &preread_projection,
+                        first_part,
+                        None,
+                    )?
+                }
             }
             _ => None,
         };
         let (plans, late_filter) = match staged {
-            Some((plans, filter)) => (plans, Some(filter)),
+            Some(plan) => (plan.stages, Some(plan.late)),
             None => (vec![], None),
         };
         for plan in &plans {
@@ -579,13 +645,11 @@ impl ReadState {
             });
         let mut early = Vec::with_capacity(plans.len());
         for plan in plans {
-            let reader = block_reader.change_projection(plan.projection)?;
-            let schema = reader.data_schema();
-            let filter = plan
-                .filter
-                .project_column_ref(|name| schema.index_of(name))?;
+            let stage = EarlyStage::create(&block_reader, plan, &func_ctx, max_block_size)?;
+            let schema = stage.reader.data_schema();
             prewhere_fields.extend(
-                plan.retained_indices
+                stage
+                    .retained_indices
                     .iter()
                     .map(|&offset| schema.fields()[offset].clone()),
             );
@@ -596,19 +660,12 @@ impl ReadState {
                     .filter(|field| {
                         schema
                             .column_with_name(field.name())
-                            .is_none_or(|(offset, _)| plan.retained_indices.contains(&offset))
+                            .is_none_or(|(offset, _)| stage.retained_indices.contains(&offset))
                     })
                     .cloned()
                     .collect(),
             );
-            early.push(EarlyStage {
-                override_ids: None,
-                field_levels: reader.field_levels_cache(),
-                column_ids: reader.projected_schema.to_leaf_column_id_set(),
-                retained_indices: plan.retained_indices,
-                filter: prewhere_executor(&filter, &func_ctx, max_block_size),
-                reader,
-            });
+            early.push(stage);
         }
         // Order matches the block: newly decoded late columns, followed by retained early columns.
         let prewhere_schema = DataSchema::new(prewhere_fields);
@@ -718,6 +775,7 @@ impl ReadState {
         no_output_columns: bool,
         condition: Option<&CachedCondition>,
         io_skipped: bool,
+        evaluated: Option<EarlyBatchesOutput>,
     ) -> Result<ReadStateOutput> {
         // The condition cache entry of the block, looked up before it was read: the rows where
         // the filter can select rows, or exactly the rows it selects. Without an entry of the
@@ -823,7 +881,10 @@ impl ReadState {
             part,
             &mut columns_chunks,
             ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
-            cached_rows,
+            evaluated.unwrap_or(EarlyBatchesOutput {
+                selection: cached_rows,
+                ..Default::default()
+            }),
             exact,
             self.prewhere_selectivity_threshold,
             None,
@@ -1016,6 +1077,7 @@ impl ReadState {
         part: &FuseBlockPartInfo,
         no_output_columns: bool,
         need_row_offsets: bool,
+        evaluated: &mut Option<EarlyBatchesOutput>,
     ) -> Result<std::result::Result<BlockBatches, HashMap<ColumnId, DataItem<'a>>>> {
         let [ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
         let pre_ids = ov_pre.as_ref().unwrap_or(&self.pre_column_ids);
@@ -1025,8 +1087,9 @@ impl ReadState {
             reader.can_parquet_batches()
                 && column_ids.iter().any(|id| columns_chunks.contains_key(id))
         };
+        let completed = evaluated.as_ref().map_or(0, |output| output.completed);
         let can_pre = || {
-            self.early
+            self.early[completed..]
                 .iter()
                 .all(|e| can_batch(&e.reader, e.read_ids()))
                 && can_batch(&self.pre_reader, pre_ids)
@@ -1056,7 +1119,7 @@ impl ReadState {
             part,
             &mut columns_chunks,
             shared_ids,
-            None,
+            evaluated.take().unwrap_or_default(),
             false,
             self.prewhere_selectivity_threshold,
             Some(self.batch_rows),
@@ -1275,8 +1338,10 @@ impl ReadState {
     }
 }
 
-struct EarlyBatchesOutput {
-    selection: Option<Bitmap>,
+#[derive(Default)]
+pub struct EarlyBatchesOutput {
+    completed: usize,
+    pub(super) selection: Option<Bitmap>,
     retained: Option<BlockQueue>,
     bytes: usize,
 }
@@ -1669,6 +1734,7 @@ fn start_pre_stage(
         selection,
         retained,
         bytes: early_bytes,
+        ..
     } = early;
     if let Some(selection) = selection {
         if selection.null_count() == selection.len() {
@@ -2890,8 +2956,12 @@ mod tests {
         };
         let mut preread = Projection::from_column_names(&schema, runtime_filter_columns).unwrap();
         preread.merge(&info.prewhere_columns);
-        let (plans, late_filter) =
-            plan_early_stage(&info, &schema, runtime_filter_columns, &preread, None).unwrap()?;
+        let EarlyPlan {
+            stages: plans,
+            late: late_filter,
+            ..
+        } = plan_early_stage(&info, &schema, runtime_filter_columns, &preread, None, None)
+            .unwrap()?;
         let mut names = Vec::new();
         let mut retained = Vec::new();
         for plan in plans {
@@ -2920,14 +2990,15 @@ mod tests {
         };
         let index = |name: &String| "abcdefg".find(name);
         let widths = |names: &[&str]| {
-            super::early::split_early(
+            super::early::split_stages(
                 names.iter().map(|name| predicate(name)).collect(),
                 index,
                 |_| false,
                 |_| true,
-                &mut Vec::new(),
+                None,
             )
             .unwrap()
+            .0
             .into_iter()
             .map(|stage| stage.conjuncts)
             .collect::<Vec<_>>()
@@ -2987,12 +3058,11 @@ mod tests {
 
         // With an exact sum, a rare 1 outweighs the higher byte cost.
         let rare = flag.with_sum(Some(Scalar::Number(1_i64.into())));
-        // [a] [b,c] [d,e,f,g] | h: weak groups join the next strong group or Late.
+        // The final group absorbs any preceding weak groups.
         let grouped = |ones: i64, strong_tail: bool| {
             let common = ColumnStatistics::new(num(0), num(1), 0, 0, Some(2))
                 .with_sum(Some(Scalar::Number(ones.into())));
-            let mut late = vec![predicate("h")];
-            let stages = super::early::split_early(
+            let (stages, _) = super::early::split_stages(
                 ["a", "b", "c", "d", "e", "f", "g"].map(predicate).to_vec(),
                 index,
                 |i| i == 2,
@@ -3003,24 +3073,16 @@ mod tests {
                         _ => None,
                     })
                 },
-                &mut late,
+                None,
             )
             .unwrap();
-            if stages.len() > 1 {
-                assert_eq!(stages[1].retained_indices, BTreeSet::from([1]));
-            }
-            (stages.iter().map(|s| s.conjuncts).collect::<Vec<_>>(), late)
+            assert_eq!(stages[1].retained_indices, BTreeSet::from([1]));
+            stages.iter().map(|s| s.conjuncts).collect::<Vec<_>>()
         };
-        assert_eq!(grouped(99, true), (vec![1, 6], vec![predicate("h")]));
-        assert_eq!(
-            grouped(51, false),
-            (
-                vec![1],
-                ["b", "c", "d", "e", "f", "g", "h"].map(predicate).to_vec()
-            )
-        );
-        assert_eq!(grouped(50, false).0, [1, 2]);
-        assert_eq!(grouped(1, true).0, [1, 2, 4]);
+        assert_eq!(grouped(99, true), [1, 6]);
+        assert_eq!(grouped(51, false), [1, 6]);
+        assert_eq!(grouped(50, false), [1, 2, 4]);
+        assert_eq!(grouped(1, true), [1, 2, 4]);
         super::early::sort_predicates(&mut predicates, 100, |name| match name.as_str() {
             "a" => Some((10, Some(&rare))),
             "b" => Some((15, Some(&wide))),
@@ -3045,6 +3107,38 @@ mod tests {
             Some((if name == "a" { 10 } else { 20 }, None))
         });
         assert_eq!(predicates[0], like("b"));
+        // The last predicate participates in sorting, but column size alone
+        // does not split the second group into two decode stages.
+        let mut sorted = [call("not", &[like("a")]), like("b"), predicate("c")];
+        super::early::sort_predicates(&mut sorted, 100, |name| {
+            Some((if name == "c" { 1 } else { 20 }, None))
+        });
+        assert_eq!(sorted, [
+            like("b"),
+            predicate("c"),
+            call("not", &[like("a")])
+        ]);
+        let (stages, _) =
+            super::early::split_stages(sorted.to_vec(), index, |_| false, |_| false, None).unwrap();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[1].conjuncts, 2);
+
+        // Move the only boundary from [b] [c, a] to [b, c] [a].
+        let sizes = HashMap::from([(0, 1386), (1, 902), (2, 230), (3, 249)]);
+        let (stages, first) = super::early::split_stages(
+            sorted.to_vec(),
+            index,
+            |i| i == 2,
+            |expr| *expr == like("b"),
+            Some(&sizes),
+        )
+        .unwrap();
+        assert_eq!(first, Some(1));
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].filter, conjunction(sorted[..2].to_vec()).unwrap());
+        assert_eq!(stages[0].retained_indices, BTreeSet::from([1]));
+        assert_eq!(stages[1].filter, call("not", &[like("a")]));
+
         let all_null = ColumnStatistics::new(Scalar::Null, Scalar::Null, 100, 0, None);
         super::early::sort_predicates(&mut predicates, 100, |name| {
             Some((10, (name == "a").then_some(&all_null)))
@@ -3087,15 +3181,12 @@ mod tests {
             Some((only_a.clone(), vec![], vec!["b".to_string()]))
         );
 
-        // Also keep columns shared with a late conjunct.
+        // Reusing a in the last predicate extends the first group through the
+        // entire filter. A single group runs directly in the prewhere reader.
         let a_plus_s = call("gt", &[call("plus", &[a.clone(), s.clone()]), int(0)]);
         assert_eq!(
             plan(filter(&[a_eq.clone(), b_gt.clone(), a_plus_s]), &[2], &[]),
-            Some((only_a.clone(), only_a, vec![
-                "a".to_string(),
-                "b".to_string(),
-                "s".to_string()
-            ]))
+            None
         );
         // A new runtime filter column is enough to justify a late read.
         assert_eq!(

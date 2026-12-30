@@ -33,6 +33,7 @@ use databend_storages_common_table_meta::meta::TableSnapshot;
 use crate::FuseLazyPartInfo;
 use crate::FuseTable;
 use crate::SegmentLocation;
+use crate::fuse_part::ColumnSizes;
 use crate::io::BlockReader;
 use crate::io::VirtualColumnReader;
 use crate::operations::read::build_fuse_source_pipeline;
@@ -163,7 +164,7 @@ impl FuseTable {
         pipeline: &mut Pipeline,
     ) -> Result<()> {
         self.check_format_supported()?;
-        let Some(receiver) = self.pruned_result_receiver.lock().take() else {
+        let Some((receiver, _)) = self.pruned_result_receiver.lock().take() else {
             return match plan.parts.is_empty() {
                 true => pipeline.add_source(EmptySource::create, 1),
                 false => Err(ErrorCode::Internal(
@@ -202,6 +203,7 @@ impl FuseTable {
             max_io_requests,
             plan,
             virtual_reader,
+            None,
             true,
         )
     }
@@ -258,6 +260,11 @@ impl FuseTable {
             let push_downs = plan.push_downs.clone();
             let ctx = ctx.clone();
             let (tx, rx) = async_channel::bounded(max_io_requests);
+            let sizes = push_downs
+                .as_ref()
+                .and_then(|p| p.prewhere.as_ref())
+                .map(|_| ColumnSizes::default());
+            let sample = sizes.clone();
             pipeline.set_on_init(move || {
                 // We cannot use the runtime associated with the query to avoid increasing its lifetime.
                 GlobalIORuntime::instance().spawn(async move {
@@ -278,6 +285,9 @@ impl FuseTable {
                             .await
                         {
                             Ok((_, partitions, _)) => {
+                                if let Some(sizes) = sample {
+                                    sizes.observe(&partitions.partitions);
+                                }
                                 for part in partitions.partitions {
                                     // the sql may be killed or early stop, ignore the error
                                     if let Err(_e) = tx.send(Ok(part)).await {
@@ -300,7 +310,7 @@ impl FuseTable {
 
                 Ok(())
             });
-            Some(rx)
+            Some((rx, sizes))
         } else {
             self.pruned_result_receiver.lock().take()
         };

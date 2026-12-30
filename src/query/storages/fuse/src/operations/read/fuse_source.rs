@@ -41,6 +41,7 @@ use super::read_data_transform::ReadDataTransform;
 use super::two_phase_rf::TwoPhaseRfGate;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
+use crate::fuse_part::ColumnSizes;
 use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::BlockReader;
 use crate::io::VirtualColumnReader;
@@ -61,8 +62,9 @@ pub fn build_fuse_source_pipeline(
     plan: &DataSourcePlan,
     mut max_io_requests: usize,
     virtual_reader: Arc<Option<VirtualColumnReader>>,
-    receiver: Option<Receiver<Result<PartInfoPtr>>>,
+    receiver: crate::fuse_table::PartInfoReceiver,
 ) -> Result<()> {
+    let (receiver, column_sizes) = receiver.unzip();
     let original_max_io_requests = max_io_requests;
     (max_threads, max_io_requests) = adjust_threads_and_request(max_threads, max_io_requests, plan);
 
@@ -88,6 +90,7 @@ pub fn build_fuse_source_pipeline(
         original_max_io_requests,
         plan,
         virtual_reader,
+        column_sizes.flatten(),
         false,
     )
 }
@@ -143,6 +146,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     original_max_io_requests: usize,
     plan: &DataSourcePlan,
     virtual_reader: Arc<Option<VirtualColumnReader>>,
+    column_sizes: Option<ColumnSizes>,
     record_partitions: bool,
 ) -> Result<()> {
     pipeline.try_resize(max_io_requests)?;
@@ -205,6 +209,27 @@ pub(crate) fn build_fuse_read_transform_pipeline(
         None
     };
     let two_phase_rf_gate = Arc::new(TwoPhaseRfGate::default());
+    let shared = if let Some(info) = prewhere_info
+        && bounded.is_none()
+        && ctx.get_runtime_filter_ready(plan.scan_id).is_empty()
+        && ctx.get_runtime_scan_filters(plan.scan_id).is_empty()
+        && virtual_reader.is_none()
+        && block_reader.can_parquet_batches()
+        && block_reader.length_only_columns().is_empty()
+        && ctx.get_settings().get_prewhere_selectivity_threshold()? != 0
+    {
+        let sizes = column_sizes.unwrap_or_default();
+        if !record_partitions && plan.parts.partitions_type() == PartInfoType::BlockLevel {
+            sizes.observe(&plan.parts.partitions);
+        }
+        Some(Arc::new(super::two_phase_prewhere::SharedPlan::new(
+            info.clone(),
+            sizes,
+            max_io_requests,
+        )))
+    } else {
+        None
+    };
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,
@@ -215,6 +240,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             read_block_context.clone(),
             all_true_read_block_context.clone(),
             two_phase_rf_gate.clone(),
+            shared.clone(),
             record_partitions,
             prewhere_info,
             condition_cache,
@@ -247,6 +273,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
                     block_reader.clone(),
                     plan,
                     bounded.clone(),
+                    shared.clone(),
                     transform_input,
                     transform_output,
                     virtual_reader.clone(),

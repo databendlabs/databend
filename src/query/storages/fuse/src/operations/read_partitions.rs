@@ -97,6 +97,7 @@ use sha2::Sha256;
 use crate::FuseLazyPartInfo;
 use crate::FuseSegmentFormat;
 use crate::FuseTable;
+use crate::fuse_part::ColumnSizes;
 use crate::fuse_part::FuseBlockPartInfo;
 use crate::fuse_part::PartColumnGroup;
 use crate::io::BloomIndexRebuilder;
@@ -518,7 +519,13 @@ impl FuseTable {
         let push_downs = plan.push_downs.clone();
         let max_io_requests = self.adjust_io_request(&ctx)?;
         let (part_info_tx, part_info_rx) = async_channel::bounded(max_io_requests);
-        self.pruned_result_receiver.lock().replace(part_info_rx);
+        let column_sizes = push_downs
+            .as_ref()
+            .and_then(|p| p.prewhere.as_ref())
+            .map(|_| ColumnSizes::default());
+        self.pruned_result_receiver
+            .lock()
+            .replace((part_info_rx, column_sizes.clone()));
 
         // If we can get the pruning result from cache, we don't need to prune again, but need sent
         // the parts to the next pipeline
@@ -538,6 +545,9 @@ impl FuseTable {
                 ctx.set_pruned_partitions_stats(plan_id, stat);
                 let sender = part_info_tx.clone();
                 info!("Retrieved pruning result from cache");
+                if let Some(sizes) = &column_sizes {
+                    sizes.observe(&part.partitions);
+                }
                 source_pipeline.set_on_init(move || {
                     // We cannot use the runtime associated with the query to avoid increasing its lifetime.
                     // Sending only awaits the bounded channel, it does not block the runtime.
@@ -588,6 +598,7 @@ impl FuseTable {
                     derterministic_cache_key,
                     partitions_total,
                     plan_id,
+                    column_sizes,
                 )?;
             }
             FuseSegmentFormat::Column => {
@@ -774,6 +785,7 @@ impl FuseTable {
         derterministic_cache_key: Option<String>,
         partitions_total: usize,
         plan_id: u32,
+        column_sizes: Option<ColumnSizes>,
     ) -> Result<()> {
         // Every stage of this pipeline works on whole segments, so there is no
         // point in having more processors than segments to prune on this node:
@@ -939,6 +951,7 @@ impl FuseTable {
             pruner.clone(),
             self.data_metrics.clone(),
             partitions_total,
+            column_sizes,
         ));
         prune_pipeline.add_sink(|input| {
             SendPartInfoSink::create(

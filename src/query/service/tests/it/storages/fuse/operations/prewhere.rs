@@ -86,10 +86,11 @@ async fn test_low_yield_bloom_skips_second_probe_block() -> Result<()> {
         ctx,
         block_reader,
         scan_id,
+        part,
         ..
     } = prepare_prewhere_data().await?;
     let _ = _fixture;
-    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
+    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader, &part)?;
     state.runtime_filters.truncate(1);
     let filter = &mut state.runtime_filters[0];
     filter.kind = RuntimeFilterPredicateRef::Bloom {
@@ -127,10 +128,11 @@ async fn test_adaptive_bloom_keeps_current_bitmap_and_other_filter() -> Result<(
         ctx,
         block_reader,
         scan_id,
+        part,
         ..
     } = prepare_prewhere_data().await?;
     let _ = _fixture;
-    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
+    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader, &part)?;
     for (filter, value) in state.runtime_filters.iter_mut().zip([1, 2]) {
         filter.kind = RuntimeFilterPredicateRef::Bloom {
             probe_expr: Expr::ColumnRef(ColumnRef {
@@ -192,6 +194,7 @@ async fn run_prewhere_test_with_threshold(
         Some(&prewhere_info),
         false,
         block_reader.clone(),
+        &part,
     )?;
     assert_eq!(read_state.use_single_prewhere_reader, expect_single_reader);
     if !expect_single_reader {
@@ -207,7 +210,14 @@ async fn run_prewhere_test_with_threshold(
         block: data_block,
         bitmap_selection,
         scan_stats,
-    } = read_state.deserialize_and_filter(column_chunks.clone(), &part, false, None, false)?;
+    } = read_state.deserialize_and_filter(
+        column_chunks.clone(),
+        &part,
+        false,
+        None,
+        false,
+        None,
+    )?;
 
     // Scan statistics describe the whole block that was read and decoded,
     // not the single row left after prewhere and runtime filters. All five
@@ -669,8 +679,9 @@ async fn test_read_state_composite_exact_and_single_column_bloom_fallback() -> R
         Projection::Columns(vec![0, 1, 2]),
         CachePolicy::BYPASS,
     )?;
-    let mut full_state = ReadState::create(ctx.clone(), 202, None, false, full_rdr)?;
-    let res_full = full_state.deserialize_and_filter(chunks.clone(), &part, false, None, false)?;
+    let mut full_state = ReadState::create(ctx.clone(), 202, None, false, full_rdr, &part)?;
+    let res_full =
+        full_state.deserialize_and_filter(chunks.clone(), &part, false, None, false, None)?;
     assert_eq!(res_full.block.num_rows(), 1);
     assert_eq!(stats_k2.snapshot().bloom_rows_checked, 0);
 
@@ -689,7 +700,8 @@ async fn test_read_state_composite_exact_and_single_column_bloom_fallback() -> R
         .into_iter()
         .filter(|(cid, _)| *cid == 0 || *cid == 2)
         .collect();
-    let res_partial = partial_state.deserialize_and_filter(only_k1_v, &part, false, None, false)?;
+    let res_partial =
+        partial_state.deserialize_and_filter(only_k1_v, &part, false, None, false, None)?;
     assert_eq!(res_partial.block.num_rows(), 2);
     Ok(())
 }
@@ -787,8 +799,8 @@ async fn test_sparse_row_selection_compacts_string_view_buffers() -> Result<()> 
         Projection::Columns(vec![0, 1]),
         CachePolicy::BYPASS,
     )?;
-    let mut state = ReadState::create(ctx, 0, Some(&prewhere_info), false, reader)?;
-    let out = state.deserialize_and_filter(chunks, &part, false, None, false)?;
+    let mut state = ReadState::create(ctx, 0, Some(&prewhere_info), false, reader, &part)?;
+    let out = state.deserialize_and_filter(chunks, &part, false, None, false, None)?;
     assert_eq!(out.block.num_rows(), 200);
     let out_string_bytes = out.block.get_by_offset(1).memory_size();
     assert!(

@@ -23,6 +23,41 @@ use indexmap::IndexMap;
 
 use super::*;
 
+/// Furthest predicate boundary within half the projected compressed bytes.
+/// Charge each column once and never cut across its last use.
+fn io_position(
+    spans: &IndexMap<usize, std::ops::Range<usize>>,
+    sizes: &HashMap<usize, u64>,
+) -> Option<usize> {
+    let mut budget = sizes
+        .values()
+        .try_fold(0u64, |acc, &n| acc.checked_add(n))?
+        / 2;
+    let mut last_use = 0;
+    let mut pos = None;
+    for (&index, span) in spans {
+        if span.start >= last_use && last_use > 0 {
+            pos = Some(span.start);
+        }
+        let Some(left) = budget.checked_sub(*sizes.get(&index)?) else {
+            break;
+        };
+        budget = left;
+        last_use = last_use.max(span.end);
+    }
+    pos
+}
+
+/// Move one internal decode boundary instead of adding a stage. On ties
+/// move the later boundary, preserving the earlier filtering opportunity.
+fn align_io_boundary(cuts: &mut [usize], pos: usize) -> Option<usize> {
+    let index = (0..cuts.len())
+        .rev()
+        .min_by_key(|&i| cuts[i].abs_diff(pos))?;
+    cuts[index] = pos;
+    Some(index + 1)
+}
+
 /// Start with one predicate and double the target width (1, 2, 4, ...)
 /// so later columns benefit from early filtering. Extend each cut through
 /// the last use of each column to avoid decoding it twice.
@@ -30,13 +65,13 @@ use super::*;
 /// For example, `[a > 1, b > 2, a < 5, c > 3]` initially cuts after `a > 1`.
 /// Since `a` is used again, the first stage evaluates all three predicates
 /// on `a` and `b`. The second evaluates `c > 3` on the surviving rows.
-pub(super) fn split_early(
+pub(super) fn split_stages(
     conjuncts: Vec<Expr<String>>,
     column_index: impl Fn(&String) -> Option<usize>,
     retain: impl Fn(usize) -> bool,
     valuable: impl Fn(&Expr<String>) -> bool,
-    late: &mut Vec<Expr<String>>,
-) -> Result<Vec<EarlyStagePlan>> {
+    sizes: Option<&HashMap<usize, u64>>,
+) -> Result<(Vec<EarlyStagePlan>, Option<usize>)> {
     // Insertion order is first-use order, so each column is consumed once.
     let mut spans = IndexMap::new();
     for (i, expr) in conjuncts.iter().enumerate() {
@@ -46,48 +81,55 @@ pub(super) fn split_early(
             spans.entry(index).or_insert(i..i + 1).end = i + 1;
         }
     }
-    let mut spans = spans.into_iter().peekable();
-    let mut stages = Vec::new();
+    let mut cuts = Vec::new();
+    let mut uses = spans.values().peekable();
     let total = conjuncts.len();
-    let mut exprs = conjuncts.into_iter();
-    let mut start = 0;
     let mut width = 1;
     let mut end = 0;
-    let mut indices = Vec::new();
     while end < total {
         let next = end;
         end = (end + width).min(total);
         width *= 2;
-        while let Some((index, span)) = spans.next_if(|(_, span)| span.start < end) {
+        while let Some(span) = uses.next_if(|span| span.start < end) {
             end = end.max(span.end);
-            indices.push(index);
         }
-        // Skip weak cuts, not predicates: carry their columns into the next group.
-        let group = &exprs.as_slice()[next - start..end - start];
-        if !stages.is_empty() && !group.iter().any(&valuable) {
-            if end < total {
-                continue;
-            }
-            if !late.is_empty() {
-                late.splice(..0, exprs);
-                break;
-            }
+        // Skip weak cuts, not predicates. The final end is never movable.
+        if end < total && (cuts.is_empty() || conjuncts[next..end].iter().any(&valuable)) {
+            cuts.push(end);
         }
-        indices.sort_unstable();
-        let retained_indices = indices
+    }
+
+    let first_stages = sizes
+        .filter(|_| !cuts.is_empty() && conjuncts.first().is_some_and(&valuable))
+        .and_then(|sizes| io_position(&spans, sizes))
+        .and_then(|pos| align_io_boundary(&mut cuts, pos));
+    if total > 0 {
+        cuts.push(total);
+    }
+    let mut stages = Vec::with_capacity(cuts.len());
+    let mut spans = spans.into_iter().peekable();
+    let mut exprs = conjuncts.into_iter();
+    let mut start = 0;
+    for end in cuts {
+        let mut columns = Vec::new();
+        while let Some((index, _)) = spans.next_if(|(_, span)| span.start < end) {
+            columns.push(index);
+        }
+        columns.sort_unstable();
+        let retained_indices = columns
             .iter()
             .enumerate()
             .filter_map(|(i, &index)| retain(index).then_some(i))
             .collect();
         stages.push(EarlyStagePlan {
-            projection: Projection::Columns(std::mem::take(&mut indices)),
+            projection: Projection::Columns(columns),
             retained_indices,
             filter: conjunction(exprs.by_ref().take(end - start).collect())?,
             conjuncts: end - start,
         });
         start = end;
     }
-    Ok(stages)
+    Ok((stages, first_stages))
 }
 
 /// Determinism alone does not make reordering safe (e.g. a guarded division).
@@ -194,7 +236,7 @@ pub(super) fn halves_input<'a>(
         .any(|name| rejection(expr, stats(name), rows).is_some_and(|rate| rate >= 0.5))
 }
 
-/// Prefer more estimated rejected rows per compressed byte.
+/// Rank selective predicates by rejection per byte, then weak or unknown ones by size.
 pub(super) fn sort_predicates<'a>(
     predicates: &mut [Expr<String>],
     rows: u64,
@@ -203,39 +245,35 @@ pub(super) fn sort_predicates<'a>(
     for group in predicates.split_mut(|expr| !can_reorder(expr)) {
         group.sort_by_cached_key(|expr| {
             let mut bytes = 0u64;
-            let mut rejected = 0.5;
+            let mut rejected = None;
             for name in expr.column_refs().keys() {
                 let Some((size, stat)) = stats(name) else {
-                    return Reverse(F64::from(0.0));
+                    return (true, Reverse(F64::from(0.0)));
                 };
                 bytes = bytes.saturating_add(size);
                 if let Some(rate) = rejection(expr, stat, rows) {
-                    rejected = rate;
+                    rejected = Some(rate);
                 }
             }
-            let score = rejected / bytes.max(1) as f64;
-            Reverse(F64::from(score))
+            let strong = rejected.filter(|&rate| rate >= 0.5);
+            let score = strong.unwrap_or(1.0) / bytes.max(1) as f64;
+            (strong.is_none(), Reverse(F64::from(score)))
         });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn filter_early_stages(
+pub(in crate::operations::read) fn filter_early_stages(
     stages: &mut [EarlyStage],
     part: &FuseBlockPartInfo,
     chunks: &mut HashMap<ColumnId, DataItem>,
     shared: &HashSet<ColumnId>,
-    candidates: Option<Bitmap>,
+    mut output: EarlyBatchesOutput,
     exact: bool,
     threshold: u64,
     batch_rows: Option<usize>,
 ) -> Result<EarlyBatchesOutput> {
-    let mut output = EarlyBatchesOutput {
-        selection: candidates,
-        retained: None,
-        bytes: 0,
-    };
-    for (i, stage) in stages.iter_mut().enumerate() {
+    for (i, stage) in stages.iter_mut().enumerate().skip(output.completed) {
         let data = take_chunks(chunks, stage.read_ids(), shared);
         if output
             .selection
@@ -257,12 +295,42 @@ pub(super) fn filter_early_stages(
             pruned,
         )?;
     }
+    output.completed = stages.len();
     Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_align_io_boundary() {
+        for (pos, first, expected) in [
+            (3, 2, [1, 3, 7]),
+            (4, 2, [1, 4, 7]),
+            (5, 3, [1, 3, 5]),
+            (6, 3, [1, 3, 6]),
+            (9, 3, [1, 3, 9]),
+        ] {
+            let mut cuts = [1, 3, 7];
+            assert_eq!(align_io_boundary(&mut cuts, pos), Some(first));
+            assert_eq!(cuts, expected);
+        }
+        assert_eq!(align_io_boundary(&mut [], 1), None);
+    }
+
+    #[test]
+    fn test_io_position() {
+        let sizes = HashMap::from([(0, 10), (1, 20), (2, 30)]);
+        let spans = IndexMap::from([(0, 0..1), (1, 1..2), (2, 2..3)]);
+        assert_eq!(io_position(&spans, &sizes), Some(2));
+        let shared = IndexMap::from([(0, 0..3), (1, 1..2), (2, 2..3)]);
+        assert_eq!(io_position(&shared, &sizes), None);
+        let wide = HashMap::from([(0, 60), (1, 20), (2, 30)]);
+        assert_eq!(io_position(&spans, &wide), None);
+        let repeated = IndexMap::from([(0, 0..2), (1, 2..3), (2, 3..4)]);
+        assert_eq!(io_position(&repeated, &sizes), Some(3));
+    }
 
     #[test]
     fn test_integer_frequency() {

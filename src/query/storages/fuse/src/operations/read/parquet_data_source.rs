@@ -22,6 +22,7 @@ use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
 
 pub struct ParquetDataSource {
     pub data: BlockReadResult,
+    pub early: Option<super::read_state::EarlyBatchesOutput>,
     pub virtual_data: Option<VirtualBlockReadResult>,
     /// The condition cache entry of the block, see `condition_cache`.
     pub condition: Option<CachedCondition>,
@@ -37,6 +38,7 @@ impl ParquetDataSource {
         ParquetDataSource {
             data: BlockReadResult::merge(vec![]),
             virtual_data: None,
+            early: None,
             condition,
             io_skipped: true,
         }

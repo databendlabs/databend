@@ -93,6 +93,7 @@ impl ReadBlockContext {
                 virtual_data: None,
                 condition: None,
                 io_skipped: false,
+                early: None,
             });
         };
 
@@ -130,6 +131,7 @@ impl ReadBlockContext {
             virtual_data: virtual_source,
             condition: None,
             io_skipped: false,
+            early: None,
         })
     }
 

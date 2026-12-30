@@ -111,6 +111,7 @@ async fn apply_snapshot_pruning(
         cache_key,
         partitions_total,
         plan_id,
+        None,
     )?;
     prune_pipeline.set_max_threads(1);
 
@@ -432,7 +433,7 @@ async fn execute_lazy_prune_pipeline(
     fuse_table: &FuseTable,
     prune_pipeline: Pipeline,
 ) -> Result<Vec<PartInfoPtr>> {
-    let rx = fuse_table.pruned_result_receiver.lock().clone().unwrap();
+    let (rx, _) = fuse_table.pruned_result_receiver.lock().clone().unwrap();
     let executor =
         QueryPipelineExecutor::create(prune_pipeline, ExecutorSettings::try_create(ctx)?)?;
     executor.execute()?;
