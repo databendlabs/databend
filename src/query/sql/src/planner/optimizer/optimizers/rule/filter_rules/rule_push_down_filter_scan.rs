@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::FunctionContext;
 
 use crate::ColumnEntry;
 use crate::MetadataRef;
@@ -24,7 +25,7 @@ use crate::binder::ColumnBindingBuilder;
 use crate::match_op;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::SExpr;
-use crate::optimizer::optimizers::operator::EquivalentConstantsVisitor;
+use crate::optimizer::optimizers::operator::rewrite_filter_constants;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
@@ -38,16 +39,18 @@ pub struct RulePushDownFilterScan {
     id: RuleID,
     matchers: Vec<Matcher>,
     metadata: MetadataRef,
+    func_ctx: FunctionContext,
 }
 
 impl RulePushDownFilterScan {
-    pub fn new(metadata: MetadataRef) -> Self {
+    pub fn new(metadata: MetadataRef, func_ctx: FunctionContext) -> Self {
         Self {
             id: RuleID::PushDownFilterScan,
             // Input:  Filter -> Scan
             // Output: Preserve the original plan structure, but write Filter.predicates into Scan.push_down_predicates.
             matchers: vec![match_op!(Filter -> Scan)],
             metadata,
+            func_ctx,
         }
     }
 
@@ -138,7 +141,6 @@ impl RulePushDownFilterScan {
         let is_source_of_view = table_entries.iter().any(|t| t.is_source_of_view());
 
         let mut filtered_predicates = vec![];
-        let mut visitor = EquivalentConstantsVisitor::default();
         for predicate in predicates {
             let used_columns = predicate.used_columns();
             let mut contain_derived_column = false;
@@ -153,17 +155,16 @@ impl RulePushDownFilterScan {
                 }
             }
             if !contain_derived_column {
-                let mut predicate = Self::replace_predicate_column(
+                filtered_predicates.push(Self::replace_predicate_column(
                     predicate,
                     table_entries,
                     &column_entries,
                     is_source_of_view,
-                )?;
-                visitor.visit(&mut predicate)?;
-                filtered_predicates.push(predicate);
+                )?);
             }
         }
 
+        rewrite_filter_constants(&mut filtered_predicates, &self.func_ctx, |_| true);
         Ok(filtered_predicates)
     }
 }

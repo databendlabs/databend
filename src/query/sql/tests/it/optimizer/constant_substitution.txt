@@ -1,0 +1,126 @@
+=== scan_substitutes_exact_decimal_with_column_scale ===
+description: The Scan can evaluate the string conversion at 5.00, not at 5 or 5.0, regardless of conjunct order.
+sql: SELECT k FROM t WHERE to_string(x) = v AND x = 5.0
+optimized_plan:
+EvalScalar
+├── scalars: [t.k (#1) AS (#1), t.x (#0) AS (#3), t.v (#2) AS (#4)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(t.x (#0), 5.00), eq(CAST(5.00 AS String NULL), t.v (#2))]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== scan_reverses_integer_to_decimal_widening ===
+description: The Decimal equality identifies the original integer value without rounding.
+sql: SELECT k FROM t WHERE CAST(k AS DECIMAL(12, 2)) = 5.00 AND to_string(k) = v
+optimized_plan:
+EvalScalar
+├── scalars: [t.k (#1) AS (#1), t.v (#2) AS (#3)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(t.k (#1), 5), eq(CAST(5 AS String), t.v (#2))]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== scan_reverses_widened_range ===
+description: A reversed bound through exact widening becomes a direct lower bound on k.
+sql: SELECT k FROM t WHERE 2.00 < CAST(CAST(k AS BIGINT) AS DECIMAL(22, 2))
+optimized_plan:
+Scan
+├── table: default.t (#0)
+├── filters: [gt(t.k (#1), 2)]
+├── order by: []
+└── limit: NONE
+
+
+=== scan_does_not_round_the_comparison_literal ===
+description: The literal 5.001 does not identify any value at the column's scale.
+sql: SELECT k FROM t WHERE x = 5.001 AND to_string(x) = v
+optimized_plan:
+EvalScalar
+├── scalars: [t.k (#1) AS (#1), t.x (#0) AS (#3), t.v (#2) AS (#4)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(t.x (#0), 5.001), eq(CAST(t.x (#0) AS String NULL), t.v (#2))]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== scan_ignores_equality_through_lossy_cast ===
+description: The equality cannot determine x because multiple values round to 5.
+sql: SELECT k FROM t WHERE CAST(x AS DECIMAL(15, 0)) = 5 AND to_string(x) = v
+optimized_plan:
+EvalScalar
+├── scalars: [t.k (#1) AS (#1), t.x (#0) AS (#3), t.v (#2) AS (#4)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(CAST(t.x (#0) AS Decimal(15, 0) NULL), 5), eq(CAST(t.x (#0) AS String NULL), t.v (#2))]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== scan_ignores_equality_inside_or ===
+description: The first OR arm does not prove x equals 5 on every row kept by the filter.
+sql: SELECT k FROM t WHERE (x = 5 OR k = 2) AND to_string(x) = v
+optimized_plan:
+EvalScalar
+├── scalars: [t.k (#1) AS (#1), t.x (#0) AS (#3), t.v (#2) AS (#4)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(CAST(t.x (#0) AS String NULL), t.v (#2)), or_filters(eq(t.x (#0), 5), eq(t.k (#1), 2))]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== scan_leaves_a_fallible_consumer_unchanged ===
+description: The cast from String can fail on rows that have not yet been checked against k = 5.
+sql: SELECT k FROM t WHERE k = 5 AND CAST(v AS INT) > k
+optimized_plan:
+EvalScalar
+├── scalars: [t.k (#1) AS (#1), t.v (#2) AS (#3)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(t.k (#1), 5), gt(CAST(t.v (#2) AS Int32), t.k (#1))]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== scan_does_not_substitute_signed_zero ===
+description: Floating-point equality does not prove the sign bit of zero.
+sql: SELECT x FROM t WHERE x = 0.0::DOUBLE AND NOT same_stored_value(x, v)
+optimized_plan:
+EvalScalar
+├── scalars: [t.x (#0) AS (#0), t.v (#1) AS (#2)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(t.x (#0), 0), not(same_stored_value(t.x (#0), t.v (#1)))]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== inner_join_substitutes_before_classifying_the_predicate ===
+description: The mixed comparison becomes a predicate on u without changing the Decimal scale or the join key.
+sql: SELECT t.k FROM t JOIN u ON t.k = u.k WHERE x = 5 AND to_string(x) > u.v
+optimized_plan:
+EvalScalar
+├── scalars: [t.k (#1) AS (#1), u.k (#3) AS (#5), t.x (#0) AS (#6), u.v (#4) AS (#7)]
+└── Join(Inner)
+    ├── build keys: [u.k (#3)]
+    ├── probe keys: [t.k (#1)]
+    ├── other filters: []
+    ├── runtime filters: [#0: u.k (#3) -> t.k (#1)]
+    ├── Scan
+    │   ├── table: default.u (#1)
+    │   ├── filters: [gt(CAST(5.00 AS String NULL), u.v (#4))]
+    │   ├── order by: []
+    │   └── limit: NONE
+    └── Scan
+        ├── table: default.t (#0)
+        ├── filters: [eq(t.x (#0), 5.00)]
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: t.k (#1)]
+
+
