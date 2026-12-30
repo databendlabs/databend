@@ -740,39 +740,6 @@ impl DiskPool {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn test_reload_does_not_restore_an_evicted_key() {
-    use crate::DiskKey;
-    use crate::kinds::column;
-
-    let dir = tempfile::tempdir().unwrap();
-    let pool = DiskPool::new(Pool::Data, dir.path().to_owned(), 1000);
-    let rel = DiskKey::whole("block.parquet").rel_path(CacheKind::of::<column::Data>());
-    let path = dir.path().join(&rel);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, [0; 100]).unwrap();
-
-    let counts = pool.reload_with_metadata(|path| {
-        let meta = fs::metadata(path)?;
-        // A writer publishes and evicts this key before reload takes the index lock.
-        assert!(pool.reserve(&rel, 100).reserved);
-        pool.publish(rel.clone(), 100, 100, || Ok(()))?;
-        pool.delete(&pool.evict_bytes(100));
-        assert!(!path.exists());
-        Ok(meta)
-    });
-    assert_eq!(counts, (0, 0));
-    assert!(!pool.contains(&rel));
-    assert_eq!(pool.stats().bytes, 0);
-
-    // The tombstone is not a ban on subsequent writes or a later restart.
-    assert!(pool.reserve(&rel, 100).reserved);
-    pool.release(&rel, 100);
-    fs::write(&path, [0; 100]).unwrap();
-    assert_eq!(pool.reload(), (1, 0));
-}
-
 /// Deletes the files of `rels` under `root`, all of them; a file already gone is deleted.
 /// Fails with the first error and the files not deleted.
 fn remove_files(root: &Path, rels: &[String]) -> Result<(), (std::io::Error, HashSet<String>)> {
@@ -849,5 +816,45 @@ fn remove(path: &Path, deleted: &AtomicU64) {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!("[DiskCache] failed to remove {path:?}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::DiskPool;
+    use crate::CacheKind;
+    use crate::DiskKey;
+    use crate::Pool;
+    use crate::kinds::column;
+
+    #[test]
+    fn test_reload_does_not_restore_an_evicted_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = DiskPool::new(Pool::Data, dir.path().to_owned(), 1000);
+        let rel = DiskKey::whole("block.parquet").rel_path(CacheKind::of::<column::Data>());
+        let path = dir.path().join(&rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [0; 100]).unwrap();
+
+        let counts = pool.reload_with_metadata(|path| {
+            let meta = fs::metadata(path)?;
+            // A writer publishes and evicts this key before reload takes the index lock.
+            assert!(pool.reserve(&rel, 100).reserved);
+            pool.publish(rel.clone(), 100, 100, || Ok(()))?;
+            pool.delete(&pool.evict_bytes(100));
+            assert!(!path.exists());
+            Ok(meta)
+        });
+        assert_eq!(counts, (0, 0));
+        assert!(!pool.contains(&rel));
+        assert_eq!(pool.stats().bytes, 0);
+
+        // The tombstone is not a ban on subsequent writes or a later restart.
+        assert!(pool.reserve(&rel, 100).reserved);
+        pool.release(&rel, 100);
+        fs::write(&path, [0; 100]).unwrap();
+        assert_eq!(pool.reload(), (1, 0));
     }
 }
