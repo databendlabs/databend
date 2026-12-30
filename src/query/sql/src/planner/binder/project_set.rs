@@ -238,7 +238,7 @@ impl Binder {
         // TODO: Neither the async nor the runtime UDF rewriter visits ProjectSet.
         // Check `unnest([sleep(a)])` and `unnest([script_fn(a)])`: their arguments
         // need evaluation on the input side of this row expansion.
-        let project_set = ProjectSet { srfs };
+        let project_set = ProjectSet { srfs, outer: false };
         let new_expr = SExpr::create_unary(Arc::new(project_set.into()), Arc::new(child));
 
         Ok(new_expr)

@@ -1392,6 +1392,7 @@ impl Binder {
                     index: ordinal.index,
                     scalar: unnest.into(),
                 }],
+                outer: false,
             }))
     }
 

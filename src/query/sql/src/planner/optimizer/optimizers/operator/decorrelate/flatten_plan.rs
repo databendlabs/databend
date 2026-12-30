@@ -559,7 +559,10 @@ impl SubqueryDecorrelatorOptimizer {
                 .build_unary(EvalScalar {
                     items: scalar_items,
                 })
-                .build_unary(ProjectSet { srfs }),
+                .build_unary(ProjectSet {
+                    srfs,
+                    outer: project_set.outer,
+                }),
             derived_columns,
         ))
     }

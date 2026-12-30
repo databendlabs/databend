@@ -234,7 +234,7 @@ Sort
 ├── limit: [NONE]
 └── EvalScalar
     ├── scalars: [t_str.col1 (#0) AS (#0), get(1)(unnest(split(t.col2 (#1), ',')) (#2)) AS (#3)]
-    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(23..49), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(30..48), func_name: "split", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(36..37), column: ColumnBinding { database_name: None, table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "col2", column_name_lower: None, index: 1, data_type: Nullable(String), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(44..47), value: String(",") })] })] }), index: 2 }] })
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(23..49), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(30..48), func_name: "split", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(36..37), column: ColumnBinding { database_name: None, table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "col2", column_name_lower: None, index: 1, data_type: Nullable(String), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(44..47), value: String(",") })] })] }), index: 2 }], outer: false })
         └── Aggregate(Initial)
             ├── group items: [t_str.col1 (#0) AS (#0), t_str.col2 (#1) AS (#1)]
             ├── aggregate functions: []
@@ -262,7 +262,7 @@ Sort
         ├── aggregate functions: []
         └── EvalScalar
             ├── scalars: [t_str.col1 (#0) AS (#0), get(1)(unnest(split(t.col2 (#1), ',')) (#2)) AS (#3)]
-            └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(23..49), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(30..48), func_name: "split", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(36..37), column: ColumnBinding { database_name: None, table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "col2", column_name_lower: None, index: 1, data_type: Nullable(String), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(44..47), value: String(",") })] })] }), index: 2 }] })
+            └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(23..49), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(30..48), func_name: "split", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(36..37), column: ColumnBinding { database_name: None, table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "col2", column_name_lower: None, index: 1, data_type: Nullable(String), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(44..47), value: String(",") })] })] }), index: 2 }], outer: false })
                 └── Scan
                     ├── table: default.t_str (#0)
                     ├── filters: []
@@ -554,7 +554,7 @@ EvalScalar
     ├── aggregate functions: [count() AS (#3)]
     └── EvalScalar
         ├── scalars: [get(1)(unnest(array(t.a (#0))) (#1)) AS (#2)]
-        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(40..51), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(47..50), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(48..49), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(1), table_index: Some(0), column_name: "a", column_name_lower: None, index: 0, data_type: Nullable(Number(Int32)), visibility: Visible, virtual_expr: None, is_srf: false } })] })] }), index: 1 }] })
+        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(40..51), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(47..50), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(48..49), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(1), table_index: Some(0), column_name: "a", column_name_lower: None, index: 0, data_type: Nullable(Number(Int32)), visibility: Visible, virtual_expr: None, is_srf: false } })] })] }), index: 1 }], outer: false })
             └── Scan
                 ├── table: default.t (#0)
                 ├── filters: []
@@ -597,7 +597,7 @@ EvalScalar
     ├── aggregate functions: [count() AS (#3)]
     └── EvalScalar
         ├── scalars: [get(1)(unnest([0]) (#1)) AS (#2)]
-        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(40..51), func_name: "unnest", params: [], arguments: [ConstantExpr(ConstantExpr { span: Some(47..50), value: Array(UInt8([0])) })] }), index: 1 }] })
+        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(40..51), func_name: "unnest", params: [], arguments: [ConstantExpr(ConstantExpr { span: Some(47..50), value: Array(UInt8([0])) })] }), index: 1 }], outer: false })
             └── Scan
                 ├── table: default.t (#0)
                 ├── filters: []

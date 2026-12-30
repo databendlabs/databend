@@ -6,7 +6,7 @@ EvalScalar
 ├── scalars: [products.name (#0) AS (#0), get(1)(json_path_query(products.details (#1), '$.features.*') (#2)) AS (#3), json_path_query_first(products.details (#1), '$.features.*') AS (#4)]
 └── Filter
     ├── filters: [eq(products.name (#0), 'Laptop'), eq(json_path_query_first(products.details (#1), '$.features.*'), to_variant('16GB')), eq(get(1)(json_path_query(products.details (#1), '$.features.*') (#2)), to_variant('512GB'))]
-    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(13..53), func_name: "json_path_query", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(29..36), column: ColumnBinding { database_name: Some("default"), table_name: Some("products"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..52), value: String("$.features.*") })] }), index: 2 }] })
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(13..53), func_name: "json_path_query", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(29..36), column: ColumnBinding { database_name: Some("default"), table_name: Some("products"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..52), value: String("$.features.*") })] }), index: 2 }], outer: false })
         └── Scan
             ├── table: default.products (#0)
             ├── filters: []
@@ -18,10 +18,70 @@ EvalScalar
 ├── scalars: [products.name (#0) AS (#0), get(1)(json_path_query(products.details (#1), '$.features.*') (#2)) AS (#3), json_path_query_first(products.details (#1), '$.features.*') AS (#4), products.details (#1) AS (#5), json_path_query(products.details (#1), '$.features.*') (#2) AS (#6)]
 └── Filter
     ├── filters: [eq(get(1)(json_path_query(products.details (#1), '$.features.*') (#2)), to_variant('512GB'))]
-    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(13..53), func_name: "json_path_query", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(29..36), column: ColumnBinding { database_name: Some("default"), table_name: Some("products"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..52), value: String("$.features.*") })] }), index: 2 }] })
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(13..53), func_name: "json_path_query", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(29..36), column: ColumnBinding { database_name: Some("default"), table_name: Some("products"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..52), value: String("$.features.*") })] }), index: 2 }], outer: false })
         └── Scan
             ├── table: default.products (#0)
             ├── filters: [eq(products.name (#0), 'Laptop'), eq(json_path_query_first(products.details (#1), '$.features.*'), to_variant('16GB'))]
+            ├── order by: []
+            └── limit: NONE
+
+
+=== inner_join_lateral_table_function_condition ===
+description: The ON condition of an inner join with a lateral table function filters the ProjectSet, and its left side predicates push down.
+sql: SELECT p.name, f.key FROM products p JOIN LATERAL FLATTEN(input => p.details) f ON f.key = 'k' AND p.name = 'Laptop'
+raw_plan:
+EvalScalar
+├── scalars: [products.name (#0) AS (#0), key (#4) AS (#4)]
+└── Filter
+    ├── filters: [eq(key (#4), 'k'), eq(products.name (#0), 'Laptop')]
+    └── EvalScalar
+        ├── scalars: [get(1)(flatten(p.details (#1)) (#2)) AS (#3), get(2)(flatten(p.details (#1)) (#2)) AS (#4), get(3)(flatten(p.details (#1)) (#2)) AS (#5), get(4)(flatten(p.details (#1)) (#2)) AS (#6), get(5)(flatten(p.details (#1)) (#2)) AS (#7), get(6)(flatten(p.details (#1)) (#2)) AS (#8)]
+        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(42..79), func_name: "flatten", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(67..68), column: ColumnBinding { database_name: None, table_name: Some("p"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 2 }], outer: false })
+            └── Scan
+                ├── table: default.products (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+optimized_plan:
+EvalScalar
+├── scalars: [products.name (#0) AS (#0), get(1)(flatten(p.details (#1)) (#2)) AS (#3), get(2)(flatten(p.details (#1)) (#2)) AS (#4), get(3)(flatten(p.details (#1)) (#2)) AS (#5), get(4)(flatten(p.details (#1)) (#2)) AS (#6), get(5)(flatten(p.details (#1)) (#2)) AS (#7), get(6)(flatten(p.details (#1)) (#2)) AS (#8)]
+└── Filter
+    ├── filters: [eq(get(2)(flatten(p.details (#1)) (#2)), 'k')]
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(42..79), func_name: "flatten", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(67..68), column: ColumnBinding { database_name: None, table_name: Some("p"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 2 }], outer: false })
+        └── Scan
+            ├── table: default.products (#0)
+            ├── filters: [eq(products.name (#0), 'Laptop')]
+            ├── order by: []
+            └── limit: NONE
+
+
+=== left_join_lateral_table_function ===
+description: LEFT JOIN with a lateral table function is an outer ProjectSet, and a predicate on the function output stays above it.
+sql: SELECT p.name, f.key FROM products p LEFT JOIN LATERAL FLATTEN(input => p.details) f ON TRUE WHERE f.key IS NULL AND p.name = 'Laptop'
+raw_plan:
+EvalScalar
+├── scalars: [products.name (#0) AS (#0), key (#4) AS (#4)]
+└── Filter
+    ├── filters: [not(is_not_null(key (#4))), eq(products.name (#0), 'Laptop')]
+    └── EvalScalar
+        ├── scalars: [get(1)(flatten(p.details (#1)) (#2)) AS (#3), get(2)(flatten(p.details (#1)) (#2)) AS (#4), get(3)(flatten(p.details (#1)) (#2)) AS (#5), get(4)(flatten(p.details (#1)) (#2)) AS (#6), get(5)(flatten(p.details (#1)) (#2)) AS (#7), get(6)(flatten(p.details (#1)) (#2)) AS (#8)]
+        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(47..84), func_name: "flatten", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(72..73), column: ColumnBinding { database_name: None, table_name: Some("p"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 2 }], outer: true })
+            └── Scan
+                ├── table: default.products (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+optimized_plan:
+EvalScalar
+├── scalars: [products.name (#0) AS (#0), get(1)(flatten(p.details (#1)) (#2)) AS (#3), get(2)(flatten(p.details (#1)) (#2)) AS (#4), get(3)(flatten(p.details (#1)) (#2)) AS (#5), get(4)(flatten(p.details (#1)) (#2)) AS (#6), get(5)(flatten(p.details (#1)) (#2)) AS (#7), get(6)(flatten(p.details (#1)) (#2)) AS (#8)]
+└── Filter
+    ├── filters: [not(is_not_null(get(2)(flatten(p.details (#1)) (#2))))]
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(47..84), func_name: "flatten", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(72..73), column: ColumnBinding { database_name: None, table_name: Some("p"), column_position: Some(2), table_index: Some(0), column_name: "details", column_name_lower: None, index: 1, data_type: Nullable(Variant), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 2 }], outer: true })
+        └── Scan
+            ├── table: default.products (#0)
+            ├── filters: [eq(products.name (#0), 'Laptop')]
             ├── order by: []
             └── limit: NONE
 

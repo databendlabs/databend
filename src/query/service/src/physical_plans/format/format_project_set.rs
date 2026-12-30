@@ -61,6 +61,10 @@ impl<'a> PhysicalFormat for ProjectSetFormatter<'a> {
                 .join(", ")
         ))]);
 
+        if self.inner.outer {
+            node_children.push(FormatTreeNode::new("outer: true".to_string()));
+        }
+
         let input_formatter = self.inner.input.formatter()?;
         node_children.push(input_formatter.dispatch(ctx)?);
 

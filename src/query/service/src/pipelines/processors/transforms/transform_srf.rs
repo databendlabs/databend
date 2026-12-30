@@ -42,6 +42,8 @@ pub struct TransformSRF {
     projections: BTreeSet<usize>,
     func_ctx: FunctionContext,
     srf_exprs: Vec<FunctionCall>,
+    /// Keep the input rows for which every function returns nothing.
+    outer: bool,
     /// The output of each set-returning function for each input row.
     srf_results: Vec<VecDeque<(Value<AnyType>, usize)>>,
     /// The output number of rows for each input row.
@@ -57,6 +59,7 @@ impl TransformSRF {
         func_ctx: FunctionContext,
         projections: BTreeSet<usize>,
         srf_exprs: Vec<Expr>,
+        outer: bool,
         max_block_size: usize,
         max_block_bytes: usize,
     ) -> Box<dyn Processor> {
@@ -77,6 +80,7 @@ impl TransformSRF {
             projections,
             func_ctx,
             srf_exprs,
+            outer,
             srf_results,
             num_rows: VecDeque::new(),
             max_block_size,
@@ -108,6 +112,12 @@ impl BlockingTransform for TransformSRF {
             self.srf_results[i] = VecDeque::from(res);
         }
         debug_assert_eq!(max_nums_per_row.len(), input_num_rows);
+        if self.outer {
+            // The function outputs are padded with NULLs up to the number of output rows.
+            for num_rows in &mut max_nums_per_row {
+                *num_rows = (*num_rows).max(1);
+            }
+        }
         debug_assert!(self.input.is_none());
 
         self.num_rows = VecDeque::from(max_nums_per_row);

@@ -46,6 +46,7 @@ pub struct ProjectSet {
     pub projections: BTreeSet<usize>,
     pub input: PhysicalPlan,
     pub srf_exprs: Vec<(RemoteExpr, Symbol)>,
+    pub outer: bool,
 
     // Only used for explain
     pub stat_info: Option<PlanStatsInfo>,
@@ -115,6 +116,7 @@ impl IPhysicalPlan for ProjectSet {
             projections: self.projections.clone(),
             input,
             srf_exprs: self.srf_exprs.clone(),
+            outer: self.outer,
             stat_info: self.stat_info.clone(),
         })
     }
@@ -137,6 +139,7 @@ impl IPhysicalPlan for ProjectSet {
                 builder.func_ctx.clone(),
                 self.projections.clone(),
                 srf_exprs.clone(),
+                self.outer,
                 max_block_size,
                 max_block_bytes,
             )))
@@ -183,6 +186,7 @@ impl PhysicalPlanBuilder {
             input,
             meta: PhysicalPlanMeta::new("Unnest"),
             srf_exprs,
+            outer: project_set.outer,
             projections,
             stat_info: Some(stat_info),
         }))

@@ -767,7 +767,8 @@ impl SubqueryDecorrelatorOptimizer {
 
             let project_set_expr = child.child(0)?;
             if let RelOperator::ProjectSet(project_set) = project_set_expr.plan() {
-                if project_set.srfs.len() != 1
+                if project_set.outer
+                    || project_set.srfs.len() != 1
                     || project_set.srfs[0].index != srf_column_index
                     || !matches!(
                         subquery.compare_op,

@@ -33,7 +33,7 @@ sql: SELECT 0 AS a, unnest([a]) FROM t
 status: ok
 EvalScalar
 ├── scalars: [0 AS (#2), get(1)(unnest(array(t.a (#0))) (#1)) AS (#3)]
-└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(15..26), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(22..25), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(23..24), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(1), table_index: Some(0), column_name: "a", column_name_lower: None, index: 0, data_type: Nullable(Number(Int32)), visibility: Visible, virtual_expr: None, is_srf: false } })] })] }), index: 1 }] })
+└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(15..26), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(22..25), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(23..24), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(1), table_index: Some(0), column_name: "a", column_name_lower: None, index: 0, data_type: Nullable(Number(Int32)), visibility: Visible, virtual_expr: None, is_srf: false } })] })] }), index: 1 }], outer: false })
     └── Scan
         ├── table: default.t (#0)
         ├── filters: []
@@ -48,7 +48,7 @@ sql: SELECT 0 AS a, unnest([a]) FROM t
 status: ok
 EvalScalar
 ├── scalars: [0 AS (#2), get(1)(unnest([0]) (#1)) AS (#3)]
-└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(15..26), func_name: "unnest", params: [], arguments: [ConstantExpr(ConstantExpr { span: Some(22..25), value: Array(UInt8([0])) })] }), index: 1 }] })
+└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(15..26), func_name: "unnest", params: [], arguments: [ConstantExpr(ConstantExpr { span: Some(22..25), value: Array(UInt8([0])) })] }), index: 1 }], outer: false })
     └── Scan
         ├── table: default.t (#0)
         ├── filters: []
