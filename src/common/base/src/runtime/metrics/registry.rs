@@ -25,6 +25,8 @@ use parking_lot::MutexGuard;
 use parking_lot::RwLock;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::DescriptorEncoder;
+use prometheus_client::encoding::text::encode_eof;
+use prometheus_client::encoding::text::encode_registry;
 use prometheus_client::registry::Metric as PMetrics;
 use prometheus_client::registry::Registry;
 
@@ -80,8 +82,7 @@ struct GlobalMetric {
 /// Both must describe the same samples: counters named with a `_total` suffix, as the scrape
 /// encodes them, and no `databend_` prefix, as the other samples of `dump_sample`.
 ///
-/// `encode` runs under the registry's lock, so neither method may touch a metric of the
-/// registry; `sample` runs outside it. Its values are not reset by `GlobalRegistry::reset`.
+/// Its values are not reset by `GlobalRegistry::reset`.
 pub trait SampleCollector: Collector {
     fn sample(&self, samples: &mut Vec<MetricSample>);
 }
@@ -104,18 +105,22 @@ struct GlobalRegistryInner {
 
 pub struct GlobalRegistry {
     inner: Mutex<GlobalRegistryInner>,
+    // Encoded without holding `inner`: a collector may wait for a lock whose holder is
+    // registering a metric, or register one itself.
+    collectors: Mutex<Registry>,
 }
 
 impl GlobalRegistry {
     pub fn create() -> GlobalRegistry {
-        let mut registry = Registry::with_prefix("databend");
-        registry.register_collector(ProcessCollector::new());
+        let mut collectors = Registry::with_prefix("databend");
+        collectors.register_collector(ProcessCollector::new());
         GlobalRegistry {
             inner: Mutex::new(GlobalRegistryInner {
                 metrics: vec![],
-                registry,
+                registry: Registry::with_prefix("databend"),
                 sample_collectors: vec![],
             }),
+            collectors: Mutex::new(collectors),
         }
     }
 
@@ -139,16 +144,13 @@ impl GlobalRegistry {
     /// Registers a collector exported by the Prometheus scrape only. A collector whose metrics
     /// `system.metrics` must also show uses `register_sample_collector`.
     pub fn register_collector(&self, collector: Box<dyn Collector>) {
-        self.inner.lock().registry.register_collector(collector);
+        self.collectors.lock().register_collector(collector);
     }
 
     /// Registers a collector exported by both the Prometheus scrape and `dump_sample`.
     pub fn register_sample_collector(&self, collector: Arc<dyn SampleCollector>) {
-        let mut inner = self.inner.lock();
-        inner
-            .registry
-            .register_collector(Box::new(SharedCollector(collector.clone())));
-        inner.sample_collectors.push(collector);
+        self.register_collector(Box::new(SharedCollector(collector.clone())));
+        self.inner.lock().sample_collectors.push(collector);
     }
 
     pub(crate) fn new_scoped_metric(
@@ -205,14 +207,13 @@ impl GlobalRegistry {
     }
 
     pub fn render_metrics(&self) -> Result<String> {
+        let failed = |err| ErrorCode::Internal(format!("Failed to encode metrics: {}", err));
         let mut text = String::new();
-        match prometheus_client::encoding::text::encode(&mut text, &self.inner.lock().registry) {
-            Ok(_) => Ok(text),
-            Err(err) => Err(ErrorCode::Internal(format!(
-                "Failed to encode metrics: {}",
-                err
-            ))),
-        }
+        // Separate statements, so that the first lock is released before the collectors run.
+        encode_registry(&mut text, &self.inner.lock().registry).map_err(failed)?;
+        encode_registry(&mut text, &self.collectors.lock()).map_err(failed)?;
+        encode_eof(&mut text).map_err(failed)?;
+        Ok(text)
     }
 }
 

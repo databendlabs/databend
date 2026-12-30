@@ -510,6 +510,9 @@ struct RegistersOnRead {
 
 impl Collector for RegistersOnRead {
     fn encode(&self, _encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        self.registered.call_once(|| {
+            register_counter(&format!("{}_registered", self.name)).inc();
+        });
         Ok(())
     }
 }
@@ -550,6 +553,32 @@ fn test_sample_collector_reads_outside_registry_lock() -> anyhow::Result<()> {
             .dump_sample()?
             .iter()
             .any(|sample| sample.name == name)
+    );
+    Ok(())
+}
+
+/// The scrape reads the collectors after releasing the registry's lock too. Holding it hung the
+/// whole server when a session, under the lock of the session map that a collector reads,
+/// registered its first metric.
+#[test]
+fn test_scrape_reads_collectors_outside_registry_lock() -> anyhow::Result<()> {
+    let name = format!("registers_{}", GlobalUniq::unique());
+    GLOBAL_METRICS_REGISTRY.register_collector(Box::new(RegistersOnRead {
+        name: name.clone(),
+        registered: Once::new(),
+    }));
+
+    let (sender, receiver) = mpsc::channel();
+    Thread::spawn(move || {
+        let _ = sender.send(GLOBAL_METRICS_REGISTRY.render_metrics());
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("render_metrics held the registry lock while reading a collector")?;
+    let text = GLOBAL_METRICS_REGISTRY.render_metrics()?;
+    assert!(
+        text.contains(&format!("databend_{name}_registered")),
+        "{text}"
     );
     Ok(())
 }
