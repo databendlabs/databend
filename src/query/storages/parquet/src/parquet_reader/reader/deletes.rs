@@ -14,6 +14,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -41,6 +43,7 @@ use databend_common_storage::read_metadata_async;
 use databend_storages_common_cache::CacheManager;
 use futures::StreamExt;
 use futures::future::try_join_all;
+use lru::LruCache;
 use opendal::Operator;
 use opendal::Reader;
 use parking_lot::Mutex;
@@ -90,41 +93,168 @@ type PosFooterCell = Arc<OnceCell<ArrowReaderMetadata>>;
 type PosRgCell = Arc<OnceCell<PositionDeleteRgMap>>;
 type EqClauseCell = Arc<OnceCell<Option<EqualityDeleteClause>>>;
 
-/// Node-level single-flight cache of decoded Iceberg delete files shared across all files and
-/// row-group buckets in a scan. Position-delete footers and overlapping row groups are decoded
-/// at most once per `(delete_path, rg_idx)`, and equality-delete clauses at most once per
-/// `(delete_path, equality_ids)`.
-#[derive(Default)]
+const MAX_CACHED_DELETE_FOOTERS: usize = 256;
+const MAX_CACHED_DELETE_ENTRIES: usize = 2048;
+const MAX_DECODED_POS_DELETE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECODED_EQ_DELETE_BYTES: usize = 32 * 1024 * 1024;
+
+struct SizedCell<V> {
+    cell: Arc<OnceCell<V>>,
+    bytes: usize,
+}
+
+struct ByteBoundedCellCache<K, V> {
+    entries: LruCache<K, SizedCell<V>>,
+    used_bytes: usize,
+    max_bytes: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> ByteBoundedCellCache<K, V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: LruCache::new(
+                NonZeroUsize::new(max_entries.max(1)).expect("non-zero capacity"),
+            ),
+            used_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn cell_for(&mut self, key: K) -> Arc<OnceCell<V>> {
+        if let Some(entry) = self.entries.get(&key) {
+            return entry.cell.clone();
+        }
+        let cell = Arc::new(OnceCell::new());
+        if let Some((_, evicted)) = self.entries.push(key, SizedCell {
+            cell: cell.clone(),
+            bytes: 0,
+        }) {
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.bytes);
+        }
+        cell
+    }
+
+    fn record_size(&mut self, key: &K, bytes: usize) {
+        let recorded = bytes.max(1);
+        if let Some(entry) = self.entries.get_mut(key)
+            && entry.bytes == 0
+        {
+            entry.bytes = recorded;
+            self.used_bytes = self.used_bytes.saturating_add(recorded);
+        }
+        while self.used_bytes > self.max_bytes {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                self.used_bytes = 0;
+                break;
+            };
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.bytes);
+        }
+    }
+}
+
+fn estimate_pos_rg_bytes(map: &HashMap<String, Vec<i64>>) -> usize {
+    map.iter()
+        .map(|(path, vec)| {
+            path.capacity() + vec.capacity() * size_of::<i64>() + size_of::<(String, Vec<i64>)>()
+        })
+        .sum()
+}
+
+fn estimate_expr_bytes(expr: &Expr<String>) -> usize {
+    match expr {
+        Expr::Constant(_) | Expr::ColumnRef(_) | Expr::LambdaFunctionCall(_) => 96,
+        Expr::Cast(cast) => 96 + estimate_expr_bytes(&cast.expr),
+        Expr::FunctionCall(call) => 128 + call.args.iter().map(estimate_expr_bytes).sum::<usize>(),
+    }
+}
+
+fn estimate_eq_clause_bytes(clause: &Option<EqualityDeleteClause>) -> usize {
+    match clause {
+        None => 64,
+        Some(c) => {
+            estimate_expr_bytes(&c.predicate)
+                + c.fields.len() * size_of::<EqualityDeleteField>()
+                + 64
+        }
+    }
+}
+
+/// Node-level bounded single-flight cache of decoded Iceberg delete files shared across all files
+/// and row-group buckets in a scan. Position-delete footers and overlapping row groups are decoded
+/// at most once per `(delete_path, rg_idx)` within the working-set byte budget, and equality-delete
+/// clauses at most once per `(delete_path, equality_ids)`.
 pub(crate) struct DeleteCache {
-    pos_footers: Mutex<HashMap<String, PosFooterCell>>,
-    pos_row_groups: Mutex<HashMap<PositionDeleteRgKey, PosRgCell>>,
-    eq_clauses: Mutex<HashMap<EqualityDeleteKey, EqClauseCell>>,
+    pos_footers: Mutex<LruCache<String, PosFooterCell>>,
+    pos_row_groups: Mutex<ByteBoundedCellCache<PositionDeleteRgKey, PositionDeleteRgMap>>,
+    eq_clauses: Mutex<ByteBoundedCellCache<EqualityDeleteKey, Option<EqualityDeleteClause>>>,
+}
+
+impl Default for DeleteCache {
+    fn default() -> Self {
+        Self::with_limits(
+            MAX_CACHED_DELETE_FOOTERS,
+            MAX_CACHED_DELETE_ENTRIES,
+            MAX_DECODED_POS_DELETE_BYTES,
+            MAX_DECODED_EQ_DELETE_BYTES,
+        )
+    }
 }
 
 impl DeleteCache {
-    fn pos_footer_cell(&self, key: &str) -> Arc<OnceCell<ArrowReaderMetadata>> {
+    fn with_limits(
+        max_footers: usize,
+        max_entries: usize,
+        max_pos_bytes: usize,
+        max_eq_bytes: usize,
+    ) -> Self {
+        Self {
+            pos_footers: Mutex::new(LruCache::new(
+                NonZeroUsize::new(max_footers.max(1)).expect("non-zero capacity"),
+            )),
+            pos_row_groups: Mutex::new(ByteBoundedCellCache::new(max_entries, max_pos_bytes)),
+            eq_clauses: Mutex::new(ByteBoundedCellCache::new(max_entries, max_eq_bytes)),
+        }
+    }
+
+    fn pos_footer_cell(&self, key: &str) -> PosFooterCell {
         let mut map = self.pos_footers.lock();
-        map.entry(key.to_owned())
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone()
+        if let Some(cell) = map.get(key) {
+            return cell.clone();
+        }
+        let cell = Arc::new(OnceCell::new());
+        map.put(key.to_owned(), cell.clone());
+        cell
     }
 
-    fn pos_rg_cell(&self, key: &str, rg_idx: usize) -> Arc<OnceCell<PositionDeleteRgMap>> {
-        let mut map = self.pos_row_groups.lock();
-        map.entry((key.to_owned(), rg_idx))
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone()
+    fn pos_rg_cell(&self, key: &str, rg_idx: usize) -> PosRgCell {
+        self.pos_row_groups
+            .lock()
+            .cell_for((key.to_owned(), rg_idx))
     }
 
-    fn eq_clause_cell(
+    fn record_pos_rg(&self, key: &str, rg_idx: usize, map: &PositionDeleteRgMap) {
+        let bytes = estimate_pos_rg_bytes(map);
+        self.pos_row_groups
+            .lock()
+            .record_size(&(key.to_owned(), rg_idx), bytes);
+    }
+
+    fn eq_clause_cell(&self, key: &str, equality_ids: &[i32]) -> EqClauseCell {
+        self.eq_clauses
+            .lock()
+            .cell_for((key.to_owned(), equality_ids.to_vec()))
+    }
+
+    fn record_eq_clause(
         &self,
         key: &str,
         equality_ids: &[i32],
-    ) -> Arc<OnceCell<Option<EqualityDeleteClause>>> {
-        let mut map = self.eq_clauses.lock();
-        map.entry((key.to_owned(), equality_ids.to_vec()))
-            .or_insert_with(|| Arc::new(OnceCell::new()))
-            .clone()
+        clause: &Option<EqualityDeleteClause>,
+    ) {
+        let bytes = estimate_eq_clause_bytes(clause);
+        self.eq_clauses
+            .lock()
+            .record_size(&(key.to_owned(), equality_ids.to_vec()), bytes);
     }
 }
 
@@ -382,8 +512,10 @@ async fn load_position_deletes_cached(
                         op, path, arrow_meta, rg_idx, path_leaf, pos_leaf, batch_size,
                     )
                 })
-                .await?;
-            Result::Ok(map.clone())
+                .await?
+                .clone();
+            cache.record_pos_rg(cache_key, rg_idx, &map);
+            Result::Ok(map)
         }
     });
 
@@ -468,9 +600,12 @@ async fn load_equality_deletes_cached(
     batch_size: usize,
 ) -> Result<Option<EqualityDeleteClause>> {
     let cell = cache.eq_clause_cell(cache_key, equality_ids);
-    cell.get_or_try_init(|| load_equality_deletes(table_schema, equality_ids, op, path, batch_size))
-        .await
-        .cloned()
+    let clause = cell
+        .get_or_try_init(|| load_equality_deletes(table_schema, equality_ids, op, path, batch_size))
+        .await?
+        .clone();
+    cache.record_eq_clause(cache_key, equality_ids, &clause);
+    Ok(clause)
 }
 
 async fn load_equality_deletes(
@@ -1146,5 +1281,23 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cached_a_again, vec![1, 4]);
+
+        // Byte-bounded eviction drops least-recently-used decoded payloads once max_bytes is exceeded.
+        let small_cache = DeleteCache::with_limits(8, 16, 256, 256);
+        for rg in 0..4 {
+            let cell = small_cache.pos_rg_cell("s3://b/del.parquet", rg);
+            let map = cell
+                .get_or_init(|| async {
+                    Arc::new(HashMap::from([(
+                        format!("s3://b/data-{rg}.parquet"),
+                        vec![1_i64; 16],
+                    )]))
+                })
+                .await;
+            small_cache.record_pos_rg("s3://b/del.parquet", rg, map);
+        }
+        let guard = small_cache.pos_row_groups.lock();
+        assert!(guard.used_bytes <= 256);
+        assert!(guard.entries.len() < 4);
     }
 }

@@ -12,34 +12,122 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Immutable single-flight caches for parsed Iceberg snapshot statistics and snapshot tables.
+//! Catalog table TTL cache (`memory_cache_iceberg_table`) and immutable single-flight snapshot
+//! statistics cache.
 //!
-//! Iceberg snapshots are immutable: once `(table_uuid, snapshot_id, schema_id)` has been
-//! aggregated from its manifest list and Avro manifests, its row counts, column bounds, and
-//! manifest objects never change. Keeping catalog `TableMetadata` lookups live while caching
-//! snapshot statistics and `iceberg::table::Table` `ObjectCache` instances guarantees multi-node
-//! Read-After-Write consistency with zero redundant manifest IO across repeated or self-joined scans.
+//! `IcebergTableReader` integrates with Databend's `Pool::Meta` cache (`kinds::iceberg::Table`)
+//! to avoid redundant catalog `load_table` round-trips while synchronously refreshing entries
+//! whose vended STS/OAuth2 credentials reach `refresh_at` and immediately evicting entries on
+//! local DDL/DML mutations. `SnapshotStatisticsCache` lazily parses and caches `IcebergStatistics`
+//! per immutable `(table_uuid, snapshot_id, schema_id)` so metadata-only operations (`SHOW TABLES`,
+//! `USE`, `CREATE TABLE`, `INSERT`) never eagerly download Avro manifests.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hash;
-use std::hash::Hasher;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::Duration;
 
+use databend_common_base::base::GlobalInstance;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::CatalogInfo;
+use databend_storages_common_cache::CacheManager;
+use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_cache::IcebergTableCacheValue;
+use databend_storages_common_cache::Reader;
+use databend_storages_common_cache::TTLReader;
+use databend_storages_common_cache::kinds;
 use lru::LruCache;
 use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use super::statistics::IcebergStatistics;
-use crate::catalog::credential::has_vended_aws_credential;
-use crate::catalog::credential::with_refreshing_credentials;
+use crate::IcebergTable;
+use crate::catalog::credential::vended_credential_refresh_at;
 
 const SNAPSHOT_STATS_CACHE_CAPACITY: usize = 4096;
-const SNAPSHOT_TABLE_CACHE_CAPACITY: usize = 512;
+const TABLE_CACHE_TTL: Duration = Duration::from_secs(600);
+pub(crate) const SEP_STR: &str = "\u{001f}";
+
+/// Loads an [`IcebergTable`] by its `{catalog}\u{1f}{database}\u{1f}{table}` cache key.
+pub struct IcebergTableLoader {
+    catalog: Arc<dyn iceberg::Catalog>,
+    info: Arc<CatalogInfo>,
+}
+
+pub type IcebergTableReader = TTLReader<IcebergTableLoader>;
+
+pub(crate) fn table_cache_key(catalog_name: &str, database_name: &str, table_name: &str) -> String {
+    format!("{catalog_name}{SEP_STR}{database_name}{SEP_STR}{table_name}")
+}
+
+fn parse_table_cache_key(cache_key: &str) -> Result<(&str, &str)> {
+    let keys: Vec<&str> = cache_key.split(SEP_STR).collect();
+    if keys.len() != 3 {
+        return Err(ErrorCode::Internal(format!(
+            "Invalid iceberg table cache key: {cache_key:?}"
+        )));
+    }
+    Ok((keys[1], keys[2]))
+}
+
+impl Reader for IcebergTableLoader {
+    type Key = String;
+    type Item = IcebergTableCacheValue;
+
+    fn cache_key<'a>(&self, key: &'a String) -> Cow<'a, str> {
+        Cow::Borrowed(key)
+    }
+
+    #[async_backtrace::framed]
+    async fn read(&self, key: &String, _ctx: &CachePolicy) -> Result<IcebergTableCacheValue> {
+        let (database_name, table_name) = parse_table_cache_key(key)?;
+        let iceberg = IcebergTable::try_create_from_iceberg_catalog(
+            self.catalog.clone(),
+            self.info.clone(),
+            database_name,
+            table_name,
+        )
+        .await?;
+
+        let credential_refresh_at = vended_credential_refresh_at(iceberg.iceberg_table());
+        Ok(IcebergTableCacheValue::new(
+            Arc::new(iceberg),
+            credential_refresh_at,
+        ))
+    }
+}
+
+pub(crate) fn try_iceberg_table_cache_reader(
+    catalog: Arc<dyn iceberg::Catalog>,
+    info: Arc<CatalogInfo>,
+) -> Option<IcebergTableReader> {
+    let manager = GlobalInstance::try_get::<Arc<CacheManager>>()?;
+    let cache = manager.cache::<kinds::iceberg::Table>();
+    Some(IcebergTableReader::new(
+        cache,
+        IcebergTableLoader { catalog, info },
+        TABLE_CACHE_TTL,
+    ))
+}
+
+/// Immediately evicts `(catalog_name, database_name, table_name)` from `memory_cache_iceberg_table`
+/// (and invalidates any cached snapshot statistics for its UUID) after a local DDL or DML change.
+pub(crate) fn evict_table_cache(catalog_name: &str, database_name: &str, table_name: &str) {
+    let Some(manager) = GlobalInstance::try_get::<Arc<CacheManager>>() else {
+        return;
+    };
+    let cache = manager.cache::<kinds::iceberg::Table>();
+    let key = table_cache_key(catalog_name, database_name, table_name);
+    if let Some(entry) = cache.lookup(&key)
+        && let Ok(iceberg_tbl) = IcebergTable::try_from_table(entry.table().as_ref())
+    {
+        invalidate_table_statistics(iceberg_tbl.iceberg_table().metadata().uuid());
+    }
+    cache.evict(&key);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SnapshotStatsKey {
@@ -93,103 +181,6 @@ impl SnapshotStatisticsCache {
 
 static GLOBAL_SNAPSHOT_STATS_CACHE: LazyLock<SnapshotStatisticsCache> =
     LazyLock::new(|| SnapshotStatisticsCache::new(SNAPSHOT_STATS_CACHE_CAPACITY));
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SnapshotTableKey {
-    table_uuid: Uuid,
-    snapshot_id: Option<i64>,
-    schema_id: i32,
-    metadata_location: String,
-    readonly: bool,
-    file_io_fingerprint: u64,
-}
-
-struct SnapshotTableCache {
-    entries: Mutex<LruCache<SnapshotTableKey, iceberg::table::Table>>,
-}
-
-impl SnapshotTableCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: Mutex::new(LruCache::new(
-                NonZeroUsize::new(capacity.max(1)).expect("non-zero capacity"),
-            )),
-        }
-    }
-
-    fn get_or_try_insert(
-        &self,
-        key: SnapshotTableKey,
-        build: impl FnOnce() -> Result<iceberg::table::Table>,
-    ) -> Result<iceberg::table::Table> {
-        if let Some(existing) = self.entries.lock().get(&key) {
-            return Ok(existing.clone());
-        }
-        let created = build()?;
-        let mut guard = self.entries.lock();
-        if let Some(existing) = guard.get(&key) {
-            return Ok(existing.clone());
-        }
-        guard.put(key, created.clone());
-        Ok(created)
-    }
-
-    fn invalidate_table(&self, table_uuid: Uuid) {
-        let mut guard = self.entries.lock();
-        let keys: Vec<SnapshotTableKey> = guard
-            .iter()
-            .filter(|(k, _)| k.table_uuid == table_uuid)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys {
-            guard.pop(&key);
-        }
-    }
-}
-
-static GLOBAL_SNAPSHOT_TABLE_CACHE: LazyLock<SnapshotTableCache> =
-    LazyLock::new(|| SnapshotTableCache::new(SNAPSHOT_TABLE_CACHE_CAPACITY));
-
-fn compute_file_io_fingerprint(table: &iceberg::table::Table) -> u64 {
-    let vended_aws = has_vended_aws_credential(table);
-    let (scheme, props, _) = table.file_io().clone().into_builder().into_parts();
-    let mut pairs: Vec<(&str, &str)> = props
-        .iter()
-        .filter(|(k, _)| {
-            if !vended_aws {
-                return true;
-            }
-            !matches!(
-                k.as_str(),
-                "s3.access-key-id" | "s3.secret-access-key" | "s3.session-token"
-            ) && !k.ends_with("expires-at-ms")
-        })
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    pairs.sort_unstable();
-    let mut hasher = DefaultHasher::new();
-    scheme.hash(&mut hasher);
-    pairs.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// Reuses an immutable snapshot's [`iceberg::table::Table`] (and its internal manifest
-/// `ObjectCache`) across repeated scans and self-joins while keeping vended credentials refreshing.
-pub(crate) fn cache_or_reuse_snapshot_table(
-    catalog: Arc<dyn iceberg::Catalog>,
-    table: iceberg::table::Table,
-) -> Result<iceberg::table::Table> {
-    let key = SnapshotTableKey {
-        table_uuid: table.metadata().uuid(),
-        snapshot_id: table.metadata().current_snapshot_id(),
-        schema_id: table.metadata().current_schema_id(),
-        metadata_location: table.metadata_location().unwrap_or_default().to_string(),
-        readonly: table.readonly(),
-        file_io_fingerprint: compute_file_io_fingerprint(&table),
-    };
-    GLOBAL_SNAPSHOT_TABLE_CACHE
-        .get_or_try_insert(key, || with_refreshing_credentials(catalog, table))
-}
 
 fn resolve_snapshot(
     table: &iceberg::table::Table,
@@ -253,7 +244,6 @@ pub(crate) fn seed_snapshot_statistics(
 
 pub(crate) fn invalidate_table_statistics(table_uuid: Uuid) {
     GLOBAL_SNAPSHOT_STATS_CACHE.invalidate_table(table_uuid);
-    GLOBAL_SNAPSHOT_TABLE_CACHE.invalidate_table(table_uuid);
 }
 
 #[cfg(test)]
@@ -262,6 +252,18 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn test_table_cache_key_roundtrip_and_invalid_key_rejection() -> Result<()> {
+        let cache_key = table_cache_key("iceberg_rest", "db1", "tbl1");
+        let (database_name, table_name) = parse_table_cache_key(&cache_key)?;
+        assert_eq!(database_name, "db1");
+        assert_eq!(table_name, "tbl1");
+
+        let err = parse_table_cache_key("db1\u{001f}tbl1").unwrap_err();
+        assert!(err.message().contains("Invalid iceberg table cache key"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_snapshot_statistics_cache_coalesces_and_invalidates_by_table_uuid() {

@@ -40,7 +40,10 @@ use iceberg::TableIdent;
 
 use super::mutable_catalog::IcebergMutableCatalog;
 use crate::IcebergTable;
+use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
+use crate::meta::cache::table_cache_key;
+use crate::meta::cache::try_iceberg_table_cache_reader;
 use crate::meta::schema::build_table_creation_option;
 use crate::meta::schema::convert_table_schema;
 
@@ -84,26 +87,34 @@ impl Database for IcebergDatabase {
 
     #[async_backtrace::framed]
     async fn get_table(&self, table_name: &str) -> Result<Arc<dyn Table>> {
-        let table = IcebergTable::try_create_from_iceberg_catalog(
-            self.ctl.iceberg_catalog()?,
-            self.ctl.info(),
-            self.name(),
-            table_name,
-        )
-        .await?;
+        let catalog = self.ctl.iceberg_catalog()?;
+        let info = self.ctl.info();
+        if let Some(reader) = try_iceberg_table_cache_reader(catalog.clone(), info.clone()) {
+            let cache_key = table_cache_key(info.catalog_name(), self.name(), table_name);
+            return reader.read(&cache_key).await.map(|v| v.table());
+        }
+        let table =
+            IcebergTable::try_create_from_iceberg_catalog(catalog, info, self.name(), table_name)
+                .await?;
         Ok(Arc::new(table))
     }
 
     #[async_backtrace::framed]
     async fn trigger_use(&self) -> Result<()> {
+        let _ = self.list_tables().await?;
         Ok(())
     }
 
     #[async_backtrace::framed]
     async fn refresh_table(&self, table_name: &str) -> Result<()> {
-        let table =
-            IcebergTable::load_iceberg_table(self.ctl.iceberg_catalog()?, self.name(), table_name)
-                .await?;
+        let catalog = self.ctl.iceberg_catalog()?;
+        let info = self.ctl.info();
+        if let Some(reader) = try_iceberg_table_cache_reader(catalog.clone(), info.clone()) {
+            let cache_key = table_cache_key(info.catalog_name(), self.name(), table_name);
+            reader.refresh(&cache_key).await?;
+            return Ok(());
+        }
+        let table = IcebergTable::load_iceberg_table(catalog, self.name(), table_name).await?;
         invalidate_table_statistics(table.metadata().uuid());
         Ok(())
     }
@@ -259,6 +270,11 @@ impl Database for IcebergDatabase {
                     req.table_name()
                 ))
             })?;
+        evict_table_cache(
+            self.ctl.info().catalog_name(),
+            self.name(),
+            req.table_name(),
+        );
         Ok(CreateTableReply {
             table_id: 0,
             table_id_seq: Some(0),
@@ -273,11 +289,6 @@ impl Database for IcebergDatabase {
     async fn drop_table_by_id(&self, req: DropTableByIdReq) -> Result<DropTableReply> {
         let table_name = TableIdent::new(self.ident.clone(), req.table_name.to_string());
         let catalog = self.ctl.iceberg_catalog()?;
-        let prev_uuid = catalog
-            .load_table(&table_name)
-            .await
-            .ok()
-            .map(|tbl| tbl.metadata().uuid());
 
         if let Err(err) = catalog.drop_table(&table_name).await.map_err(|err| {
             ErrorCode::Internal(format!(
@@ -286,14 +297,13 @@ impl Database for IcebergDatabase {
             ))
         }) {
             if req.if_exists {
+                evict_table_cache(self.ctl.info().catalog_name(), self.name(), &req.table_name);
                 Ok(DropTableReply {})
             } else {
                 Err(err)
             }
         } else {
-            if let Some(uuid) = prev_uuid {
-                invalidate_table_statistics(uuid);
-            }
+            evict_table_cache(self.ctl.info().catalog_name(), self.name(), &req.table_name);
             Ok(DropTableReply {})
         }
     }

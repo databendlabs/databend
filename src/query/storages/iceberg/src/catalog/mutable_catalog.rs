@@ -100,6 +100,7 @@ use super::builder::ensure_secure_catalog_option;
 use super::database::IcebergDatabase;
 use super::policy::StoragePolicyCatalog;
 use crate::IcebergTable;
+use crate::meta::cache::evict_table_cache;
 
 pub const ICEBERG_CATALOG: &str = "iceberg";
 
@@ -461,6 +462,12 @@ impl Catalog for IcebergMutableCatalog {
             .map_err(|err| {
                 ErrorCode::BadArguments(format!("Iceberg rename table failed: {err:?}"))
             })?;
+        evict_table_cache(self.info.catalog_name(), req.db_name(), req.table_name());
+        evict_table_cache(
+            self.info.catalog_name(),
+            &req.new_db_name,
+            &req.new_table_name,
+        );
         Ok(RenameTableReply { table_id: 0 })
     }
 

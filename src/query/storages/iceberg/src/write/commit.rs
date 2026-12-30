@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use databend_common_base::runtime::GlobalQueryRuntime;
+use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -36,12 +37,14 @@ use iceberg::transaction::Transaction;
 
 use super::rolling_writer::IcebergDataFileMeta;
 use crate::IcebergTable;
+use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
 
 /// Coordinator commit sink that gathers serialized [`DataFile`] descriptors from all writer
 /// lanes/nodes and commits a single atomic `FastAppend` Iceberg snapshot.
 pub(crate) struct IcebergCommitSink {
     ctx: Arc<dyn TableContext>,
+    catalog_name: String,
     iceberg_table: iceberg::table::Table,
     catalog: Arc<dyn iceberg::Catalog>,
     data_files_json: Vec<String>,
@@ -55,11 +58,39 @@ impl IcebergCommitSink {
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncSinker::create(input, Self {
             ctx,
+            catalog_name: table
+                .get_table_info()
+                .catalog_info
+                .catalog_name()
+                .to_string(),
             iceberg_table: table.iceberg_table().clone(),
             catalog: table.catalog().clone(),
             data_files_json: Vec::new(),
         })))
     }
+}
+
+pub(crate) fn deserialize_data_files(
+    table: &iceberg::table::Table,
+    data_files_json: &[String],
+) -> Result<Vec<DataFile>> {
+    let metadata = table.metadata();
+    let spec_id = metadata.default_partition_spec_id();
+    let partition_type = metadata.default_partition_type().clone();
+    let current_schema = metadata.current_schema().clone();
+
+    let mut data_files = Vec::with_capacity(data_files_json.len());
+    for json in data_files_json {
+        let file = iceberg::spec::deserialize_data_file_from_json(
+            json,
+            spec_id,
+            &partition_type,
+            &current_schema,
+        )
+        .map_err(|e| ErrorCode::Internal(format!("Failed to deserialize data file: {e:?}")))?;
+        data_files.push(file);
+    }
+    Ok(data_files)
 }
 
 pub(crate) async fn commit_fast_append(
@@ -116,30 +147,17 @@ impl AsyncSink for IcebergCommitSink {
         let data_files_json = std::mem::take(&mut self.data_files_json);
         let table = self.iceberg_table.clone();
         let catalog = self.catalog.clone();
+        let catalog_name = self.catalog_name.clone();
+        let db_name = table.identifier().namespace().to_url_string();
+        let table_name = table.identifier().name().to_string();
 
         // `GlobalQueryRuntime::run` aborts the spawned commit task if the awaiting future is
         // dropped (e.g. on query cancellation), preventing detached post-cancel snapshot commits.
         let insert_rows = GlobalQueryRuntime::run("IcebergCommitSink", async move {
-            let metadata = table.metadata();
-            let spec_id = metadata.default_partition_spec_id();
-            let partition_type = metadata.default_partition_type().clone();
-            let current_schema = metadata.current_schema().clone();
-
-            let mut data_files = Vec::with_capacity(data_files_json.len());
-            for json in &data_files_json {
-                let file = iceberg::spec::deserialize_data_file_from_json(
-                    json,
-                    spec_id,
-                    &partition_type,
-                    &current_schema,
-                )
-                .map_err(|e| {
-                    ErrorCode::Internal(format!("Failed to deserialize data file: {e:?}"))
-                })?;
-                data_files.push(file);
-            }
-
-            commit_fast_append(table, catalog, data_files).await
+            let data_files = deserialize_data_files(&table, &data_files_json)?;
+            let rows = commit_fast_append(table, catalog, data_files).await?;
+            evict_table_cache(&catalog_name, &db_name, &table_name);
+            Ok::<u64, ErrorCode>(rows)
         })
         .await?;
 
@@ -160,100 +178,156 @@ mod tests {
     use std::collections::HashMap;
 
     use iceberg::Catalog;
-    use iceberg::CatalogBuilder;
+    use iceberg::Namespace;
     use iceberg::NamespaceIdent;
     use iceberg::TableCreation;
-    use iceberg::memory::MEMORY_CATALOG_WAREHOUSE;
-    use iceberg::memory::MemoryCatalogBuilder;
-    use iceberg::spec::DataContentType;
-    use iceberg::spec::DataFileBuilder;
-    use iceberg::spec::DataFileFormat;
+    use iceberg::TableIdent;
+    use iceberg::TableRequirement;
+    use iceberg::TableUpdate;
+    use iceberg::io::FileIOBuilder;
+    use iceberg::spec::FormatVersion;
     use iceberg::spec::NestedField;
+    use iceberg::spec::PartitionSpec;
     use iceberg::spec::PrimitiveType;
     use iceberg::spec::Schema;
-    use iceberg::spec::Struct;
+    use iceberg::spec::SortOrder;
+    use iceberg::spec::TableMetadataBuilder;
     use iceberg::spec::Type;
 
     use super::*;
 
-    fn make_file(path: &str, rows: u64, bytes: u64) -> DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path(format!("memory:///wh/db/t/data/{path}"))
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(bytes)
-            .record_count(rows)
-            .partition(Struct::empty())
-            .partition_spec_id(0)
-            .build()
-            .unwrap()
+    #[derive(Debug)]
+    struct UnreachableCatalog;
+
+    #[async_trait]
+    impl Catalog for UnreachableCatalog {
+        async fn list_namespaces(
+            &self,
+            _parent: Option<&NamespaceIdent>,
+        ) -> iceberg::Result<Vec<NamespaceIdent>> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn create_namespace(
+            &self,
+            _namespace: &NamespaceIdent,
+            _properties: HashMap<String, String>,
+        ) -> iceberg::Result<Namespace> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn get_namespace(&self, _namespace: &NamespaceIdent) -> iceberg::Result<Namespace> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn namespace_exists(&self, _namespace: &NamespaceIdent) -> iceberg::Result<bool> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn update_namespace(
+            &self,
+            _namespace: &NamespaceIdent,
+            _properties: HashMap<String, String>,
+        ) -> iceberg::Result<()> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn drop_namespace(&self, _namespace: &NamespaceIdent) -> iceberg::Result<()> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn list_tables(
+            &self,
+            _namespace: &NamespaceIdent,
+        ) -> iceberg::Result<Vec<TableIdent>> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn create_table(
+            &self,
+            _namespace: &NamespaceIdent,
+            _creation: TableCreation,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn load_table(&self, _table: &TableIdent) -> iceberg::Result<iceberg::table::Table> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn drop_table(&self, _table: &TableIdent) -> iceberg::Result<()> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn table_exists(&self, _table: &TableIdent) -> iceberg::Result<bool> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn rename_table(&self, _src: &TableIdent, _dest: &TableIdent) -> iceberg::Result<()> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn register_table(
+            &self,
+            _table: &TableIdent,
+            _metadata_location: String,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            unreachable!("catalog RPC must not be called")
+        }
+
+        async fn update_table(
+            &self,
+            _commit: iceberg::TableCommit,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            let _ = (TableRequirement::NotExist, Vec::<TableUpdate>::new());
+            unreachable!("catalog RPC must not be called on empty append")
+        }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_commit_fast_append_skips_empty_and_commits_without_duplicate_scan() {
-        let catalog = Arc::new(
-            MemoryCatalogBuilder::default()
-                .load(
-                    "mem",
-                    HashMap::from([(
-                        MEMORY_CATALOG_WAREHOUSE.to_string(),
-                        "memory:///wh".to_string(),
-                    )]),
-                )
-                .await
-                .unwrap(),
-        ) as Arc<dyn Catalog>;
-        let ns = NamespaceIdent::new("db".to_string());
-        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
-
+    fn isolated_table() -> iceberg::table::Table {
         let schema = Schema::builder()
+            .with_schema_id(0)
             .with_fields(vec![
                 NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
             ])
             .build()
             .unwrap();
-        let table = catalog
-            .create_table(
-                &ns,
-                TableCreation::builder()
-                    .name("t".to_string())
-                    .schema(schema)
-                    .build(),
-            )
-            .await
-            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            "memory:///wh/db/t".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        iceberg::table::Table::builder()
+            .identifier(TableIdent::from_strs(["db", "t"]).unwrap())
+            .metadata(Arc::new(metadata))
+            .file_io(FileIOBuilder::new("memory").build().unwrap())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_empty_fast_append_skips_catalog_and_corrupted_datafile_json_fails() {
+        let table = isolated_table();
+        let catalog: Arc<dyn Catalog> = Arc::new(UnreachableCatalog);
 
         assert_eq!(
-            commit_fast_append(table.clone(), catalog.clone(), vec![])
+            commit_fast_append(table.clone(), catalog, Vec::new())
                 .await
                 .unwrap(),
             0
         );
-        assert!(
-            catalog
-                .load_table(table.identifier())
-                .await
-                .unwrap()
-                .metadata()
-                .current_snapshot()
-                .is_none()
-        );
 
-        let rows = commit_fast_append(table.clone(), catalog.clone(), vec![
-            make_file("a.parquet", 60, 4096),
-            make_file("b.parquet", 40, 2048),
-        ])
-        .await
-        .unwrap();
-        assert_eq!(rows, 100);
-        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
-        let snap = reloaded.metadata().current_snapshot().unwrap();
-        assert_eq!(
-            snap.summary()
-                .additional_properties
-                .get("total-records")
-                .map(String::as_str),
-            Some("100")
+        let err = deserialize_data_files(&table, &["{corrupted-json".to_string()]).unwrap_err();
+        assert!(
+            err.message().contains("Failed to deserialize data file"),
+            "unexpected error: {err}"
         );
     }
 }

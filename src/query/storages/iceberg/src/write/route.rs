@@ -36,54 +36,19 @@ use databend_common_expression::types::BinaryType;
 use databend_common_pipeline::basic::Exchange;
 use databend_common_pipeline_transforms::processors::Transform;
 use iceberg::arrow::schema_to_arrow_schema;
-use iceberg::spec::PrimitiveType;
 use iceberg::spec::Struct as IcebergStruct;
-use iceberg::spec::Transform as IcebergTransform;
-use iceberg::transform::create_transform_function;
 use parking_lot::RwLock;
 
-use super::partition_batch::PartitionSource;
+use super::partition_batch::BoundPartitionField;
+use super::partition_batch::bind_partition_fields;
 use super::partition_batch::extract_partition_value;
+use super::partition_batch::instantiate_partition_sources;
 use super::rolling_writer::parse_target_file_size_bytes;
 
 const MAX_TRACKED_PARTITIONS: usize = 4096;
 const MIN_SALT_STRIPE_BYTES: u64 = 16 << 20;
 
-#[derive(Clone)]
-enum PartitionFieldSpec {
-    Void,
-    Column {
-        column_index: usize,
-        transform: IcebergTransform,
-        source_type: PrimitiveType,
-    },
-}
-
-impl PartitionFieldSpec {
-    fn to_source(&self) -> Result<PartitionSource> {
-        match self {
-            PartitionFieldSpec::Void => Ok(PartitionSource::Void),
-            PartitionFieldSpec::Column {
-                column_index,
-                transform,
-                source_type,
-            } => {
-                let func = create_transform_function(transform).map_err(|err| {
-                    ErrorCode::TableEngineNotSupported(format!(
-                        "Iceberg partition transform '{transform}' is not supported: {err}"
-                    ))
-                })?;
-                Ok(PartitionSource::Column {
-                    column_index: *column_index,
-                    transform: func,
-                    source_type: source_type.clone(),
-                })
-            }
-        }
-    }
-}
-
-fn bind_partition_field_specs(table: &iceberg::table::Table) -> Result<Vec<PartitionFieldSpec>> {
+fn bind_table_partition_fields(table: &iceberg::table::Table) -> Result<Vec<BoundPartitionField>> {
     let metadata = table.metadata();
     let iceberg_schema = metadata.current_schema();
     let partition_spec = metadata.default_partition_spec();
@@ -92,50 +57,11 @@ fn bind_partition_field_specs(table: &iceberg::table::Table) -> Result<Vec<Parti
             "Failed to convert iceberg schema to arrow: {err:?}"
         ))
     })?;
-
-    let mut specs = Vec::with_capacity(partition_spec.fields().len());
-    for field in partition_spec.fields() {
-        if matches!(field.transform, IcebergTransform::Void) {
-            specs.push(PartitionFieldSpec::Void);
-            continue;
-        }
-        let schema_field = iceberg_schema.field_by_id(field.source_id).ok_or_else(|| {
-            ErrorCode::Internal(format!(
-                "Partition source field {} not found in schema",
-                field.source_id
-            ))
-        })?;
-        let field_name = &schema_field.name;
-        let col_idx = arrow_schema
-            .fields()
-            .iter()
-            .position(|f| f.name() == field_name)
-            .ok_or_else(|| {
-                ErrorCode::Internal(format!(
-                    "Partition column {field_name} not found in arrow schema"
-                ))
-            })?;
-        let source_type = match schema_field.field_type.as_ref() {
-            iceberg::spec::Type::Primitive(primitive) => primitive.clone(),
-            _ => {
-                return Err(ErrorCode::TableEngineNotSupported(format!(
-                    "Iceberg partition source column '{field_name}' is not a primitive type"
-                )));
-            }
-        };
-        let _ = create_transform_function(&field.transform).map_err(|err| {
-            ErrorCode::TableEngineNotSupported(format!(
-                "Iceberg partition transform '{}' on column '{field_name}' is not supported: {err}",
-                field.transform
-            ))
-        })?;
-        specs.push(PartitionFieldSpec::Column {
-            column_index: col_idx,
-            transform: field.transform,
-            source_type,
-        });
-    }
-    Ok(specs)
+    bind_partition_fields(
+        partition_spec.as_ref(),
+        iceberg_schema.as_ref(),
+        &arrow_schema,
+    )
 }
 
 fn hash_partition_struct(value: &IcebergStruct) -> u64 {
@@ -146,12 +72,9 @@ fn hash_partition_struct(value: &IcebergStruct) -> u64 {
 
 fn compute_block_partition_hashes(
     block: &DataBlock,
-    specs: &[PartitionFieldSpec],
+    specs: &[BoundPartitionField],
 ) -> Result<Vec<u64>> {
-    let sources: Vec<PartitionSource> = specs
-        .iter()
-        .map(PartitionFieldSpec::to_source)
-        .collect::<Result<_>>()?;
+    let sources = instantiate_partition_sources(specs)?;
     let num_rows = block.num_rows();
     let mut hashes = Vec::with_capacity(num_rows);
     for row_idx in 0..num_rows {
@@ -251,13 +174,13 @@ impl HotPartitionTracker {
 /// Intra-node pipeline `Exchange` that routes rows of the same Iceberg partition to one local
 /// `IcebergDataFileWriter` lane while salting oversized hot partitions across all lanes.
 pub(crate) struct IcebergPartitionExchange {
-    specs: Vec<PartitionFieldSpec>,
+    specs: Vec<BoundPartitionField>,
     tracker: HotPartitionTracker,
 }
 
 impl IcebergPartitionExchange {
     pub fn try_create(table: &iceberg::table::Table) -> Result<Self> {
-        let specs = bind_partition_field_specs(table)?;
+        let specs = bind_table_partition_fields(table)?;
         let target_file_size = parse_target_file_size_bytes(table.metadata().properties());
         Ok(Self {
             specs,
@@ -305,13 +228,13 @@ impl Exchange for IcebergPartitionExchange {
 /// Appends an 8-byte Binary route-key column derived from the row's Iceberg `PartitionKey`
 /// for cross-node `GlobalShuffle` `Exchange` in distributed `INSERT SELECT` / `CTAS`.
 pub struct TransformIcebergWriteRoute {
-    specs: Vec<PartitionFieldSpec>,
+    specs: Vec<BoundPartitionField>,
     tracker: Arc<HotPartitionTracker>,
 }
 
 impl TransformIcebergWriteRoute {
     pub fn try_create(table: &iceberg::table::Table) -> Result<Self> {
-        let specs = bind_partition_field_specs(table)?;
+        let specs = bind_table_partition_fields(table)?;
         let target_file_size = parse_target_file_size_bytes(table.metadata().properties());
         Ok(Self {
             specs,
@@ -362,8 +285,10 @@ mod tests {
     use iceberg::io::FileIOBuilder;
     use iceberg::spec::NestedField;
     use iceberg::spec::PartitionSpec;
+    use iceberg::spec::PrimitiveType;
     use iceberg::spec::Schema;
     use iceberg::spec::TableMetadataBuilder;
+    use iceberg::spec::Transform as IcebergTransform;
     use iceberg::spec::Type;
     use iceberg::spec::UnboundPartitionField;
 

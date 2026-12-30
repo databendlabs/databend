@@ -48,7 +48,7 @@ use databend_storages_common_table_meta::table::ChangeType;
 use iceberg::spec::Transform;
 
 use crate::IcebergMutableCatalog;
-use crate::meta::cache::cache_or_reuse_snapshot_table;
+use crate::catalog::credential::with_refreshing_credentials;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::seed_snapshot_statistics;
 use crate::meta::schema::get_table_schema;
@@ -80,7 +80,7 @@ impl IcebergTable {
         let snapshot_id = parse_snapshot_id(&info.meta.engine_options)?;
         let catalog = IcebergMutableCatalog::try_create(info.catalog_info.clone())?;
         let catalog = catalog.iceberg_catalog()?;
-        let table = cache_or_reuse_snapshot_table(catalog.clone(), table)?;
+        let table = with_refreshing_credentials(catalog.clone(), table)?;
         if let Some(stats) = statistics {
             seed_snapshot_statistics(&table, snapshot_id, stats);
         }
@@ -139,7 +139,7 @@ impl IcebergTable {
                 ErrorCode::ReadTableDataError(format!("Iceberg catalog load failed: {err_str}"))
             }
         })?;
-        cache_or_reuse_snapshot_table(ctl, table)
+        with_refreshing_credentials(ctl, table)
     }
 
     pub fn get_schema(table: &iceberg::table::Table) -> Result<TableSchema> {
@@ -352,6 +352,13 @@ impl Table for IcebergTable {
         true
     }
 
+    // Iceberg manifests lack Parquet page-offset indexes; `ParquetReadOptions` couples
+    // `do_prewhere` with `prune_pages: true`, which splits single-pass `RowGroupPruner`
+    // coalesced S3 range reads into two serial round-trips.
+    fn support_prewhere(&self) -> bool {
+        false
+    }
+
     fn support_distributed_insert(&self) -> bool {
         true
     }
@@ -410,7 +417,7 @@ impl Table for IcebergTable {
         info.meta
             .engine_options
             .insert(ICEBERG_SNAPSHOT_ID_OPT.to_string(), snapshot_id.to_string());
-        let table = cache_or_reuse_snapshot_table(self.catalog.clone(), table)?;
+        let table = with_refreshing_credentials(self.catalog.clone(), table)?;
         Ok(Arc::new(IcebergTable {
             info,
             table,

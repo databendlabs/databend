@@ -39,7 +39,20 @@ pub(crate) struct PreparedPartitionBatch {
     pub record_batch: arrow_array::RecordBatch,
 }
 
-/// One partition field of the table's partition spec, bound to the block column it reads.
+/// Validated binding of one Iceberg partition-spec field to its input Arrow/DataBlock column.
+/// Shared by both write-routing exchanges and rolling Parquet data-file writers.
+#[derive(Clone, Debug)]
+pub(crate) enum BoundPartitionField {
+    Void,
+    Column {
+        column_index: usize,
+        field_name: String,
+        transform: iceberg::spec::Transform,
+        source_type: PrimitiveType,
+    },
+}
+
+/// Runtime transform instance for one bound partition field.
 pub(crate) enum PartitionSource {
     Void,
     Column {
@@ -112,17 +125,17 @@ pub(crate) fn prepare_partition_batches(
     Ok(prepared)
 }
 
-pub(crate) fn bind_partition_sources(
-    partition_spec: &Arc<PartitionSpec>,
-    iceberg_schema: &Arc<IcebergSchema>,
-    arrow_schema: &Arc<ArrowSchema>,
-) -> Result<Vec<PartitionSource>> {
+pub(crate) fn bind_partition_fields(
+    partition_spec: &PartitionSpec,
+    iceberg_schema: &IcebergSchema,
+    arrow_schema: &ArrowSchema,
+) -> Result<Vec<BoundPartitionField>> {
     let partition_fields = partition_spec.fields();
-    let mut partition_sources = Vec::with_capacity(partition_fields.len());
+    let mut bound = Vec::with_capacity(partition_fields.len());
 
     for field in partition_fields {
         if matches!(field.transform, iceberg::spec::Transform::Void) {
-            partition_sources.push(PartitionSource::Void);
+            bound.push(BoundPartitionField::Void);
             continue;
         }
         let source_id = field.source_id;
@@ -152,21 +165,59 @@ pub(crate) fn bind_partition_sources(
             }
         };
 
-        let transform = create_transform_function(&field.transform).map_err(|err| {
+        let _ = create_transform_function(&field.transform).map_err(|err| {
             ErrorCode::TableEngineNotSupported(format!(
                 "Iceberg partition transform '{}' on column '{field_name}' is not supported: {err}",
                 field.transform
             ))
         })?;
 
-        partition_sources.push(PartitionSource::Column {
+        bound.push(BoundPartitionField::Column {
             column_index: col_idx,
-            transform,
+            field_name: field_name.clone(),
+            transform: field.transform,
             source_type,
         });
     }
 
-    Ok(partition_sources)
+    Ok(bound)
+}
+
+pub(crate) fn instantiate_partition_sources(
+    fields: &[BoundPartitionField],
+) -> Result<Vec<PartitionSource>> {
+    fields
+        .iter()
+        .map(|field| match field {
+            BoundPartitionField::Void => Ok(PartitionSource::Void),
+            BoundPartitionField::Column {
+                column_index,
+                field_name,
+                transform,
+                source_type,
+            } => {
+                let func = create_transform_function(transform).map_err(|err| {
+                    ErrorCode::TableEngineNotSupported(format!(
+                        "Iceberg partition transform '{transform}' on column '{field_name}' is not supported: {err}"
+                    ))
+                })?;
+                Ok(PartitionSource::Column {
+                    column_index: *column_index,
+                    transform: func,
+                    source_type: source_type.clone(),
+                })
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn bind_partition_sources(
+    partition_spec: &Arc<PartitionSpec>,
+    iceberg_schema: &Arc<IcebergSchema>,
+    arrow_schema: &Arc<ArrowSchema>,
+) -> Result<Vec<PartitionSource>> {
+    let fields = bind_partition_fields(partition_spec, iceberg_schema, arrow_schema)?;
+    instantiate_partition_sources(&fields)
 }
 
 pub(crate) fn extract_partition_value(

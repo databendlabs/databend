@@ -26,6 +26,7 @@ use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storage::IcebergFileIO;
+use databend_common_storage::IcebergPropsExpiry;
 use databend_common_storage::IcebergPropsRefresher;
 use iceberg::TableIdent;
 use iceberg::io::AwsCredential;
@@ -121,7 +122,9 @@ fn property<'a>(props: &'a HashMap<String, String>, suffix: &str) -> Option<&'a 
 #[async_trait]
 trait VendedCredentialProvider: Send + Sync {
     async fn load_aws(&self) -> anyhow::Result<VendedAwsCredential>;
-    async fn load_props(&self) -> anyhow::Result<(HashMap<String, String>, Option<Instant>)>;
+    async fn load_props(
+        &self,
+    ) -> anyhow::Result<(HashMap<String, String>, Option<IcebergPropsExpiry>)>;
 }
 
 struct CatalogCredentialProvider {
@@ -142,16 +145,22 @@ impl VendedCredentialProvider for CatalogCredentialProvider {
         })
     }
 
-    async fn load_props(&self) -> anyhow::Result<(HashMap<String, String>, Option<Instant>)> {
+    async fn load_props(
+        &self,
+    ) -> anyhow::Result<(HashMap<String, String>, Option<IcebergPropsExpiry>)> {
         let table = self
             .catalog
             .load_table(&self.table_ident)
             .await
             .map_err(|error| anyhow!("failed to refresh Iceberg table credentials: {error:?}"))?;
         let (_, props, _) = table.file_io().clone().into_builder().into_parts();
-        let refresh_at = VendedExpiry::from_props(&props, SystemTime::now(), Instant::now())
-            .map(|e| e.refresh_at);
-        Ok((props, refresh_at))
+        let expiry = VendedExpiry::from_props(&props, SystemTime::now(), Instant::now()).map(|e| {
+            IcebergPropsExpiry {
+                refresh_at: e.refresh_at,
+                expires_at: e.expires_at,
+            }
+        });
+        Ok((props, expiry))
     }
 }
 
@@ -161,7 +170,9 @@ struct CatalogFileIORefresher {
 
 #[async_trait]
 impl IcebergPropsRefresher for CatalogFileIORefresher {
-    async fn refresh_props(&self) -> std::io::Result<(HashMap<String, String>, Option<Instant>)> {
+    async fn refresh_props(
+        &self,
+    ) -> std::io::Result<(HashMap<String, String>, Option<IcebergPropsExpiry>)> {
         self.provider
             .load_props()
             .await
@@ -226,17 +237,22 @@ pub(crate) fn build_iceberg_file_io(
     if !has_vended {
         return base;
     }
-    let refresh_at = VendedExpiry::from_props(&props, now_sys, now_inst).map(|e| e.refresh_at);
+    let expiry = VendedExpiry::from_props(&props, now_sys, now_inst).map(|e| IcebergPropsExpiry {
+        refresh_at: e.refresh_at,
+        expires_at: e.expires_at,
+    });
     let provider = Arc::new(CatalogCredentialProvider {
         catalog,
         table_ident: table.identifier().clone(),
     });
-    base.with_props_refresher(refresh_at, Arc::new(CatalogFileIORefresher { provider }))
+    base.with_props_refresher(expiry, Arc::new(CatalogFileIORefresher { provider }))
 }
 
-/// Reports whether `table` carries expiring vended AWS STS credentials in its `FileIO` props.
-pub(crate) fn has_vended_aws_credential(table: &iceberg::table::Table) -> bool {
-    VendedAwsCredential::from_table(table).is_some()
+/// Computes the monotonic deadline at which `table`'s vended storage credentials (AWS STS or GCS
+/// OAuth2) must be refreshed instead of serving cached `FileIO` properties to new queries.
+pub(crate) fn vended_credential_refresh_at(table: &iceberg::table::Table) -> Option<Instant> {
+    let (_, props, _) = table.file_io().clone().into_builder().into_parts();
+    VendedExpiry::from_props(&props, SystemTime::now(), Instant::now()).map(|e| e.refresh_at)
 }
 
 pub(crate) fn with_refreshing_credentials(
@@ -304,9 +320,17 @@ mod tests {
             Ok(self.credential.clone())
         }
 
-        async fn load_props(&self) -> anyhow::Result<(HashMap<String, String>, Option<Instant>)> {
+        async fn load_props(
+            &self,
+        ) -> anyhow::Result<(HashMap<String, String>, Option<IcebergPropsExpiry>)> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok((HashMap::new(), Some(self.credential.expiry.refresh_at)))
+            Ok((
+                HashMap::new(),
+                Some(IcebergPropsExpiry {
+                    refresh_at: self.credential.expiry.refresh_at,
+                    expires_at: self.credential.expiry.expires_at,
+                }),
+            ))
         }
     }
 

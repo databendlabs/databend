@@ -972,22 +972,29 @@ impl OperatorRegistry for DataOperator {
     }
 }
 
+/// Monotonic refresh and hard-expiration deadlines for vended Iceberg storage credentials.
+#[derive(Clone, Copy, Debug)]
+pub struct IcebergPropsExpiry {
+    pub refresh_at: std::time::Instant,
+    pub expires_at: std::time::Instant,
+}
+
 /// Refreshes vended Iceberg storage properties (e.g. AWS STS session tokens or GCS OAuth2 tokens)
-/// during long-running data scans before token expiration.
+/// before or upon token expiration.
 #[async_trait::async_trait]
 pub trait IcebergPropsRefresher: Send + Sync {
     async fn refresh_props(
         &self,
     ) -> Result<(
         std::collections::HashMap<String, String>,
-        Option<std::time::Instant>,
+        Option<IcebergPropsExpiry>,
     )>;
 }
 
 struct IcebergOperatorState {
     props: std::collections::HashMap<String, String>,
     operators: std::collections::HashMap<String, Operator>,
-    refresh_at: Option<std::time::Instant>,
+    expiry: Option<IcebergPropsExpiry>,
 }
 
 pub struct IcebergFileIO {
@@ -1001,6 +1008,7 @@ pub struct IcebergFileIO {
     allow_insecure: bool,
     refresher: Option<Arc<dyn IcebergPropsRefresher>>,
     refreshing: Arc<std::sync::atomic::AtomicBool>,
+    blocking_refresh_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 impl IcebergFileIO {
@@ -1019,10 +1027,10 @@ impl IcebergFileIO {
 
     pub fn with_props_refresher(
         mut self,
-        refresh_at: Option<std::time::Instant>,
+        expiry: Option<IcebergPropsExpiry>,
         refresher: Arc<dyn IcebergPropsRefresher>,
     ) -> Self {
-        self.state.write().refresh_at = refresh_at;
+        self.state.write().expiry = expiry;
         self.refresher = Some(refresher);
         self
     }
@@ -1038,48 +1046,83 @@ impl IcebergFileIO {
             state: Arc::new(parking_lot::RwLock::new(IcebergOperatorState {
                 props,
                 operators: std::collections::HashMap::new(),
-                refresh_at: None,
+                expiry: None,
             })),
             table_host,
             allow_insecure,
             refresher: None,
             refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_refresh_lock: Arc::new(parking_lot::Mutex::new(())),
         }
     }
 
-    /// Force an immediate async credential refresh when `refresh_at` is reached.
-    pub async fn maybe_refresh_credentials(&self) -> Result<()> {
+    fn ensure_fresh_props(&self) -> Result<()> {
         let Some(refresher) = &self.refresher else {
             return Ok(());
         };
-        let due = self
-            .state
-            .read()
-            .refresh_at
-            .is_some_and(|at| std::time::Instant::now() >= at);
-        if !due {
+        let Some(expiry) = self.state.read().expiry else {
             return Ok(());
+        };
+        let now = std::time::Instant::now();
+        if now >= expiry.expires_at {
+            return self.refresh_expired_blocking(refresher);
         }
-        let (new_props, next_refresh_at) = refresher.refresh_props().await?;
-        let mut guard = self.state.write();
-        guard.props = new_props;
-        guard.refresh_at = next_refresh_at;
-        guard.operators.clear();
+        if now >= expiry.refresh_at {
+            self.spawn_background_refresh_if_due(refresher);
+        }
         Ok(())
     }
 
-    fn spawn_background_refresh_if_due(&self) {
-        let Some(refresher) = &self.refresher else {
-            return;
-        };
-        let due = self
+    fn refresh_expired_blocking(&self, refresher: &Arc<dyn IcebergPropsRefresher>) -> Result<()> {
+        let _guard = self.blocking_refresh_lock.lock();
+        if self
             .state
             .read()
-            .refresh_at
-            .is_some_and(|at| std::time::Instant::now() >= at);
-        if !due {
-            return;
+            .expiry
+            .is_none_or(|e| std::time::Instant::now() < e.expires_at)
+        {
+            return Ok(());
         }
+
+        let refresher = refresher.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if let Some(query_rt) = GlobalQueryRuntime::try_runtime() {
+            drop(query_rt.spawn(async move {
+                let _ = tx.send(refresher.refresh_props().await);
+            }));
+        } else {
+            databend_common_base::runtime::Thread::spawn(move || {
+                let res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| Error::other(e.to_string()))
+                    .and_then(|rt| rt.block_on(refresher.refresh_props()));
+                let _ = tx.send(res);
+            });
+        }
+
+        let recv = || {
+            rx.recv().map_err(|e| {
+                Error::other(format!(
+                    "IcebergFileIO credential refresh worker aborted: {e}"
+                ))
+            })?
+        };
+        let (new_props, next_expiry) = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(recv)?
+            }
+            _ => recv()?,
+        };
+
+        let mut state = self.state.write();
+        state.props = new_props;
+        state.expiry = next_expiry;
+        state.operators.clear();
+        Ok(())
+    }
+
+    fn spawn_background_refresh_if_due(&self, refresher: &Arc<dyn IcebergPropsRefresher>) {
         let Some(query_rt) = GlobalQueryRuntime::try_runtime() else {
             return;
         };
@@ -1100,16 +1143,20 @@ impl IcebergFileIO {
         let refreshing = self.refreshing.clone();
         drop(query_rt.spawn(async move {
             match refresher.refresh_props().await {
-                Ok((new_props, next_refresh_at)) => {
+                Ok((new_props, next_expiry)) => {
                     let mut guard = state.write();
                     guard.props = new_props;
-                    guard.refresh_at = next_refresh_at;
+                    guard.expiry = next_expiry;
                     guard.operators.clear();
                 }
                 Err(err) => {
-                    warn!("failed to refresh IcebergFileIO vended credentials: {err}");
+                    warn!("failed to refresh IcebergFileIO vended credentials early: {err}");
                     let mut guard = state.write();
-                    guard.refresh_at = Some(std::time::Instant::now() + Duration::from_secs(30));
+                    if let Some(mut exp) = guard.expiry {
+                        let retry = std::time::Instant::now() + Duration::from_secs(30);
+                        exp.refresh_at = exp.expires_at.min(retry);
+                        guard.expiry = Some(exp);
+                    }
                 }
             }
             refreshing.store(false, std::sync::atomic::Ordering::Release);
@@ -1385,7 +1432,7 @@ impl IcebergFileIO {
     }
 
     fn build_operator(&self, location: &str) -> Result<(Operator, usize)> {
-        self.spawn_background_refresh_if_due();
+        self.ensure_fresh_props()?;
 
         let (url, cache_key, relative_path_pos) = self.parse_location_authority(location)?;
         if let Some(op) = self.state.read().operators.get(cache_key).cloned() {
@@ -2127,8 +2174,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iceberg_file_io_caches_bucket_operator_and_refreshes_vended_props() {
+    async fn iceberg_file_io_caches_bucket_operator_and_synchronously_refreshes_expired_props() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
         struct MockRefresher {
+            calls: AtomicUsize,
             next_props: HashMap<String, String>,
         }
 
@@ -2136,11 +2187,16 @@ mod tests {
         impl super::IcebergPropsRefresher for MockRefresher {
             async fn refresh_props(
                 &self,
-            ) -> std::io::Result<(HashMap<String, String>, Option<std::time::Instant>)>
+            ) -> std::io::Result<(HashMap<String, String>, Option<super::IcebergPropsExpiry>)>
             {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let now = std::time::Instant::now();
                 Ok((
                     self.next_props.clone(),
-                    Some(std::time::Instant::now() + Duration::from_secs(3600)),
+                    Some(super::IcebergPropsExpiry {
+                        refresh_at: now + Duration::from_secs(3300),
+                        expires_at: now + Duration::from_secs(3600),
+                    }),
                 ))
             }
         }
@@ -2154,6 +2210,16 @@ mod tests {
         op1.write("a/b.parquet", "shared").await.unwrap();
         assert_eq!(op2.read("a/b.parquet").await.unwrap().to_vec(), b"shared");
 
+        let refresher = Arc::new(MockRefresher {
+            calls: AtomicUsize::new(0),
+            next_props: HashMap::from([
+                ("s3.region".to_string(), "us-east-1".to_string()),
+                ("s3.access-key-id".to_string(), "new_ak".to_string()),
+                ("s3.secret-access-key".to_string(), "new_sk".to_string()),
+                ("s3.session-token".to_string(), "new_tok".to_string()),
+            ]),
+        });
+        let now = std::time::Instant::now();
         let s3_io = IcebergFileIO::from_parts(
             "s3".to_string(),
             HashMap::from([
@@ -2165,26 +2231,26 @@ mod tests {
             false,
         )
         .with_props_refresher(
-            Some(std::time::Instant::now()),
-            Arc::new(MockRefresher {
-                next_props: HashMap::from([
-                    ("s3.region".to_string(), "us-east-1".to_string()),
-                    ("s3.access-key-id".to_string(), "new_ak".to_string()),
-                    ("s3.secret-access-key".to_string(), "new_sk".to_string()),
-                    ("s3.session-token".to_string(), "new_tok".to_string()),
-                ]),
+            Some(super::IcebergPropsExpiry {
+                refresh_at: now,
+                expires_at: now,
             }),
+            refresher.clone(),
         );
+        // Expired credentials MUST refresh synchronously before building/returning the operator.
         let _ = s3_io.build_operator("s3://bucket/a.parquet").unwrap();
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
         assert_eq!(s3_io.state.read().operators.len(), 1);
-        s3_io.maybe_refresh_credentials().await.unwrap();
-        assert!(s3_io.state.read().operators.is_empty());
         let (_, cfg, _) = s3_io.opendal_config("s3://bucket/b.parquet").unwrap();
         assert_eq!(cfg.get("access_key_id").map(String::as_str), Some("new_ak"));
         assert_eq!(
             cfg.get("session_token").map(String::as_str),
             Some("new_tok")
         );
+
+        // Subsequent build_operator while refreshed credentials remain valid reuses cached operator.
+        let _ = s3_io.build_operator("s3://bucket/b.parquet").unwrap();
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
     }
 
     fn b64(v: &str) -> String {

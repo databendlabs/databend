@@ -84,7 +84,9 @@ pub(crate) async fn plan_read_partitions(
             let (_, predicate) = PredicateBuilder::new(table_schema)
                 .bind_to_snapshot(current_schema, &snapshot_schema)
                 .build(&filter.filter);
-            filter_predicate_opt = Some(predicate);
+            if predicate != iceberg::expr::Predicate::AlwaysTrue {
+                filter_predicate_opt = Some(predicate);
+            }
         }
     }
 
