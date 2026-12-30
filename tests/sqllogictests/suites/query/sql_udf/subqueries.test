@@ -56,6 +56,18 @@ SELECT udf_scope_scalar((SELECT count(*) FROM t))
 ----
 3
 
+# Both the body and its subquery see the declared type, not the INT column.
+statement ok
+CREATE FUNCTION udf_scope_cast(x BIGINT NOT NULL) RETURNS STRING AS $$ concat(typeof(x), '/', (SELECT typeof(x))) $$
+
+query T
+SELECT DISTINCT udf_scope_cast(a) FROM t
+----
+BIGINT/BIGINT
+
+statement ok
+DROP FUNCTION udf_scope_cast
+
 ## A local CTE shadows a CTE at the call site
 
 statement ok

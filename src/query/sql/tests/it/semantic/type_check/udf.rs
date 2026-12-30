@@ -275,6 +275,17 @@ async fn test_type_check_udf_behaviors() -> Result<()> {
                 name: "scalar_udf_resolves_definition_and_return_cast",
                 description: "Scalar UDF should resolve its SQL definition and cast to declared return type.",
                 setup_sqls: &[],
+                sql: "scalar_to_string(number::INT)",
+            },
+            adapter: main_adapter.clone(),
+            cached_udf: None,
+            aliases: &[],
+        },
+        UdfGoldenCase {
+            case: SqlTestCase {
+                name: "scalar_udf_rejects_implicit_narrowing",
+                description: "A declared INT parameter cannot implicitly narrow an Int64 column.",
+                setup_sqls: &[],
                 sql: "scalar_to_string(number)",
             },
             adapter: main_adapter.clone(),

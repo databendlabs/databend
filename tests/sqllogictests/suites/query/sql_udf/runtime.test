@@ -31,8 +31,11 @@ SELECT wrap_script_add_one(number) FROM numbers(3) ORDER BY 1
 2
 3
 
-query I
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `scalar_wrap_script_add_one`
 SELECT scalar_wrap_script_add_one(number) FROM numbers(3) ORDER BY 1
+
+query I
+SELECT scalar_wrap_script_add_one(number::INT) FROM numbers(3) ORDER BY 1
 ----
 1
 2

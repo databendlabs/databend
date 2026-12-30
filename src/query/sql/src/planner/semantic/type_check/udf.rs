@@ -72,7 +72,6 @@ use super::CoreUdfCallArgs;
 use super::FullTypeCheckAdapter;
 use super::TypeChecker;
 use super::UdfAdapter;
-use super::definition::DefinitionArgument;
 use super::definition::DefinitionKind;
 use super::definition::DefinitionSignature;
 use super::definition::aggregate_in_definition;
@@ -889,21 +888,13 @@ where A: super::TypeCheckAdapter
         let arguments = params
             .iter()
             .zip(args)
-            .map(|((_, target), (_, id))| {
-                let bind = |this: &mut Self| {
-                    let bound = this.resolve_core(arena, *id)?;
-                    Ok(match target {
-                        Some(ty) if bound.1 != *ty => {
-                            Box::new((wrap_cast(&bound.0, ty), ty.clone()))
-                        }
-                        _ => bound,
-                    })
-                };
+            .map(|((name, target), (_, id))| {
+                let bind = |this: &mut Self| this.resolve_core(arena, *id);
                 let current = self.bind_argument_form(bind);
                 let before = needs_before.then(|| {
                     self.bind_argument_form(|this| this.as_sql_udf_aggregate_argument(bind))
                 });
-                Ok(DefinitionArgument::Phased { before, current })
+                Ok(self.init_udf_parameter(udf_name, name, target.as_ref(), current, before))
             })
             .collect();
         self.sql_udf_depth += 1;

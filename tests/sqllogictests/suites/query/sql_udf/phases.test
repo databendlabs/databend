@@ -148,10 +148,20 @@ SELECT udf_phase_sum_plus(a, b) FROM ab GROUP BY a
 
 ## Declared arguments are cast before the sum
 
-query IIII
-SELECT udf_phase_sum_typed(b::BIGINT), udf_phase_sum_typed(b::DECIMAL(8, 2)), udf_phase_sum_typed(b::STRING), udf_phase_sum_typed(NULL) FROM ab
+# Narrowing to INT requires an explicit cast, even when every value fits.
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `udf_phase_sum_typed`
+SELECT udf_phase_sum_typed(b::BIGINT) FROM ab
+
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `udf_phase_sum_typed`
+SELECT udf_phase_sum_typed(b::DECIMAL(8, 2)) FROM ab
+
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `udf_phase_sum_typed`
+SELECT udf_phase_sum_typed(b::STRING) FROM ab
+
+query III
+SELECT udf_phase_sum_typed(b::SMALLINT), udf_phase_sum_typed(b::BIGINT::INT), udf_phase_sum_typed(NULL) FROM ab
 ----
-12 12 12 NULL
+12 12 NULL
 
 query II rowsort
 SELECT a, udf_phase_sum_typed(a) FROM ab GROUP BY ROLLUP(a)
@@ -159,6 +169,20 @@ SELECT a, udf_phase_sum_typed(a) FROM ab GROUP BY ROLLUP(a)
 1 2
 2 2
 NULL 4
+
+# NTILE requires a constant at bind time. Both reads see the widened BIGINT.
+statement ok
+CREATE FUNCTION udf_phase_buckets(n BIGINT NOT NULL) RETURNS BIGINT AS $$ ntile(n) OVER (ORDER BY n) + n $$
+
+query I rowsort
+SELECT udf_phase_buckets(2) FROM ab
+----
+3
+3
+4
+
+statement ok
+DROP FUNCTION udf_phase_buckets
 
 ## Unused parameters
 
@@ -174,6 +198,9 @@ SELECT grouping_sum_first(b, a) FROM ab GROUP BY a
 
 statement error (?s)1065.*column missing_arg doesn't exist
 SELECT grouping_sum_first(b, missing_arg) FROM ab GROUP BY a
+
+statement error (?s)1065.*Cannot implicitly cast argument `y` of SQL UDF `grouping_sum_first`
+SELECT grouping_sum_first(b, a::BIGINT) FROM ab GROUP BY a
 
 statement ok
 DROP FUNCTION grouping_sum_first

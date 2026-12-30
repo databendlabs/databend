@@ -35,10 +35,17 @@ message: Require 2 parameters, but got: 1
 
 === scalar_udf_resolves_definition_and_return_cast ===
 description: Scalar UDF should resolve its SQL definition and cast to declared return type.
-sql: scalar_to_string(number)
+sql: scalar_to_string(number::INT)
 status: ok
 scalar: scalar_to_string(CAST(CAST(number (#0) AS Int32 NULL) AS String))
 type: String
+
+=== scalar_udf_rejects_implicit_narrowing ===
+description: A declared INT parameter cannot implicitly narrow an Int64 column.
+sql: scalar_to_string(number)
+status: error
+code: 1065
+message: Cannot implicitly cast argument `x` of SQL UDF `scalar_to_string` from Int64 NULL to Int32 NULL
 
 === lambda_udf_definition_ignores_alias_scope ===
 description: Lambda UDF definition should resolve against its own parameters even when call-site aliases use the same names.

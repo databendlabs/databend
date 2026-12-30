@@ -55,7 +55,9 @@ use databend_common_ast::parser::Dialect;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::aggregate_function::AggregateRegistry;
+use databend_common_expression::type_check::can_auto_cast_to;
 use databend_common_expression::types::DataType;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::principal::UserDefinedFunction;
 
 use super::AstPool;
@@ -72,6 +74,7 @@ use crate::DefinitionScope;
 use crate::NameResolutionContext;
 use crate::binder::ParamId;
 use crate::plans::BoundColumnRef;
+use crate::plans::CastExpr;
 use crate::plans::ScalarExpr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,6 +488,55 @@ where A: TypeCheckAdapter
             ArgumentPhase::BeforeAggregate
         } else {
             ArgumentPhase::Current
+        }
+    }
+
+    /// The declared cast belongs to the definition, not the caller's grouping
+    /// expression. Prepare it once per form for all reads, including subqueries.
+    /// Keep errors on the form: only the selected phase needs to be valid.
+    pub(super) fn init_udf_parameter(
+        &self,
+        udf_name: &str,
+        name: &str,
+        target: Option<&DataType>,
+        current: PhasedArgument,
+        before: Option<PhasedArgument>,
+    ) -> DefinitionArgument {
+        let Some(target) = target else {
+            return DefinitionArgument::Phased { before, current };
+        };
+        let cast = |bound: Box<(ScalarExpr, DataType)>| {
+            if bound.1 == *target {
+                return Ok(bound);
+            }
+            let (scalar, source) = *bound;
+            let span = scalar.span();
+            if !can_auto_cast_to(&source, target, BUILTIN_FUNCTIONS.default_cast_rules(), &[]) {
+                return Err(ErrorCode::SemanticError(format!(
+                    "Cannot implicitly cast argument `{name}` of SQL UDF `{udf_name}` from {source} to {target}"
+                ))
+                .set_span(span));
+            }
+            if let ScalarExpr::ConstantExpr(c) | ScalarExpr::TypedConstantExpr(c, _) = &scalar
+                && let Some(value) = self.cast_constant(span, c.value.clone(), source, target)
+            {
+                return Ok(Self::folded_constant_of_type(span, value, target.clone()).into_pair());
+            }
+            let cast = CastExpr {
+                span,
+                is_try: false,
+                argument: Box::new(scalar),
+                target_type: Box::new(target.clone()),
+            };
+            Ok(Box::new((cast.into(), target.clone())))
+        };
+        let init = |mut arg: PhasedArgument| {
+            arg.value = arg.value.and_then(cast);
+            arg
+        };
+        DefinitionArgument::Phased {
+            before: before.map(init),
+            current: init(current),
         }
     }
 
