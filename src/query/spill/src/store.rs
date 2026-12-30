@@ -87,11 +87,7 @@ impl SpillStore {
         GlobalInstance::get()
     }
 
-    pub fn create(
-        operator: Operator,
-        target: SpillTarget,
-        workers: usize,
-    ) -> Result<Arc<SpillStore>> {
+    fn create(operator: Operator, target: SpillTarget, workers: usize) -> Result<Arc<SpillStore>> {
         let runtime = Runtime::with_worker_threads(workers, Some("spill-worker".to_owned()))?;
         Ok(Arc::new(SpillStore {
             runtime: Arc::new(runtime),

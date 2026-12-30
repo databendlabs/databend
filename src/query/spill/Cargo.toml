@@ -30,8 +30,5 @@ parking_lot = { workspace = true }
 parquet = { workspace = true }
 tokio = { workspace = true }
 
-[dev-dependencies]
-jsonb = { workspace = true }
-
 [lints]
 workspace = true

@@ -40,7 +40,6 @@ arrow-schema = { workspace = true }
 databend-base = { workspace = true }
 divan = { workspace = true }
 itertools = { workspace = true }
-opendal = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true }
 
