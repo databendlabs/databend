@@ -21,7 +21,6 @@ use databend_common_ast::Span;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnIndex;
 use databend_common_expression::Expr;
-use databend_common_expression::FunctionCall;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionFamily;
 use databend_common_expression::Scalar;
@@ -110,20 +109,7 @@ impl LocalFunction {
         args: Vec<Expr<I>>,
     ) -> Result<Expr<I>> {
         resolve_local_functions();
-        let family = self.family();
-        // BUILTIN_FUNCTIONS is validated by check_ambiguity at registration.
-        if let Some((id, function)) = family.exact_builtin(args.iter().map(Expr::data_type)) {
-            return Ok(FunctionCall {
-                span,
-                id: Box::new(id.clone()),
-                function: function.clone(),
-                generics: vec![],
-                args,
-                return_type: function.signature.return_type.clone(),
-            }
-            .into());
-        }
-        family.check(span, params, args)
+        self.family().check(span, params, args)
     }
 
     /// Evaluates the function on `args` of `num_rows` rows, as

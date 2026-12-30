@@ -492,6 +492,8 @@ fn check_ambiguity() {
 /// so opting another family into the workaround cannot hide a new conflict.
 #[test]
 fn check_binary_overload_conflicts() {
+    use databend_common_expression::Scalar;
+    use databend_common_expression::types::DecimalSize;
     use databend_common_expression::types::NumberDataType;
 
     let registry = &*BUILTIN_FUNCTIONS;
@@ -499,8 +501,20 @@ fn check_binary_overload_conflicts() {
     let samples = [
         DataType::Null,
         DataType::Variant,
+        DataType::Boolean,
+        DataType::String,
+        DataType::Date,
+        DataType::Timestamp,
+        DataType::Number(NumberDataType::Int64),
+        DataType::Number(NumberDataType::UInt64),
+        DataType::Number(NumberDataType::Float64),
+        DataType::Decimal(DecimalSize::new_unchecked(15, 2)),
+        DataType::EmptyArray,
+        DataType::EmptyMap,
         u8_ty.clone(),
         u8_ty.wrap_nullable(),
+        DataType::Array(Box::new(u8_ty.wrap_nullable())),
+        DataType::Array(Box::new(u8_ty.clone())),
         DataType::Array(Box::new(u8_ty)).wrap_nullable(),
     ];
     let mut conflicts = Vec::new();
@@ -519,9 +533,15 @@ fn check_binary_overload_conflicts() {
         let family = registry.family(&name);
         let auto_cast = registry.get_auto_cast_rules(&name);
         let dynamic_cast = registry.get_dynamic_cast_rules(&name);
+        // The binder passes the decimal rounding scale as a constant parameter.
+        let scale = [Scalar::Number(0i64.into())];
+        let params = match family.name() {
+            "round" | "truncate" => &scale[..],
+            _ => &[],
+        };
         'inputs: for (left, right) in samples.iter().cartesian_product(&samples) {
             let types = [left, right];
-            let candidates = family.candidates(&[], types.into_iter());
+            let candidates = family.candidates(params, types.into_iter());
             if candidates.len() < 2 {
                 continue;
             }

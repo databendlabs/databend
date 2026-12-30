@@ -30,23 +30,22 @@ use crate::FunctionFactory;
 use crate::FunctionID;
 use crate::FunctionRegistry;
 use crate::Scalar;
-use crate::cast_scalar;
 use crate::type_check::ArgCast;
 use crate::type_check::CheckedSignature;
+use crate::type_check::MAX_LISTED_CANDIDATES;
 use crate::type_check::cast_args;
 use crate::type_check::no_matching_overload;
 use crate::type_check::try_check_function;
 use crate::types::DataType;
 
 type Overload = (FunctionID, Arc<Function>);
-type Candidates<'a> = SmallVec<[Cow<'a, Overload>; 1]>;
 
 /// A borrowed view of a registered family, shared by named and cached calls.
 pub struct FunctionFamily<'a> {
     registry: &'a FunctionRegistry,
     name: &'a str,
     builtins: &'a [Overload],
-    factories: Option<(&'a str, &'a [(FunctionFactory, usize)])>,
+    factories: &'a [(FunctionFactory, usize)],
     auto_cast: AutoCastRules<'a>,
     dynamic_cast: &'a [DynamicCastRule],
     preserve_column: bool,
@@ -65,18 +64,29 @@ impl FunctionRegistry {
         self.preserve_column.insert(name.to_owned());
     }
 
-    pub fn family<'a>(&'a self, mut name: &'a str) -> FunctionFamily<'a> {
-        while let Some(original) = self.aliases.get(name) {
-            name = original;
+    pub fn family<'a>(&'a self, name: &'a str) -> FunctionFamily<'a> {
+        let lowercase;
+        let mut key = name;
+        if !name.is_ascii() || name.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowercase = name.to_lowercase();
+            key = &lowercase;
         }
-        let key = name.to_lowercase();
-        let builtins = self.funcs.get(&key).map_or(&[][..], Vec::as_slice);
-        let factories = self.factories.get_key_value(&key);
+        while let Some(original) = self.aliases.get(key) {
+            key = original;
+        }
+        let builtins = self.funcs.get_key_value(key);
+        let factories = self.factories.get_key_value(key);
+        // Borrow the canonical name from the registry, retaining the caller's
+        // spelling only for unknown-function diagnostics.
+        let name = builtins
+            .map(|(k, _)| k.as_str())
+            .or_else(|| factories.map(|(k, _)| k.as_str()))
+            .unwrap_or(name);
         FunctionFamily {
             registry: self,
             name,
-            builtins,
-            factories: factories.map(|(key, entries)| (key.as_str(), entries.as_slice())),
+            builtins: builtins.map_or(&[], |(_, entries)| entries.as_slice()),
+            factories: factories.map_or(&[], |(_, entries)| entries.as_slice()),
             auto_cast: self.get_auto_cast_rules(name),
             dynamic_cast: self.get_dynamic_cast_rules(name),
             preserve_column: self.preserve_column.contains(name),
@@ -89,55 +99,51 @@ impl<'a> FunctionFamily<'a> {
         self.name
     }
 
-    fn builtins(&self, arity: usize) -> impl Iterator<Item = &'a Overload> {
-        self.builtins
+    /// Merge registrations before invoking factories. Peeking at a later
+    /// factory must not instantiate it or even materialize its argument types.
+    fn iter_candidates<'t>(
+        &self,
+        params: &[Scalar],
+        types: impl ExactSizeIterator<Item = &'t DataType>,
+    ) -> impl Iterator<Item = Cow<'a, Overload>> {
+        let arity = types.len();
+        let mut builtins = self
+            .builtins
             .iter()
             .filter(move |(_, f)| f.signature.args_type.len() == arity)
-    }
-
-    /// For registries validated by `check_ambiguity`, an exact concrete builtin
-    /// cannot be shadowed by an earlier concrete builtin. A factory or generic
-    /// overload can shadow it, so stop at the first of either kind.
-    pub fn exact_builtin<'t>(
-        &self,
-        types: impl ExactSizeIterator<Item = &'t DataType> + Clone,
-    ) -> Option<&'a Overload> {
-        let first_factory = self
-            .factories
-            .and_then(|(_, fs)| fs.first())
-            .map_or(usize::MAX, |(_, id)| *id);
-        for candidate in self.builtins(types.len()) {
-            let (id, function) = candidate;
-            let expected = &function.signature.args_type;
-            if id.id() >= first_factory || expected.iter().any(DataType::has_generic) {
-                break;
+            .peekable();
+        let mut factories = self.factories.iter().peekable();
+        let mut args_type = None;
+        let mut types = types;
+        std::iter::from_fn(move || {
+            loop {
+                let Some((_, id)) = factories.peek() else {
+                    return builtins.next().map(Cow::Borrowed);
+                };
+                if builtins
+                    .peek()
+                    .is_some_and(|(builtin, _)| builtin.id() < *id)
+                {
+                    return builtins.next().map(Cow::Borrowed);
+                }
+                let (factory, id) = factories.next()?;
+                let args =
+                    args_type.get_or_insert_with(|| types.by_ref().cloned().collect::<Vec<_>>());
+                if let Some(candidate) =
+                    FunctionRegistry::create_by_factory(factory, self.name, *id, params, args)
+                {
+                    return Some(Cow::Owned(candidate));
+                }
             }
-            if types.clone().eq(expected) {
-                return Some(candidate);
-            }
-        }
-        None
+        })
     }
 
     pub fn candidates<'t>(
         &self,
         params: &[Scalar],
         types: impl ExactSizeIterator<Item = &'t DataType>,
-    ) -> Candidates<'a> {
-        let mut candidates: Candidates = self.builtins(types.len()).map(Cow::Borrowed).collect();
-        if let Some((name, factories)) = self.factories {
-            let types = types.cloned().collect::<Vec<_>>();
-            let builtins = candidates.len();
-            candidates.extend(factories.iter().filter_map(|(factory, id)| {
-                FunctionRegistry::create_by_factory(factory, name, *id, params, &types)
-                    .map(Cow::Owned)
-            }));
-            // Each list is already in registration order. Only mixed families need sorting.
-            if builtins != 0 && candidates.len() != builtins {
-                candidates.sort_unstable_by_key(|c| c.0.id());
-            }
-        }
-        candidates
+    ) -> SmallVec<[Cow<'a, Overload>; 1]> {
+        self.iter_candidates(params, types).collect()
     }
 
     /// Resolve by types alone, in registration order. This is also the rule
@@ -148,7 +154,7 @@ impl<'a> FunctionFamily<'a> {
         params: &[Scalar],
         types: impl ExactSizeIterator<Item = &'t DataType> + Clone,
     ) -> Result<ResolvedFunction> {
-        self.resolve_among(span, params, types, None)
+        self.resolve_among(span, params, types, || None)
     }
 
     pub fn check<I: ColumnIndex>(
@@ -157,20 +163,43 @@ impl<'a> FunctionFamily<'a> {
         params: &[Scalar],
         args: Vec<Expr<I>>,
     ) -> Result<Expr<I>> {
-        let preserve = if self.preserve_column {
-            column_to_preserve(&args)
-        } else {
-            None
-        };
+        // Only the first registration can bypass resolution without assuming
+        // that the registry has been checked for shadowed signatures.
+        if let Some((id, function)) = self.builtins.first()
+            && id.id() == 0
+            && args
+                .iter()
+                .map(Expr::data_type)
+                .eq(&function.signature.args_type)
+            && !function
+                .signature
+                .args_type
+                .iter()
+                .any(DataType::has_generic)
+            && !function.signature.return_type.has_generic()
+        {
+            return Ok(FunctionCall {
+                span,
+                id: Box::new(id.clone()),
+                function: function.clone(),
+                generics: vec![],
+                args,
+                return_type: function.signature.return_type.clone(),
+            }
+            .into());
+        }
         let resolved =
-            self.resolve_among(span, params, args.iter().map(Expr::data_type), preserve)?;
+            self.resolve_among(span, params, args.iter().map(Expr::data_type), || {
+                column_to_preserve(&args)
+            })?;
+        let signature = resolved.signature;
         Ok(FunctionCall {
             span,
             id: Box::new(resolved.id),
             function: resolved.function,
-            generics: resolved.signature.generics,
-            args: cast_args(args, resolved.signature.arg_casts).collect(),
-            return_type: resolved.signature.return_type,
+            generics: signature.generics,
+            args: cast_args(args, signature.arg_casts).collect(),
+            return_type: signature.return_type,
         }
         .into())
     }
@@ -180,63 +209,84 @@ impl<'a> FunctionFamily<'a> {
         span: Span,
         params: &[Scalar],
         types: impl ExactSizeIterator<Item = &'t DataType> + Clone,
-        preserve: Option<usize>,
+        preserve: impl FnOnce() -> Option<usize>,
     ) -> Result<ResolvedFunction> {
-        let candidates = self.candidates(params, types.clone());
-        if candidates.is_empty() && !self.registry.contains(self.name) {
+        if self.builtins.is_empty() && self.factories.is_empty() {
             return Err(ErrorCode::UnknownFunction(format!(
                 "function `{}` does not exist",
                 self.name
             ))
             .set_span(span));
         }
-        let mut matches = candidates
-            .iter()
-            .map(|c| c.as_ref())
-            .filter_map(|(id, function)| {
-                // Grouping is a placeholder until the aggregate rewrite.
-                let signature = if self.name == "grouping" {
-                    CheckedSignature {
-                        arg_casts: types
-                            .clone()
-                            .map(|_| ArgCast {
-                                is_try: false,
-                                dest_type: None,
-                            })
-                            .collect(),
-                        generics: vec![],
-                        return_type: function.signature.return_type.clone(),
-                    }
-                } else {
-                    try_check_function(
-                        types.clone(),
-                        &function.signature,
-                        self.auto_cast,
-                        self.dynamic_cast,
-                        self.registry,
-                    )?
-                };
-                Some((id, function, signature))
-            });
-        let Some(first) = matches.next() else {
+        // Keep only the signatures needed for a failed lookup. Never rerun a factory.
+        let mut rejected = SmallVec::<[Cow<'a, Overload>; MAX_LISTED_CANDIDATES]>::new();
+        let mut count = 0;
+        let mut candidates = self.iter_candidates(params, types.clone());
+        let check = |function: &Function| {
+            let sig = &function.signature;
+            // Grouping is a placeholder until the aggregate rewrite.
+            if self.name == "grouping" {
+                return Some(CheckedSignature {
+                    arg_casts: types
+                        .clone()
+                        .map(|_| ArgCast {
+                            is_try: false,
+                            dest_type: None,
+                        })
+                        .collect(),
+                    generics: vec![],
+                    return_type: sig.return_type.clone(),
+                });
+            }
+            try_check_function(
+                types.clone(),
+                sig,
+                self.auto_cast,
+                self.dynamic_cast,
+                self.registry,
+            )
+        };
+        let Some((first, signature)) = candidates.find_map(|candidate| {
+            if let Some(signature) = check(&candidate.1) {
+                return Some((candidate, signature));
+            }
+            count += 1;
+            if count <= MAX_LISTED_CANDIDATES {
+                rejected.push(candidate);
+            }
+            None
+        }) else {
             return Err(no_matching_overload(
-                span,
-                self.name,
-                params,
-                types,
-                &candidates,
+                span, self.name, params, types, &rejected, count,
             ));
         };
-        let (id, function, signature) = match preserve {
-            Some(i) if first.2.arg_casts[i].dest_type.is_some() => matches
-                .find(|(_, _, sig)| sig.arg_casts[i].dest_type.is_none())
-                .unwrap_or(first),
-            _ => first,
-        };
+        let mut chosen = first;
+        let mut checked = signature;
+        if self.preserve_column
+            && types.len() == 2
+            && chosen.0.id() + 1 < self.builtins.len() + self.factories.len()
+            && checked
+                .arg_casts
+                .iter()
+                .any(|cast| cast.dest_type.is_some())
+            && let Some(i) = preserve()
+            && checked.arg_casts[i].dest_type.is_some()
+        {
+            for candidate in candidates {
+                if let Some(signature) = check(&candidate.1)
+                    && signature.arg_casts[i].dest_type.is_none()
+                {
+                    chosen = candidate;
+                    checked = signature;
+                    break;
+                }
+            }
+        }
+        let (id, function) = chosen.into_owned();
         Ok(ResolvedFunction {
-            id: id.clone(),
-            function: function.clone(),
-            signature,
+            id,
+            function,
+            signature: checked,
         })
     }
 }
@@ -249,42 +299,5 @@ fn column_to_preserve<I: ColumnIndex>(args: &[Expr<I>]) -> Option<usize> {
         (true, false) if !left.is_cast() => Some(0),
         (false, true) if !right.is_cast() => Some(1),
         _ => None,
-    }
-}
-
-/// Only raw calls normalize literals. Do not repeat this when checking an
-/// already typed call whose operands may have been folded.
-pub(crate) fn normalize_literals<I: ColumnIndex>(
-    name: &str,
-    args: &mut [Expr<I>],
-    registry: &FunctionRegistry,
-) {
-    if name != "eq" {
-        return;
-    }
-    // Keep e.g. Int16 c = 12456 usable by the bloom filter on c (#11541).
-    let (operand, literal) = match args {
-        [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] => {
-            (operand, literal)
-        }
-        _ => return,
-    };
-    let operand_type = operand.data_type().remove_nullable();
-    if !operand_type.is_integer() || !literal.data_type.remove_nullable().is_integer() {
-        return;
-    }
-    if let Ok(scalar) = cast_scalar(
-        literal.span,
-        literal.scalar.clone(),
-        &operand_type,
-        registry,
-    ) {
-        let data_type = scalar.as_ref().infer_data_type();
-        literal.data_type = if literal.data_type.is_nullable() {
-            data_type.wrap_nullable()
-        } else {
-            data_type
-        };
-        literal.scalar = scalar;
     }
 }

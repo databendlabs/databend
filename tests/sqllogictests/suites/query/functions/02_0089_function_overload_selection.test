@@ -1,0 +1,21 @@
+# With one column-dependent argument, keep the numeric subtraction overload.
+query II
+SELECT MINUS(parse_json('7'), i), SUBTRACT(parse_json('7'), i)
+FROM (SELECT to_nullable(to_uint8(number)) AS i FROM numbers(2))
+ORDER BY i
+----
+7 7
+6 6
+
+query BB
+SELECT ARRAY_CONTAINS([to_uint8(1)], d), ARRAY_GET(NULL, i) IS NULL
+FROM (SELECT number::DECIMAL(15, 2) AS d, to_nullable(to_uint8(number)) AS i FROM numbers(2))
+ORDER BY i
+----
+0 1
+1 1
+
+query RRRR
+SELECT cosine_distance(NULL, NULL), inner_product(NULL, NULL), l1_distance(NULL, NULL), l2_distance(NULL, NULL)
+----
+NULL NULL NULL NULL

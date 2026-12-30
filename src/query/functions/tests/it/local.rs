@@ -158,6 +158,18 @@ fn test_binary_overload_preferences() {
         let mixed = bind(constant(&left), column(1, &right));
         assert_ne!(*mixed.id, first.id, "{}", function.name());
         assert_eq!(mixed.args[1], column(1, &right));
+        for name in [family.name(), function.name()] {
+            let upper = name.to_ascii_uppercase();
+            let args = vec![constant(&left), column(1, &right)];
+            let named =
+                check_function(None, &upper, &[], args.clone(), &BUILTIN_FUNCTIONS).unwrap();
+            assert_eq!(*named.as_function_call().unwrap().id, *mixed.id);
+            assert_eq!(named.data_type(), &mixed.return_type);
+            assert_eq!(
+                LocalFunction::new(function.name()).call(args).unwrap(),
+                named
+            );
+        }
         let cast = Expr::Cast(Cast {
             span: None,
             is_try: false,

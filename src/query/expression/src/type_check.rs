@@ -36,6 +36,7 @@ use crate::auto_cast_rules::is_auto_try_cast;
 use crate::cast_plan::CastStep;
 use crate::cast_plan::RegisteredCast;
 use crate::cast_plan::resolve_cast_plan;
+use crate::cast_scalar;
 use crate::expr::*;
 use crate::expression::Expr;
 use crate::expression::RawExpr;
@@ -44,7 +45,6 @@ use crate::function::FunctionID;
 use crate::function::FunctionRegistry;
 use crate::function::FunctionSignature;
 use crate::function::NullableInput;
-use crate::function::selection::normalize_literals;
 use crate::types::DataType;
 use crate::types::Decimal;
 use crate::types::Number;
@@ -54,7 +54,7 @@ use crate::visit_expr;
 
 const MAX_FUNCTION_MISMATCH_HINT_CANDIDATES: usize = 10;
 /// The candidates that the error of a function call lists.
-const MAX_LISTED_CANDIDATES: usize = 3;
+pub(crate) const MAX_LISTED_CANDIDATES: usize = 3;
 
 #[recursive::recursive]
 pub fn check<Index: ColumnIndex>(
@@ -132,6 +132,42 @@ pub fn check<Index: ColumnIndex>(
             }
             .into())
         }
+    }
+}
+
+/// Only normalize raw calls, not typed operands that may have been folded.
+fn normalize_literals<I: ColumnIndex>(
+    name: &str,
+    args: &mut [Expr<I>],
+    registry: &FunctionRegistry,
+) {
+    if name != "eq" {
+        return;
+    }
+    // Keep e.g. Int16 c = 12456 usable by the bloom filter on c (#11541).
+    let (operand, literal) = match args {
+        [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] => {
+            (operand, literal)
+        }
+        _ => return,
+    };
+    let operand_type = operand.data_type().remove_nullable();
+    if !operand_type.is_integer() || !literal.data_type.remove_nullable().is_integer() {
+        return;
+    }
+    if let Ok(scalar) = cast_scalar(
+        literal.span,
+        literal.scalar.clone(),
+        &operand_type,
+        registry,
+    ) {
+        let data_type = scalar.as_ref().infer_data_type();
+        literal.data_type = if literal.data_type.is_nullable() {
+            data_type.wrap_nullable()
+        } else {
+            data_type
+        };
+        literal.scalar = scalar;
     }
 }
 
@@ -314,23 +350,18 @@ pub(crate) fn no_matching_overload<'a>(
     params: &[Scalar],
     types: impl Iterator<Item = &'a DataType>,
     candidates: &[impl Borrow<(FunctionID, Arc<Function>)>],
+    count: usize,
 ) -> ErrorCode {
     let mut msg = format_no_matching_function_signature(name, params, types);
 
     if !candidates.is_empty() {
         let candidates_sig = candidates
             .iter()
-            .take(MAX_LISTED_CANDIDATES)
             .map(|candidate| format!("  {}", candidate.borrow().1.signature))
             .join("\n");
         write!(&mut msg, "\n\ncandidate functions:\n{candidates_sig}").unwrap();
-        if candidates.len() > MAX_LISTED_CANDIDATES {
-            write!(
-                &mut msg,
-                "\n... and {} more",
-                candidates.len() - MAX_LISTED_CANDIDATES
-            )
-            .unwrap();
+        if count > candidates.len() {
+            write!(&mut msg, "\n... and {} more", count - candidates.len()).unwrap();
         }
     };
 
@@ -990,6 +1021,55 @@ mod tests {
     use crate::types::NullableType;
     use crate::types::NumberDataType;
     use crate::types::NumberScalar;
+
+    #[test]
+    fn test_factory_order_and_diagnostics() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::FunctionFactory;
+
+        let mut registry = FunctionRegistry::empty();
+        let register_bool = |registry: &mut FunctionRegistry| {
+            registry.register_1_arg_core::<BooleanType, BooleanType, _, _>(
+                "f",
+                |_, _| FunctionDomain::Full,
+                |_, _| crate::Value::Scalar(true),
+            );
+        };
+        register_bool(&mut registry);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let register_factory = |registry: &mut FunctionRegistry| {
+            let calls = calls.clone();
+            let function = registry.funcs["f"][0].1.clone();
+            registry.register_function_factory(
+                "f",
+                FunctionFactory::Closure(Box::new(move |_, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Some(function.clone())
+                })),
+            );
+        };
+        register_factory(&mut registry);
+        register_bool(&mut registry);
+        register_factory(&mut registry);
+        let family = registry.family("F");
+        let resolved = family
+            .resolve(None, &[], [&DataType::Boolean].into_iter())
+            .unwrap();
+        assert_eq!(resolved.id.id(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let err = family
+            .resolve(None, &[], [&DataType::String].into_iter())
+            .err()
+            .unwrap();
+        assert!(err.message().ends_with("... and 1 more"), "{err}");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let candidates = family.candidates(&[], [&DataType::Boolean].into_iter());
+        assert_eq!(candidates.iter().map(|c| c.0.id()).collect::<Vec<_>>(), [
+            0, 1, 2, 3
+        ]);
+    }
 
     #[test]
     fn test_column_preference_is_opt_in() {
