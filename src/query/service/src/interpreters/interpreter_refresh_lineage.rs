@@ -836,7 +836,8 @@ mod tests {
                 query: None,
                 definition_scope: DefinitionScope::from_stored_options(&BTreeMap::new()),
                 logical_schema: None,
-                source_table_id: None,
+                source_table_ids: BTreeSet::new(),
+                invalid_reason: None,
             };
             let views = vec![view(42, "protected"), view(43, "refreshable")];
             let targets = views.iter().map(ViewEntry::target_key).collect();
