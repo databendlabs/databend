@@ -106,6 +106,11 @@ pub struct ParquetFilePart {
     // metadata$file_last_modified internal columns. Empty for non-stage reads.
     #[serde(default)]
     pub meta: ParquetFileMeta,
+
+    // Per-file logical field IDs whose physical absence from this Parquet file must not be
+    // silently NULL-filled (e.g. identity-partition source columns in this file's partition spec).
+    #[serde(default)]
+    pub non_null_fill_ids: Vec<i32>,
 }
 
 impl ParquetFilePart {
@@ -218,6 +223,7 @@ fn collect_small_file_parts(
                     dedup_key,
                     bucket_option: None,
                     meta,
+                    non_null_fill_ids: Vec::new(),
                 })
                 .collect::<Vec<_>>();
 
@@ -259,6 +265,7 @@ fn collect_file_parts(
                     dedup_key: dedup_key.clone(),
                     bucket_option: Some((bucket, bucket_num)),
                     meta: meta.clone(),
+                    non_null_fill_ids: Vec::new(),
                 })) as Box<dyn PartInfo>));
 
             stats.partitions_scanned += 1;
@@ -301,6 +308,7 @@ fn collect_whole_file_parts(
                 dedup_key,
                 bucket_option: None,
                 meta,
+                non_null_fill_ids: Vec::new(),
             })) as Box<dyn PartInfo>));
     }
     stats.is_exact = false;
@@ -381,6 +389,7 @@ mod tests {
             dedup_key: file.to_string(),
             bucket_option,
             meta: ParquetFileMeta::default(),
+            non_null_fill_ids: Vec::new(),
         }
     }
 

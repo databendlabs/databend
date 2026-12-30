@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalQueryRuntime;
@@ -35,6 +36,13 @@ use databend_storages_common_stage::SingleFilePartition;
 use futures::TryStreamExt;
 use iceberg::spec::DataContentType;
 use iceberg::spec::DataFileFormat;
+use iceberg::spec::Literal;
+use iceberg::spec::ManifestContentType;
+use iceberg::spec::PartitionSpec;
+use iceberg::spec::Struct;
+use iceberg::spec::TableMetadata;
+use iceberg::spec::Transform;
+use iceberg::spec::Type;
 
 use super::predicate::PredicateBuilder;
 
@@ -117,11 +125,13 @@ pub(crate) async fn plan_read_partitions(
         let mut read_rows = 0usize;
         let mut read_bytes = 0usize;
         let total_files = tasks.len();
+        let per_task_identity_ids =
+            resolve_tasks_identity_source_ids(&table, snapshot_id, &tasks).await?;
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(total_files);
-        for task in tasks {
+        for (task, non_null_fill_ids) in tasks.into_iter().zip(per_task_identity_ids) {
             read_rows += task.record_count.unwrap_or_default() as usize;
             read_bytes += task.length as usize;
-            convert_file_scan_task(task, rowgroup_hint_bytes, &mut parts);
+            convert_file_scan_task(task, rowgroup_hint_bytes, non_null_fill_ids, &mut parts);
         }
 
         let total_parts = parts.len().max(total_files);
@@ -134,9 +144,171 @@ pub(crate) async fn plan_read_partitions(
     GlobalQueryRuntime::run("IcebergTable::plan_read_partitions", plan_fut).await
 }
 
+fn spec_identity_source_ids(spec: &PartitionSpec) -> Vec<i32> {
+    let mut ids: Vec<i32> = spec
+        .fields()
+        .iter()
+        .filter(|field| matches!(field.transform, Transform::Identity))
+        .map(|field| field.source_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn spec_matches_partition_tuple(
+    metadata: &TableMetadata,
+    spec: &PartitionSpec,
+    partition: &Struct,
+) -> bool {
+    if spec.fields().len() != partition.fields().len() {
+        return false;
+    }
+    for (field, value_opt) in spec.fields().iter().zip(partition.fields().iter()) {
+        if matches!(field.transform, Transform::Void) {
+            if value_opt.is_some() {
+                return false;
+            }
+            continue;
+        }
+        let Some(value) = value_opt else {
+            continue;
+        };
+        let Literal::Primitive(prim_lit) = value else {
+            return false;
+        };
+        let mut found_source = false;
+        let mut any_compatible = false;
+        for schema in metadata.schemas_iter() {
+            if let Some(source_field) = schema.field_by_id(field.source_id) {
+                found_source = true;
+                if let Ok(Type::Primitive(expected)) =
+                    field.transform.result_type(&source_field.field_type)
+                    && expected.compatible(prim_lit)
+                {
+                    any_compatible = true;
+                    break;
+                }
+            }
+        }
+        if found_source && !any_compatible {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves each `FileScanTask`'s own identity-partition source field IDs so files written under
+/// an earlier partition spec (before `ADD COLUMN col; ADD PARTITION FIELD col`) still NULL-fill
+/// `col`, while files whose own spec has `identity(col)` fail closed if `col` is physically absent.
+fn infer_task_identity_source_ids(
+    metadata: &TableMetadata,
+    spec_ids_map: &HashMap<i32, Vec<i32>>,
+    task: &iceberg::scan::FileScanTask,
+) -> Option<Vec<i32>> {
+    if let Some(spec) = task.partition_spec.as_deref() {
+        return Some(spec_identity_source_ids(spec));
+    }
+    let partition = task.partition.as_ref()?;
+    let mut matched: Option<&Vec<i32>> = None;
+    for spec in metadata.partition_specs_iter() {
+        if !spec_matches_partition_tuple(metadata, spec, partition) {
+            continue;
+        }
+        let candidate = spec_ids_map.get(&spec.spec_id())?;
+        match matched {
+            None => matched = Some(candidate),
+            Some(prev) if prev == candidate => {}
+            Some(_) => return None,
+        }
+    }
+    matched.cloned()
+}
+
+async fn resolve_tasks_identity_source_ids(
+    table: &iceberg::table::Table,
+    snapshot_id: Option<i64>,
+    tasks: &[iceberg::scan::FileScanTask],
+) -> Result<Vec<Vec<i32>>> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let metadata = table.metadata();
+    let spec_ids_map: HashMap<i32, Vec<i32>> = metadata
+        .partition_specs_iter()
+        .map(|spec| (spec.spec_id(), spec_identity_source_ids(spec)))
+        .collect();
+
+    let mut distinct_sets = spec_ids_map.values();
+    if let Some(first) = distinct_sets.next()
+        && distinct_sets.all(|other| other == first)
+    {
+        return Ok(vec![first.clone(); tasks.len()]);
+    }
+
+    let mut resolved: Vec<Option<Vec<i32>>> = tasks
+        .iter()
+        .map(|task| infer_task_identity_source_ids(metadata, &spec_ids_map, task))
+        .collect();
+
+    if resolved.iter().any(Option::is_none) {
+        let snapshot = if let Some(id) = snapshot_id {
+            metadata.snapshot_by_id(id)
+        } else {
+            metadata.current_snapshot()
+        };
+        let mut file_spec_ids: HashMap<String, i32> = HashMap::new();
+        if let Some(snapshot) = snapshot {
+            let manifest_list = snapshot
+                .load_manifest_list(table.file_io(), metadata)
+                .await
+                .map_err(|err| {
+                    ErrorCode::Internal(format!("iceberg load manifest list: {err:?}"))
+                })?;
+            for manifest_file in manifest_list.entries() {
+                if manifest_file.content != ManifestContentType::Data {
+                    continue;
+                }
+                let manifest =
+                    manifest_file
+                        .load_manifest(table.file_io())
+                        .await
+                        .map_err(|err| {
+                            ErrorCode::Internal(format!("iceberg load manifest: {err:?}"))
+                        })?;
+                for entry in manifest.entries() {
+                    if entry.is_alive() {
+                        file_spec_ids.insert(
+                            entry.file_path().to_string(),
+                            manifest_file.partition_spec_id,
+                        );
+                    }
+                }
+            }
+        }
+        let default_ids = spec_identity_source_ids(metadata.default_partition_spec());
+        for (slot, task) in resolved.iter_mut().zip(tasks.iter()) {
+            if slot.is_none() {
+                let ids = file_spec_ids
+                    .get(&task.data_file_path)
+                    .and_then(|spec_id| spec_ids_map.get(spec_id))
+                    .cloned()
+                    .unwrap_or_else(|| default_ids.clone());
+                *slot = Some(ids);
+            }
+        }
+    }
+
+    Ok(resolved
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
 pub(crate) fn convert_file_scan_task(
     task: iceberg::scan::FileScanTask,
     rowgroup_hint_bytes: u64,
+    non_null_fill_ids: Vec<i32>,
     out: &mut Vec<PartInfoPtr>,
 ) {
     match task.data_file_format {
@@ -182,6 +354,7 @@ pub(crate) fn convert_file_scan_task(
                     dedup_key: dedup_key.clone(),
                     bucket_option,
                     meta: Default::default(),
+                    non_null_fill_ids: non_null_fill_ids.clone(),
                 };
                 let part: Box<dyn PartInfo> = if deletes.is_empty() {
                     Box::new(ParquetPart::File(file_part))
@@ -280,13 +453,23 @@ mod tests {
         let hint = 128u64 << 20;
 
         let mut small_parts = Vec::new();
-        convert_file_scan_task(parquet_task(64 << 20, false), hint, &mut small_parts);
+        convert_file_scan_task(
+            parquet_task(64 << 20, false),
+            hint,
+            vec![],
+            &mut small_parts,
+        );
         assert_eq!(small_parts.len(), 1);
         let p0 = ParquetPart::from_part(&small_parts[0]).unwrap();
         assert!(matches!(p0, ParquetPart::File(f) if f.bucket_option.is_none()));
 
         let mut large_parts = Vec::new();
-        convert_file_scan_task(parquet_task(400 << 20, true), hint, &mut large_parts);
+        convert_file_scan_task(
+            parquet_task(400 << 20, true),
+            hint,
+            vec![2],
+            &mut large_parts,
+        );
         assert_eq!(large_parts.len(), 4);
         let hashes: std::collections::HashSet<u64> = large_parts.iter().map(|p| p.hash()).collect();
         assert_eq!(hashes.len(), 4, "multi-bucket splits must hash distinctly");
@@ -294,10 +477,74 @@ mod tests {
             match ParquetPart::from_part(part).unwrap() {
                 ParquetPart::FileWithDeletes { inner, deletes } => {
                     assert_eq!(inner.bucket_option, Some((idx, 4)));
+                    assert_eq!(inner.non_null_fill_ids, vec![2]);
                     assert_eq!(deletes.len(), 1);
                 }
                 other => panic!("expected FileWithDeletes, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn test_infer_task_identity_source_ids_respects_partition_spec_evolution() {
+        use iceberg::spec::FormatVersion;
+        use iceberg::spec::NestedField;
+        use iceberg::spec::PrimitiveType;
+        use iceberg::spec::TableMetadataBuilder;
+        use iceberg::spec::UnboundPartitionSpec;
+
+        let evolved_schema = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2, "region", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            evolved_schema,
+            UnboundPartitionSpec::builder().build(),
+            iceberg::spec::SortOrder::unsorted_order(),
+            "s3://bucket/t_evolved".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .add_partition_spec(
+            UnboundPartitionSpec::builder()
+                .add_partition_field(2, "region".to_string(), Transform::Identity)
+                .unwrap()
+                .build(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        let spec_ids_map: HashMap<i32, Vec<i32>> = metadata
+            .partition_specs_iter()
+            .map(|spec| (spec.spec_id(), spec_identity_source_ids(spec)))
+            .collect();
+
+        let mut old_task = parquet_task(1024, false);
+        old_task.partition = Some(Struct::empty());
+        assert_eq!(
+            infer_task_identity_source_ids(&metadata, &spec_ids_map, &old_task),
+            Some(vec![])
+        );
+
+        let mut new_task = parquet_task(1024, false);
+        new_task.partition = Some(Struct::from_iter([Some(Literal::string("BR"))]));
+        assert_eq!(
+            infer_task_identity_source_ids(&metadata, &spec_ids_map, &new_task),
+            Some(vec![2])
+        );
+
+        let mut new_null_part_task = parquet_task(1024, false);
+        new_null_part_task.partition = Some(Struct::from_iter([None]));
+        assert_eq!(
+            infer_task_identity_source_ids(&metadata, &spec_ids_map, &new_null_part_task),
+            Some(vec![2])
+        );
     }
 }

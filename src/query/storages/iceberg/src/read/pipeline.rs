@@ -52,10 +52,10 @@ fn is_orc_table(table: &iceberg::table::Table) -> bool {
         .is_some_and(|format| format.eq_ignore_ascii_case(ICEBERG_TABLE_FORMAT_OPT_ORC))
 }
 
-/// Collects Iceberg field IDs that must never be silently NULL-filled when physically absent
-/// from a Parquet data file: identity-partition source columns (e.g. Hive `add_files` tables
-/// where partition values live only in manifest metadata) and fields carrying `initial-default`.
-fn collect_non_null_fill_field_ids(metadata: &iceberg::spec::TableMetadata) -> HashSet<i32> {
+/// Collects table-wide Iceberg field IDs carrying `initial-default`, which must never be
+/// silently NULL-filled when physically absent from an older Parquet file. Per-file identity
+/// partition source IDs are attached per `ParquetFilePart` from each data file's partition spec.
+fn collect_initial_default_field_ids(metadata: &iceberg::spec::TableMetadata) -> HashSet<i32> {
     fn visit_fields(fields: &[iceberg::spec::NestedFieldRef], out: &mut HashSet<i32>) {
         for field in fields {
             if field.initial_default.is_some() {
@@ -76,13 +76,6 @@ fn collect_non_null_fill_field_ids(metadata: &iceberg::spec::TableMetadata) -> H
     }
 
     let mut ids = HashSet::new();
-    for spec in metadata.partition_specs_iter() {
-        for field in spec.fields() {
-            if matches!(field.transform, iceberg::spec::Transform::Identity) {
-                ids.insert(field.source_id);
-            }
-        }
-    }
     for schema in metadata.schemas_iter() {
         visit_fields(schema.as_struct().fields(), &mut ids);
     }
@@ -154,7 +147,7 @@ pub(crate) fn build_read_pipeline(
                     .properties()
                     .get(NAME_MAPPING_PROPERTY)
                     .map(String::as_str),
-                collect_non_null_fill_field_ids(table.metadata()),
+                collect_initial_default_field_ids(table.metadata()),
             )?);
         let need_row_number = internal_columns.contains(&InternalColumnType::FileRowNumber);
         let topk = plan

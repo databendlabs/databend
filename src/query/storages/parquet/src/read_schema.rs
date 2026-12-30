@@ -40,7 +40,7 @@ pub trait ParquetSchemaResolver: Send + Sync {
 /// Ordinary Parquet reads retain their existing projection/name matching rules.
 /// IDs here belong to the file format, not TableSchema's internal column IDs.
 pub struct ParquetReadSchema {
-    schema: Schema,
+    schema: Arc<Schema>,
     /// File field IDs whose absence from a Parquet file must not be silently NULL-filled
     /// (e.g. Iceberg identity-partition source columns in Hive-migrated files or v3 fields
     /// carrying a non-null `initial-default`).
@@ -50,7 +50,7 @@ pub struct ParquetReadSchema {
 impl ParquetReadSchema {
     pub fn new(schema: Schema) -> Self {
         Self {
-            schema,
+            schema: Arc::new(schema),
             non_null_fill_ids: HashSet::new(),
         }
     }
@@ -58,6 +58,15 @@ impl ParquetReadSchema {
     pub fn with_non_null_fill_ids(mut self, non_null_fill_ids: HashSet<i32>) -> Self {
         self.non_null_fill_ids = non_null_fill_ids;
         self
+    }
+
+    pub fn with_extra_non_null_fill_ids(&self, extra_ids: &[i32]) -> Arc<Self> {
+        let mut non_null_fill_ids = self.non_null_fill_ids.clone();
+        non_null_fill_ids.extend(extra_ids.iter().copied());
+        Arc::new(Self {
+            schema: self.schema.clone(),
+            non_null_fill_ids,
+        })
     }
 
     pub fn field_id(&self, path: &str) -> Result<i32> {
@@ -157,6 +166,7 @@ impl ParquetReadSchema {
                     field.name()
                 )));
             };
+            ensure_guarded_descendants_present(logical_field, node, &self.non_null_fill_ids)?;
             let mut field_leaves = Vec::new();
             collect_leaf_ids(node, &mut field_leaves);
             leaves.extend((0..file.num_columns()).filter(|&idx| {
@@ -283,6 +293,52 @@ fn find_field(field: &Type, id: i32) -> Option<&Type> {
         return fields.iter().find_map(|field| find_field(field, id));
     }
     None
+}
+
+fn ensure_guarded_descendants_present(
+    logical: &Field,
+    file_node: &Type,
+    disallowed_ids: &HashSet<i32>,
+) -> Result<()> {
+    if disallowed_ids.is_empty() {
+        return Ok(());
+    }
+    match logical.data_type() {
+        DataType::Struct(fields) => {
+            for child in fields {
+                if !field_contains_id(child, disallowed_ids)? {
+                    continue;
+                }
+                let child_id = parquet_field_id(child)?.ok_or_else(|| {
+                    ErrorCode::TableSchemaMismatch(format!(
+                        "Missing file field ID for {}",
+                        child.name()
+                    ))
+                })?;
+                let Some(child_node) = find_field(file_node, child_id) else {
+                    return Err(ErrorCode::TableSchemaMismatch(format!(
+                        "Field {} (file ID {child_id}) does not exist in the Parquet file",
+                        child.name()
+                    )));
+                };
+                ensure_guarded_descendants_present(child, child_node, disallowed_ids)?;
+            }
+            Ok(())
+        }
+        DataType::List(elem) | DataType::LargeList(elem) => {
+            if field_contains_id(elem, disallowed_ids)? {
+                ensure_guarded_descendants_present(elem, file_node, disallowed_ids)?;
+            }
+            Ok(())
+        }
+        DataType::Map(entries, _) => {
+            if field_contains_id(entries, disallowed_ids)? {
+                ensure_guarded_descendants_present(entries, file_node, disallowed_ids)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn collect_leaf_ids(field: &Type, ids: &mut Vec<i32>) {
@@ -468,8 +524,11 @@ mod tests {
                 .is_err()
         );
 
-        // Missing identity-partition or `initial-default` columns must fail rather than NULL-fill.
-        let guarded_schema = ParquetReadSchema::new(Schema::new(vec![
+        // Per-file identity-partition guard: an old file written before `ADD COLUMN part_col;
+        // ADD PARTITION FIELD part_col` (unpartitioned spec, no extra IDs) NULL-fills `part_col`,
+        // whereas a file whose own spec has `identity(part_col)` (`with_extra_non_null_fill_ids`)
+        // fails closed when `part_col` is absent from the Parquet file.
+        let base_evolved = ParquetReadSchema::new(Schema::new(vec![
             field("id", DataType::Int64, 1).with_nullable(false),
             field("part_col", DataType::Utf8, 2),
             field(
@@ -477,18 +536,53 @@ mod tests {
                 DataType::Struct(vec![field("child_with_default", DataType::Int64, 4)].into()),
                 3,
             ),
+            field(
+                "existing_req_struct",
+                DataType::Struct(
+                    vec![
+                        field("keep", DataType::Int64, 6).with_nullable(false),
+                        field("added_child_with_default", DataType::Utf8, 7),
+                    ]
+                    .into(),
+                ),
+                5,
+            )
+            .with_nullable(false),
         ]))
-        .with_non_null_fill_ids(HashSet::from([2, 4]));
-        let guarded_table = TableSchema::try_from(&guarded_schema.schema).unwrap();
+        .with_non_null_fill_ids(HashSet::from([4, 7]));
+        let evolved_table = TableSchema::try_from(base_evolved.schema.as_ref()).unwrap();
+
+        // Old-spec file: `part_col` (ID 2) is not guarded on this file and NULL-fills cleanly.
+        let (_, old_spec_leaves) = base_evolved
+            .project(&Projection::Columns(vec![0, 1]), &evolved_table, &old_file)
+            .unwrap();
+        assert_eq!(old_spec_leaves, vec![0]);
+
+        // New-spec file lacking `part_col` (e.g. Hive `add_files`): per-file guard rejects NULL-fill.
+        let new_spec_schema = base_evolved.with_extra_non_null_fill_ids(&[2]);
         assert!(
-            guarded_schema
-                .project(&Projection::Columns(vec![1]), &guarded_table, &old_file)
+            new_spec_schema
+                .project(&Projection::Columns(vec![1]), &evolved_table, &old_file)
+                .is_err()
+        );
+
+        // Table-wide `initial-default` guard: fails both on a newly added struct (ID 3 -> child 4)
+        // AND when projecting an existing struct (ID 5) that is missing a newly added child with
+        // `initial-default` (ID 7), while projecting only the existing sibling `keep` (ID 6) works.
+        assert!(
+            base_evolved
+                .project(&Projection::Columns(vec![2]), &evolved_table, &old_file)
                 .is_err()
         );
         assert!(
-            guarded_schema
-                .project(&Projection::Columns(vec![2]), &guarded_table, &old_file)
+            base_evolved
+                .project(&Projection::Columns(vec![3]), &evolved_table, &old_file)
                 .is_err()
         );
+        let keep_only = Projection::InnerColumns(BTreeMap::from([(0, vec![3, 0])]));
+        let (_, keep_leaves) = base_evolved
+            .project(&keep_only, &evolved_table, &old_file)
+            .unwrap();
+        assert_eq!(keep_leaves, vec![1]);
     }
 }

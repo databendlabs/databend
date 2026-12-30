@@ -150,6 +150,15 @@ impl<'a> ParquetReaderBuilder<'a> {
         self
     }
 
+    pub fn with_file_non_null_fill_ids(mut self, ids: &[i32]) -> Self {
+        if !ids.is_empty()
+            && let Some(read_schema) = self.read_schema.as_ref()
+        {
+            self.read_schema = Some(read_schema.with_extra_non_null_fill_ids(ids));
+        }
+        self
+    }
+
     pub fn with_push_downs(mut self, push_downs: Option<&'a PushDownInfo>) -> Self {
         self.push_downs = push_downs;
         self

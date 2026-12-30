@@ -171,8 +171,8 @@ pub struct ParquetSource {
     // Used to read parquet.
     row_group_reader: Arc<RowGroupReader>,
     // Bounded per-source cache: reuse policies for consecutive files with the
-    // same resolved physical schema, even when it differs from the catalog.
-    last_file_reader: Option<Arc<RowGroupReader>>,
+    // same resolved physical schema and per-file non-NULL-fill guard IDs.
+    last_file_reader: Option<(Vec<i32>, Arc<RowGroupReader>)>,
     whole_file_reader: Option<Arc<ParquetWholeFileReader>>,
 
     state: State,
@@ -533,11 +533,10 @@ impl ParquetSource {
         };
         let reader = if from_stage_table || same_read_schema(expected_schema, &schema_desc) {
             self.row_group_reader.clone()
-        } else if let Some(cached) = self
-            .last_file_reader
-            .as_ref()
-            .filter(|reader| same_read_schema(reader.schema_desc(), &schema_desc))
-        {
+        } else if let Some((_, cached)) = self.last_file_reader.as_ref().filter(|(ids, reader)| {
+            ids.as_slice() == part.non_null_fill_ids.as_slice()
+                && same_read_schema(reader.schema_desc(), &schema_desc)
+        }) {
             cached.clone()
         } else {
             let read_options = ParquetReadOptions::default()
@@ -565,7 +564,9 @@ impl ParquetSource {
             .with_delete_cache(self.row_group_reader.delete_cache().clone());
 
             if let Some(resolver) = resolver {
-                builder = builder.with_schema_resolver(resolver.clone());
+                builder = builder
+                    .with_schema_resolver(resolver.clone())
+                    .with_file_non_null_fill_ids(&part.non_null_fill_ids);
             }
             if !need_row_number {
                 builder = builder.with_topk(self.topk.as_ref().as_ref());
@@ -573,7 +574,7 @@ impl ParquetSource {
 
             let reader =
                 Arc::new(builder.build_row_group_reader(self.source_type, need_row_number)?);
-            self.last_file_reader = Some(reader.clone());
+            self.last_file_reader = Some((part.non_null_fill_ids.clone(), reader.clone()));
             reader
         };
 

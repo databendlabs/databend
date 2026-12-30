@@ -130,6 +130,7 @@ impl Table for ResultScan {
             dedup_key: format!("{}_{}", self.location, self.file_size),
             bucket_option: None,
             meta: Default::default(),
+            non_null_fill_ids: Vec::new(),
         });
 
         let part_info: Box<dyn PartInfo> = Box::new(part);
