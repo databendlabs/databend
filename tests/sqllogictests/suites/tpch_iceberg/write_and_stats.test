@@ -1,0 +1,224 @@
+statement ok
+DROP CATALOG IF EXISTS ctl_write_stats;
+
+statement ok
+CREATE CATALOG ctl_write_stats
+TYPE=ICEBERG
+CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:9002'
+);
+
+statement ok
+USE CATALOG ctl_write_stats;
+
+statement ok
+CREATE DATABASE IF NOT EXISTS db_write_stats;
+
+statement ok
+USE db_write_stats;
+
+statement ok
+DROP TABLE IF EXISTS t_fanout_24;
+
+statement ok
+DROP TABLE IF EXISTS t_nested_part;
+
+statement ok
+DROP TABLE IF EXISTS t_multi_manifest;
+
+# ============================================================================
+# 1. Single-block wide partition fanout (> MAX_CONCURRENT_PARTITION_WRITERS = 8)
+#    + NULL partition key + empty INSERT (0 snapshots) + aborted INSERT (0 snapshots)
+# ============================================================================
+
+statement ok
+CREATE TABLE t_fanout_24 (
+    id BIGINT,
+    bucket_id INT,
+    payload VARCHAR
+) PARTITION BY (bucket_id);
+
+# Empty INSERT (0 rows) must commit 0 snapshots
+statement ok
+INSERT INTO t_fanout_24 SELECT 1, 1, 'skip' WHERE 1 = 0;
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_fanout_24');
+----
+0
+
+# Single block writing 24 distinct partition keys (0..22 + NULL) -> 1 snapshot with 24 data files
+statement ok
+INSERT INTO t_fanout_24
+SELECT
+    number::BIGINT AS id,
+    if(number % 24 = 23, NULL, (number % 24)::INT) AS bucket_id,
+    concat('p_', to_string(number)) AS payload
+FROM numbers(48);
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_fanout_24');
+----
+1
+
+query I
+SELECT sum(added_data_files_count) FROM iceberg_manifest('db_write_stats', 't_fanout_24');
+----
+24
+
+query II
+SELECT count(*), sum(id) FROM t_fanout_24;
+----
+48 1128
+
+query IT rowsort
+SELECT id, payload FROM t_fanout_24 WHERE bucket_id = 19;
+----
+19 p_19
+43 p_43
+
+query IT rowsort
+SELECT id, payload FROM t_fanout_24 WHERE bucket_id IS NULL;
+----
+23 p_23
+47 p_47
+
+# Aborted INSERT must NOT commit a partial snapshot (CALL_ON_FINISH_ON_ERROR = false)
+statement error
+INSERT INTO t_fanout_24
+SELECT
+    number::BIGINT,
+    to_int32(if(number = 15, 'not_an_int', to_string(number % 4))),
+    'bad'
+FROM numbers(20);
+
+query II
+SELECT count(*), (SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_fanout_24')) FROM t_fanout_24;
+----
+48 1
+
+# ============================================================================
+# 2. 1-based positive Iceberg Field IDs + 1000+ Partition Field IDs across
+#    top-level & nested Tuple / Array / Map / Decimal columns
+# ============================================================================
+
+statement ok
+CREATE TABLE t_nested_part (
+    id BIGINT,
+    region VARCHAR,
+    amt DECIMAL(18, 2),
+    buyer Tuple(uid BIGINT, tags Array(VARCHAR), meta Tuple(tier INT, vip BOOLEAN)),
+    attrs Map(VARCHAR, INT)
+) PARTITION BY (region);
+
+query I
+SELECT count(*) FROM ctl_write_stats.information_schema.columns WHERE table_schema = 'db_write_stats' AND table_name = 't_nested_part';
+----
+5
+
+statement ok
+INSERT INTO t_nested_part VALUES
+    (1, 'BR', 105.25, (1001, ['fast', 'app'], (3, true)), {'clicks': 7, 'views': 20}),
+    (2, 'AR', 88.50,  (1002, ['web'], (1, false)), {'clicks': 2}),
+    (3, 'BR', 210.75, (1003, ['vip', 'app'], (5, true)), {'clicks': 15});
+
+query IIIRIB rowsort
+SELECT id, buyer['uid'], attrs['clicks'], amt, buyer['meta']['tier'], buyer['meta']['vip']
+FROM t_nested_part
+WHERE region = 'BR';
+----
+1 1001 7 105.25 3 1
+3 1003 15 210.75 5 1
+
+query TR rowsort
+SELECT region, sum(amt) FROM t_nested_part GROUP BY region;
+----
+AR 88.50
+BR 316.00
+
+# ============================================================================
+# 3. Multi-manifest concurrent IcebergStatistics::parse_snapshot + bounds pruning
+#    (10 sequential commits -> 10 Avro manifests, 20 data files, 100 rows)
+# ============================================================================
+
+statement ok
+CREATE TABLE t_multi_manifest (
+    id BIGINT,
+    part INT,
+    val BIGINT
+) PARTITION BY (part);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT number::BIGINT, (number % 2)::INT, (number * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 10)::BIGINT, (number % 2)::INT, ((number + 10) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 20)::BIGINT, (number % 2)::INT, ((number + 20) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 30)::BIGINT, (number % 2)::INT, ((number + 30) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 40)::BIGINT, (number % 2)::INT, ((number + 40) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 50)::BIGINT, (number % 2)::INT, ((number + 50) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 60)::BIGINT, (number % 2)::INT, ((number + 60) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 70)::BIGINT, (number % 2)::INT, ((number + 70) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 80)::BIGINT, (number % 2)::INT, ((number + 80) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 90)::BIGINT, (number % 2)::INT, NULL::BIGINT FROM numbers(10);
+
+query III
+SELECT num_rows, number_of_blocks, number_of_segments
+FROM ctl_write_stats.system.tables
+WHERE database = 'db_write_stats' AND name = 't_multi_manifest';
+----
+100 20 10
+
+query III
+SELECT count(*), count(val), sum(val) FROM t_multi_manifest;
+----
+100 90 40050
+
+query I
+SELECT count(*) FROM t_multi_manifest WHERE id >= 80;
+----
+20
+
+query I
+SELECT count(*) FROM t_multi_manifest WHERE id > 99999;
+----
+0
+
+# Cleanup
+statement ok
+DROP TABLE t_fanout_24;
+
+statement ok
+DROP TABLE t_nested_part;
+
+statement ok
+DROP TABLE t_multi_manifest;
+
+statement ok
+DROP DATABASE db_write_stats;
+
+statement ok
+USE CATALOG default;
+
+statement ok
+DROP CATALOG ctl_write_stats;

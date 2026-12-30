@@ -288,4 +288,161 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_build_columns_batch_block_empty_projection_and_mixed_sources() -> Result<()> {
+        use databend_common_expression::ScalarRef;
+
+        let schema = ColumnsTable::schema();
+        let all_needed = vec![true; schema.fields().len()];
+
+        let base_schema = TableSchemaRefExt::create(vec![
+            TableField::new("id", TableDataType::Number(NumberDataType::Int64))
+                .with_default_expr(Some("42".to_string())),
+            TableField::new(
+                "note",
+                TableDataType::Nullable(Box::new(TableDataType::String)),
+            ),
+        ]);
+        let base_tbl = Arc::from(NullTable::try_create(TableInfo {
+            ident: TableIdent::new(11, 1),
+            desc: "'db1'.'base_t'".to_string(),
+            name: "base_t".to_string(),
+            meta: TableMeta {
+                schema: base_schema.clone(),
+                field_comments: vec!["pk comment".to_string(), String::new()],
+                engine: "FUSE".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?);
+
+        let items = vec![
+            ResolvedTableColumns::Table {
+                database_name: "db1".to_string(),
+                table: base_tbl,
+            },
+            ResolvedTableColumns::Stream {
+                database_name: "db1".to_string(),
+                table_name: "st_t".to_string(),
+                source_schema: base_schema,
+            },
+            ResolvedTableColumns::View {
+                database_name: "db2".to_string(),
+                table_name: "v_t".to_string(),
+                fields: vec![
+                    TableField::new("v_c1", TableDataType::Boolean),
+                    TableField::new(
+                        "v_c2",
+                        TableDataType::Nullable(Box::new(TableDataType::String)),
+                    ),
+                ],
+            },
+        ];
+
+        // 1) Empty projection (COUNT(*)) emits O(1) constant columns for all 6 rows.
+        let count_batch = ReadyColumnsBatch::new(items, None);
+        assert_eq!(count_batch.row_count, 6);
+        let count_block = build_columns_batch_block(
+            &schema,
+            &vec![false; schema.fields().len()],
+            true,
+            count_batch,
+        )?;
+        assert_eq!(count_block.num_rows(), 6);
+        assert!(
+            count_block
+                .columns()
+                .iter()
+                .all(|e| matches!(e, BlockEntry::Const(_, _, 6)))
+        );
+
+        // 2) Full projection truncated mid-view at max_rows = 5 (2 base + 2 stream + 1st view col).
+        let base_tbl2 = Arc::from(NullTable::try_create(TableInfo {
+            ident: TableIdent::new(12, 1),
+            desc: "'db1'.'base_t'".to_string(),
+            name: "base_t".to_string(),
+            meta: TableMeta {
+                schema: TableSchemaRefExt::create(vec![
+                    TableField::new("id", TableDataType::Number(NumberDataType::Int64))
+                        .with_default_expr(Some("42".to_string())),
+                    TableField::new(
+                        "note",
+                        TableDataType::Nullable(Box::new(TableDataType::String)),
+                    ),
+                ]),
+                field_comments: vec!["pk comment".to_string(), String::new()],
+                engine: "FUSE".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?);
+        let mixed_batch = ReadyColumnsBatch::new(
+            vec![
+                ResolvedTableColumns::Table {
+                    database_name: "db1".to_string(),
+                    table: base_tbl2,
+                },
+                ResolvedTableColumns::Stream {
+                    database_name: "db1".to_string(),
+                    table_name: "st_t".to_string(),
+                    source_schema: TableSchemaRefExt::create(vec![TableField::new(
+                        "s_col",
+                        TableDataType::String,
+                    )]),
+                },
+                ResolvedTableColumns::View {
+                    database_name: "db2".to_string(),
+                    table_name: "v_t".to_string(),
+                    fields: vec![
+                        TableField::new("v_c1", TableDataType::Boolean),
+                        TableField::new("v_c2", TableDataType::String),
+                    ],
+                },
+            ],
+            Some(4),
+        );
+        let full_block = build_columns_batch_block(&schema, &all_needed, false, mixed_batch)?;
+        assert_eq!(full_block.num_rows(), 4);
+        // Row 0: base_t.id (DEFAULT '42', NO, comment 'pk comment')
+        assert_eq!(
+            full_block.get_by_offset(0).index(0),
+            Some(ScalarRef::String("id"))
+        );
+        assert_eq!(
+            full_block.get_by_offset(5).index(0),
+            Some(ScalarRef::String("DEFAULT"))
+        );
+        assert_eq!(
+            full_block.get_by_offset(6).index(0),
+            Some(ScalarRef::String("42"))
+        );
+        assert_eq!(
+            full_block.get_by_offset(7).index(0),
+            Some(ScalarRef::String("NO"))
+        );
+        assert_eq!(
+            full_block.get_by_offset(8).index(0),
+            Some(ScalarRef::String("pk comment"))
+        );
+        // Row 1: base_t.note (Nullable -> YES)
+        assert_eq!(
+            full_block.get_by_offset(7).index(1),
+            Some(ScalarRef::String("YES"))
+        );
+        // Row 3: truncated right after v_t.v_c1 (v_c2 excluded)
+        assert_eq!(
+            full_block.get_by_offset(1).index(3),
+            Some(ScalarRef::String("db2"))
+        );
+        assert_eq!(
+            full_block.get_by_offset(2).index(3),
+            Some(ScalarRef::String("v_t"))
+        );
+        assert_eq!(
+            full_block.get_by_offset(0).index(3),
+            Some(ScalarRef::String("v_c1"))
+        );
+        Ok(())
+    }
 }

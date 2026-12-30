@@ -148,4 +148,66 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_databases_block_builder_empty_projection_and_nullable_fields() -> Result<()> {
+        use databend_common_expression::ScalarRef;
+
+        let schema = DatabasesTableWithoutHistory::schema();
+
+        let count_block =
+            build_databases_batch_block(&schema, &vec![false; schema.fields().len()], true, vec![
+                DatabaseRow {
+                    catalog_name: "default".to_string(),
+                    db_name: "db1".to_string(),
+                    db_id: 1,
+                    owner: None,
+                    dropped_on: None,
+                },
+                DatabaseRow {
+                    catalog_name: "default".to_string(),
+                    db_name: "db2".to_string(),
+                    db_id: 2,
+                    owner: Some("role_a".to_string()),
+                    dropped_on: Some(1_700_000_000_000_000),
+                },
+            ])?;
+        assert_eq!(count_block.num_rows(), 2);
+        assert!(
+            count_block
+                .columns()
+                .iter()
+                .all(|e| matches!(e, BlockEntry::Const(_, _, 2)))
+        );
+
+        let full_block =
+            build_databases_batch_block(&schema, &vec![true; schema.fields().len()], false, vec![
+                DatabaseRow {
+                    catalog_name: "default".to_string(),
+                    db_name: "live_db".to_string(),
+                    db_id: 101,
+                    owner: Some("role_live".to_string()),
+                    dropped_on: None,
+                },
+                DatabaseRow {
+                    catalog_name: "default".to_string(),
+                    db_name: "dropped_db".to_string(),
+                    db_id: 102,
+                    owner: None,
+                    dropped_on: Some(1_700_000_000_000_000),
+                },
+            ])?;
+        assert_eq!(full_block.num_rows(), 2);
+        assert_eq!(
+            full_block.get_by_offset(3).index(0),
+            Some(ScalarRef::String("role_live"))
+        );
+        assert_eq!(full_block.get_by_offset(3).index(1), Some(ScalarRef::Null));
+        assert_eq!(full_block.get_by_offset(4).index(0), Some(ScalarRef::Null));
+        assert_eq!(
+            full_block.get_by_offset(4).index(1),
+            Some(ScalarRef::Timestamp(1_700_000_000_000_000))
+        );
+        Ok(())
+    }
 }

@@ -1,0 +1,30 @@
+=== 1. DB owner non-admin across >256 tables + >16 views + 2 streams (285 objects * 2 cols = 570 cols) ===
+570
+12
+5
+=== 2. Partial-grant non-admin in unowned >256-table DB (Optimized mode + stream source-table check + chunk-2 table ownership) ===
+st_vis	id
+st_vis	val
+t_001	id
+t_001	val
+t_260	id
+t_260	val
+v_01	id
+v_01	u_val
+8
+=== 3. Partial-grant non-admin unbounded scan (Preloaded mode parity across visible DBs, 0 rows from hidden DB) ===
+rbac_0037_big_db	st_vis	2
+rbac_0037_big_db	t_001	2
+rbac_0037_big_db	t_260	2
+rbac_0037_big_db	v_01	2
+rbac_0037_owned_db	own_t1	2
+rbac_0037_big_db	8
+rbac_0037_owned_db	2
+=== 4. Non-admin system.databases & system.databases_with_history visibility and owner resolution ===
+rbac_0037_big_db
+rbac_0037_owned_db
+default	rbac_0037_etl_role	rbac_0037_big_db
+default	rbac_0037_analyst_role	rbac_0037_owned_db
+rbac_0037_big_db	rbac_0037_etl_role	false
+rbac_0037_dropped_owned_db	NULL	true
+rbac_0037_owned_db	rbac_0037_analyst_role	false

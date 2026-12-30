@@ -679,17 +679,112 @@ mod tests {
         let req_schema = TableSchema::new(vec![
             TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
             TableField::new("bucket_id", TableDataType::Number(NumberDataType::Int32)),
+            TableField::new("region", TableDataType::String),
         ]);
         let ice_schema = convert_table_schema(&req_schema, "db", "t").unwrap();
-        let spec =
-            build_identity_partition_spec(&["bucket_id".to_string()], &req_schema, &ice_schema)
-                .unwrap();
-        assert_eq!(spec.fields().len(), 1);
+        assert_eq!(ice_schema.field_by_name("id").unwrap().id, 1);
+        assert_eq!(ice_schema.field_by_name("bucket_id").unwrap().id, 2);
+        assert_eq!(ice_schema.field_by_name("region").unwrap().id, 3);
+
+        let spec = build_identity_partition_spec(
+            &["bucket_id".to_string(), "region".to_string()],
+            &req_schema,
+            &ice_schema,
+        )
+        .unwrap();
+        assert_eq!(spec.fields().len(), 2);
         assert_eq!(spec.fields()[0].source_id, 2);
-        assert!(
-            spec.fields()[0].field_id >= 1000,
-            "Iceberg partition field IDs must start at 1000, got {}",
-            spec.fields()[0].field_id
-        );
+        assert_eq!(spec.fields()[1].source_id, 3);
+        assert_eq!(spec.fields()[0].field_id, 1000);
+        assert_eq!(spec.fields()[1].field_id, 1001);
+
+        // Invalid partition key types (DOUBLE, DECIMAL, TIMESTAMP) must still be rejected.
+        let bad_schema = TableSchema::new(vec![
+            TableField::new("f", TableDataType::Number(NumberDataType::Float64)),
+            TableField::new(
+                "d",
+                TableDataType::Decimal(DecimalDataType::Decimal64(DecimalSize::new_unchecked(
+                    10, 2,
+                ))),
+            ),
+            TableField::new("ts", TableDataType::Timestamp),
+        ]);
+        let bad_ice = convert_table_schema(&bad_schema, "db", "t").unwrap();
+        for col in ["f", "d", "ts"] {
+            let err = build_identity_partition_spec(&[col.to_string()], &bad_schema, &bad_ice)
+                .unwrap_err();
+            assert!(
+                err.message()
+                    .contains("Cannot set FLOAT, DOUBLE, DECIMAL, DATETIME")
+            );
+        }
+    }
+
+    #[test]
+    fn test_deeply_nested_schema_assigns_sequential_positive_field_ids() {
+        let schema = convert(vec![
+            TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
+            TableField::new("payload", TableDataType::Tuple {
+                fields_name: vec!["items".to_string(), "attrs".to_string()],
+                fields_type: vec![
+                    TableDataType::Array(Box::new(TableDataType::Tuple {
+                        fields_name: vec!["sku".to_string(), "qty".to_string()],
+                        fields_type: vec![
+                            TableDataType::String,
+                            TableDataType::Number(NumberDataType::Int32),
+                        ],
+                    })),
+                    TableDataType::Map(Box::new(TableDataType::Tuple {
+                        fields_name: vec!["key".to_string(), "value".to_string()],
+                        fields_type: vec![TableDataType::String, TableDataType::Tuple {
+                            fields_name: vec!["active".to_string(), "weight".to_string()],
+                            fields_type: vec![
+                                TableDataType::Boolean,
+                                TableDataType::Number(NumberDataType::Float64),
+                            ],
+                        }],
+                    })),
+                ],
+            }),
+            TableField::new("tail_col", TableDataType::String),
+        ]);
+
+        // Top-level IDs must be 1, 2, 3 without colliding with any nested IDs (4..).
+        assert_eq!(schema.field_by_name("id").unwrap().id, 1);
+        assert_eq!(schema.field_by_name("payload").unwrap().id, 2);
+        assert_eq!(schema.field_by_name("tail_col").unwrap().id, 3);
+
+        fn collect_ids(ty: &Type, out: &mut Vec<i32>) {
+            match ty {
+                Type::Primitive(_) => {}
+                Type::Struct(st) => {
+                    for f in st.fields() {
+                        out.push(f.id);
+                        collect_ids(&f.field_type, out);
+                    }
+                }
+                Type::List(li) => {
+                    out.push(li.element_field.id);
+                    collect_ids(&li.element_field.field_type, out);
+                }
+                Type::Map(mp) => {
+                    out.push(mp.key_field.id);
+                    collect_ids(&mp.key_field.field_type, out);
+                    out.push(mp.value_field.id);
+                    collect_ids(&mp.value_field.field_type, out);
+                }
+            }
+        }
+
+        let mut all_ids = Vec::new();
+        for f in schema.as_struct().fields() {
+            all_ids.push(f.id);
+            collect_ids(&f.field_type, &mut all_ids);
+        }
+        let count = all_ids.len();
+        all_ids.sort_unstable();
+        all_ids.dedup();
+        assert_eq!(all_ids.len(), count);
+        assert_eq!(all_ids, (1..=(count as i32)).collect::<Vec<_>>());
     }
 }

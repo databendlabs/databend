@@ -144,66 +144,13 @@ impl IcebergDataFileWriter {
     }
 
     fn prepare_batches_sync(&self, block: DataBlock) -> Result<Vec<PreparedPartitionBatch>> {
-        if block.is_empty() {
-            return Ok(Vec::new());
-        }
-
         let metadata = self.iceberg_table.metadata();
-        let iceberg_schema = metadata.current_schema();
-        let partition_spec = metadata.default_partition_spec();
-
-        if partition_spec.fields().is_empty() {
-            let record_batch = block_to_record_batch(block, self.arrow_schema.clone())?;
-            return Ok(vec![PreparedPartitionBatch {
-                partition_key: None,
-                record_batch,
-            }]);
-        }
-
-        let partition_sources =
-            Self::bind_partition_sources(partition_spec, iceberg_schema, &self.arrow_schema)?;
-
-        let num_rows = block.num_rows();
-        let mut group_map: HashMap<IcebergStruct, usize> = HashMap::new();
-        let mut groups: Vec<(IcebergStruct, Vec<u32>)> = Vec::new();
-
-        for row_idx in 0..num_rows {
-            let partition_value = extract_partition_value(&block, row_idx, &partition_sources)?;
-            if let Some(&group_idx) = group_map.get(&partition_value) {
-                groups[group_idx].1.push(row_idx as u32);
-            } else {
-                let idx = groups.len();
-                group_map.insert(partition_value.clone(), idx);
-                groups.push((partition_value, vec![row_idx as u32]));
-            }
-        }
-
-        let total_groups = groups.len();
-        let mut prepared = Vec::with_capacity(total_groups);
-        let mut block_opt = Some(block);
-
-        for (partition_value, row_indices) in groups {
-            let partition_key = PartitionKey::new(
-                partition_spec.as_ref().clone(),
-                iceberg_schema.clone(),
-                partition_value,
-            );
-            let part_block = if total_groups == 1 {
-                block_opt.take().expect("single partition consumes block")
-            } else {
-                block_opt
-                    .as_ref()
-                    .expect("multi-partition borrows block")
-                    .take_with_optimize_size(row_indices.as_slice())?
-            };
-            let record_batch = block_to_record_batch(part_block, self.arrow_schema.clone())?;
-            prepared.push(PreparedPartitionBatch {
-                partition_key: Some(partition_key),
-                record_batch,
-            });
-        }
-
-        Ok(prepared)
+        prepare_partition_batches(
+            block,
+            metadata.current_schema(),
+            metadata.default_partition_spec(),
+            &self.arrow_schema,
+        )
     }
 
     fn bind_partition_sources(
@@ -360,6 +307,73 @@ impl IcebergDataFileWriter {
         self.data_files_json.extend(jsons);
         Ok(())
     }
+}
+
+fn prepare_partition_batches(
+    block: DataBlock,
+    iceberg_schema: &Arc<iceberg::spec::Schema>,
+    partition_spec: &Arc<iceberg::spec::PartitionSpec>,
+    arrow_schema: &Arc<ArrowSchema>,
+) -> Result<Vec<PreparedPartitionBatch>> {
+    if block.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if partition_spec.fields().is_empty() {
+        let record_batch = block_to_record_batch(block, arrow_schema.clone())?;
+        return Ok(vec![PreparedPartitionBatch {
+            partition_key: None,
+            record_batch,
+        }]);
+    }
+
+    let partition_sources = IcebergDataFileWriter::bind_partition_sources(
+        partition_spec,
+        iceberg_schema,
+        arrow_schema,
+    )?;
+
+    let num_rows = block.num_rows();
+    let mut group_map: HashMap<IcebergStruct, usize> = HashMap::new();
+    let mut groups: Vec<(IcebergStruct, Vec<u32>)> = Vec::new();
+
+    for row_idx in 0..num_rows {
+        let partition_value = extract_partition_value(&block, row_idx, &partition_sources)?;
+        if let Some(&group_idx) = group_map.get(&partition_value) {
+            groups[group_idx].1.push(row_idx as u32);
+        } else {
+            let idx = groups.len();
+            group_map.insert(partition_value.clone(), idx);
+            groups.push((partition_value, vec![row_idx as u32]));
+        }
+    }
+
+    let total_groups = groups.len();
+    let mut prepared = Vec::with_capacity(total_groups);
+    let mut block_opt = Some(block);
+
+    for (partition_value, row_indices) in groups {
+        let partition_key = PartitionKey::new(
+            partition_spec.as_ref().clone(),
+            iceberg_schema.clone(),
+            partition_value,
+        );
+        let part_block = if total_groups == 1 {
+            block_opt.take().expect("single partition consumes block")
+        } else {
+            block_opt
+                .as_ref()
+                .expect("multi-partition borrows block")
+                .take_with_optimize_size(row_indices.as_slice())?
+        };
+        let record_batch = block_to_record_batch(part_block, arrow_schema.clone())?;
+        prepared.push(PreparedPartitionBatch {
+            partition_key: Some(partition_key),
+            record_batch,
+        });
+    }
+
+    Ok(prepared)
 }
 
 fn extract_partition_value(
@@ -986,5 +1000,207 @@ mod tests {
         const {
             assert!(!IcebergCommitSink::CALL_ON_FINISH_ON_ERROR);
         }
+    }
+
+    #[test]
+    fn test_block_to_record_batch_empty_schema_preserves_row_count() {
+        let empty_schema = Arc::new(ArrowSchema::empty());
+        let block = DataBlock::new(vec![], 17);
+        let batch = block_to_record_batch(block, empty_schema).unwrap();
+        assert_eq!(batch.num_columns(), 0);
+        assert_eq!(batch.num_rows(), 17);
+    }
+
+    #[test]
+    fn test_prepare_partition_batches_splits_many_partitions_and_nulls() {
+        use arrow_array::cast::AsArray;
+        use databend_common_expression::types::Int32Type;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::StringType;
+        use databend_common_expression::utils::FromData;
+        use iceberg::spec::NestedField;
+        use iceberg::spec::PartitionSpec;
+        use iceberg::spec::Schema as IceSchema;
+        use iceberg::spec::Type;
+        use iceberg::spec::UnboundPartitionField;
+
+        let ice_schema = Arc::new(
+            IceSchema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "region", Type::Primitive(PrimitiveType::String))
+                        .into(),
+                    NestedField::optional(3, "bucket_src", Type::Primitive(PrimitiveType::Int))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&ice_schema).unwrap());
+
+        // Unpartitioned fast path + empty block path.
+        let unpart_spec = Arc::new(
+            PartitionSpec::builder(ice_schema.clone())
+                .with_spec_id(0)
+                .build()
+                .unwrap(),
+        );
+        assert!(
+            prepare_partition_batches(DataBlock::empty(), &ice_schema, &unpart_spec, &arrow_schema)
+                .unwrap()
+                .is_empty()
+        );
+
+        let single_row_block = DataBlock::new_from_columns(vec![
+            Int64Type::from_opt_data(vec![Some(42)]),
+            StringType::from_opt_data(vec![Some("BR")]),
+            Int32Type::from_opt_data(vec![Some(7)]),
+        ]);
+        let unpart_batches = prepare_partition_batches(
+            single_row_block.clone(),
+            &ice_schema,
+            &unpart_spec,
+            &arrow_schema,
+        )
+        .unwrap();
+        assert_eq!(unpart_batches.len(), 1);
+        assert!(unpart_batches[0].partition_key.is_none());
+        assert_eq!(unpart_batches[0].record_batch.num_rows(), 1);
+
+        // Composite partition spec: Identity(region) + Bucket[4](bucket_src).
+        let part_spec = Arc::new(
+            PartitionSpec::builder(ice_schema.clone())
+                .with_spec_id(1)
+                .add_unbound_fields(vec![
+                    UnboundPartitionField {
+                        source_id: 2,
+                        field_id: None,
+                        name: "region".to_string(),
+                        transform: Transform::Identity,
+                    },
+                    UnboundPartitionField {
+                        source_id: 3,
+                        field_id: None,
+                        name: "bucket_src_bucket".to_string(),
+                        transform: Transform::Bucket(4),
+                    },
+                ])
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+
+        // Single-partition fast path (total_groups == 1 consumes block without take).
+        let one_group =
+            prepare_partition_batches(single_row_block, &ice_schema, &part_spec, &arrow_schema)
+                .unwrap();
+        assert_eq!(one_group.len(), 1);
+        assert!(one_group[0].partition_key.is_some());
+        assert_eq!(one_group[0].record_batch.num_rows(), 1);
+
+        // Multi-partition path exceeding MAX_CONCURRENT_PARTITION_WRITERS (8):
+        // 6 distinct regions (5 strings + NULL) x 4 buckets = up to 24 distinct partition keys.
+        let mut ids = Vec::new();
+        let mut regions: Vec<Option<String>> = Vec::new();
+        let mut srcs = Vec::new();
+        for i in 0..48_i64 {
+            ids.push(Some(i));
+            if i % 6 == 5 {
+                regions.push(None);
+            } else {
+                regions.push(Some(format!("R{}", i % 6)));
+            }
+            if i == 47 {
+                srcs.push(None);
+            } else {
+                srcs.push(Some((i * 13) as i32));
+            }
+        }
+        let multi_block = DataBlock::new_from_columns(vec![
+            Int64Type::from_opt_data(ids),
+            StringType::from_opt_data(regions),
+            Int32Type::from_opt_data(srcs),
+        ]);
+
+        let batches =
+            prepare_partition_batches(multi_block, &ice_schema, &part_spec, &arrow_schema).unwrap();
+        assert!(
+            batches.len() > MAX_CONCURRENT_PARTITION_WRITERS,
+            "expected > {} partition groups, got {}",
+            MAX_CONCURRENT_PARTITION_WRITERS,
+            batches.len()
+        );
+        let mut recovered_ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                assert!(b.partition_key.is_some());
+                b.record_batch
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        recovered_ids.sort_unstable();
+        assert_eq!(recovered_ids, (0..48_i64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_bind_partition_sources_rejects_corrupted_partition_spec() {
+        use iceberg::spec::NestedField;
+        use iceberg::spec::PartitionSpec;
+        use iceberg::spec::Schema as IceSchema;
+        use iceberg::spec::StructType;
+        use iceberg::spec::Type;
+
+        let ice_schema = Arc::new(
+            IceSchema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::optional(
+                        1,
+                        "st",
+                        Type::Struct(StructType::new(vec![
+                            NestedField::optional(2, "k", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&ice_schema).unwrap());
+
+        // Corrupted metadata JSON referencing a non-primitive struct column as partition source.
+        let struct_spec: PartitionSpec = serde_json::from_str(
+            r#"{"spec-id":1,"fields":[{"source-id":1,"field-id":1000,"name":"st","transform":"identity"}]}"#,
+        )
+        .unwrap();
+        let err = IcebergDataFileWriter::bind_partition_sources(
+            &Arc::new(struct_spec),
+            &ice_schema,
+            &arrow_schema,
+        )
+        .err()
+        .expect("struct partition source must be rejected");
+        assert!(err.message().contains("not a primitive type"), "{err}");
+
+        // Corrupted metadata JSON referencing an unknown source field ID.
+        let missing_spec: PartitionSpec = serde_json::from_str(
+            r#"{"spec-id":1,"fields":[{"source-id":99,"field-id":1000,"name":"missing","transform":"identity"}]}"#,
+        )
+        .unwrap();
+        let err = IcebergDataFileWriter::bind_partition_sources(
+            &Arc::new(missing_spec),
+            &ice_schema,
+            &arrow_schema,
+        )
+        .err()
+        .expect("missing partition source field ID must be rejected");
+        assert!(err.message().contains("not found in schema"), "{err}");
     }
 }
