@@ -7,7 +7,6 @@ publish = { workspace = true }
 edition = { workspace = true }
 
 [dependencies]
-arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 async-backtrace = { workspace = true }
 async-channel = { workspace = true }

@@ -18,6 +18,7 @@
 //! back. [`Spiller`] encodes blocks as bytes and decodes them. [`SpillStore`] stores the bytes of
 //! all queries in objects and reads them.
 
+mod encoding;
 mod profile;
 mod spiller;
 mod store;
