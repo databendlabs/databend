@@ -23,36 +23,34 @@ use log::warn;
 use super::purge_stage;
 use crate::sessions::QueryContext;
 
-pub(crate) fn user_stage_cleanup_enabled(tenant: &Tenant) -> bool {
+fn user_stage_cleanup_enabled(tenant: &Tenant) -> bool {
     let config = &GlobalConfig::instance().query;
     tenant == &config.tenant_id
         && !config.common.management_mode
         && !config.common.internal_enable_sandbox_tenant
 }
 
-/// Name-based roots can be reused by another account, so never purge them automatically.
-pub(crate) fn isolated_user_stage(user: &UserInfo) -> Option<StageInfo> {
-    user.stage_id
-        .map(|id| StageInfo::new_user_stage(&user.name, Some(id)))
-}
-
-pub(crate) async fn purge_replaced_user_stage(
+/// Best-effort cleanup after Meta has committed deletion or replacement of the account.
+pub(crate) async fn purge_retired_user_stage(
     ctx: Arc<QueryContext>,
     tenant: &Tenant,
-    previous: Option<UserInfo>,
+    retired: Option<UserInfo>,
 ) {
-    let Some(previous) = previous.filter(|_| user_stage_cleanup_enabled(tenant)) else {
+    let Some(retired) = retired.filter(|_| user_stage_cleanup_enabled(tenant)) else {
         return;
     };
-    let Some(stage) = isolated_user_stage(&previous) else {
+    // Name-based roots can be reused by another account.
+    let Some(id) = retired.stage_id else {
         return;
     };
-    // The replacement has committed. A cleanup failure must not report the write as failed.
+    let stage = StageInfo::new_user_stage(&retired.name, Some(id));
+    // The storage operator retries transient errors. Log the exact prefix if cleanup
+    // still fails, so it can be retried independently of the committed user write.
     if let Err(err) = purge_stage(ctx, &stage).await {
         warn!(
-            "Failed to purge the retired stage for user {} (stage_id {:?}): {err}",
-            previous.identity().display(),
-            previous.stage_id,
+            "Failed to purge retired user stage {} for {}: {err}",
+            stage.stage_prefix(),
+            retired.identity().display(),
         );
     }
 }

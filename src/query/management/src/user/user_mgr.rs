@@ -44,6 +44,7 @@ use fastrace::func_name;
 use futures::TryStreamExt;
 
 use crate::user::user_api::UserApi;
+use crate::user::user_api::UserUpdateError;
 
 pub struct UserMgr {
     kv_api: Arc<dyn kvapi::KVApi<Error = MetaError>>,
@@ -88,18 +89,6 @@ impl UserMgr {
         };
         let user = decode_seqv::<UserInfo>(value, || format!("decode value of {key}"))?;
         Ok(Some(user))
-    }
-
-    /// Delete only the user record matching `seq`. A caller that performed cleanup before
-    /// deleting metadata must not delete a replacement user if the record changed meanwhile.
-    pub async fn drop_user_with_seq(
-        &self,
-        user: &UserIdentity,
-        seq: MatchSeq,
-    ) -> Result<bool, MetaError> {
-        let req = UpsertPB::delete(self.user_ident(user)).with(seq);
-        let res = self.kv_api.upsert_pb(&req).await?;
-        Ok(res.is_changed())
     }
 
     fn user_ident(&self, user: &UserIdentity) -> TenantUserIdent {
@@ -182,30 +171,43 @@ impl UserApi for UserMgr {
             .await
     }
 
-    /// Update a user in place.
-    ///
-    /// This method internally calls `get_user` to fetch the current user state,
-    /// applies the update function, then writes back with optimistic concurrency control.
     #[async_backtrace::framed]
     async fn update_user_with<F>(
         &self,
         user: &UserIdentity,
-        f: F,
-    ) -> Result<Result<u64, UnknownError<UserIdentResource, UserIdentity>>, MetaError>
+        mut f: F,
+    ) -> Result<Result<u64, UserUpdateError>, MetaError>
     where
-        F: FnOnce(&mut UserInfo) + Send,
+        F: FnMut(&mut UserInfo) + Send,
     {
+        const MAX_ATTEMPTS: usize = 8;
         let ident = self.user_ident(user);
+        let mut original_account = None;
 
-        let Some(seqv) = self.get_user(user).await? else {
-            return Ok(Err(ident.unknown_error(func_name!())));
-        };
+        for _ in 0..MAX_ATTEMPTS {
+            let Some(SeqV {
+                seq,
+                data: mut user_info,
+                ..
+            }) = self.get_user(user).await?
+            else {
+                return Ok(Err(UserUpdateError::NotFound(
+                    ident.unknown_error(func_name!()),
+                )));
+            };
+            let account = (user_info.stage_id, user_info.created_on);
+            if *original_account.get_or_insert(account) != account {
+                break;
+            }
 
-        let seq = seqv.seq;
-        let mut user_info = seqv.data;
-        f(&mut user_info);
+            f(&mut user_info);
+            match self.upsert_user_info(&user_info, seq).await? {
+                Err(UserUpdateError::Conflict(_)) => continue,
+                result => return Ok(result),
+            }
+        }
 
-        self.upsert_user_info(&user_info, seq).await
+        Ok(Err(UserUpdateError::Conflict(user.clone())))
     }
 
     #[async_backtrace::framed]
@@ -213,30 +215,32 @@ impl UserApi for UserMgr {
         &self,
         user: &UserInfo,
         seq: u64,
-    ) -> Result<Result<u64, UnknownError<UserIdentResource, UserIdentity>>, MetaError> {
-        let ident = TenantUserIdent::new_user_host(self.tenant.clone(), &user.name, &user.hostname);
-
+    ) -> Result<Result<u64, UserUpdateError>, MetaError> {
+        let identity = user.identity();
+        let ident = self.user_ident(&identity);
         let req = UpsertPB::update(ident.clone(), user.clone()).with(MatchSeq::Exact(seq));
         let res = self.kv_api.upsert_pb(&req).await?;
 
-        if res.is_changed()
-            && let Some(SeqV { seq, .. }) = res.result
-        {
-            Ok(Ok(seq))
-        } else {
-            Ok(Err(ident.unknown_error(func_name!())))
-        }
+        Ok(match (res.is_changed(), res.result) {
+            (true, Some(current)) => Ok(current.seq),
+            (false, Some(_)) => Err(UserUpdateError::Conflict(identity)),
+            (_, None) => Err(UserUpdateError::NotFound(ident.unknown_error(func_name!()))),
+        })
     }
 
     #[async_backtrace::framed]
     async fn drop_user(
         &self,
         user: &UserIdentity,
-    ) -> Result<Result<(), UnknownError<UserIdentResource, UserIdentity>>, MetaError> {
-        if self.drop_user_with_seq(user, MatchSeq::GE(1)).await? {
-            Ok(Ok(()))
-        } else {
-            Ok(Err(self.user_ident(user).unknown_error(func_name!())))
-        }
+    ) -> Result<Result<UserInfo, UnknownError<UserIdentResource, UserIdentity>>, MetaError> {
+        let ident = self.user_ident(user);
+        let res = self
+            .kv_api
+            .upsert_pb(&UpsertPB::delete(ident.clone()))
+            .await?;
+        Ok(res
+            .prev
+            .map(|prev| prev.data)
+            .ok_or_else(|| ident.unknown_error(func_name!())))
     }
 }

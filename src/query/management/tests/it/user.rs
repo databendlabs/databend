@@ -19,7 +19,6 @@ use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_store::MetaStore;
-use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::MetaError;
 use databend_meta_runtime::DatabendRuntime;
 
@@ -222,22 +221,43 @@ mod drop {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_drop_user_with_stale_seq_keeps_replacement() -> Result<(), MetaError> {
-        let user_info = UserInfo::new("test_drop_user_stale", "%", default_test_auth_info());
+    async fn test_drop_user_returns_the_committed_record() -> Result<(), MetaError> {
+        let mut user_info = UserInfo::new("test_drop_user_record", "%", default_test_auth_info());
+        user_info.stage_id = Some(42);
         let user = user_info.identity();
         let meta_store = MetaStore::new_local_testing::<DatabendRuntime>().await;
         let user_mgr = UserMgr::create(Arc::new(meta_store), &Tenant::new_literal("tenant1"));
+        let seq = user_mgr.upsert_user_info(&user_info, 0).await?.unwrap();
 
-        user_mgr
-            .create_user(user_info.clone(), false)
-            .await?
-            .unwrap();
-        let old_seq = MatchSeq::Exact(user_mgr.get_user(&user).await?.unwrap().seq);
-        assert!(user_mgr.drop_user_with_seq(&user, old_seq).await?);
+        // Repeated ALTER-style updates invalidate every earlier version of this account.
+        for i in 0..10 {
+            user_mgr
+                .update_user_with(&user, |current| {
+                    current.option.set_default_role(Some(format!("role_{i}")));
+                })
+                .await?
+                .unwrap();
+        }
+        assert!(matches!(
+            user_mgr.upsert_user_info(&user_info, seq).await?,
+            Err(UserUpdateError::Conflict(_))
+        ));
+        let retired = user_mgr.drop_user(&user).await?.unwrap();
+        assert_eq!(retired.stage_id, Some(42));
+        assert_eq!(
+            retired.option.default_role().map(String::as_str),
+            Some("role_9")
+        );
+        assert!(user_mgr.get_user(&user).await?.is_none());
+
+        // Recreating the name must not change the cleanup target returned by the delete.
+        user_info.stage_id = Some(43);
         user_mgr.create_user(user_info, false).await?.unwrap();
-
-        assert!(!user_mgr.drop_user_with_seq(&user, old_seq).await?);
-        assert!(user_mgr.get_user(&user).await?.is_some());
+        assert_eq!(retired.stage_id, Some(42));
+        assert_eq!(
+            user_mgr.get_user(&user).await?.unwrap().data.stage_id,
+            Some(43)
+        );
         Ok(())
     }
 
@@ -299,18 +319,70 @@ mod update {
         let mut user = UserInfo::new("test_exact_upsert", "%", default_test_auth_info());
         user.stage_id = Some(1);
         let seq = user_mgr.upsert_user_info(&user, 0).await?.unwrap();
-        assert!(user_mgr.upsert_user_info(&user, 0).await?.is_err());
+        assert!(matches!(
+            user_mgr.upsert_user_info(&user, 0).await?,
+            Err(UserUpdateError::Conflict(_))
+        ));
 
         let ident = user.identity();
         user_mgr.drop_user(&ident).await?.unwrap();
+        assert!(matches!(
+            user_mgr.upsert_user_info(&user, seq).await?,
+            Err(UserUpdateError::NotFound(_))
+        ));
         let mut replacement = user.clone();
         replacement.stage_id = Some(2);
         let replacement_seq = user_mgr.upsert_user_info(&replacement, 0).await?.unwrap();
 
-        assert!(user_mgr.upsert_user_info(&user, seq).await?.is_err());
+        assert!(matches!(
+            user_mgr.upsert_user_info(&user, seq).await?,
+            Err(UserUpdateError::Conflict(_))
+        ));
         let current = user_mgr.get_user(&ident).await?.unwrap();
         assert_eq!(current.seq, replacement_seq);
         assert_eq!(current.data.stage_id, Some(2));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_user_updates_replay_on_latest_version() -> Result<(), MetaError> {
+        use std::sync::Barrier;
+
+        let meta_store = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        let user_mgr = Arc::new(UserMgr::create(
+            Arc::new(meta_store),
+            &Tenant::new_literal("tenant1"),
+        ));
+        let user = UserInfo::new("test_concurrent_update", "%", default_test_auth_info());
+        let ident = user.identity();
+        user_mgr.create_user(user, false).await?.unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let tasks = ["role_a", "role_b"].map(|role| {
+            let mgr = user_mgr.clone();
+            let ident = ident.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                let mut attempts = 0;
+                mgr.update_user_with(&ident, |current| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        // Both writers have loaded the same revision, but neither has written.
+                        barrier.wait();
+                    }
+                    current.grants.grant_role(role.to_string());
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                attempts
+            })
+        });
+        let [first, second] = tasks;
+        assert_eq!(first.await.unwrap() + second.await.unwrap(), 3);
+        let user = user_mgr.get_user(&ident).await?.unwrap().data;
+        assert!(user.grants.roles().contains("role_a"));
+        assert!(user.grants.roles().contains("role_b"));
         Ok(())
     }
 

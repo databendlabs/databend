@@ -29,7 +29,7 @@ use databend_meta_client::types::MatchSeq;
 use log::debug;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::common::purge_replaced_user_stage;
+use crate::interpreters::common::purge_retired_user_stage;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryIdentity;
@@ -109,7 +109,7 @@ impl Interpreter for CreateUserInterpreter {
             let previous = user_mgr
                 .create_user(&tenant, user_info, &plan.create_option)
                 .await?;
-            purge_replaced_user_stage(self.ctx.clone(), &tenant, previous).await;
+            purge_retired_user_stage(self.ctx.clone(), &tenant, previous).await;
 
             Ok(PipelineBuildResult::create())
         })
