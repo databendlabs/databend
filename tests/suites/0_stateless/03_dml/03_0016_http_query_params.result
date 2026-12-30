@@ -17,6 +17,20 @@ null
   ]
 ]
 null
+=== decimal division params ===
+[
+  [
+    "0.3333333"
+  ]
+]
+null
+=== DOUBLE cast params ===
+[
+  [
+    "0.3333333333333333"
+  ]
+]
+null
 === positional params in CASE follow SQL order ===
 [
   [
