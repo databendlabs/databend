@@ -278,7 +278,9 @@ impl State {
         }
     }
 
-    fn unmark_deleting(&mut self, rel: &str) {
+    fn finish_delete(&mut self, rel: &str) {
+        // Keep stale scan metadata out without blocking a new writer.
+        self.invalidate_scan_entry(rel);
         self.deleting.remove(rel);
     }
 
@@ -538,9 +540,7 @@ impl DiskPool {
         let mut state = self.state.lock();
         for rel in victims {
             if !failed.contains(rel) {
-                // Hand off protection from `deleting` without blocking a new writer.
-                state.invalidate_scan_entry(rel);
-                state.unmark_deleting(rel);
+                state.finish_delete(rel);
             }
         }
     }
@@ -684,37 +684,7 @@ impl DiskPool {
                     return;
                 }
             };
-            let admitted = {
-                let mut state = self.state.lock();
-                if state.in_flight.contains(&rel)
-                    || state.index.contains(&rel)
-                    || state.deleting.contains(&rel)
-                    || state
-                        .deleted_during_scan
-                        .as_ref()
-                        .is_some_and(|keys| keys.contains(&rel))
-                {
-                    // A writer or eviction owns this key, or has already deleted the file
-                    // since metadata was read. Do not index or delete it again.
-                    true
-                } else if state.used() + size <= state.cap
-                    && size <= state.cap / OVERSIZED_DIVISOR
-                    && !state.kind_off(&rel)
-                    && !state.removed_before_scan(&rel)
-                {
-                    state.insert(rel.clone(), size);
-                    loaded.fetch_add(1, Ordering::Relaxed);
-                    true
-                } else {
-                    // Marked until deleted, so no write of the key starts meanwhile.
-                    state.mark_deleting(&rel);
-                    false
-                }
-            };
-            if !admitted {
-                remove(path, &deleted);
-                self.state.lock().unmark_deleting(&rel);
-            }
+            self.reload_entry(path, rel, size, &loaded, &deleted);
         });
         // Free the potentially large sets outside the pool lock.
         let _finished_scan = {
@@ -737,6 +707,47 @@ impl DiskPool {
             self.pool.name()
         );
         (loaded, deleted)
+    }
+
+    fn reload_entry(
+        &self,
+        path: &Path,
+        rel: String,
+        size: u64,
+        loaded: &AtomicU64,
+        deleted: &AtomicU64,
+    ) {
+        let admitted = {
+            let mut state = self.state.lock();
+            if state.in_flight.contains(&rel)
+                || state.index.contains(&rel)
+                || state.deleting.contains(&rel)
+                || state
+                    .deleted_during_scan
+                    .as_ref()
+                    .is_some_and(|keys| keys.contains(&rel))
+            {
+                // A writer or eviction owns this key, or has already deleted the file
+                // since metadata was read. Do not index or delete it again.
+                true
+            } else if state.used() + size <= state.cap
+                && size <= state.cap / OVERSIZED_DIVISOR
+                && !state.kind_off(&rel)
+                && !state.removed_before_scan(&rel)
+            {
+                state.insert(rel.clone(), size);
+                loaded.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                // Marked until deleted, so no write of the key starts meanwhile.
+                state.mark_deleting(&rel);
+                false
+            }
+        };
+        if !admitted {
+            remove(path, deleted);
+            self.state.lock().finish_delete(&rel);
+        }
     }
 }
 
@@ -829,8 +840,7 @@ mod tests {
     use crate::Pool;
     use crate::kinds::column;
 
-    #[test]
-    fn test_reload_does_not_restore_an_evicted_key() {
+    fn check_stale_metadata(invalidate: impl Fn(&DiskPool, &str, &std::path::Path) + Sync) {
         let dir = tempfile::tempdir().unwrap();
         let pool = DiskPool::new(Pool::Data, dir.path().to_owned(), 1000);
         let rel = DiskKey::whole("block.parquet").rel_path(CacheKind::of::<column::Data>());
@@ -840,22 +850,78 @@ mod tests {
 
         let counts = pool.reload_with_metadata(|path| {
             let meta = fs::metadata(path)?;
-            // A writer publishes and evicts this key before reload takes the index lock.
-            assert!(pool.reserve(&rel, 100).reserved);
-            let published = pool.publish(rel.clone(), 100, 100, || Ok(()))?;
-            assert!(published.indexed && published.victims.is_empty());
-            pool.delete(&pool.evict_bytes(100));
+            invalidate(&pool, &rel, path);
             assert!(!path.exists());
+            // Check before release, which would itself invalidate the scan entry.
+            assert!(
+                pool.state
+                    .lock()
+                    .deleted_during_scan
+                    .as_ref()
+                    .unwrap()
+                    .contains(&rel)
+            );
+            assert!(pool.reserve(&rel, 100).reserved);
+            pool.release(&rel, 100);
             Ok(meta)
         });
         assert_eq!(counts, (0, 0));
         assert!(!pool.contains(&rel));
         assert_eq!(pool.stats().bytes, 0);
 
-        // The tombstone is not a ban on subsequent writes or a later restart.
-        assert!(pool.reserve(&rel, 100).reserved);
-        pool.release(&rel, 100);
         fs::write(&path, [0; 100]).unwrap();
         assert_eq!(pool.reload(), (1, 0));
+    }
+
+    #[test]
+    fn test_reload_does_not_restore_an_evicted_key() {
+        check_stale_metadata(|pool, rel, _| {
+            assert!(pool.reserve(rel, 100).reserved);
+            let published = pool.publish(rel.to_owned(), 100, 100, || Ok(())).unwrap();
+            assert!(published.indexed && published.victims.is_empty());
+            pool.delete(&pool.evict_bytes(100));
+        });
+    }
+
+    #[test]
+    fn test_reload_skips_duplicate_after_rejection() {
+        check_stale_metadata(|pool, rel, path| {
+            // A second worker sees the same path, but the pool is full for it.
+            assert!(pool.set_cap(0).is_empty());
+            pool.reload_entry(
+                path,
+                rel.to_owned(),
+                100,
+                &Default::default(),
+                &Default::default(),
+            );
+            assert!(pool.set_cap(1000).is_empty());
+        });
+    }
+
+    #[test]
+    fn test_reload_skips_abandoned_writes() {
+        check_stale_metadata(|pool, rel, _| {
+            assert!(pool.reserve(rel, 100).reserved);
+            pool.release(rel, 100);
+        });
+        check_stale_metadata(|pool, rel, _| {
+            assert!(pool.reserve(rel, 100).reserved);
+            assert!(pool.set_cap(0).is_empty());
+            let published = pool
+                .publish(rel.to_owned(), 100, 100, || unreachable!())
+                .unwrap();
+            assert!(!published.indexed);
+            assert!(pool.set_cap(1000).is_empty());
+        });
+        check_stale_metadata(|pool, rel, _| {
+            assert!(pool.reserve(rel, 100).reserved);
+            assert!(
+                pool.publish(rel.to_owned(), 100, 100, || Err(std::io::Error::other(
+                    "commit failed"
+                )))
+                .is_err()
+            );
+        });
     }
 }
