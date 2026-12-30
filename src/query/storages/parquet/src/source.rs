@@ -581,7 +581,12 @@ impl ParquetSource {
         let deletes = match delete_files {
             Some(delete_files) => Some(
                 reader
-                    .load_deletes(&meta, part.file.as_str(), delete_files)
+                    .load_deletes(
+                        &meta,
+                        part.file.as_str(),
+                        &part.non_null_fill_ids,
+                        delete_files,
+                    )
                     .await?,
             ),
             None => None,

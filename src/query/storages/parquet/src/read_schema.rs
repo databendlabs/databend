@@ -69,6 +69,10 @@ impl ParquetReadSchema {
         })
     }
 
+    pub fn non_null_fill_ids(&self) -> &HashSet<i32> {
+        &self.non_null_fill_ids
+    }
+
     pub fn field_id(&self, path: &str) -> Result<i32> {
         parquet_field_id(self.field(path)?)?.ok_or_else(|| {
             ErrorCode::TableSchemaMismatch(format!("Missing file field ID for {path}"))

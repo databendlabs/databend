@@ -165,7 +165,9 @@ fn estimate_pos_rg_bytes(map: &HashMap<String, Vec<i64>>) -> usize {
 
 fn estimate_expr_bytes(expr: &Expr<String>) -> usize {
     match expr {
-        Expr::Constant(_) | Expr::ColumnRef(_) | Expr::LambdaFunctionCall(_) => 96,
+        Expr::Constant(constant) => 96 + constant.scalar.as_ref().memory_size(),
+        Expr::ColumnRef(col) => 96 + col.id.capacity() + col.display_name.capacity(),
+        Expr::LambdaFunctionCall(_) => 96,
         Expr::Cast(cast) => 96 + estimate_expr_bytes(&cast.expr),
         Expr::FunctionCall(call) => 128 + call.args.iter().map(estimate_expr_bytes).sum::<usize>(),
     }
@@ -285,6 +287,19 @@ impl DeleteFilter {
     }
 }
 
+fn build_delete_read_schema(
+    arrow_fields: Vec<arrow_schema::Field>,
+    table_read_schema: Option<&ParquetReadSchema>,
+    file_non_null_fill_ids: &[i32],
+) -> ParquetReadSchema {
+    let mut non_null_fill_ids = table_read_schema
+        .map(|schema| schema.non_null_fill_ids().clone())
+        .unwrap_or_default();
+    non_null_fill_ids.extend(file_non_null_fill_ids.iter().copied());
+    ParquetReadSchema::new(arrow_schema::Schema::new(arrow_fields))
+        .with_non_null_fill_ids(non_null_fill_ids)
+}
+
 impl RowGroupReader {
     /// Load the deletes of a data file off `GlobalIORuntime`, to be split by row group
     /// with [`DeleteFilter::split_off`].
@@ -292,6 +307,7 @@ impl RowGroupReader {
         self: &Arc<Self>,
         parquet_meta: &ParquetMetaData,
         data_file_path: &str,
+        file_non_null_fill_ids: &[i32],
         delete_files: &[DeleteTask],
     ) -> Result<DeleteFilter> {
         let num_rows: u64 = parquet_meta
@@ -301,6 +317,7 @@ impl RowGroupReader {
             .sum();
         let reader = self.clone();
         let data_file_path = data_file_path.to_owned();
+        let file_non_null_fill_ids = file_non_null_fill_ids.to_vec();
         let delete_files = delete_files.to_vec();
 
         GlobalQueryRuntime::run("Parquet::load_deletes", async move {
@@ -376,8 +393,15 @@ impl RowGroupReader {
             let indices: Vec<usize> = (0..table_fields.len()).collect();
             let delete_table_schema =
                 TableSchema::new_from_column_ids(table_fields, Default::default(), 0);
-            let delete_read_schema =
-                ParquetReadSchema::new(arrow_schema::Schema::new(arrow_fields));
+            let table_read_schema = reader
+                .schema_resolver
+                .as_ref()
+                .map(|resolver| resolver.read_schema());
+            let delete_read_schema = build_delete_read_schema(
+                arrow_fields,
+                table_read_schema.as_deref(),
+                &file_non_null_fill_ids,
+            );
             let prewhere_info = PrewhereInfo {
                 output_columns: Projection::Columns(indices.clone()),
                 prewhere_columns: Projection::Columns(indices),
@@ -1301,5 +1325,81 @@ mod tests {
         let guard = small_cache.pos_row_groups.lock();
         assert!(guard.used_bytes <= 256);
         assert!(guard.entries.len() < 4);
+    }
+
+    #[test]
+    fn test_equality_delete_read_schema_preserves_missing_column_guards() {
+        use std::collections::HashSet;
+
+        use parquet::schema::parser::parse_message_type;
+        use parquet::schema::types::SchemaDescriptor;
+
+        let table_schema = table_schema();
+        let big_payload = "x".repeat(64 * 1024);
+        let batch = delete_batch(vec![Some(1)], vec![Some(big_payload.as_str())]);
+        let mut row_matches = Vec::new();
+        let fields = collect_equality_delete_rows(
+            &table_schema,
+            &[1, 2],
+            "delete.parquet",
+            &batch,
+            &mut row_matches,
+        )
+        .unwrap();
+        let predicate = build_equality_delete_filter(row_matches).unwrap();
+
+        // Owned scalar payloads (64 KiB string) are charged toward the equality-delete byte budget.
+        let clause = Some(EqualityDeleteClause {
+            predicate,
+            fields: fields.clone(),
+        });
+        assert!(estimate_eq_clause_bytes(&clause) >= 64 * 1024);
+
+        let arrow_fields: Vec<_> = fields.iter().map(|f| f.arrow_field.clone()).collect();
+        let delete_table_schema = TableSchema::new_from_column_ids(
+            fields.iter().map(|f| f.table_field.clone()).collect(),
+            Default::default(),
+            0,
+        );
+        let file_without_col2 = SchemaDescriptor::new(Arc::new(
+            parse_message_type("message file { OPTIONAL INT32 id = 1; }").unwrap(),
+        ));
+
+        // Unguarded evolved column (ID 2) NULL-fills cleanly.
+        let unguarded = build_delete_read_schema(arrow_fields.clone(), None, &[]);
+        let (_, leaves) = unguarded
+            .project(
+                &Projection::Columns(vec![0, 1]),
+                &delete_table_schema,
+                &file_without_col2,
+            )
+            .unwrap();
+        assert_eq!(leaves, vec![0]);
+
+        // Per-file identity-partition guard (ID 2) fails closed instead of comparing NULL.
+        let file_guarded = build_delete_read_schema(arrow_fields.clone(), None, &[2]);
+        assert!(
+            file_guarded
+                .project(
+                    &Projection::Columns(vec![0, 1]),
+                    &delete_table_schema,
+                    &file_without_col2,
+                )
+                .is_err()
+        );
+
+        // Table-wide `initial-default` guard (ID 2) also fails closed.
+        let table_read = ParquetReadSchema::new(arrow_schema::Schema::empty())
+            .with_non_null_fill_ids(HashSet::from([2]));
+        let table_guarded = build_delete_read_schema(arrow_fields, Some(&table_read), &[]);
+        assert!(
+            table_guarded
+                .project(
+                    &Projection::Columns(vec![0, 1]),
+                    &delete_table_schema,
+                    &file_without_col2,
+                )
+                .is_err()
+        );
     }
 }
