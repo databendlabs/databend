@@ -40,12 +40,17 @@ fn io_position(
             pos = Some(span.start);
         }
         let Some(left) = budget.checked_sub(*sizes.get(&index)?) else {
-            break;
+            return pos;
         };
         budget = left;
         last_use = last_use.max(span.end);
     }
-    pos
+    // All predicates fit. Only defer IO if there are actual output bytes left.
+    if last_use > 0 && sizes.iter().any(|(i, &n)| n > 0 && !spans.contains_key(i)) {
+        Some(last_use)
+    } else {
+        pos
+    }
 }
 
 /// Move one internal decode boundary instead of adding a stage. On ties
@@ -100,9 +105,16 @@ pub(super) fn split_stages(
     }
 
     let first_stages = sizes
-        .filter(|_| !cuts.is_empty() && conjuncts.first().is_some_and(&valuable))
+        .filter(|_| conjuncts.first().is_some_and(&valuable))
         .and_then(|sizes| io_position(&spans, sizes))
-        .and_then(|pos| align_io_boundary(&mut cuts, pos));
+        .and_then(|pos| {
+            if pos == total {
+                // The remain reader already starts here; no decode cut needs to move.
+                Some(cuts.len() + 1)
+            } else {
+                align_io_boundary(&mut cuts, pos)
+            }
+        });
     if total > 0 {
         cuts.push(total);
     }
@@ -321,6 +333,16 @@ mod tests {
 
     #[test]
     fn test_io_position() {
+        let single = IndexMap::from([(0, 0..1)]);
+        let sizes = HashMap::from([(0, 10), (1, 10)]);
+        assert_eq!(io_position(&single, &sizes), Some(1));
+        assert_eq!(io_position(&single, &HashMap::from([(0, 10)])), None);
+        assert_eq!(
+            io_position(&single, &HashMap::from([(0, 11), (1, 9)])),
+            None
+        );
+        assert_eq!(io_position(&IndexMap::from([(0, 0..3)]), &sizes), Some(3));
+
         let sizes = HashMap::from([(0, 10), (1, 20), (2, 30)]);
         let spans = IndexMap::from([(0, 0..1), (1, 1..2), (2, 2..3)]);
         assert_eq!(io_position(&spans, &sizes), Some(2));

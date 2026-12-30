@@ -306,7 +306,7 @@ pub(super) fn plan_early_stage(
         .collect();
     let sizes = match (io, part) {
         (Some((Some(Projection::Columns(indices)), _)), Some(part))
-            if tail.is_empty() && prefix > 1 && part.column_groups.is_empty() =>
+            if tail.is_empty() && part.column_groups.is_empty() =>
         {
             indices
                 .iter()
@@ -338,7 +338,8 @@ pub(super) fn plan_early_stage(
     // A runtime-filter-only column or an unstageable suffix may already need
     // a separate decode. Otherwise the last group is the prewhere reader's.
     let grouped_columns: usize = stages.iter().map(|stage| stage.projection.len()).sum();
-    if grouped_columns == pre_columns.len() {
+    // At the terminal IO boundary the last filter runs before the remain read.
+    if grouped_columns == pre_columns.len() && first_stages != Some(stages.len()) {
         let last = stages.pop().unwrap();
         if stages.is_empty() {
             return Ok(None);
@@ -1084,12 +1085,7 @@ impl ReadState {
                 && column_ids.iter().any(|id| columns_chunks.contains_key(id))
         };
         let completed = evaluated.as_ref().map_or(0, |output| output.completed);
-        let can_pre = || {
-            self.early[completed..]
-                .iter()
-                .all(|e| can_batch(&e.reader, e.read_ids()))
-                && can_batch(&self.pre_reader, pre_ids)
-        };
+        let can_pre = || can_batch(&self.pre_reader, pre_ids);
         let can_remain = || can_batch(&self.remain_reader, remain_ids);
         // The condition cache is read and filled by `deserialize_and_filter` only.
         let can_start = self.condition_key.is_none()
@@ -1098,11 +1094,14 @@ impl ReadState {
             && !(no_output_columns && self.early.is_empty() && self.runtime_filters.is_empty())
             && !(pre_ids.is_empty()
                 && (self.prewhere_executor.is_some() || !self.runtime_filters.is_empty()))
+            && self.early[completed..]
+                .iter()
+                .all(|e| can_batch(&e.reader, e.read_ids()))
             && match self.plan {
                 ReadPlan::Empty => false,
                 ReadPlan::RemainOnly { .. } => can_remain(),
                 ReadPlan::PreOnly { .. } => can_pre(),
-                ReadPlan::TwoStage { .. } => can_pre() && can_remain(),
+                ReadPlan::TwoStage { .. } => (pre_ids.is_empty() || can_pre()) && can_remain(),
             };
         // Check before consuming early chunks: fallback needs the complete block.
         if !can_start
@@ -1128,17 +1127,6 @@ impl ReadState {
 
         let (stage, bytes) = match &self.plan {
             ReadPlan::Empty => unreachable!("a plan of no column is decoded whole"),
-            ReadPlan::RemainOnly { output_indices } => {
-                let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
-                let assembler = RemainAssembler::RemainOnly(output_indices.clone());
-                self.remain_stage(
-                    part,
-                    remain_chunks,
-                    index_selection,
-                    assembler,
-                    need_row_offsets,
-                )?
-            }
             ReadPlan::PreOnly { .. } => {
                 let pre_chunks = take_chunks(&mut chunks, pre_ids, shared_ids);
                 match start_pre_stage(
@@ -1168,7 +1156,7 @@ impl ReadState {
             ReadPlan::TwoStage {
                 pre_output_indices,
                 merge_sources,
-            } => {
+            } if !pre_ids.is_empty() => {
                 let pre_chunks = take_chunks(&mut chunks, pre_ids, shared_ids);
                 let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
 
@@ -1254,6 +1242,28 @@ impl ReadState {
                         (stage, early_bytes + pre_bytes + remain_bytes)
                     }
                 }
+            }
+            // Only the remain reader is left. Any retained columns are in selected row order.
+            plan => {
+                let assembler = match plan {
+                    ReadPlan::RemainOnly { output_indices } => {
+                        RemainAssembler::RemainOnly(output_indices.clone())
+                    }
+                    ReadPlan::TwoStage { merge_sources, .. } => RemainAssembler::Merge {
+                        kept_pre: early.retained,
+                        sources: merge_sources.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
+                let (stage, bytes) = self.remain_stage(
+                    part,
+                    remain_chunks,
+                    early.selection.or(index_selection),
+                    assembler,
+                    need_row_offsets,
+                )?;
+                (stage, early.bytes + bytes)
             }
         };
 
@@ -3108,6 +3118,22 @@ mod tests {
             super::early::split_stages(sorted.to_vec(), index, |_| false, |_| false, None).unwrap();
         assert_eq!(stages.len(), 2);
         assert_eq!(stages[1].conjuncts, 2);
+
+        // A wide output column allows IO after the final predicate, even with no inner cut.
+        let sizes = HashMap::from([(0, 10), (1, 20), (2, 30), (3, 100)]);
+        for len in [1, 3] {
+            let (stages, first) = super::early::split_stages(
+                sorted[..len].to_vec(),
+                index,
+                |_| true,
+                |_| true,
+                Some(&sizes),
+            )
+            .unwrap();
+            assert_eq!(first, Some(stages.len()));
+            assert_eq!(stages.len(), if len == 1 { 1 } else { 2 });
+            assert_eq!(stages[0].conjuncts, 1);
+        }
 
         // Move the only boundary from [b] [c, a] to [b, c] [a].
         let sizes = HashMap::from([(0, 1386), (1, 902), (2, 230), (3, 249)]);
