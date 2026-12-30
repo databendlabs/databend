@@ -7,14 +7,6 @@ DROP TASK IF EXISTS mytask
 statement ok
 DROP TASK IF EXISTS sessionTask
 
-statement error (?s).*CREATE OR REPLACE TASK is not supported.*DROP TASK first, then CREATE TASK.*
-CREATE OR REPLACE TASK mytask WAREHOUSE = 'mywh' AS SELECT 2;
-
-query I
-select count(*) from system.tasks where name = 'mytask'
-----
-0
-
 statement ok
 CREATE TASK mytask
   WAREHOUSE = 'mywh'
@@ -177,7 +169,7 @@ statement ok
 DROP TASK IF EXISTS task_validation_deferred
 
 statement ok
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh'
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh'
 AS INSERT INTO task_validation_deferred_table SELECT task_validation_udf_not_created_yet(1)
 
 query T
@@ -186,10 +178,7 @@ select definition from system.tasks where name = 'task_validation_deferred'
 INSERT INTO task_validation_deferred_table SELECT task_validation_udf_not_created_yet(1)
 
 statement ok
-DROP TASK IF EXISTS task_validation_deferred
-
-statement ok
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$
 BEGIN
     CREATE TABLE task_validation_deferred_table (a INT);
     INSERT INTO task_validation_deferred_table VALUES (1);
@@ -202,10 +191,7 @@ SELECT count(*) FROM system.tables WHERE database = current_database() AND name 
 0
 
 statement ok
-DROP TASK IF EXISTS task_validation_deferred
-
-statement ok
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$
 DECLARE t := 'task_validation_deferred_table';
 BEGIN
     FOR i IN 1 TO 2 DO
@@ -217,50 +203,44 @@ $$
 
 # Scripts that are not a string literal are left to runtime.
 statement ok
-DROP TASK IF EXISTS task_validation_deferred
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE 'SELECT ' || 'FROM'
 
 statement ok
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE 'SELECT ' || 'FROM'
-
-statement ok
-DROP TASK IF EXISTS task_validation_deferred
-
-statement ok
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT 1'
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT 1'
 
 # Syntax errors inside constant scripts, including nested ones and every statement of a
 # task script block.
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE 'SELECT FROM'
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE 'SELECT FROM'
 
 # SETTINGS wraps the statement; it must not bypass literal-script validation.
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT FROM'
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT FROM'
 
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE $$ BEGIN IF FALSE THEN SELECT FROM; END IF; END; $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE $$ BEGIN IF FALSE THEN SELECT FROM; END IF; END; $$
 
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN IF FALSE THEN SELECT FROM; END IF; END; $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN IF FALSE THEN SELECT FROM; END IF; END; $$
 
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN EXECUTE IMMEDIATE 'BEGIN SELECT FROM; END;'; END; $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN EXECUTE IMMEDIATE 'BEGIN SELECT FROM; END;'; END; $$
 
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS BEGIN SELECT 1; EXECUTE IMMEDIATE 'SELECT FROM'; END;
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS BEGIN SELECT 1; EXECUTE IMMEDIATE 'SELECT FROM'; END;
 
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS BEGIN SELECT 1; SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT FROM'; END;
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS BEGIN SELECT 1; SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT FROM'; END;
 
 statement error 1005
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN IF TRUE THEN SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT FROM'; END IF; END; $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN IF TRUE THEN SETTINGS (enable_auto_materialize_cte = 1) EXECUTE IMMEDIATE 'SELECT FROM'; END IF; END; $$
 
 # Script compilation: undeclared variables and control flow outside a loop.
 statement error 3128
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN RETURN unknown_variable; END; $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN RETURN unknown_variable; END; $$
 
 statement error 3128
-CREATE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN LOOP EXECUTE IMMEDIATE 'BEGIN CONTINUE; END;'; END LOOP; END; $$
+CREATE OR REPLACE TASK task_validation_deferred WAREHOUSE = 'mywh' AS EXECUTE IMMEDIATE $$ BEGIN LOOP EXECUTE IMMEDIATE 'BEGIN CONTINUE; END;'; END LOOP; END; $$
 
 # ALTER TASK ... MODIFY AS applies the same checks.
 statement ok

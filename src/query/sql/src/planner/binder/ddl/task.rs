@@ -18,7 +18,6 @@ use chrono_tz;
 use cron;
 use databend_common_ast::ast::AlterTaskOptions;
 use databend_common_ast::ast::AlterTaskStmt;
-use databend_common_ast::ast::CreateOption;
 use databend_common_ast::ast::CreateTaskStmt;
 use databend_common_ast::ast::DescribeTaskStmt;
 use databend_common_ast::ast::DropTaskStmt;
@@ -196,12 +195,6 @@ impl Binder {
             sql,
             session_parameters,
         } = stmt;
-        if matches!(create_option, CreateOption::CreateOrReplace) {
-            return Err(ErrorCode::Unimplemented(
-                "CREATE OR REPLACE TASK is not supported. Use CREATE TASK for a new task. \
-                 To recreate an existing task, run DROP TASK first, then CREATE TASK.",
-            ));
-        }
         if schedule_opts.is_some() && !after.is_empty() {
             return Err(ErrorCode::SyntaxException(
                 "task must be defined with either given time schedule as a root task or run after other task as a DAG".to_string(),
