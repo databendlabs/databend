@@ -370,9 +370,7 @@ fn validate_partition_transform_type(
     let is_bool = matches!(base, TableDataType::Boolean);
 
     let valid = match transform {
-        Transform::Identity => {
-            is_bool || is_int || is_decimal || is_date || is_timestamp || is_string_or_binary
-        }
+        Transform::Identity => is_bool || is_int || is_decimal || is_date || is_string_or_binary,
         Transform::Year | Transform::Month | Transform::Day => is_date || is_timestamp,
         Transform::Hour => is_timestamp,
         Transform::Bucket(_) => {
@@ -607,6 +605,8 @@ mod tests {
 
         for invalid in [
             "score",
+            "ts_m",
+            "identity(ts_m)",
             "bucket(8, score)",
             "hour(dt)",
             "year(id)",

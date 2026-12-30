@@ -343,6 +343,7 @@ impl CollectStatisticsOptimizer {
                     }
                 }
 
+                let num_rows_is_estimate = column_statistics_provider.has_inexact_row_count();
                 if self.should_collect_trace() {
                     let row_access_policy = self
                         .record_replay_row_access_policy(
@@ -360,6 +361,7 @@ impl CollectStatisticsOptimizer {
                         &columns,
                         table.schema().fields(),
                         &table_stats,
+                        num_rows_is_estimate,
                         &column_stats,
                         &histograms,
                         row_access_policy,
@@ -367,7 +369,6 @@ impl CollectStatisticsOptimizer {
                 }
 
                 let mut scan = scan.clone();
-                let num_rows_is_estimate = column_statistics_provider.has_inexact_row_count();
                 scan.statistics = Arc::new(Statistics {
                     table_stats,
                     num_rows_is_estimate,
@@ -523,6 +524,8 @@ struct ReplayUdf {
 #[derive(serde::Serialize)]
 struct ReplayTable {
     statistics: Option<TableStatistics>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    num_rows_is_estimate: bool,
     fields: Vec<TableField>,
     #[serde(skip_serializing_if = "Option::is_none")]
     row_access_policy: Option<ReplayRowAccessPolicy>,
@@ -648,6 +651,7 @@ impl TraceCollector {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_scan(
         &mut self,
         scan: &Scan,
@@ -655,6 +659,7 @@ impl TraceCollector {
         columns: &[StatisticsColumn],
         table_fields: &[TableField],
         table_stats: &Option<TableStatistics>,
+        num_rows_is_estimate: bool,
         column_stats: &HashMap<Symbol, Option<ScanColumnStatistics>>,
         histograms: &HashMap<Symbol, Option<Histogram>>,
         row_access_policy: Option<ReplayRowAccessPolicy>,
@@ -663,6 +668,7 @@ impl TraceCollector {
             .entry(scan.table_index)
             .or_insert_with(|| ReplayTable {
                 statistics: *table_stats,
+                num_rows_is_estimate,
                 fields: table_fields.to_vec(),
                 row_access_policy,
             });

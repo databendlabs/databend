@@ -42,7 +42,9 @@ use databend_common_functions::local_fn;
 use databend_common_storage::read_metadata_async;
 use databend_storages_common_cache::CacheManager;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::future::try_join_all;
+use futures::stream;
 use lru::LruCache;
 use opendal::Operator;
 use opendal::Reader;
@@ -95,6 +97,7 @@ type EqClauseCell = Arc<OnceCell<Option<EqualityDeleteClause>>>;
 
 const MAX_CACHED_DELETE_FOOTERS: usize = 256;
 const MAX_CACHED_DELETE_ENTRIES: usize = 2048;
+const MAX_CONCURRENT_POS_DELETE_RGS: usize = 4;
 const MAX_DECODED_POS_DELETE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODED_EQ_DELETE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -501,29 +504,28 @@ async fn load_position_deletes_cached(
         return Ok(Vec::new());
     }
 
-    let rg_futures = selected_rgs.into_iter().map(|rg_idx| {
-        let rg_cell = cache.pos_rg_cell(cache_key, rg_idx);
-        let op = op.clone();
-        let arrow_meta = arrow_meta.clone();
-        async move {
-            let map = rg_cell
-                .get_or_try_init(|| {
-                    decode_position_delete_row_group(
-                        op, path, arrow_meta, rg_idx, path_leaf, pos_leaf, batch_size,
-                    )
-                })
-                .await?
-                .clone();
-            cache.record_pos_rg(cache_key, rg_idx, &map);
-            Result::Ok(map)
-        }
-    });
+    let mut rg_stream = stream::iter(selected_rgs)
+        .map(|rg_idx| {
+            let rg_cell = cache.pos_rg_cell(cache_key, rg_idx);
+            let op = op.clone();
+            let arrow_meta = arrow_meta.clone();
+            async move {
+                let map = rg_cell
+                    .get_or_try_init(|| {
+                        decode_position_delete_row_group(
+                            op, path, arrow_meta, rg_idx, path_leaf, pos_leaf, batch_size,
+                        )
+                    })
+                    .await?;
+                cache.record_pos_rg(cache_key, rg_idx, map);
+                Result::Ok(map.get(data_file_path).cloned().unwrap_or_default())
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_POS_DELETE_RGS);
 
     let mut positional_deletes = Vec::new();
-    for rg_map in try_join_all(rg_futures).await? {
-        if let Some(positions) = rg_map.get(data_file_path) {
-            positional_deletes.extend_from_slice(positions);
-        }
+    while let Some(positions) = rg_stream.try_next().await? {
+        positional_deletes.extend_from_slice(&positions);
     }
     Ok(positional_deletes)
 }

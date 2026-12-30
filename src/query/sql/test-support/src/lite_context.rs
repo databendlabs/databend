@@ -332,6 +332,7 @@ struct FakeTable {
     stream_source_table_info: Option<TableInfo>,
     warehouse_distribution: bool,
     table_stats: Option<TableStatistics>,
+    num_rows_is_estimate: bool,
     column_stats: HashMap<ColumnId, BasicColumnStatistics>,
     histograms: HashMap<ColumnId, Histogram>,
     top_n: HashMap<ColumnId, ColumnTopN>,
@@ -345,6 +346,7 @@ struct FakeColumnStatisticsProvider {
     top_n: HashMap<ColumnId, ColumnTopN>,
     count_min_sketch: HashMap<ColumnId, ColumnCountMinSketch>,
     num_rows: Option<u64>,
+    num_rows_is_estimate: bool,
 }
 
 impl ColumnStatisticsProvider for FakeColumnStatisticsProvider {
@@ -358,6 +360,10 @@ impl ColumnStatisticsProvider for FakeColumnStatisticsProvider {
 
     fn stats_num_rows(&self) -> Option<u64> {
         self.num_rows
+    }
+
+    fn has_inexact_row_count(&self) -> bool {
+        self.num_rows_is_estimate
     }
 
     fn average_size(&self, column_id: ColumnId) -> Option<u64> {
@@ -499,6 +505,7 @@ impl Table for FakeTable {
             top_n: self.top_n.clone(),
             count_min_sketch: self.count_min_sketch.clone(),
             num_rows: self.table_stats.and_then(|stats| stats.num_rows),
+            num_rows_is_estimate: self.num_rows_is_estimate,
         }))
     }
 
@@ -884,12 +891,14 @@ impl LiteTableContext {
         configure_optimizer_settings(settings.as_ref(), auto_stats)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_fake_table(
         &self,
         database: &str,
         table_name: &str,
         fields: Vec<TableField>,
         table_stats: Option<TableStatistics>,
+        num_rows_is_estimate: bool,
         column_stats: ColumnStatsMap,
         histograms: HistogramStatsMap,
         frequency_stats: FrequencyStatsMap,
@@ -997,6 +1006,7 @@ impl LiteTableContext {
             stream_source_table_info: None,
             warehouse_distribution,
             table_stats,
+            num_rows_is_estimate,
             column_stats,
             histograms,
             top_n,
@@ -1204,6 +1214,7 @@ impl LiteTableContext {
             table_name,
             fields,
             table_stats,
+            false,
             column_stats,
             histograms,
             frequency_stats,
@@ -1297,6 +1308,7 @@ impl LiteTableContext {
             stream_source_table_info: Some(source.get_table_info().clone()),
             warehouse_distribution: false,
             table_stats: None,
+            num_rows_is_estimate: false,
             column_stats: HashMap::new(),
             histograms: HashMap::new(),
             top_n: HashMap::new(),
@@ -1335,6 +1347,7 @@ impl LiteTableContext {
             stream_source_table_info: None,
             warehouse_distribution: false,
             table_stats: None,
+            num_rows_is_estimate: false,
             column_stats: HashMap::new(),
             histograms: HashMap::new(),
             top_n: HashMap::new(),
@@ -1363,6 +1376,7 @@ impl LiteTableContext {
             &table_name,
             table.fields,
             table.table_stats,
+            table.num_rows_is_estimate,
             table.column_stats,
             table.histograms,
             FrequencyStatsMap::default(),
@@ -2437,6 +2451,7 @@ $$
             }],
             table_stats: HashMap::from([(0, crate::ReplayTable {
                 statistics: None,
+                num_rows_is_estimate: false,
                 fields: test_fields(),
                 row_access_policy: None,
             })]),
@@ -2465,6 +2480,7 @@ $$
             udfs: vec![],
             table_stats: HashMap::from([(0, crate::ReplayTable {
                 statistics: None,
+                num_rows_is_estimate: false,
                 fields: test_fields(),
                 row_access_policy: Some(crate::ReplayRowAccessPolicy {
                     policy_id: 1,
@@ -2510,6 +2526,7 @@ $$
             udfs: vec![],
             table_stats: HashMap::from([(0, crate::ReplayTable {
                 statistics: None,
+                num_rows_is_estimate: false,
                 fields: test_fields(),
                 row_access_policy: None,
             })]),

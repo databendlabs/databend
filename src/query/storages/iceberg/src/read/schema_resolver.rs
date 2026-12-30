@@ -51,7 +51,16 @@ pub struct IcebergParquetSchemaResolver {
 }
 
 impl IcebergParquetSchemaResolver {
-    pub fn new(schema: Schema, mapping: Option<&str>) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn new(schema: Schema, mapping: Option<&str>) -> Result<Self> {
+        Self::with_non_null_fill_ids(schema, mapping, HashSet::new())
+    }
+
+    pub(crate) fn with_non_null_fill_ids(
+        schema: Schema,
+        mapping: Option<&str>,
+        non_null_fill_ids: HashSet<i32>,
+    ) -> Result<Self> {
         let mut names = HashMap::new();
         for field in schema.fields() {
             collect_names(field, &mut names)?;
@@ -60,7 +69,9 @@ impl IcebergParquetSchemaResolver {
             mapping_json: mapping.map(str::to_owned),
             mapping: OnceLock::new(),
             names,
-            read_schema: Arc::new(ParquetReadSchema::new(schema)),
+            read_schema: Arc::new(
+                ParquetReadSchema::new(schema).with_non_null_fill_ids(non_null_fill_ids),
+            ),
         })
     }
 }

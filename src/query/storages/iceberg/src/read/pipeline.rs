@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::Schema;
@@ -49,6 +50,43 @@ fn is_orc_table(table: &iceberg::table::Table) -> bool {
         .properties()
         .get(ICEBERG_TABLE_FORMAT_OPT)
         .is_some_and(|format| format.eq_ignore_ascii_case(ICEBERG_TABLE_FORMAT_OPT_ORC))
+}
+
+/// Collects Iceberg field IDs that must never be silently NULL-filled when physically absent
+/// from a Parquet data file: identity-partition source columns (e.g. Hive `add_files` tables
+/// where partition values live only in manifest metadata) and fields carrying `initial-default`.
+fn collect_non_null_fill_field_ids(metadata: &iceberg::spec::TableMetadata) -> HashSet<i32> {
+    fn visit_fields(fields: &[iceberg::spec::NestedFieldRef], out: &mut HashSet<i32>) {
+        for field in fields {
+            if field.initial_default.is_some() {
+                out.insert(field.id);
+            }
+            match field.field_type.as_ref() {
+                iceberg::spec::Type::Struct(st) => visit_fields(st.fields(), out),
+                iceberg::spec::Type::List(list) => {
+                    visit_fields(std::slice::from_ref(&list.element_field), out);
+                }
+                iceberg::spec::Type::Map(map) => {
+                    visit_fields(std::slice::from_ref(&map.key_field), out);
+                    visit_fields(std::slice::from_ref(&map.value_field), out);
+                }
+                iceberg::spec::Type::Primitive(_) => {}
+            }
+        }
+    }
+
+    let mut ids = HashSet::new();
+    for spec in metadata.partition_specs_iter() {
+        for field in spec.fields() {
+            if matches!(field.transform, iceberg::spec::Transform::Identity) {
+                ids.insert(field.source_id);
+            }
+        }
+    }
+    for schema in metadata.schemas_iter() {
+        visit_fields(schema.as_struct().fields(), &mut ids);
+    }
+    ids
 }
 
 pub(crate) fn build_read_pipeline(
@@ -109,13 +147,14 @@ pub(crate) fn build_read_pipeline(
                 ErrorCode::ReadTableDataError(format!("Cannot convert Iceberg schema: {e}"))
             })?;
         let schema_resolver: Arc<dyn ParquetSchemaResolver> =
-            Arc::new(IcebergParquetSchemaResolver::new(
+            Arc::new(IcebergParquetSchemaResolver::with_non_null_fill_ids(
                 arrow_schema.clone(),
                 table
                     .metadata()
                     .properties()
                     .get(NAME_MAPPING_PROPERTY)
                     .map(String::as_str),
+                collect_non_null_fill_field_ids(table.metadata()),
             )?);
         let need_row_number = internal_columns.contains(&InternalColumnType::FileRowNumber);
         let topk = plan

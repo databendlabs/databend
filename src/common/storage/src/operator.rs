@@ -1074,23 +1074,22 @@ impl IcebergFileIO {
     }
 
     fn refresh_expired_blocking(&self, refresher: &Arc<dyn IcebergPropsRefresher>) -> Result<()> {
-        let _guard = self.blocking_refresh_lock.lock();
-        if self
-            .state
-            .read()
-            .expiry
-            .is_none_or(|e| std::time::Instant::now() < e.expires_at)
-        {
-            return Ok(());
-        }
+        // Wrap BOTH lock acquisition and channel wait in `block_in_place` on multi-thread Tokio
+        // runtimes, and run the HTTP catalog refresh on a dedicated thread/runtime so concurrent
+        // expired callers on `GlobalQueryRuntime` can never starve the runtime polling the refresh.
+        let run_sync = || -> Result<()> {
+            let _guard = self.blocking_refresh_lock.lock();
+            if self
+                .state
+                .read()
+                .expiry
+                .is_none_or(|e| std::time::Instant::now() < e.expires_at)
+            {
+                return Ok(());
+            }
 
-        let refresher = refresher.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if let Some(query_rt) = GlobalQueryRuntime::try_runtime() {
-            drop(query_rt.spawn(async move {
-                let _ = tx.send(refresher.refresh_props().await);
-            }));
-        } else {
+            let refresher = refresher.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             databend_common_base::runtime::Thread::spawn(move || {
                 let res = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1099,27 +1098,26 @@ impl IcebergFileIO {
                     .and_then(|rt| rt.block_on(refresher.refresh_props()));
                 let _ = tx.send(res);
             });
-        }
 
-        let recv = || {
-            rx.recv().map_err(|e| {
+            let (new_props, next_expiry) = rx.recv().map_err(|e| {
                 Error::other(format!(
                     "IcebergFileIO credential refresh worker aborted: {e}"
                 ))
-            })?
-        };
-        let (new_props, next_expiry) = match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(recv)?
-            }
-            _ => recv()?,
+            })??;
+
+            let mut state = self.state.write();
+            state.props = new_props;
+            state.expiry = next_expiry;
+            state.operators.clear();
+            Ok(())
         };
 
-        let mut state = self.state.write();
-        state.props = new_props;
-        state.expiry = next_expiry;
-        state.operators.clear();
-        Ok(())
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run_sync)
+            }
+            _ => run_sync(),
+        }
     }
 
     fn spawn_background_refresh_if_due(&self, refresher: &Arc<dyn IcebergPropsRefresher>) {
@@ -2251,6 +2249,91 @@ mod tests {
         // Subsequent build_operator while refreshed credentials remain valid reuses cached operator.
         let _ = s3_io.build_operator("s3://bucket/b.parquet").unwrap();
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        // Concurrent post-expiry callers exceeding a 2-worker multi-thread runtime must all
+        // complete cleanly without starving or deadlocking the runtime.
+        struct SlowRefresher {
+            calls: AtomicUsize,
+            next_props: HashMap<String, String>,
+        }
+
+        #[async_trait::async_trait]
+        impl super::IcebergPropsRefresher for SlowRefresher {
+            async fn refresh_props(
+                &self,
+            ) -> std::io::Result<(HashMap<String, String>, Option<super::IcebergPropsExpiry>)>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let now = std::time::Instant::now();
+                Ok((
+                    self.next_props.clone(),
+                    Some(super::IcebergPropsExpiry {
+                        refresh_at: now + Duration::from_secs(3300),
+                        expires_at: now + Duration::from_secs(3600),
+                    }),
+                ))
+            }
+        }
+
+        let slow_refresher = Arc::new(SlowRefresher {
+            calls: AtomicUsize::new(0),
+            next_props: HashMap::from([
+                ("s3.region".to_string(), "us-east-1".to_string()),
+                ("s3.access-key-id".to_string(), "fresh_ak".to_string()),
+                ("s3.secret-access-key".to_string(), "fresh_sk".to_string()),
+            ]),
+        });
+        let now2 = std::time::Instant::now();
+        let shared_io = Arc::new(
+            IcebergFileIO::from_parts(
+                "s3".to_string(),
+                HashMap::from([
+                    ("s3.region".to_string(), "us-east-1".to_string()),
+                    ("s3.access-key-id".to_string(), "expired_ak".to_string()),
+                    ("s3.secret-access-key".to_string(), "expired_sk".to_string()),
+                ]),
+                None,
+                false,
+            )
+            .with_props_refresher(
+                Some(super::IcebergPropsExpiry {
+                    refresh_at: now2,
+                    expires_at: now2,
+                }),
+                slow_refresher.clone(),
+            ),
+        );
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let tasks: Vec<_> = (0..8)
+                        .map(|i| {
+                            let io = shared_io.clone();
+                            databend_common_base::runtime::spawn(async move {
+                                io.build_operator(&format!("s3://bucket/f{i}.parquet"))
+                                    .unwrap();
+                            })
+                        })
+                        .collect();
+                    for t in tasks {
+                        tokio::time::timeout(Duration::from_secs(5), t)
+                            .await
+                            .expect("concurrent expired refresh must not deadlock")
+                            .unwrap();
+                    }
+                });
+            })
+            .join()
+            .unwrap();
+        });
+        assert_eq!(slow_refresher.calls.load(Ordering::SeqCst), 1);
     }
 
     fn b64(v: &str) -> String {

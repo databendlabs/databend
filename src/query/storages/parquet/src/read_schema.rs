@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
@@ -40,11 +41,23 @@ pub trait ParquetSchemaResolver: Send + Sync {
 /// IDs here belong to the file format, not TableSchema's internal column IDs.
 pub struct ParquetReadSchema {
     schema: Schema,
+    /// File field IDs whose absence from a Parquet file must not be silently NULL-filled
+    /// (e.g. Iceberg identity-partition source columns in Hive-migrated files or v3 fields
+    /// carrying a non-null `initial-default`).
+    non_null_fill_ids: HashSet<i32>,
 }
 
 impl ParquetReadSchema {
     pub fn new(schema: Schema) -> Self {
-        Self { schema }
+        Self {
+            schema,
+            non_null_fill_ids: HashSet::new(),
+        }
+    }
+
+    pub fn with_non_null_fill_ids(mut self, non_null_fill_ids: HashSet<i32>) -> Self {
+        self.non_null_fill_ids = non_null_fill_ids;
+        self
     }
 
     pub fn field_id(&self, path: &str) -> Result<i32> {
@@ -132,7 +145,10 @@ impl ParquetReadSchema {
                 ))
             })?;
             let Some(node) = find_field(file.root_schema(), id) else {
-                if field.is_nullable() && logical_nullable {
+                if field.is_nullable()
+                    && logical_nullable
+                    && !field_contains_id(logical_field, &self.non_null_fill_ids)?
+                {
                     // Column or inner field added after this Parquet file was written.
                     continue;
                 }
@@ -231,6 +247,30 @@ fn has_any_field_id(field: &Type) -> bool {
     match field {
         Type::GroupType { fields, .. } => fields.iter().any(|child| has_any_field_id(child)),
         Type::PrimitiveType { .. } => false,
+    }
+}
+
+fn field_contains_id(field: &Field, disallowed_ids: &HashSet<i32>) -> Result<bool> {
+    if disallowed_ids.is_empty() {
+        return Ok(false);
+    }
+    if let Some(id) = parquet_field_id(field)?
+        && disallowed_ids.contains(&id)
+    {
+        return Ok(true);
+    }
+    match field.data_type() {
+        DataType::Struct(fields) => {
+            for child in fields {
+                if field_contains_id(child, disallowed_ids)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        DataType::List(elem) | DataType::LargeList(elem) => field_contains_id(elem, disallowed_ids),
+        DataType::Map(entries, _) => field_contains_id(entries, disallowed_ids),
+        _ => Ok(false),
     }
 }
 
@@ -425,6 +465,29 @@ mod tests {
         assert!(
             read_schema
                 .project(&Projection::Columns(vec![4]), &table, &old_file)
+                .is_err()
+        );
+
+        // Missing identity-partition or `initial-default` columns must fail rather than NULL-fill.
+        let guarded_schema = ParquetReadSchema::new(Schema::new(vec![
+            field("id", DataType::Int64, 1).with_nullable(false),
+            field("part_col", DataType::Utf8, 2),
+            field(
+                "added_struct_with_default",
+                DataType::Struct(vec![field("child_with_default", DataType::Int64, 4)].into()),
+                3,
+            ),
+        ]))
+        .with_non_null_fill_ids(HashSet::from([2, 4]));
+        let guarded_table = TableSchema::try_from(&guarded_schema.schema).unwrap();
+        assert!(
+            guarded_schema
+                .project(&Projection::Columns(vec![1]), &guarded_table, &old_file)
+                .is_err()
+        );
+        assert!(
+            guarded_schema
+                .project(&Projection::Columns(vec![2]), &guarded_table, &old_file)
                 .is_err()
         );
     }

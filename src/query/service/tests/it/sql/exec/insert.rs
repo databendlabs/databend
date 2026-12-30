@@ -381,81 +381,25 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
     use databend_common_meta_app::schema::CatalogOption;
     use databend_common_meta_app::schema::IcebergCatalogOption;
     use databend_common_meta_app::schema::IcebergRestCatalogOption;
+    use databend_common_meta_app::schema::TableIdent;
+    use databend_common_meta_app::schema::TableInfo;
+    use databend_common_meta_app::schema::TableMeta;
     use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
     use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
     use databend_common_meta_app::tenant::Tenant;
     use databend_common_storages_iceberg::IcebergTable;
-    use iceberg::CatalogBuilder as _;
-    use iceberg::NamespaceIdent;
-    use iceberg::TableCreation;
-    use iceberg::memory::MEMORY_CATALOG_WAREHOUSE;
-    use iceberg::memory::MemoryCatalogBuilder;
+    use iceberg::TableIdent as IcebergTableIdent;
+    use iceberg::io::FileIOBuilder;
+    use iceberg::spec::FormatVersion;
     use iceberg::spec::NestedField;
     use iceberg::spec::PartitionSpec;
     use iceberg::spec::PrimitiveType;
     use iceberg::spec::Schema as IcebergSchema;
+    use iceberg::spec::SortOrder;
+    use iceberg::spec::TableMetadataBuilder;
     use iceberg::spec::Transform;
     use iceberg::spec::Type;
     use iceberg::spec::UnboundPartitionField;
-
-    let catalog = Arc::new(
-        MemoryCatalogBuilder::default()
-            .load(
-                "mem",
-                HashMap::from([(
-                    MEMORY_CATALOG_WAREHOUSE.to_string(),
-                    "memory:///wh".to_string(),
-                )]),
-            )
-            .await
-            .expect("memory catalog"),
-    ) as Arc<dyn iceberg::Catalog>;
-    let ns = NamespaceIdent::new("db".to_string());
-    catalog
-        .create_namespace(&ns, HashMap::new())
-        .await
-        .expect("create ns");
-
-    let ice_schema = IcebergSchema::builder()
-        .with_fields(vec![
-            NestedField::optional(1, "part", Type::Primitive(PrimitiveType::Int)).into(),
-            NestedField::optional(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
-        ])
-        .build()
-        .expect("iceberg schema");
-    let spec = PartitionSpec::builder(ice_schema.clone())
-        .with_spec_id(1)
-        .add_unbound_fields(vec![UnboundPartitionField {
-            source_id: 1,
-            field_id: None,
-            name: "part".to_string(),
-            transform: Transform::Identity,
-        }])
-        .expect("add field")
-        .build()
-        .expect("partition spec");
-
-    catalog
-        .create_table(
-            &ns,
-            TableCreation::builder()
-                .name("part_t".to_string())
-                .schema(ice_schema.clone())
-                .partition_spec(spec)
-                .build(),
-        )
-        .await
-        .expect("create partitioned iceberg table");
-    catalog
-        .create_table(
-            &ns,
-            TableCreation::builder()
-                .name("unpart_t".to_string())
-                .schema(ice_schema)
-                .build(),
-        )
-        .await
-        .expect("create unpartitioned iceberg table");
 
     let catalog_info = Arc::new(CatalogInfo::new(
         CatalogNameIdent::new(Tenant::new_literal("test"), "ice"),
@@ -472,19 +416,74 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
         },
     ));
 
-    let part_table: Arc<dyn Table> = Arc::new(
-        IcebergTable::try_create_from_iceberg_catalog(
-            catalog.clone(),
-            catalog_info.clone(),
-            "db",
-            "part_t",
+    let build_fixture = |name: &str,
+                         partitioned: bool|
+     -> databend_common_exception::Result<Arc<dyn Table>> {
+        let ice_schema = IcebergSchema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "part", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .expect("iceberg schema");
+        let spec = if partitioned {
+            PartitionSpec::builder(ice_schema.clone())
+                .with_spec_id(1)
+                .add_unbound_fields(vec![UnboundPartitionField {
+                    source_id: 1,
+                    field_id: None,
+                    name: "part".to_string(),
+                    transform: Transform::Identity,
+                }])
+                .expect("add field")
+                .build()
+                .expect("partition spec")
+        } else {
+            PartitionSpec::unpartition_spec()
+        };
+        let metadata = TableMetadataBuilder::new(
+            ice_schema,
+            spec,
+            SortOrder::unsorted_order(),
+            format!("memory:///wh/db/{name}"),
+            FormatVersion::V2,
+            HashMap::new(),
         )
-        .await?,
-    );
-    let unpart_table: Arc<dyn Table> = Arc::new(
-        IcebergTable::try_create_from_iceberg_catalog(catalog, catalog_info, "db", "unpart_t")
-            .await?,
-    );
+        .expect("metadata builder")
+        .build()
+        .expect("table metadata")
+        .metadata;
+        let raw_table = iceberg::table::Table::builder()
+            .identifier(IcebergTableIdent::from_strs(["db", name]).expect("ident"))
+            .metadata(Arc::new(metadata))
+            .file_io(
+                FileIOBuilder::new("memory")
+                    .build()
+                    .expect("memory file_io"),
+            )
+            .build()
+            .expect("iceberg table");
+        let table_schema = IcebergTable::get_schema(&raw_table)?;
+        let engine_options = IcebergTable::build_engine_options(&raw_table, &Default::default())?;
+        let info = TableInfo {
+            ident: TableIdent::new(0, 0),
+            desc: format!("db.{name}"),
+            name: name.to_string(),
+            meta: TableMeta {
+                schema: Arc::new(table_schema),
+                engine: "iceberg".to_string(),
+                engine_options,
+                created_on: chrono::Utc::now(),
+                ..Default::default()
+            },
+            catalog_info: catalog_info.clone(),
+            ..Default::default()
+        };
+        Ok(Arc::from(IcebergTable::try_create(info)?))
+    };
+
+    let part_table = build_fixture("part_t", true)?;
+    let unpart_table = build_fixture("unpart_t", false)?;
 
     // Multi-node cluster: partitioned Iceberg INSERT SELECT routes partitions via TableWriteRoute + GlobalShuffle.
     let (select, bindings) = dummy_select_plan(2);

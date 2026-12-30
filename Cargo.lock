@@ -4282,6 +4282,7 @@ dependencies = [
  "databend-storages-common-table-meta",
  "futures",
  "log",
+ "lru 0.12.5",
  "opendal 0.55.0",
  "parking_lot 0.12.3",
  "parquet",
