@@ -276,7 +276,6 @@ impl Expiry {
 /// `LIMIT` subtract it; the running count of files known to be removed goes to the report.
 #[async_backtrace::framed]
 pub async fn do_vacuum_temporary_files(
-    abort_checker: AbortChecker,
     temporary_dir: String,
     options: &VacuumTempOptions,
     limit: usize,
@@ -287,18 +286,11 @@ pub async fn do_vacuum_temporary_files(
 
     match options {
         VacuumTempOptions::QueryHook(nodes, query_id) => {
-            vacuum_query_hook(
-                abort_checker,
-                &temporary_dir,
-                nodes.as_slice(),
-                query_id,
-                limit,
-            )
-            .await
+            vacuum_query_hook(&temporary_dir, nodes.as_slice(), query_id, limit).await
         }
-        VacuumTempOptions::VacuumCommand(duration, report) => {
+        VacuumTempOptions::VacuumCommand(abort_checker, duration, report) => {
             vacuum_by_duration(
-                abort_checker,
+                abort_checker.clone(),
                 &temporary_dir,
                 limit,
                 duration.unwrap_or(DEFAULT_RETAIN_DURATION),
@@ -982,7 +974,6 @@ async fn delete_by_probe(
 // ---------------------------------------------------------------------------------------------
 
 async fn vacuum_query_hook(
-    _abort_checker: AbortChecker,
     temporary_dir: &str,
     nodes: &[usize],
     query_id: &str,

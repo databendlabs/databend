@@ -32,7 +32,6 @@ use log::info;
 use tokio_stream::wrappers::TcpListenerStream;
 
 use crate::clusters::ClusterDiscovery;
-use crate::interpreters::wait_background_vacuums;
 use crate::sessions::SessionManager;
 
 pub type ListeningStream = Abortable<TcpListenerStream>;
@@ -78,13 +77,6 @@ impl ShutdownHandle {
             .unregister_to_metastore(&mut signal, &config)
             .await;
         self.sessions.graceful_shutdown(signal, timeout).await;
-        if let Some(timeout) = timeout
-            && tokio::time::timeout(timeout, wait_background_vacuums())
-                .await
-                .is_err()
-        {
-            info!("Temporary files of finished queries are left for VACUUM TEMPORARY FILES");
-        }
         self.shutdown_services(false).await;
     }
 

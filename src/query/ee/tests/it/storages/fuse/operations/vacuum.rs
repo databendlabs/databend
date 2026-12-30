@@ -428,9 +428,12 @@ async fn test_do_vacuum_temporary_files() -> anyhow::Result<()> {
     // check abort
 
     let r = do_vacuum_temporary_files(
-        Arc::new(AbortRightNow),
         "test_dir/".to_string(),
-        &VacuumTempOptions::VacuumCommand(Some(Duration::from_secs(2)), Arc::new(|_| {})),
+        &VacuumTempOptions::VacuumCommand(
+            Arc::new(AbortRightNow),
+            Some(Duration::from_secs(2)),
+            Arc::new(|_| {}),
+        ),
         1,
     )
     .await;
@@ -440,9 +443,12 @@ async fn test_do_vacuum_temporary_files() -> anyhow::Result<()> {
     let no_abort = Arc::new(NoAbort);
     tokio::time::sleep(Duration::from_secs(2)).await;
     do_vacuum_temporary_files(
-        no_abort.clone(),
         "test_dir/".to_string(),
-        &VacuumTempOptions::VacuumCommand(Some(Duration::from_secs(2)), Arc::new(|_| {})),
+        &VacuumTempOptions::VacuumCommand(
+            no_abort.clone(),
+            Some(Duration::from_secs(2)),
+            Arc::new(|_| {}),
+        ),
         1,
     )
     .await?;
@@ -457,9 +463,12 @@ async fn test_do_vacuum_temporary_files() -> anyhow::Result<()> {
         .await?;
 
     do_vacuum_temporary_files(
-        no_abort.clone(),
         "test_dir/".to_string(),
-        &VacuumTempOptions::VacuumCommand(Some(Duration::from_secs(2)), Arc::new(|_| {})),
+        &VacuumTempOptions::VacuumCommand(
+            no_abort.clone(),
+            Some(Duration::from_secs(2)),
+            Arc::new(|_| {}),
+        ),
         2,
     )
     .await?;
@@ -468,9 +477,12 @@ async fn test_do_vacuum_temporary_files() -> anyhow::Result<()> {
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     do_vacuum_temporary_files(
-        no_abort.clone(),
         "test_dir/".to_string(),
-        &VacuumTempOptions::VacuumCommand(Some(Duration::from_secs(3)), Arc::new(|_| {})),
+        &VacuumTempOptions::VacuumCommand(
+            no_abort.clone(),
+            Some(Duration::from_secs(3)),
+            Arc::new(|_| {}),
+        ),
         1000,
     )
     .await?;

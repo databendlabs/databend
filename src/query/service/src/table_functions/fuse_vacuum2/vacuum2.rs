@@ -136,7 +136,6 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use databend_common_catalog::table_context::AbortChecker;
     use databend_common_meta_app::schema::TableInfo;
     use databend_enterprise_features::vacuum::VacuumDropTablesResult;
     use databend_enterprise_features::vacuum::VacuumHandler;
@@ -188,7 +187,6 @@ mod tests {
 
         async fn do_vacuum_temporary_files(
             &self,
-            _abort_checker: AbortChecker,
             _temporary_dir: String,
             _options: &VacuumTempOptions,
             _vacuum_limit: usize,
