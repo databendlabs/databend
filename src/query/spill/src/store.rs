@@ -48,11 +48,7 @@ pub enum SpillTarget {
 }
 
 impl SpillTarget {
-    pub fn is_local(&self) -> bool {
-        matches!(self, SpillTarget::Local)
-    }
-
-    pub fn from_storage_params(params: Option<&StorageParams>) -> Self {
+    fn from_storage_params(params: Option<&StorageParams>) -> Self {
         match params {
             Some(StorageParams::Fs(_)) => SpillTarget::Local,
             _ => SpillTarget::Remote,
