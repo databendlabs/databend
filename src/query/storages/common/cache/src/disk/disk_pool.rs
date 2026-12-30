@@ -174,6 +174,8 @@ struct State {
     /// files of the previous run, not indexed yet, are deleted by the scan rather than indexed.
     /// `None` otherwise.
     removed_before_scan: Option<HashSet<String>>,
+    /// Keys deleted during reload. A worker may still hold metadata read before deletion.
+    deleted_during_scan: Option<HashSet<String>>,
 }
 
 impl State {
@@ -270,6 +272,12 @@ impl State {
         self.deleting.insert(rel.to_string());
     }
 
+    fn invalidate_scan_entry(&mut self, rel: &str) {
+        if let Some(deleted) = &mut self.deleted_during_scan {
+            deleted.insert(rel.to_owned());
+        }
+    }
+
     fn unmark_deleting(&mut self, rel: &str) {
         self.deleting.remove(rel);
     }
@@ -337,6 +345,7 @@ impl DiskPool {
                     .map(|_| DiskKindEvents::default())
                     .collect(),
                 removed_before_scan: None,
+                deleted_during_scan: None,
             }),
             hit: AtomicU64::new(0),
             miss: AtomicU64::new(0),
@@ -444,6 +453,7 @@ impl DiskPool {
         state.writing -= reserved;
         state.in_flight.remove(&rel);
         if state.cap == 0 || written > state.cap / OVERSIZED_DIVISOR || state.kind_off(&rel) {
+            state.invalidate_scan_entry(&rel);
             let _ = fs::remove_file(self.root.join(&rel));
             return Ok(Published {
                 indexed: false,
@@ -451,6 +461,7 @@ impl DiskPool {
             });
         }
         if let Err(e) = commit() {
+            state.invalidate_scan_entry(&rel);
             let _ = fs::remove_file(self.root.join(&rel));
             return Err(e);
         }
@@ -478,6 +489,7 @@ impl DiskPool {
         let mut state = self.state.lock();
         state.writing -= reserved;
         state.in_flight.remove(rel);
+        state.invalidate_scan_entry(rel);
         let _ = fs::remove_file(self.root.join(rel));
     }
 
@@ -526,6 +538,8 @@ impl DiskPool {
         let mut state = self.state.lock();
         for rel in victims {
             if !failed.contains(rel) {
+                // Hand off protection from `deleting` without blocking a new writer.
+                state.invalidate_scan_entry(rel);
                 state.unmark_deleting(rel);
             }
         }
@@ -627,12 +641,21 @@ impl DiskPool {
     /// The scan is not held to the memory limit, on its thread or the workers': an allocation
     /// failing between two updates of the index would leave an entry its object does not list.
     pub fn reload(&self) -> (u64, u64) {
+        self.reload_with_metadata(|path| fs::metadata(path))
+    }
+
+    fn reload_with_metadata(
+        &self,
+        metadata: impl Fn(&Path) -> std::io::Result<fs::Metadata> + Sync,
+    ) -> (u64, u64) {
         let _unlimited = LimitMemGuard::enter_unlimited();
         self.expect_reload();
         let loaded = AtomicU64::new(0);
         let deleted = AtomicU64::new(0);
         let complete = AtomicBool::new(true);
         let entries = scan_files(&self.root, &complete);
+        // Only metadata read below can go stale, not the list of paths itself.
+        self.state.lock().deleted_during_scan = Some(HashSet::new());
         entries.par_iter().for_each(|path| {
             let _unlimited = LimitMemGuard::enter_unlimited();
             let Some(rel) = rel_key(&self.root, path) else {
@@ -651,7 +674,7 @@ impl DiskPool {
                 remove(path, &deleted);
                 return;
             }
-            let size = match fs::metadata(path) {
+            let size = match metadata(path) {
                 Ok(meta) => meta.len(),
                 // Deleted meanwhile, by an eviction.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -666,9 +689,13 @@ impl DiskPool {
                 if state.in_flight.contains(&rel)
                     || state.index.contains(&rel)
                     || state.deleting.contains(&rel)
+                    || state
+                        .deleted_during_scan
+                        .as_ref()
+                        .is_some_and(|keys| keys.contains(&rel))
                 {
-                    // Being written, which replaces the file when published, indexed by a
-                    // write meanwhile, or being deleted: not the scan's to keep or delete.
+                    // A writer or eviction owns this key, or has already deleted the file
+                    // since metadata was read. Do not index or delete it again.
                     true
                 } else if state.used() + size <= state.cap
                     && size <= state.cap / OVERSIZED_DIVISOR
@@ -689,7 +716,14 @@ impl DiskPool {
                 self.state.lock().unmark_deleting(&rel);
             }
         });
-        self.state.lock().removed_before_scan = None;
+        // Free the potentially large sets outside the pool lock.
+        let _finished_scan = {
+            let mut state = self.state.lock();
+            (
+                state.removed_before_scan.take(),
+                state.deleted_during_scan.take(),
+            )
+        };
         if !complete.into_inner() {
             warn!(
                 "[DiskCache] pool {}: the restart scan is incomplete; files it could not see stay \
@@ -704,6 +738,39 @@ impl DiskPool {
         );
         (loaded, deleted)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn test_reload_does_not_restore_an_evicted_key() {
+    use crate::DiskKey;
+    use crate::kinds::column;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = DiskPool::new(Pool::Data, dir.path().to_owned(), 1000);
+    let rel = DiskKey::whole("block.parquet").rel_path(CacheKind::of::<column::Data>());
+    let path = dir.path().join(&rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, [0; 100]).unwrap();
+
+    let counts = pool.reload_with_metadata(|path| {
+        let meta = fs::metadata(path)?;
+        // A writer publishes and evicts this key before reload takes the index lock.
+        assert!(pool.reserve(&rel, 100).reserved);
+        pool.publish(rel.clone(), 100, 100, || Ok(()))?;
+        pool.delete(&pool.evict_bytes(100));
+        assert!(!path.exists());
+        Ok(meta)
+    });
+    assert_eq!(counts, (0, 0));
+    assert!(!pool.contains(&rel));
+    assert_eq!(pool.stats().bytes, 0);
+
+    // The tombstone is not a ban on subsequent writes or a later restart.
+    assert!(pool.reserve(&rel, 100).reserved);
+    pool.release(&rel, 100);
+    fs::write(&path, [0; 100]).unwrap();
+    assert_eq!(pool.reload(), (1, 0));
 }
 
 /// Deletes the files of `rels` under `root`, all of them; a file already gone is deleted.
