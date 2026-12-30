@@ -26,8 +26,8 @@ use databend_common_expression::HashMethodKind;
 use databend_common_expression::hash_util::hash_by_method;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_spill::SpilledBlock;
+use databend_common_spill::SpilledBlockReader;
 use databend_common_spill::Spiller;
-use databend_common_spill::SpillsDataReader;
 
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::grace::grace_state::GraceHashJoinState;
@@ -80,7 +80,7 @@ impl Join for GraceHashJoin {
             let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
             for (id, metadata) in partitions_meta {
-                match self.state.build_row_groups.as_mut().entry(id) {
+                match self.state.build_blocks.as_mut().entry(id) {
                     Entry::Occupied(mut v) => {
                         v.get_mut().push(metadata);
                     }
@@ -187,8 +187,8 @@ impl GraceHashJoin {
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
         if self.state.restore_partition.is_none() {
-            let Some((id, data)) = self.state.build_row_groups.as_mut().pop_first() else {
-                let Some((id, data)) = self.state.probe_row_groups.as_mut().pop_first() else {
+            let Some((id, data)) = self.state.build_blocks.as_mut().pop_first() else {
+                let Some((id, data)) = self.state.probe_blocks.as_mut().pop_first() else {
                     *self.state.finished.as_mut() = true;
                     return false;
                 };
@@ -204,7 +204,7 @@ impl GraceHashJoin {
             *self.state.restore_build_queue.as_mut() = VecDeque::from(data);
 
             self.state.restore_probe_queue.as_mut().clear();
-            if let Some(probe_spills_data) = self.state.probe_row_groups.as_mut().remove(&id) {
+            if let Some(probe_spills_data) = self.state.probe_blocks.as_mut().remove(&id) {
                 *self.state.restore_probe_queue.as_mut() = VecDeque::from(probe_spills_data);
             }
         }
@@ -300,7 +300,7 @@ impl GraceHashJoin {
             let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
             for (id, metadata) in partitions_meta {
-                match self.state.probe_row_groups.as_mut().entry(id) {
+                match self.state.probe_blocks.as_mut().entry(id) {
                     Entry::Occupied(mut v) => {
                         v.get_mut().push(metadata);
                     }
@@ -346,7 +346,7 @@ pub enum RestoreStage {
 
 pub struct RestoreProbeStream<'a> {
     join: &'a mut GraceHashJoin,
-    spills_reader: Option<SpillsDataReader>,
+    spills_reader: Option<SpilledBlockReader>,
     joined_stream: Option<Box<dyn JoinStream + 'a>>,
 }
 

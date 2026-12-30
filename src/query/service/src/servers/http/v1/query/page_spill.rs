@@ -36,8 +36,8 @@ use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::ChunkReader;
 
-/// Writes `blocks` as one block to a Parquet file, which the caller has to delete.
-pub(super) async fn write_file(
+/// Writes `blocks` as one page to the object `path`, which the caller has to delete.
+pub(super) async fn write_page(
     operator: &Operator,
     path: &str,
     blocks: Vec<DataBlock>,
@@ -51,8 +51,8 @@ pub(super) async fn write_file(
     Ok(())
 }
 
-/// Reads a file of [`write_file`].
-pub(super) async fn read_file(operator: &Operator, path: &str) -> Result<DataBlock> {
+/// Reads a page of [`write_page`].
+pub(super) async fn read_page(operator: &Operator, path: &str) -> Result<DataBlock> {
     let start = Instant::now();
     let data = operator.read(path).await?;
     record_read_profile(SpillTarget::Remote, start.elapsed(), data.len());

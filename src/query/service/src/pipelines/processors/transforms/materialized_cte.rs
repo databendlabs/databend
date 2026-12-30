@@ -38,8 +38,8 @@ use databend_common_spill::Spiller;
 use crate::sessions::QueryContext;
 
 const MATERIALIZED_CTE_SPILL_UNIT_SIZE: usize = 8 * 1024 * 1024;
-/// Maximum number of blocks per file.
-const MAX_BLOCKS_PER_FILE: usize = 2 << 15;
+/// Maximum number of blocks per spill.
+const MAX_BLOCKS_PER_SPILL: usize = 2 << 15;
 
 #[derive(Clone)]
 pub enum MaterializedCtePayload {
@@ -103,7 +103,7 @@ impl MaterializedCteSink {
             self.spilling_blocks.push(data_block);
 
             if self.spilling_bytes >= self.spill_unit_size()
-                || self.spilling_blocks.len() >= MAX_BLOCKS_PER_FILE
+                || self.spilling_blocks.len() >= MAX_BLOCKS_PER_SPILL
             {
                 self.flush_spilling_blocks()?;
             }

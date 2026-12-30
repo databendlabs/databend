@@ -41,8 +41,8 @@ impl SortSpillParams {
         prefetch: bool,
         stream_regroup: bool,
     ) -> Self {
-        // Size spill files by bytes, independently of pipeline blocks. A row cap
-        // would turn narrow rows into many small files even with a large spill budget.
+        // Size spilled blocks by bytes, independently of pipeline blocks. A row cap
+        // would turn narrow rows into many small blocks even with a large spill budget.
         let block = bytes.0.div_ceil(spill_unit_size.0).max(1) as usize;
         let batch_rows = (rows / block).max(1);
 

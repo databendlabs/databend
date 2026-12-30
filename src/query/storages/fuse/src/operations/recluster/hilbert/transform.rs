@@ -511,7 +511,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestQuery {
-        files: Mutex<Vec<String>>,
+        objects: Mutex<Vec<String>>,
     }
 
     impl SpillQuery for TestQuery {
@@ -519,8 +519,8 @@ mod tests {
             "query".to_string()
         }
 
-        fn add_spill_file(&self, objects: Vec<String>, _bytes: usize) {
-            self.files.lock().unwrap().extend(objects);
+        fn add_spilled_objects(&self, paths: Vec<String>, _bytes: usize) {
+            self.objects.lock().unwrap().extend(paths);
         }
     }
 
@@ -709,7 +709,7 @@ mod tests {
             }
         }
 
-        assert_eq!(query.files.lock().unwrap().len(), 3);
+        assert_eq!(query.objects.lock().unwrap().len(), 3);
         let replayed = DataBlock::concat(&replayed)?;
         assert_eq!(replayed.num_rows(), 12);
         for (row, expected) in blocks.iter().flatten().enumerate() {

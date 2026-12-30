@@ -24,8 +24,8 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_spill::SpilledBlock;
+use databend_common_spill::SpilledBlockReader;
 use databend_common_spill::Spiller;
-use databend_common_spill::SpillsDataReader;
 
 use super::probe::CrossJoinProbe;
 use super::replay::CrossReplayState;
@@ -76,8 +76,8 @@ pub struct CrossJoin {
     spiller: Spiller,
     /// Blocks this processor spilled of the side being consumed.
     spilled: Vec<SpilledBlock>,
-    /// The build file being loaded. It stays open across rounds, as it reads ahead.
-    build_reader: Option<SpillsDataReader>,
+    /// The build blocks being loaded. It is kept across rounds, as it reads ahead.
+    build_reader: Option<SpilledBlockReader>,
     /// Probe rows without columns to replay.
     probe_rows: usize,
 
@@ -162,8 +162,9 @@ impl CrossJoin {
         if let Some(block) = self.squash_blocks.finalize()? {
             self.write(block)?;
         }
-        if let Some(file) = self.take_spilled() {
-            self.replay_state.add_probe_source(ProbeSource::File(file));
+        if let Some(blocks) = self.take_spilled() {
+            self.replay_state
+                .add_probe_source(ProbeSource::Blocks(blocks));
         }
         if self.probe_rows > 0 {
             self.replay_state
@@ -177,16 +178,16 @@ impl CrossJoin {
             check_interrupt()?;
             if let Some(reader) = &mut self.build_reader {
                 if let Some(block) = reader.read()? {
-                    self.replay_state.finish_build_row_group();
+                    self.replay_state.finish_build_block();
                     return Ok(Some(block));
                 }
                 self.build_reader = None;
             }
 
-            let Some(file) = self.replay_state.steal_build_file() else {
+            let Some(blocks) = self.replay_state.steal_build_blocks() else {
                 return Ok(None);
             };
-            self.build_reader = Some(self.spiller.read(file)?);
+            self.build_reader = Some(self.spiller.read(blocks)?);
         }
     }
 
@@ -246,8 +247,8 @@ impl Join for CrossJoin {
         if self.replay_state.is_spilled() {
             // Processors that finished before the spill started left their chunks in memory.
             self.spill_build_chunks()?;
-            if let Some(file) = self.take_spilled() {
-                self.replay_state.add_build_file(file);
+            if let Some(blocks) = self.take_spilled() {
+                self.replay_state.add_build_blocks(blocks);
             }
         }
         Ok(None)
@@ -357,7 +358,7 @@ impl JoinStream for CrossJoinStream<'_> {
 struct ReplayProbeStream<'a> {
     replay_state: Arc<CrossReplayState>,
     spiller: Spiller,
-    reader: Option<SpillsDataReader>,
+    reader: Option<SpilledBlockReader>,
     stream: CrossJoinStream<'a>,
 }
 
@@ -375,8 +376,8 @@ impl ReplayProbeStream<'_> {
             match self.replay_state.steal_probe_source() {
                 None => return Ok(None),
                 Some(ProbeSource::Rows(rows)) => return Ok(Some(DataBlock::new(vec![], rows))),
-                Some(ProbeSource::File(file)) => {
-                    let reader = self.spiller.read(file)?;
+                Some(ProbeSource::Blocks(blocks)) => {
+                    let reader = self.spiller.read(blocks)?;
                     self.reader = Some(reader);
                 }
             }

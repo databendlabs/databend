@@ -29,7 +29,7 @@
     "One full memory page capacity (page_rows=max_rows); spilled pages have zero in-memory row accounting. This matches legal HTTP pagination configuration. BatchFullPages=true makes first two full pages one atomic try_add_block call, matching the native nine-row input reproduction; final partial row appended after spill publication.",
     "Producer full-page try_add_block is atomic under buffer mutex. Spill write, layout registration and queue publication are split. File writes are assumed successful and persistent; crashes/partial writes, codec corruption and cleanup are not checked.",
     "Last partial page is current_page until finish or deadline fallback. Empty terminal pages are elided because they contain no result rows. BufferTail abstracts an append smaller than a full page.",
-    "Restore may fail or be cancelled at its await at most MaxInterrupts times in total; retry is allowed. Restore has no destructive side effects (page_file::read_file).",
+    "Restore may fail or be cancelled at its await at most MaxInterrupts times in total; retry is allowed. Restore has no destructive side effects (page_spill::read_page).",
     "Deadline expiry only occurs after recv observes an empty queue. Producer can run on another OS thread between timeout completion and the fallback buffer lock; no invented await is needed.",
     "Successful memory extraction/restore commit through page-manager cache are collapsed: there is no await on this suffix and a single receiver owns the page_manager mutex. Producer may append independently; this does not change the consumed identity.",
     "Page order, non-duplication, retained page availability and published spill readability are safety properties. No liveness, end-of-stream signaling, HTTP transport retry policy, spill write failure/abort, close/cleanup race, leak freedom, or memory-byte bound is claimed.",
@@ -40,7 +40,7 @@
   ],
   "source_map": {
     "BufferMemory,BufferBatch,DetachForSpill,BufferTail": "src/query/service/src/servers/http/v1/query/sized_spsc.rs::SizedChannelBuffer::try_add_block; PageBuilder::try_append_block",
-    "SpillWritten": "src/query/service/src/servers/http/v1/query/page_file.rs::write_file",
+    "SpillWritten": "src/query/service/src/servers/http/v1/query/page_spill.rs::write_page",
     "RegisterLayout": "src/query/service/src/servers/http/v1/query/sized_spsc.rs::SizedChannel::try_spill_page",
     "PublishSpill": "src/query/service/src/servers/http/v1/query/sized_spsc.rs::SizedChannelSender::send; SizedChannelBuffer::try_add_page",
     "Finish": "src/query/service/src/servers/http/v1/query/sized_spsc.rs::SizedChannelSender::finish",

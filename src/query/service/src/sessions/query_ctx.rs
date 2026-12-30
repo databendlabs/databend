@@ -587,7 +587,7 @@ impl QueryContext {
     }
 
     pub fn update_init_query_id(&self, id: String) {
-        self.shared.spilled_files.write().clear();
+        self.shared.spilled_objects.write().clear();
         self.shared
             .unload_callbacked
             .store(false, Ordering::Release);
@@ -869,8 +869,8 @@ impl QueryContext {
         total
     }
 
-    pub fn get_spilled_files(&self) -> Vec<String> {
-        let r = self.shared.spilled_files.read();
+    pub fn get_spilled_objects(&self) -> Vec<String> {
+        let r = self.shared.spilled_objects.read();
         r.iter().cloned().collect()
     }
 
@@ -1123,10 +1123,10 @@ impl QueryContext {
 
     pub fn unload_spill_meta(&self) {
         const SPILL_META_SUFFIX: &str = ".list";
-        let mut remote_spill_files = std::mem::take(&mut *self.shared.spilled_files.write())
+        let mut spilled_paths = std::mem::take(&mut *self.shared.spilled_objects.write())
             .into_iter()
             .collect::<Vec<_>>();
-        if remote_spill_files.is_empty() {
+        if spilled_paths.is_empty() {
             return;
         }
 
@@ -1141,14 +1141,14 @@ impl QueryContext {
         );
         let op = DataOperator::instance().spill_operator();
         // append dir and current meta
-        remote_spill_files.push(meta_path.clone());
-        remote_spill_files.push(format!(
+        spilled_paths.push(meta_path.clone());
+        spilled_paths.push(format!(
             "{}/{}_{}/",
             location_prefix,
             self.get_id(),
             node_idx
         ));
-        let joined_contents = remote_spill_files.join("\n");
+        let joined_contents = spilled_paths.join("\n");
 
         if let Err(e) = GlobalIORuntime::instance().block_on::<(), (), _>(async move {
             let _ = op.write(&meta_path, joined_contents).await?;

@@ -16,6 +16,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 
+use async_channel::Receiver;
 use bytes::Bytes;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::Runtime;
@@ -37,8 +38,10 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-/// A file is stored as objects of up to this size, which are uploaded and read in parallel: one
-/// connection to remote storage is slow. A smaller size costs more requests.
+type ByteRanges = Vec<Range<u64>>;
+
+/// Largest size of an object. More bytes are stored as several objects, which are uploaded and
+/// read in parallel: one connection to remote storage is slow. A smaller size costs more requests.
 pub(crate) const OBJECT_SIZE: usize = 8 << 20;
 
 #[derive(Clone, Copy)]
@@ -61,7 +64,7 @@ fn upload_memory_limit(num_cpus: usize) -> usize {
     (200 << 20).max(num_cpus * (50 << 20))
 }
 
-/// Stores the bytes of spill files, for all queries. It knows nothing about blocks.
+/// Stores bytes in objects and reads them back, for all queries. It knows nothing about blocks.
 pub struct SpillStore {
     runtime: Arc<Runtime>,
     operator: Operator,
@@ -107,11 +110,7 @@ impl SpillStore {
     /// The task neither waits nor fails at the memory limit of the query: that would block a
     /// worker shared by all queries, and the task has to go on to free its memory. The query
     /// hits the limit on its own threads.
-    pub(crate) fn spawn(
-        &self,
-        name: &'static str,
-        task: impl Future<Output = ()> + Send + 'static,
-    ) {
+    fn spawn(&self, name: &'static str, task: impl Future<Output = ()> + Send + 'static) {
         let payload = Arc::new(TrackingPayload {
             // Reported as the scan and write bytes of the query, which do not include spills.
             io_stats: None,
@@ -126,40 +125,57 @@ impl SpillStore {
             ));
     }
 
-    /// Stores `data` as the file `path` without waiting for it. Blocks only while the uploads of
-    /// all queries hold too much memory.
-    pub(crate) fn write(&self, path: String, data: Buffer) -> SpillFile {
+    /// Stores `data` without waiting for it, as `path` and, if it is too large for one object,
+    /// `path_1` and so on. Blocks only while the uploads of all queries hold too much memory.
+    ///
+    /// The upload is abandoned once nobody holds the objects.
+    pub(crate) fn write(&self, path: &str, data: Buffer) -> Arc<[SpilledObject]> {
         let size = data.len();
         let count = size.div_ceil(OBJECT_SIZE).max(1);
         let object_size = size.div_ceil(count);
-        let objects = (0..count)
+        (0..count)
             .map(|i| {
                 let path = match i {
-                    0 => path.clone(),
+                    0 => path.to_string(),
                     _ => format!("{path}_{i}"),
                 };
                 let data = data.slice(i * object_size..size.min((i + 1) * object_size));
+                let size = data.len();
                 let (sender, receiver) = watch::channel(UploadState::Uploading);
                 let upload = Upload {
                     operator: self.operator.clone(),
                     path: path.clone(),
-                    memory: self.upload_memory.reserve(data.len()),
+                    memory: self.upload_memory.reserve(size),
                     data,
                     state: sender,
                 };
                 self.spawn("spill_upload", upload.run());
-                SpillObject {
+                SpilledObject {
                     path,
+                    size,
                     state: receiver,
                 }
             })
-            .collect();
-        SpillFile {
-            operator: self.operator.clone(),
-            objects: Arc::new(objects),
-            object_size,
-            size,
-        }
+            .collect()
+    }
+
+    /// Reads ranges, which are in order, of the bytes that one [`Self::write`] stored as objects.
+    /// The reads run in the background, one after the other and one ahead of the receiver.
+    pub(crate) fn read(
+        &self,
+        reads: Vec<(Arc<[SpilledObject]>, ByteRanges)>,
+    ) -> Receiver<Result<Vec<Bytes>>> {
+        let operator = self.operator.clone();
+        let (sender, receiver) = async_channel::bounded(1);
+        self.spawn("spill_read", async move {
+            for (objects, ranges) in reads {
+                let bytes = read_ranges(&operator, &objects, &ranges).await;
+                if sender.send(bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        receiver
     }
 }
 
@@ -175,13 +191,19 @@ enum UploadState {
     Failed(ErrorCode),
 }
 
+/// An object, whose upload may still be running.
 #[derive(Debug)]
-struct SpillObject {
+pub(crate) struct SpilledObject {
     path: String,
+    size: usize,
     state: watch::Receiver<UploadState>,
 }
 
-impl SpillObject {
+impl SpilledObject {
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     /// Waits until the object can be read.
     async fn ready(&self) -> Result<()> {
         let mut state = self.state.clone();
@@ -196,62 +218,45 @@ impl SpillObject {
     }
 }
 
-/// A spill file, whose upload may still be running. The upload is abandoned once nobody holds
-/// the file.
-#[derive(Clone, Debug)]
-pub struct SpillFile {
-    operator: Operator,
-    objects: Arc<Vec<SpillObject>>,
-    /// Of every object but the last, which may be smaller.
-    object_size: usize,
-    size: usize,
-}
-
-impl SpillFile {
-    pub(crate) fn size(&self) -> usize {
-        self.size
-    }
-
-    pub(crate) fn object_paths(&self) -> impl Iterator<Item = &str> {
-        self.objects.iter().map(|object| object.path.as_str())
-    }
-
-    /// Reads `ranges` of the file, which are in order.
-    pub(crate) async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        let size = self.object_size as u64;
-        let settings = ReadSettings::default();
-        let settings = &settings;
-        let objects = self.objects.iter().enumerate().map(|(i, object)| {
-            let start = i as u64 * size;
-            // The part of each range that is in this object.
-            let (ids, parts): (Vec<_>, Vec<_>) = ranges
-                .iter()
-                .enumerate()
-                .map(|(id, range)| (id, range.start.max(start)..range.end.min(start + size)))
-                .filter(|(_, part)| !part.is_empty())
-                .map(|(id, part)| (id, part.start - start..part.end - start))
-                .unzip();
-            async move {
-                if parts.is_empty() {
-                    return Ok(vec![]);
-                }
-                object.ready().await?;
-                let (data, _) = get_ranges(&parts, settings, &object.path, &self.operator).await?;
-                Ok::<_, ErrorCode>(ids.into_iter().zip(data).collect())
+async fn read_ranges(
+    operator: &Operator,
+    objects: &[SpilledObject],
+    ranges: &[Range<u64>],
+) -> Result<Vec<Bytes>> {
+    let settings = ReadSettings::default();
+    let settings = &settings;
+    let mut end = 0;
+    let reads = objects.iter().map(|object| {
+        let start = end;
+        end += object.size as u64;
+        // The part of each range that is in this object.
+        let (ids, parts): (Vec<_>, Vec<_>) = ranges
+            .iter()
+            .enumerate()
+            .map(|(id, range)| (id, range.start.max(start)..range.end.min(end)))
+            .filter(|(_, part)| !part.is_empty())
+            .map(|(id, part)| (id, part.start - start..part.end - start))
+            .unzip();
+        async move {
+            if parts.is_empty() {
+                return Ok(vec![]);
             }
-        });
-        let mut parts = vec![vec![]; ranges.len()];
-        for (id, data) in try_join_all(objects).await?.into_iter().flatten() {
-            parts[id].push(data);
+            object.ready().await?;
+            let (data, _) = get_ranges(&parts, settings, &object.path, operator).await?;
+            Ok::<_, ErrorCode>(ids.into_iter().zip(data).collect())
         }
-        Ok(parts
-            .into_iter()
-            .map(|mut parts: Vec<Bytes>| match parts.len() {
-                1 => parts.remove(0),
-                _ => parts.concat().into(),
-            })
-            .collect())
+    });
+    let mut parts = vec![vec![]; ranges.len()];
+    for (id, data) in try_join_all(reads).await?.into_iter().flatten() {
+        parts[id].push(data);
     }
+    Ok(parts
+        .into_iter()
+        .map(|mut parts: Vec<Bytes>| match parts.len() {
+            1 => parts.remove(0),
+            _ => parts.concat().into(),
+        })
+        .collect())
 }
 
 /// One object to upload.
@@ -358,10 +363,10 @@ mod tests {
         let store = SpillStore::create(operator, SpillTarget::Remote, 1).unwrap();
         let size = 2 * OBJECT_SIZE + 1;
         let data = Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-        let file = store.write("file".to_string(), data.clone().into());
-        assert_eq!(file.objects.len(), 3);
+        let objects = store.write("query/1", data.clone().into());
+        assert_eq!(objects.len(), 3);
 
-        let object = file.object_size;
+        let object = objects[0].size;
         let ranges = [
             0..10,
             10..object,
@@ -369,9 +374,17 @@ mod tests {
             object + 1..2 * object + 5,
             2 * object + 5..size,
         ];
-        let read = file
-            .read_ranges(&ranges.clone().map(|r| r.start as u64..r.end as u64))
+        let read = store
+            .read(vec![(
+                objects,
+                ranges
+                    .clone()
+                    .map(|r| r.start as u64..r.end as u64)
+                    .to_vec(),
+            )])
+            .recv()
             .await
+            .unwrap()
             .unwrap();
         for (range, read) in ranges.into_iter().zip(read) {
             assert_eq!(read, data.slice(range));

@@ -150,8 +150,8 @@ mod tests {
 
         assert_eq!(payloads.len(), 2);
 
-        let spilled_files = ctx.get_spilled_files();
-        assert_eq!(spilled_files.len(), 2);
+        let spilled_objects = ctx.get_spilled_objects();
+        assert_eq!(spilled_objects.len(), 2);
 
         let buckets: HashSet<_> = payloads.iter().map(|p| p.bucket).collect();
         assert!(buckets.contains(&0));

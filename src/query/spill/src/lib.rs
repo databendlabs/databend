@@ -15,8 +15,8 @@
 //! Moves blocks out of memory to spill storage and back.
 //!
 //! An operator decides which blocks to write and when, and holds the [`SpilledBlock`]s it reads
-//! back. [`Spiller`] turns blocks into files. [`SpillStore`] uploads and reads the bytes of the
-//! files of all queries.
+//! back. [`Spiller`] encodes blocks as bytes and decodes them. [`SpillStore`] stores the bytes of
+//! all queries in objects and reads them.
 
 mod profile;
 mod spiller;
@@ -26,7 +26,7 @@ pub use profile::record_read_profile;
 pub use profile::record_write_profile;
 pub use spiller::SpillQuery;
 pub use spiller::SpilledBlock;
+pub use spiller::SpilledBlockReader;
 pub use spiller::Spiller;
-pub use spiller::SpillsDataReader;
 pub use store::SpillStore;
 pub use store::SpillTarget;

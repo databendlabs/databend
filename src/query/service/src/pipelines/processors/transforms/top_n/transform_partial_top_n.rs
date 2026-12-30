@@ -38,8 +38,8 @@ use crate::sessions::QueryContext;
 /// taken directly from a supported source sort column.
 ///
 /// Spilling is synchronous: when memory pressure is detected after sifting a
-/// block, the consolidated candidates are written out as one sorted candidate
-/// file and restored (re-sifted) at the end of input. The boundary is kept
+/// block, the consolidated candidates are written out as one sorted block
+/// and restored (re-sifted) at the end of input. The boundary is kept
 /// across spills, so filtering remains effective while the in-memory
 /// candidates are empty.
 pub struct TransformPartialTopN<R: Rows> {
@@ -52,7 +52,7 @@ pub struct TransformPartialTopN<R: Rows> {
 
     memory_settings: MemorySettings,
     spiller: Spiller,
-    /// Candidate files, of one block each.
+    /// One sorted candidate block per spill.
     spilled: Vec<SpilledBlock>,
     /// The runtime TopN boundary shared with the input scans, and the payload
     /// offset of the first source sort column, from which boundary values are
@@ -120,7 +120,7 @@ impl<R: Rows> TransformPartialTopN<R> {
         }
     }
 
-    /// Write the consolidated candidates out as one sorted candidate file and
+    /// Write the consolidated candidates out as one sorted block and
     /// release the memory. The boundary survives in the candidate set.
     fn spill_candidates(&mut self) -> Result<()> {
         let Some((block, _)) = self.candidates.finish() else {
@@ -131,8 +131,8 @@ impl<R: Rows> TransformPartialTopN<R> {
         Ok(())
     }
 
-    /// Restore spilled candidate files one by one and sift them back into the
-    /// candidate set. Blocks read back are slices of a sorted candidate file,
+    /// Restore spilled candidate blocks one by one and sift them back into the
+    /// candidate set. The blocks read back are sorted,
     /// so the sorted admission path applies. No spilling happens here: the
     /// in-memory footprint stays bounded by the candidate capacity.
     fn restore_spilled_candidates(&mut self) -> Result<()> {

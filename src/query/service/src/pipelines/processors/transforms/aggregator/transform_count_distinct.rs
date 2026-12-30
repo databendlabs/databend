@@ -612,10 +612,10 @@ const _: () = assert!(SPILL_PARTITION_BITS <= MIN_BUCKET_BITS);
 /// with one request: smaller spills would cost more requests than the memory they free.
 const MIN_SPILL_BYTES: usize = 1 << 20;
 const MAX_SPILL_BYTES: usize = 256 << 20;
-/// The row groups a build fetches at once while it reads back a partition.
+/// The blocks a build fetches at once while it reads back a partition.
 const SPILL_READS_IN_FLIGHT: usize = 16;
 
-/// How the streams spill their keys under memory pressure: with the memory settings, files and
+/// How the streams spill their keys under memory pressure: with the memory settings, spiller and
 /// progress of the aggregation.
 struct SpillContext {
     spiller: Spiller,
@@ -738,7 +738,7 @@ impl<K: RouteKey> RouteState<K> {
 /// then follow its keys, as a spill still drops the repeated keys first.
 ///
 /// Under memory pressure, as the aggregation checks it, a stream whose buffers hold at least
-/// `SpillContext::min_bytes` of distinct keys writes them to a new file, one row group per
+/// `SpillContext::min_bytes` of distinct keys writes them out, one block per
 /// partition of buckets, and empties its buffers. A key may be written by several spills.
 struct Route<K: RouteKey> {
     state: Arc<RouteState<K>>,
@@ -1002,7 +1002,7 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
 /// routes the counts by group to the partitions of [`CountDistinctCombine`].
 ///
 /// If a stream spilled, it claims a partition of buckets at a time instead: it reads back the
-/// row groups of the partition from the files of all streams, routes their keys to the buckets
+/// blocks of the partition that all streams spilled, routes their keys to the buckets
 /// and drops their repeated keys as they grow, then builds each bucket from them and the
 /// buffers. Its memory then follows the distinct keys of a partition, not the keys spilled.
 struct Build<K: RouteKey> {
@@ -1056,7 +1056,7 @@ impl<K: RouteKey> Build<K> {
         self.keys.clear();
     }
 
-    /// Reads back the spilled keys of `partition` from the files of all streams, by bucket of
+    /// Reads back the keys of `partition` that all streams spilled, by bucket of
     /// the partition.
     fn read_spilled(&mut self, partition: usize, per_partition: usize) -> Result<Vec<Vec<K>>> {
         let state = self.state.clone();
@@ -1139,7 +1139,7 @@ impl<K: RouteKey> AccumulatingTransform for Build<K> {
             return Ok(vec![]);
         }
         // Every stream ended before the barrier finished the input of this build, so all the
-        // builds see the same spilled files.
+        // builds see the same spilled blocks.
         let spilled = !self.state.spilled.lock().is_empty();
         let per_unit = match spilled {
             true => self.state.buckets() / SPILL_PARTITIONS,

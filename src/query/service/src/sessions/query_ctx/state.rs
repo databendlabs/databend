@@ -273,9 +273,9 @@ impl SpillQuery for QueryContext {
         self.query_id_spill_prefix()
     }
 
-    fn add_spill_file(&self, objects: Vec<String>, bytes: usize) {
-        self.incr_spill_progress(1, bytes);
-        self.shared.spilled_files.write().extend(objects);
+    fn add_spilled_objects(&self, paths: Vec<String>, bytes: usize) {
+        self.incr_spill_progress(paths.len(), bytes);
+        self.shared.spilled_objects.write().extend(paths);
     }
 }
 

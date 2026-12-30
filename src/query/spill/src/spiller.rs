@@ -17,9 +17,11 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use std::vec::IntoIter;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
+use async_channel::Receiver;
 use bytes::Bytes;
 use bytes::BytesMut;
 use databend_base::uniq_id::GlobalUniq;
@@ -50,21 +52,21 @@ use crate::SpillTarget;
 use crate::record_read_profile;
 use crate::record_write_profile;
 use crate::store::OBJECT_SIZE;
-use crate::store::SpillFile;
 use crate::store::SpillStore;
+use crate::store::SpilledObject;
 use crate::store::task_lost;
 
-/// Size of the buffers a file is encoded into, whose last one is partly unused.
+/// Size of the chunks of a [`ChunkedBuffer`], whose last one is partly unused.
 const CHUNK_SIZE: usize = 1024 * 1024;
 
 /// The query that spills.
 pub trait SpillQuery: Send + Sync {
-    /// The directory of its spill files.
+    /// The directory of its spilled objects.
     fn spill_prefix(&self) -> String;
 
-    /// Counts one spill file in the statistics of the query, which deletes its objects when it
-    /// ends.
-    fn add_spill_file(&self, objects: Vec<String>, bytes: usize);
+    /// Counts objects, `bytes` large together, in the statistics of the query, which deletes them
+    /// when it ends.
+    fn add_spilled_objects(&self, paths: Vec<String>, bytes: usize);
 }
 
 /// What an operator spills with. The operator decides which blocks to write and when; paths,
@@ -105,16 +107,16 @@ impl Spiller {
     ) -> Result<Vec<SpilledBlock>> {
         let mut blocks = blocks.into_iter();
         let mut spilled = vec![];
-        while let Some(encoded) = encode_file(&mut blocks)? {
+        while let Some(encoded) = encode_blocks(&mut blocks)? {
             if let Some(progress) = &self.progress {
                 progress.incr(&ProgressValues {
                     rows: encoded.blocks.iter().map(|b| b.num_rows() as usize).sum(),
                     bytes: encoded.data.len(),
                 });
             }
-            let file = self.write_file(encoded.data, encoded.elapsed);
+            let objects = self.write_encoded(encoded.data, encoded.elapsed);
             spilled.extend(encoded.blocks.into_iter().map(|metadata| SpilledBlock {
-                file: file.clone(),
+                objects: objects.clone(),
                 schema: encoded.schema.clone(),
                 metadata,
             }));
@@ -123,27 +125,30 @@ impl Spiller {
     }
 
     /// Reads the blocks back in order. All of them have the same column types.
-    pub fn read(&self, blocks: Vec<SpilledBlock>) -> Result<SpillsDataReader> {
-        SpillsDataReader::create(&self.store, blocks)
+    pub fn read(&self, blocks: Vec<SpilledBlock>) -> Result<SpilledBlockReader> {
+        SpilledBlockReader::create(&self.store, blocks)
     }
 
-    /// Writes a file that took `encoding` to encode. The query deletes it when it ends.
-    fn write_file(&self, data: Buffer, encoding: Duration) -> SpillFile {
+    /// Stores encoded blocks, which took `encoding` to encode.
+    fn write_encoded(&self, data: Buffer, encoding: Duration) -> Arc<[SpilledObject]> {
         let start = Instant::now();
+        let bytes = data.len();
         let path = format!("{}/{}", self.query.spill_prefix(), GlobalUniq::unique());
-        let file = self.store.write(path, data);
-        let objects = file.object_paths().map(str::to_owned).collect();
-        self.query.add_spill_file(objects, file.size());
-        record_write_profile(self.store.target(), encoding + start.elapsed(), file.size());
-        file
+        let objects = self.store.write(&path, data);
+        let paths = objects.iter().map(|o| o.path().to_string()).collect();
+        self.query.add_spilled_objects(paths, bytes);
+        record_write_profile(self.store.target(), encoding + start.elapsed(), bytes);
+        objects
     }
 }
 
-/// A block in a spill file.
+/// What an operator holds of a block it spilled, to read it back.
 #[derive(Clone, Debug)]
 pub struct SpilledBlock {
-    file: SpillFile,
+    /// Where the block is stored, with the blocks encoded together with it.
+    objects: Arc<[SpilledObject]>,
     schema: DataSchemaRef,
+    /// The place of the block in the bytes of `objects`.
     metadata: RowGroupMetaData,
 }
 
@@ -152,20 +157,20 @@ impl SpilledBlock {
         self.metadata.num_rows() as usize
     }
 
-    /// The size of the block in the file.
+    /// The size of the block as stored.
     pub fn bytes(&self) -> usize {
         self.metadata.compressed_size() as usize
     }
 }
 
-/// The memory a file is encoded into.
+/// Collects written bytes in chunks, so that it grows without copying them.
 #[derive(Default)]
-struct SpillBuffer {
+struct ChunkedBuffer {
     chunks: Vec<Bytes>,
     current: BytesMut,
 }
 
-impl SpillBuffer {
+impl ChunkedBuffer {
     fn into_data(mut self) -> Buffer {
         if !self.current.is_empty() {
             self.chunks.push(self.current.freeze());
@@ -174,7 +179,7 @@ impl SpillBuffer {
     }
 }
 
-impl io::Write for SpillBuffer {
+impl io::Write for ChunkedBuffer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut remaining = buf;
         while !remaining.is_empty() {
@@ -197,7 +202,8 @@ impl io::Write for SpillBuffer {
     }
 }
 
-struct EncodedFile {
+/// Blocks encoded together, as Parquet.
+struct EncodedBlocks {
     data: Buffer,
     schema: DataSchemaRef,
     /// One row group per block.
@@ -209,14 +215,14 @@ struct EncodedFile {
 struct Encoder {
     schema: DataSchemaRef,
     table_schema: TableSchemaRef,
-    writer: ArrowWriter<SpillBuffer>,
+    writer: ArrowWriter<ChunkedBuffer>,
 }
 
-/// Encodes blocks as one Parquet file, which ends before it would outgrow one object: encoded
-/// blocks stay in memory until their file is complete. `None` if no block with rows is left.
-fn encode_file(
+/// Encodes the next blocks together, as many as fit in one object and at least one: they stay in
+/// memory until their upload starts. `None` if no block with rows is left.
+fn encode_blocks(
     blocks: &mut impl Iterator<Item = Result<DataBlock>>,
-) -> Result<Option<EncodedFile>> {
+) -> Result<Option<EncodedBlocks>> {
     let mut encoder: Option<Encoder> = None;
     let mut elapsed = Duration::ZERO;
     for block in blocks {
@@ -260,7 +266,7 @@ fn encode_file(
     let start = Instant::now();
     let blocks = writer.flushed_row_groups().to_vec();
     let data = writer.into_inner()?.into_data();
-    Ok(Some(EncodedFile {
+    Ok(Some(EncodedBlocks {
         data,
         schema,
         blocks,
@@ -280,7 +286,7 @@ fn create_encoder(block: &DataBlock) -> Result<Encoder> {
         .set_max_row_group_row_count(None)
         .build();
     let arrow_schema = Arc::new(Schema::from(table_schema.as_ref()));
-    let writer = ArrowWriter::try_new(SpillBuffer::default(), arrow_schema, Some(props))?;
+    let writer = ArrowWriter::try_new(ChunkedBuffer::default(), arrow_schema, Some(props))?;
     Ok(Encoder {
         schema,
         table_schema,
@@ -289,15 +295,17 @@ fn create_encoder(block: &DataBlock) -> Result<Encoder> {
 }
 
 /// Reads spilled blocks back in order.
-pub struct SpillsDataReader {
-    receiver: async_channel::Receiver<Result<FetchedBlock>>,
-    remaining_blocks: usize,
+pub struct SpilledBlockReader {
+    /// The blocks left to read.
+    blocks: IntoIter<RowGroupMetaData>,
+    /// The bytes of the columns of each block.
+    chunks: Receiver<Result<Vec<Bytes>>>,
     schema: DataSchemaRef,
     field_levels: FieldLevels,
     target: SpillTarget,
 }
 
-impl SpillsDataReader {
+impl SpilledBlockReader {
     fn create(store: &SpillStore, blocks: Vec<SpilledBlock>) -> Result<Self> {
         let Some(SpilledBlock {
             schema, metadata, ..
@@ -312,26 +320,25 @@ impl SpillsDataReader {
         // row group, which is decoded as one batch, holds more than 2 GiB.
         let schema_descr = metadata.schema_descr();
         let hint = Schema::from(infer_table_schema(&schema)?.as_ref());
-        // Spill files are written by Databend: their strings are read without UTF-8 validation.
+        // Spilled blocks are written by Databend: their strings are read without UTF-8 validation.
         let field_levels = parquet_to_arrow_field_levels(
             &trusted_utf8_schema(schema_descr)?,
             ProjectionMask::all(),
             Some(hint.fields()),
         )?;
 
-        let remaining_blocks = blocks.len();
-        let (sender, receiver) = async_channel::bounded(1);
-        store.spawn("spill_read", async move {
-            for block in blocks {
-                if sender.send(fetch_block(block).await).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let (blocks, reads): (Vec<_>, Vec<_>) = blocks
+            .into_iter()
+            .map(|block| {
+                let ranges = RowGroupCore::new(block.metadata.clone(), None)
+                    .fetch_ranges(&ProjectionMask::all());
+                (block.metadata, (block.objects, ranges))
+            })
+            .unzip();
 
-        Ok(SpillsDataReader {
-            receiver,
-            remaining_blocks,
+        Ok(SpilledBlockReader {
+            blocks: blocks.into_iter(),
+            chunks: store.read(reads),
             schema,
             field_levels,
             target: store.target(),
@@ -350,17 +357,16 @@ impl SpillsDataReader {
     }
 
     fn read_record_batch(&mut self) -> Result<Option<RecordBatch>> {
-        if self.remaining_blocks == 0 {
+        let Some(metadata) = self.blocks.next() else {
             return Ok(None);
-        }
+        };
 
         let start = Instant::now();
-        let fetched = self.receiver.recv_blocking().map_err(|_| task_lost())??;
-        self.remaining_blocks -= 1;
-        let read_bytes = fetched.chunks.iter().map(|chunk| chunk.len()).sum();
+        let chunks = self.chunks.recv_blocking().map_err(|_| task_lost())??;
+        let read_bytes = chunks.iter().map(|chunk| chunk.len()).sum();
 
-        let mut rg_core = RowGroupCore::new(fetched.metadata, None);
-        rg_core.fetch(&ProjectionMask::all(), None, |_| Ok(fetched.chunks))?;
+        let mut rg_core = RowGroupCore::new(metadata, None);
+        rg_core.fetch(&ProjectionMask::all(), None, |_| Ok(chunks))?;
 
         let num_rows = rg_core.num_rows();
         let mut reader = ParquetRecordBatchReader::try_new_with_row_groups(
@@ -379,18 +385,6 @@ impl SpillsDataReader {
         record_read_profile(self.target, start.elapsed(), read_bytes);
         Ok(Some(batch))
     }
-}
-
-struct FetchedBlock {
-    metadata: RowGroupMetaData,
-    chunks: Vec<Bytes>,
-}
-
-async fn fetch_block(block: SpilledBlock) -> Result<FetchedBlock> {
-    let SpilledBlock { file, metadata, .. } = block;
-    let ranges = RowGroupCore::new(metadata.clone(), None).fetch_ranges(&ProjectionMask::all());
-    let chunks = file.read_ranges(&ranges).await?;
-    Ok(FetchedBlock { metadata, chunks })
 }
 
 #[cfg(test)]
@@ -433,7 +427,7 @@ mod tests {
             "query".to_string()
         }
 
-        fn add_spill_file(&self, _objects: Vec<String>, _bytes: usize) {}
+        fn add_spilled_objects(&self, _paths: Vec<String>, _bytes: usize) {}
     }
 
     fn write_block(store: &Arc<SpillStore>, block: DataBlock) -> SpilledBlock {
@@ -456,7 +450,7 @@ mod tests {
             )])
         };
 
-        // The third block has more rows than a row group has by default, and fills a file.
+        // The third block has more rows than a row group has by default, and fills an object.
         let rows = [3, 0, (1 << 20) + 1, 5, 6];
         let blocks = spiller.write(rows.map(|rows| Ok(block(rows)))).unwrap();
         let rows = [3, (1 << 20) + 1, 5, 6];
@@ -469,7 +463,7 @@ mod tests {
         );
         let paths = blocks
             .iter()
-            .map(|block| block.file.object_paths().next().unwrap())
+            .map(|block| block.objects[0].path())
             .collect::<Vec<_>>();
         assert_eq!(paths[0], paths[1]);
         assert_ne!(paths[1], paths[2]);
@@ -538,7 +532,7 @@ mod tests {
         ]);
         let spilled = write_block(&store, block.clone());
         let schema = spilled.schema.clone();
-        let mut reader = SpillsDataReader::create(&store, vec![spilled]).unwrap();
+        let mut reader = SpilledBlockReader::create(&store, vec![spilled]).unwrap();
         let batch = reader.read_record_batch().unwrap().unwrap();
 
         // Binary/Utf8 would be decoded with i32 offsets and overflow at 2 GiB.
@@ -584,7 +578,7 @@ mod tests {
         ])]);
 
         let spilled = write_block(&store, block);
-        let reader = || SpillsDataReader::create(&store, vec![spilled.clone()]).unwrap();
+        let reader = || SpilledBlockReader::create(&store, vec![spilled.clone()]).unwrap();
 
         // Without the writer's types, the bytes are decoded with i32 offsets.
         let mut unhinted = reader();
@@ -642,7 +636,7 @@ mod tests {
 
         let reader = {
             let _guard = as_query();
-            SpillsDataReader::create(&store, vec![spilled.clone()]).unwrap()
+            SpilledBlockReader::create(&store, vec![spilled.clone()]).unwrap()
         };
         wait_for(&mem_stat, 2 * limit + spilled.bytes() as i64).await;
         drop(reader);

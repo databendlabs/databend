@@ -30,8 +30,8 @@ use databend_common_expression::Scalar;
 use databend_common_expression::sampler::FixedRateSampler;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_spill::SpilledBlock;
+use databend_common_spill::SpilledBlockReader;
 use databend_common_spill::Spiller;
-use databend_common_spill::SpillsDataReader;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -731,7 +731,7 @@ pub struct SpillableBlock {
     rows: usize,
     location: Option<SpilledBlock>,
     /// Set while the block is read back ahead of its use.
-    reader: Option<SpillsDataReader>,
+    reader: Option<SpilledBlockReader>,
     pub(super) domain: Column,
     processed: usize,
 }
@@ -1798,7 +1798,7 @@ mod tests {
     }
 
     /// Merge one run of three interleaved blocks, then restore it. Returns the
-    /// residency of the merged blocks, the number of spilled files and the
+    /// residency of the merged blocks, the number of spilled objects and the
     /// restored values.
     fn run_collected_run(
         memory_settings: MemorySettings,
@@ -1840,7 +1840,7 @@ mod tests {
             .iter()
             .map(|b| b.data.is_some())
             .collect();
-        let spilled_files = query.files.lock().unwrap().len();
+        let spilled_objects = query.objects.lock().unwrap().len();
 
         let mut restored = Vec::new();
         loop {
@@ -1858,7 +1858,7 @@ mod tests {
                 break;
             }
         }
-        Ok((resident, spilled_files, restored))
+        Ok((resident, spilled_objects, restored))
     }
 
     #[test]
@@ -2065,7 +2065,7 @@ mod tests {
             });
             sorter.process()?;
         }
-        let collected = query.files.lock().unwrap().len();
+        let collected = query.objects.lock().unwrap().len();
 
         sorter.finish_input(RunSpill::Always);
         let mut rows = 0;
@@ -2077,13 +2077,13 @@ mod tests {
                 rows += block.num_rows();
             }
         }
-        assert_eq!(query.files.lock().unwrap().len(), collected);
+        assert_eq!(query.objects.lock().unwrap().len(), collected);
         Ok(())
     }
 
     #[derive(Default)]
     struct TestQuery {
-        files: Mutex<Vec<String>>,
+        objects: Mutex<Vec<String>>,
     }
 
     impl SpillQuery for TestQuery {
@@ -2091,8 +2091,8 @@ mod tests {
             "query".to_string()
         }
 
-        fn add_spill_file(&self, objects: Vec<String>, _bytes: usize) {
-            self.files.lock().unwrap().extend(objects);
+        fn add_spilled_objects(&self, paths: Vec<String>, _bytes: usize) {
+            self.objects.lock().unwrap().extend(paths);
         }
     }
 

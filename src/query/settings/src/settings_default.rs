@@ -562,7 +562,7 @@ impl DefaultSettings {
                 }),
                 ("spilling_file_format", DefaultSettingValue {
                     value: UserSettingValue::String("parquet".to_string()),
-                    desc: "Has no effect: spill files are always Parquet.",
+                    desc: "Has no effect: blocks are always spilled as Parquet.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::String(vec!["arrow".to_string(), "parquet".to_string()])),
