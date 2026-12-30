@@ -7,7 +7,7 @@
   - Extract sizable or separable logic into standalone modules/files rather than tangling it into existing code; refactor poor legacy file/directory layouts when touching them.
   - Repo-internal APIs, error text, and golden files may change for cleaner design (regenerate golden files; ask if keeping an existing behavior forces extra complexity).
 - **Compatibility**:
-  - Never break SQL syntax/user-visible semantics or persisted formats (Parquet blocks, segments, snapshots, indexes, Meta KV/metadata).
+  - Treat backward compatibility as a high priority. Make every reasonable effort to preserve SQL syntax, user-visible semantics, and compatibility with persisted formats (Parquet blocks, segments, snapshots, indexes, Meta KV/metadata).
   - Cluster-internal `databend-query` Flight RPC upgrades atomically per query cluster (no mixed-version query nodes): evolve Flight messages directly without compatibility shims.
 - **Runtime**: Keep synchronous CPU work (Parquet decode/encode, virtual-column/Bloom/expression eval) off `GlobalIORuntime` (`Event::Async`, `Async*`, `IO-worker`); run it in `Processor::process` (`Event::Sync` on `QueryWorkerPool`) or a dedicated CPU runtime.
 - **Testing**:
