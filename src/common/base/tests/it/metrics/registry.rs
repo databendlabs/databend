@@ -35,6 +35,7 @@ use databend_common_base::runtime::metrics::register_counter_family;
 use databend_common_base::runtime::metrics::register_gauge;
 use databend_common_base::runtime::metrics::register_histogram_in_milliseconds;
 use databend_common_base::runtime::metrics::register_histogram_in_seconds;
+use parking_lot::Mutex;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::DescriptorEncoder;
 use prometheus_client::encoding::EncodeMetric;
@@ -580,5 +581,58 @@ fn test_scrape_reads_collectors_outside_registry_lock() -> anyhow::Result<()> {
         text.contains(&format!("databend_{name}_registered")),
         "{text}"
     );
+    Ok(())
+}
+
+/// Waits for a lock on every read, as the session collector waits for the session map.
+#[derive(Debug)]
+struct WaitsOnRead {
+    entered: mpsc::Sender<()>,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Collector for WaitsOnRead {
+    fn encode(&self, _encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let _ = self.entered.send(());
+        drop(self.lock.lock());
+        Ok(())
+    }
+}
+
+/// The interleaving of the first session and a scrape: a metric is registered under the lock
+/// that the collector of a running scrape waits for.
+#[test]
+fn test_register_metric_while_scrape_waits_for_lock() -> anyhow::Result<()> {
+    let timeout = Duration::from_secs(30);
+    let lock = Arc::new(Mutex::new(()));
+    let (entered, scrape_entered) = mpsc::channel();
+    GLOBAL_METRICS_REGISTRY.register_collector(Box::new(WaitsOnRead {
+        entered,
+        lock: lock.clone(),
+    }));
+
+    let guard = lock.lock();
+    let (sender, scraped) = mpsc::channel();
+    Thread::spawn(move || {
+        let _ = sender.send(GLOBAL_METRICS_REGISTRY.render_metrics());
+    });
+    scrape_entered
+        .recv_timeout(timeout)
+        .expect("the scrape did not reach the collector");
+
+    // On its own thread, so that a deadlock fails the test instead of hanging it.
+    let (sender, registered) = mpsc::channel();
+    Thread::spawn(move || {
+        register_counter(&format!("registered_{}", GlobalUniq::unique()));
+        let _ = sender.send(());
+    });
+    registered
+        .recv_timeout(timeout)
+        .expect("registering a metric waited for the scrape");
+    drop(guard);
+
+    scraped
+        .recv_timeout(timeout)
+        .expect("the scrape did not finish")?;
     Ok(())
 }

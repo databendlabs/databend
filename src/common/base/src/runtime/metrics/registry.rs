@@ -82,7 +82,8 @@ struct GlobalMetric {
 /// Both must describe the same samples: counters named with a `_total` suffix, as the scrape
 /// encodes them, and no `databend_` prefix, as the other samples of `dump_sample`.
 ///
-/// Its values are not reset by `GlobalRegistry::reset`.
+/// `encode` has the limits of `GlobalRegistry::register_collector`; `sample` runs under no lock of
+/// the registry. Its values are not reset by `GlobalRegistry::reset`.
 pub trait SampleCollector: Collector {
     fn sample(&self, samples: &mut Vec<MetricSample>);
 }
@@ -143,6 +144,9 @@ impl GlobalRegistry {
 
     /// Registers a collector exported by the Prometheus scrape only. A collector whose metrics
     /// `system.metrics` must also show uses `register_sample_collector`.
+    ///
+    /// `encode` runs under the lock of the collectors: it may register metrics, but registering a
+    /// collector or rendering the metrics from it deadlocks.
     pub fn register_collector(&self, collector: Box<dyn Collector>) {
         self.collectors.lock().register_collector(collector);
     }
