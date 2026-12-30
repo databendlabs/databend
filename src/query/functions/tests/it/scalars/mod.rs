@@ -487,6 +487,87 @@ fn check_ambiguity() {
     BUILTIN_FUNCTIONS.check_ambiguity()
 }
 
+/// Unlike signature shadowing, two overloads may each require a cast on a
+/// different operand. Sample binary calls independently of `preserve_column`
+/// so opting another family into the workaround cannot hide a new conflict.
+#[test]
+fn check_binary_overload_conflicts() {
+    use databend_common_expression::types::NumberDataType;
+
+    let registry = &*BUILTIN_FUNCTIONS;
+    let u8_ty = DataType::Number(NumberDataType::UInt8);
+    let samples = [
+        DataType::Null,
+        DataType::Variant,
+        u8_ty.clone(),
+        u8_ty.wrap_nullable(),
+        DataType::Array(Box::new(u8_ty)).wrap_nullable(),
+    ];
+    let mut conflicts = Vec::new();
+    for name in registry.all_function_names() {
+        let builtins = registry
+            .funcs
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .filter(|(_, f)| f.signature.args_type.len() == 2)
+            .count();
+        let factories = registry.factories.get(&name).map_or(0, Vec::len);
+        if builtins + factories < 2 {
+            continue;
+        }
+        let family = registry.family(&name);
+        let auto_cast = registry.get_auto_cast_rules(&name);
+        let dynamic_cast = registry.get_dynamic_cast_rules(&name);
+        'inputs: for (left, right) in samples.iter().cartesian_product(&samples) {
+            let types = [left, right];
+            let candidates = family.candidates(&[], types.into_iter());
+            if candidates.len() < 2 {
+                continue;
+            }
+            let mut matches = candidates.iter().filter_map(|candidate| {
+                let sig = &candidate.1.signature;
+                let checked = type_check::try_check_function(
+                    types.into_iter(),
+                    sig,
+                    auto_cast,
+                    dynamic_cast,
+                    registry,
+                )?;
+                Some((sig, checked.arg_casts))
+            });
+            let Some((first, casts)) = matches.next() else {
+                continue;
+            };
+            // If only this operand references a column, the later overload
+            // wins under the old rule. No expression trees are needed.
+            for (other, other_casts) in matches {
+                if let Some(i) = casts
+                    .iter()
+                    .zip(&other_casts)
+                    .position(|(a, b)| a.dest_type.is_some() && b.dest_type.is_none())
+                {
+                    conflicts.push((name.clone(), format!(
+                        "{name}({left}, {right}): {other} avoids the cast on argument {} required by {first}", i + 1
+                    )));
+                    break 'inputs;
+                }
+            }
+        }
+    }
+    // Temporary compatibility debt. Remove entries as the overloads are fixed.
+    let families = conflicts
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect_vec();
+    assert_eq!(
+        families,
+        ["contains", "get", "minus"],
+        "{}",
+        conflicts.iter().map(|(_, detail)| detail).join("\n")
+    );
+}
+
 #[test]
 fn test_if_function() -> anyhow::Result<()> {
     use databend_common_expression::FromData;
