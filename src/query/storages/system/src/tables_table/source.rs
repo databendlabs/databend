@@ -63,11 +63,11 @@ use log::warn;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-use super::TablesTableSpec;
 use super::block_builder::BatchOwners;
 use super::block_builder::ReadyBatch;
 use super::block_builder::build_batch_block;
 use super::plan::TablesScanPlan;
+use super::table::TablesTable;
 use crate::util::NameFilter;
 use crate::util::disable_catalog_refresh;
 use crate::util::should_use_optimized_visibility_path;
@@ -183,7 +183,6 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> Drop
 
 impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
     TablesScanShared<WITH_HISTORY, WITHOUT_VIEW>
-where super::TablesTable<WITH_HISTORY, WITHOUT_VIEW>: TablesTableSpec
 {
     pub fn new(
         ctx: Arc<dyn TableContext>,
@@ -240,7 +239,7 @@ where super::TablesTable<WITH_HISTORY, WITHOUT_VIEW>: TablesTableSpec
     }
 
     fn filter() -> TableInfoFilter {
-        <super::TablesTable<WITH_HISTORY, WITHOUT_VIEW> as TablesTableSpec>::FILTER
+        TablesTable::<WITH_HISTORY, WITHOUT_VIEW>::FILTER
     }
 
     fn name_filter(&self) -> Option<NameFilter<'_>> {
@@ -1213,7 +1212,6 @@ pub(super) struct TablesTableSource<const WITH_HISTORY: bool, const WITHOUT_VIEW
 
 impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
     TablesTableSource<WITH_HISTORY, WITHOUT_VIEW>
-where super::TablesTable<WITH_HISTORY, WITHOUT_VIEW>: TablesTableSpec
 {
     pub fn create(
         shared: Arc<TablesScanShared<WITH_HISTORY, WITHOUT_VIEW>>,
@@ -1234,10 +1232,9 @@ where super::TablesTable<WITH_HISTORY, WITHOUT_VIEW>: TablesTableSpec
 #[async_trait::async_trait]
 impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> Processor
     for TablesTableSource<WITH_HISTORY, WITHOUT_VIEW>
-where super::TablesTable<WITH_HISTORY, WITHOUT_VIEW>: TablesTableSpec
 {
     fn name(&self) -> String {
-        <super::TablesTable<WITH_HISTORY, WITHOUT_VIEW> as TablesTableSpec>::TABLE_NAME.to_string()
+        TablesTable::<WITH_HISTORY, WITHOUT_VIEW>::TABLE_NAME.to_string()
     }
 
     fn as_any(&mut self) -> &mut dyn Any {
