@@ -1,0 +1,317 @@
+# run-with-settings: enable_distributed_pruning=0, enable_prune_pipeline=0
+statement ok
+DROP DATABASE IF EXISTS test_fts_fallback
+
+statement ok
+CREATE DATABASE test_fts_fallback
+
+statement ok
+USE test_fts_fallback
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE docs (id INT NOT NULL, title STRING NOT NULL, body STRING NULL)
+
+statement ok
+INSERT INTO docs VALUES (1, 'red', 'run run run blue'), (2, 'green', 'running'), (3, 'red', NULL), (4, 'run', ''), (8, 'plain', 'run slowly through the forest')
+
+statement ok
+INSERT INTO docs VALUES (5, 'green', 'the runs fast'), (6, 'blue', 'run run blue fast'), (7, 'red', 'blue')
+
+statement ok
+CREATE ASYNC INVERTED INDEX ft ON docs(title, body) tokenizer='english' filters='english_stop,english_stemmer'
+
+# The scan itself does not project either search column.
+query I
+SELECT count(*) FROM docs WHERE match('body,title', 'run')
+----
+6
+
+query I
+SELECT id FROM docs WHERE query('body:(+run -blue) OR title:red') ORDER BY id
+----
+1
+2
+3
+5
+7
+8
+
+query I
+SELECT id FROM docs WHERE match(body, 'runs blue', 'operator=AND') ORDER BY id
+----
+1
+6
+
+query I
+SELECT id FROM docs WHERE NOT match(body, 'run') ORDER BY id
+----
+3
+4
+7
+
+query I
+SELECT id FROM docs WHERE match(body, 'the') OR id = 7
+----
+7
+
+query I
+SELECT count(*) FROM docs WHERE match(body, '*')
+----
+8
+
+query I
+SELECT count(*) FROM docs WHERE NOT match(body, '*')
+----
+0
+
+query I
+SELECT count(*) FROM docs WHERE NOT match(body, 'the')
+----
+8
+
+query I
+SELECT id FROM docs WHERE match(body, '* -blue') ORDER BY id
+----
+2
+3
+4
+5
+8
+
+query I
+SELECT id FROM docs WHERE match(body, 'run') AND id > 4 ORDER BY score() DESC LIMIT 1
+----
+6
+
+# Do not flatten unsupported subtrees or approximate a composed score.
+statement error 1602
+SELECT id FROM docs WHERE query('title:red OR body:"run blue"')
+
+statement error 1602
+SELECT id FROM docs WHERE query('body:"run bl"*')
+
+statement error 1602
+SELECT id FROM docs WHERE match(body, 'run', 'fuzziness=1')
+
+statement error 1602
+SELECT id FROM docs WHERE match('body^2', 'run')
+
+statement error 1602
+SELECT id FROM docs WHERE query('body:[blue TO yellow]')
+
+statement error 1602
+SELECT id FROM docs WHERE query('body: IN [run blue]')
+
+statement error 1602
+SELECT score() FROM docs WHERE match(body, 'run blue')
+
+statement ok
+CREATE TABLE unbuilt AS SELECT id, score() AS s FROM docs WHERE match(body, 'run')
+
+statement ok
+CREATE TABLE unbuilt_top AS SELECT id, score() AS s FROM docs WHERE match(body, 'run') ORDER BY score() DESC LIMIT 1 OFFSET 1
+
+query I
+REFRESH INVERTED INDEX ft ON docs LIMIT 1
+----
+1
+
+statement ok
+CREATE TABLE mixed AS SELECT id, score() AS s FROM docs WHERE query('body:run')
+
+statement ok
+CREATE TABLE mixed_top AS SELECT id, score() AS s FROM docs WHERE match(body, 'run') ORDER BY score() DESC LIMIT 1 OFFSET 1
+
+query I
+SELECT id FROM docs WHERE query('body:(+run -blue) OR title:red') ORDER BY id
+----
+1
+2
+3
+5
+7
+8
+
+query I
+REFRESH INVERTED INDEX ft ON docs
+----
+1
+
+# Compare the original floating-point values, without rounding or formatting.
+statement ok
+CREATE TABLE built AS SELECT id, score() AS s FROM docs WHERE match(body, 'run')
+
+query II
+SELECT count(*), count_if(u.s = b.s AND m.s = b.s) FROM built b FULL JOIN unbuilt u ON b.id = u.id FULL JOIN mixed m ON b.id = m.id
+----
+5 5
+
+query II
+WITH best AS (SELECT id, score() AS s FROM docs WHERE match(body, 'run') ORDER BY score() DESC LIMIT 1 OFFSET 1)
+SELECT count(*), count_if(u.s = b.s AND m.s = b.s) FROM best b FULL JOIN unbuilt_top u ON b.id = u.id FULL JOIN mixed_top m ON b.id = m.id
+----
+1 1
+
+query I
+SELECT id FROM docs WHERE query('body:(+run -blue) OR title:red') ORDER BY id
+----
+1
+2
+3
+5
+7
+8
+
+query I
+SELECT id FROM docs WHERE query('body:"run blue"') ORDER BY id
+----
+1
+6
+
+# A stale version must use the new analyzer, not old postings.
+statement ok
+CREATE OR REPLACE ASYNC INVERTED INDEX ft ON docs(title, body) tokenizer='english' index_record='basic'
+
+query I
+SELECT id FROM docs WHERE match(body, 'run') ORDER BY id
+----
+1
+6
+8
+
+statement ok
+CREATE TABLE basic_scores AS SELECT id, score() AS s FROM docs WHERE match(body, 'run')
+
+statement ok
+REFRESH INVERTED INDEX ft ON docs
+
+query II
+WITH actual AS (SELECT id, score() AS s FROM docs WHERE match(body, 'run'))
+SELECT count(*), count_if(a.s = b.s) FROM actual a FULL JOIN basic_scores b ON a.id = b.id
+----
+3 3
+
+statement ok
+CREATE OR REPLACE ASYNC INVERTED INDEX ft ON docs(title, body) tokenizer='english' index_record='freq'
+
+statement ok
+CREATE TABLE freq_scores AS SELECT id, score() AS s FROM docs WHERE match(body, 'run')
+
+statement ok
+REFRESH INVERTED INDEX ft ON docs
+
+query II
+WITH actual AS (SELECT id, score() AS s FROM docs WHERE match(body, 'run'))
+SELECT count(*), count_if(a.s = b.s) FROM actual a FULL JOIN freq_scores b ON a.id = b.id
+----
+3 3
+
+# Every document matches. 41 tokens round down to 40 in the fieldnorm,
+# but the average length for BM25 must use the exact total across the block.
+statement ok
+CREATE TABLE dense (id INT, body STRING) row_per_block=4096
+
+statement ok
+INSERT INTO dense SELECT number, concat('needle ', repeat('pad ', 39), number::string) FROM numbers(32768)
+
+statement ok
+CREATE ASYNC INVERTED INDEX ft ON dense(body) tokenizer='whitespace'
+
+statement ok
+SET max_query_memory_usage = 67108864
+
+statement ok
+SET query_out_of_memory_behavior = 'throw'
+
+statement ok
+CREATE TABLE dense_scores AS SELECT id, score() AS s FROM dense WHERE match(body, 'needle')
+
+query II
+SELECT count(*), count_if(s > 0) FROM (SELECT score() AS s FROM dense WHERE match(body, 'needle') ORDER BY score() DESC LIMIT 23 OFFSET 7)
+----
+23 23
+
+statement ok
+UNSET (query_out_of_memory_behavior, max_query_memory_usage)
+
+statement ok
+REFRESH INVERTED INDEX ft ON dense
+
+query II
+WITH actual AS (SELECT id, score() AS s FROM dense WHERE match(body, 'needle'))
+SELECT count(*), count_if(a.s = b.s) FROM actual a FULL JOIN dense_scores b ON a.id = b.id
+----
+32768 32768
+
+statement ok
+CREATE TABLE ja (id INT, body STRING)
+
+statement ok
+INSERT INTO ja VALUES (1, '東京の図書館'), (2, '大阪府')
+
+statement ok
+CREATE ASYNC INVERTED INDEX jp ON ja(body) tokenizer='japanese' filters='japanese_stop,japanese_stemmer'
+
+query I
+SELECT id FROM ja WHERE query('body:東京')
+----
+1
+
+statement ok
+CREATE TABLE objects (title STRING, body VARIANT)
+
+statement ok
+INSERT INTO objects SELECT 'hello', parse_json('{"name":"foo"}')
+
+statement ok
+CREATE ASYNC INVERTED INDEX obj ON objects(title, body) tokenizer='english' filters='english_stop'
+
+# Constant queries have lost the field in Tantivy's resolved tree.
+query I
+SELECT count(*) FROM objects WHERE match(title, 'hello')
+----
+1
+
+query I
+SELECT count(*) FROM objects WHERE match(title, '*')
+----
+1
+
+query I
+SELECT count(*) FROM objects WHERE match(title, 'the')
+----
+0
+
+statement error 1602
+SELECT count(*) FROM objects WHERE match(body, '*')
+
+statement error 1602
+SELECT count(*) FROM objects WHERE match('title,body', '*')
+
+statement error 1602
+SELECT count(*) FROM objects WHERE match(body, 'hello')
+
+statement error 1602
+SELECT count(*) FROM objects WHERE query('body.name:foo')
+
+statement ok
+REFRESH INVERTED INDEX obj ON objects
+
+query I
+SELECT count(*) FROM objects WHERE match(body, '*')
+----
+1
+
+query I
+SELECT count(*) FROM objects WHERE query('body.name:foo')
+----
+1
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE test_fts_fallback

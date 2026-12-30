@@ -415,30 +415,37 @@ impl InvertedIndexWriter {
     }
 }
 
-// Create tokenizers for English, Chinese, and Japanese.
-//
-// `user_dictionary` is the dictionary referenced by `index_options`,
-// it only affects the Japanese tokenizer.
 pub(crate) fn create_tokenizer_manager(
     index_options: &BTreeMap<String, String>,
     user_dictionary: Option<Arc<UserDictionary>>,
 ) -> TokenizerManager {
-    let tokenizer_manager = TokenizerManager::new();
-    let filters = index_options
-        .get(INVERTED_INDEX_OPT_FILTERS)
-        .map(|filters| filters.split(',').collect::<HashSet<_>>())
-        .unwrap_or_default();
-
     let tokenizer = index_options
         .get(INVERTED_INDEX_OPT_TOKENIZER)
         .map(String::as_str)
         .unwrap_or("english");
+    let manager = TokenizerManager::new();
+    manager.register(
+        tokenizer,
+        create_text_analyzer(tokenizer, index_options, user_dictionary),
+    );
+    manager
+}
+
+/// Build the same analyzer for indexing and raw text matching. Construct it
+/// directly for the latter: `TokenizerManager::get` clones the user dictionary.
+pub(crate) fn create_text_analyzer(
+    tokenizer: &str,
+    index_options: &BTreeMap<String, String>,
+    user_dictionary: Option<Arc<UserDictionary>>,
+) -> TextAnalyzer {
+    let filters = index_options
+        .get(INVERTED_INDEX_OPT_FILTERS)
+        .map(|filters| filters.split(',').collect::<HashSet<_>>())
+        .unwrap_or_default();
     match tokenizer {
-        "english" => tokenizer_manager.register("english", create_english_analyzer(&filters)),
-        "chinese" => tokenizer_manager.register("chinese", create_chinese_analyzer(&filters)),
-        "whitespace" => {
-            tokenizer_manager.register("whitespace", create_whitespace_analyzer(&filters))
-        }
+        "english" => create_english_analyzer(&filters),
+        "chinese" => create_chinese_analyzer(&filters),
+        "whitespace" => create_whitespace_analyzer(&filters),
         "japanese" => {
             // Validated by the binder; anything else falls back to the default.
             let mode = match index_options
@@ -448,15 +455,10 @@ pub(crate) fn create_tokenizer_manager(
                 Some("decompose") => Mode::Decompose(Penalty::default()),
                 _ => Mode::Normal,
             };
-            tokenizer_manager.register(
-                "japanese",
-                create_japanese_analyzer(&filters, mode, user_dictionary),
-            )
+            create_japanese_analyzer(&filters, mode, user_dictionary)
         }
         _ => unreachable!("Invalid tokenizer {}", tokenizer),
     }
-
-    tokenizer_manager
 }
 
 fn create_english_analyzer(filters: &HashSet<&str>) -> TextAnalyzer {
