@@ -24,6 +24,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
 use databend_common_expression::FunctionContext;
@@ -182,15 +183,23 @@ pub(crate) struct NameFilter<'a> {
 }
 
 impl NameFilter<'_> {
-    async fn select(&self, db_name: &str, tables: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    pub(crate) async fn select(
+        &self,
+        db_name: &str,
+        tables: Vec<(String, u64)>,
+    ) -> Vec<(String, u64)> {
         if tables.is_empty() {
             return tables;
         }
+        let rows = tables.len();
         let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
-        let block = DataBlock::new_from_columns(vec![
-            StringType::from_data(vec![db_name; tables.len()]),
-            StringType::from_data(names),
-        ]);
+        let block = DataBlock::new(
+            vec![
+                BlockEntry::new_const_column_arg::<StringType>(db_name.to_string(), rows),
+                StringType::from_data(names).into(),
+            ],
+            rows,
+        );
         let column_index = |name: &str| match name {
             "database" => Some(0),
             "name" => Some(1),
@@ -225,7 +234,6 @@ pub fn is_projected(push_downs: &Option<PushDownInfo>, schema: &TableSchema, col
 /// Database info with its tables for visibility checking.
 pub struct DatabaseWithTables {
     pub name: String,
-    pub id: u64,
     pub tables: Vec<Arc<dyn Table>>,
 }
 
@@ -403,7 +411,6 @@ pub(crate) async fn collect_visible_tables(
         if !tables.is_empty() {
             result.push(DatabaseWithTables {
                 name: db_name,
-                id: db_id,
                 tables,
             });
         }
