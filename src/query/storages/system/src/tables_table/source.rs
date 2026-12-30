@@ -569,7 +569,16 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
                 .iter()
                 .map(|name| DatabaseNameIdent::new(&self.tenant, name))
                 .collect();
-            return catalog.mget_databases(&self.tenant, &idents).await;
+            return match catalog.mget_databases(&self.tenant, &idents).await {
+                Ok(dbs) => Ok(dbs),
+                Err(err) if catalog.is_external() => {
+                    let msg = format!("Get databases failed on catalog {}: {}", ctl_name, err);
+                    warn!("{}", msg);
+                    self.ctx.push_warning(msg);
+                    Ok(Vec::new())
+                }
+                Err(err) => Err(err),
+            };
         }
 
         let default_catalog = catalog.info().catalog_type() == CatalogType::Default;
