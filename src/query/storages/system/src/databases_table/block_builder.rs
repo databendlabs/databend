@@ -13,15 +13,15 @@
 // limitations under the License.
 
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::utils::FromData;
+
+use crate::table::build_count_only_block;
+use crate::table::default_const_entry;
 
 pub(super) struct DatabaseRow {
     pub catalog_name: String,
@@ -44,12 +44,7 @@ pub(super) fn build_databases_batch_block(
         return Ok(DataBlock::empty());
     }
     if projection_empty {
-        let entries = schema
-            .fields()
-            .iter()
-            .map(|field| default_const_entry(field.data_type().into(), num_rows))
-            .collect();
-        return Ok(DataBlock::new(entries, num_rows));
+        return Ok(build_count_only_block(schema, num_rows));
     }
 
     let need_catalog = needed_cols.first().copied().unwrap_or(true);
@@ -102,13 +97,10 @@ pub(super) fn build_databases_batch_block(
     Ok(DataBlock::new(entries, num_rows))
 }
 
-fn default_const_entry(data_type: DataType, rows: usize) -> BlockEntry {
-    let scalar = Scalar::default_value(&data_type);
-    BlockEntry::new_const_column(data_type, scalar, rows)
-}
-
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::BlockEntry;
+
     use super::*;
     use crate::databases_table::DatabasesTableWithoutHistory;
 

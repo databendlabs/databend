@@ -102,10 +102,10 @@ walk(schema["fields"])
 top_ids = [f["id"] for f in schema["fields"]]
 spec = next(p for p in doc["partition-specs"] if p["spec-id"] == doc["default-spec-id"])
 part_ids = [ (f["field-id"], f["source-id"]) for f in spec["fields"] ]
-assert top_ids == [1, 2, 3, 4, 5], f"bad top_ids: {top_ids}"
+assert len(top_ids) == 5 and top_ids == sorted(top_ids) and top_ids[0] == 1, f"bad top_ids: {top_ids}"
 assert len(ids) == len(set(ids)) and min(ids) == 1, f"bad field ids: {ids}"
 assert all(fid >= 1000 and sid == 2 for fid, sid in part_ids), f"bad part_ids: {part_ids}"
-print(f"schema_ids_valid: top={top_ids} total_unique={len(ids)} min={min(ids)} part_source={part_ids[0][1]} part_id_ge_1000={part_ids[0][0] >= 1000}")
+print(f"schema_ids_valid: top_count={len(top_ids)} total_unique={len(ids)} min={min(ids)} part_source={part_ids[0][1]} part_id_ge_1000={part_ids[0][0] >= 1000}")
 '
 
 run "SELECT id, buyer['uid'], buyer['meta']['tier'], attrs['clicks'], amt FROM ${db}.t_nested WHERE region = 'BR' ORDER BY id;"

@@ -66,6 +66,8 @@ mod user_functions_table;
 mod users_table;
 mod util;
 mod virtual_columns_table;
+mod visibility;
+mod work_queue;
 mod zero_table;
 
 pub use backtrace_table::BacktraceTable;

@@ -28,6 +28,9 @@ statement ok
 DROP TABLE IF EXISTS t_nested_part;
 
 statement ok
+DROP TABLE IF EXISTS t_tuple_stats;
+
+statement ok
 DROP TABLE IF EXISTS t_multi_manifest;
 
 # ============================================================================
@@ -140,6 +143,22 @@ SELECT region, sum(amt) FROM t_nested_part GROUP BY region;
 AR 88.50
 BR 316.00
 
+# Leaf-spaced top-level Iceberg IDs must prevent an all-NULL trailing column's statistics
+# from colliding with a preceding tuple's inner child (`RuleFoldCountAggregate` on `COUNT(s['b'])`).
+statement ok
+CREATE TABLE t_tuple_stats (
+    s Tuple(a INT, b INT NULL) NOT NULL,
+    tail INT NULL
+);
+
+statement ok
+INSERT INTO t_tuple_stats VALUES ((1, 10), NULL), ((2, 20), NULL);
+
+query II
+SELECT count(s['b']), count(tail) FROM t_tuple_stats;
+----
+2 0
+
 # ============================================================================
 # 3. Multi-manifest concurrent IcebergStatistics::parse_snapshot + bounds pruning
 #    (10 sequential commits -> 10 Avro manifests, 20 data files, 100 rows)
@@ -210,6 +229,9 @@ DROP TABLE t_fanout_24;
 
 statement ok
 DROP TABLE t_nested_part;
+
+statement ok
+DROP TABLE t_tuple_stats;
 
 statement ok
 DROP TABLE t_multi_manifest;

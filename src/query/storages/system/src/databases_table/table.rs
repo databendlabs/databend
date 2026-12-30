@@ -19,7 +19,6 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::DistributionLevel;
@@ -44,7 +43,7 @@ use databend_common_pipeline::sources::EmptySource;
 
 use super::source::DatabasesScanPlan;
 use super::source::DatabasesTableSource;
-use crate::table::SystemTablePart;
+use crate::table::single_system_partition;
 use crate::util::extract_leveled_strings;
 use crate::util::generate_default_catalog_meta;
 
@@ -174,12 +173,7 @@ impl<const WITH_HISTORY: bool> Table for DatabasesTable<WITH_HISTORY> {
         _push_downs: Option<PushDownInfo>,
         _dry_run: bool,
     ) -> Result<(PartStatistics, Partitions)> {
-        Ok((
-            PartStatistics::default(),
-            Partitions::create(PartitionsShuffleKind::Seq, vec![Arc::new(Box::new(
-                SystemTablePart,
-            ))]),
-        ))
+        Ok(single_system_partition())
     }
 
     fn read_data(

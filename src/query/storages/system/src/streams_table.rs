@@ -57,18 +57,18 @@ use log::warn;
 
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
-use crate::util::MAX_OWNERSHIP_KEYS_PER_REQUEST;
 use crate::util::NameFilter;
-use crate::util::VisibilityStrategy;
 use crate::util::disable_catalog_refresh;
 use crate::util::extract_leveled_strings;
-use crate::util::filter_visible_tables;
 use crate::util::generate_default_catalog_meta;
-use crate::util::is_database_visible;
 use crate::util::is_projected;
-use crate::util::list_visible_tables;
 use crate::util::prefilter_rows;
-use crate::util::visibility_strategy;
+use crate::visibility::MAX_OWNERSHIP_KEYS_PER_REQUEST;
+use crate::visibility::VisibilityStrategy;
+use crate::visibility::filter_visible_tables;
+use crate::visibility::is_database_visible;
+use crate::visibility::list_visible_tables;
+use crate::visibility::visibility_strategy;
 
 pub type FullStreamsTable = StreamsTable<true>;
 pub type TerseStreamsTable = StreamsTable<false>;

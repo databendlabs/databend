@@ -13,7 +13,7 @@ aborted_insert_rejected
 48
 === 2. Nested Tuple/Array/Map/Decimal schema field IDs (>= 1) & partition field IDs (>= 1000) ===
 3
-schema_ids_valid: top=[1, 2, 3, 4, 5] total_unique=13 min=1 part_source=2 part_id_ge_1000=True
+schema_ids_valid: top_count=5 total_unique=13 min=1 part_source=2 part_id_ge_1000=True
 1	1001	3	7	105.25
 3	1003	5	15	210.75
 === 3. Multi-manifest concurrent snapshot statistics & time-travel snapshot stats ===

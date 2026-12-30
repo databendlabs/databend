@@ -173,7 +173,7 @@ impl IcebergStatistics {
             let concurrency = MANIFEST_LOAD_CONCURRENCY.min(manifest_entries.len()).max(1);
             let file_io = table.file_io().clone();
 
-            let loaded_manifests = stream::iter(manifest_entries)
+            let mut manifest_stream = stream::iter(manifest_entries)
                 .map(|manifest_file| {
                     let file_io = file_io.clone();
                     async move {
@@ -182,11 +182,10 @@ impl IcebergStatistics {
                         })
                     }
                 })
-                .buffer_unordered(concurrency)
-                .try_collect::<Vec<_>>()
-                .await?;
+                .buffer_unordered(concurrency);
 
-            for manifest in loaded_manifests {
+            // Aggregate each manifest as it arrives instead of retaining all decoded manifests.
+            while let Some(manifest) = manifest_stream.try_next().await? {
                 for entry in manifest.entries() {
                     if entry.status() == ManifestStatus::Deleted {
                         continue;
@@ -237,8 +236,37 @@ impl IcebergStatistics {
                 }
             }
 
+            let table_schema = IcebergTable::get_schema(&table)?;
+            let mut tuple_leaf_ids = std::collections::HashSet::new();
+            for f in table_schema.fields() {
+                if matches!(
+                    f.data_type().remove_nullable(),
+                    databend_common_expression::TableDataType::Tuple { .. }
+                ) {
+                    let span = f.data_type().num_leaf_columns() as u32;
+                    for offset in 0..span {
+                        if let Some(id) = f.column_id.checked_add(offset) {
+                            tuple_leaf_ids.insert(id);
+                        }
+                    }
+                }
+            }
+
             let mut computed_statistics = HashMap::new();
-            for field in IcebergTable::get_schema(&table)?.fields() {
+            for field in table_schema.fields() {
+                // Iceberg manifests only record column statistics for primitive fields, and
+                // `Metadata::add_table` derives `field.column_id .. field.column_id + span` for
+                // `Tuple` children; skip non-primitive containers and any colliding IDs.
+                if tuple_leaf_ids.contains(&field.column_id)
+                    || matches!(
+                        field.data_type().remove_nullable(),
+                        databend_common_expression::TableDataType::Tuple { .. }
+                            | databend_common_expression::TableDataType::Array(_)
+                            | databend_common_expression::TableDataType::Map(_)
+                    )
+                {
+                    continue;
+                }
                 // A column that the scanned snapshot does not know about has no files in it, so
                 // it can only report nulls. Lookups stay on the field id, which both schemas share.
                 let known_in_snapshot = snapshot_schema
@@ -269,15 +297,10 @@ impl IcebergStatistics {
             }
 
             statistics.computed_statistics = computed_statistics;
-            Ok::<IcebergStatistics, ErrorCode>(statistics)
+            Ok(statistics)
         };
 
-        match GlobalQueryRuntime::try_instance() {
-            Some(rt) => rt.runtime().spawn(fut).await.map_err(|err| {
-                ErrorCode::Internal(format!("Iceberg parse_snapshot task failed: {err}"))
-            })?,
-            None => fut.await,
-        }
+        GlobalQueryRuntime::run("IcebergStatistics::parse_snapshot", fut).await
     }
 }
 

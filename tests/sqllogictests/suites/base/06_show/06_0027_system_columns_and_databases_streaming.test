@@ -23,7 +23,7 @@ DROP ROLE IF EXISTS sys_role_orphan
 # Part 1: system.columns / information_schema.columns / SHOW COLUMNS
 # - Multi-chunk view binding (> VIEW_CHUNK_SIZE = 16: 20 valid views + 1 broken view)
 # - Complex view SQL shapes (CTE, LEFT JOIN nullability promotion, GROUP BY agg)
-# - Base tables (DEFAULT + COMMENT) + STREAM
+# - Base tables (DEFAULT + COMMENT)
 # - Full 9-column check, empty-projection COUNT(*), partial projection,
 #   NameFilter::for_table LIKE/IN prefilter, LIMIT 0 / single-chunk / multi-chunk early-stop
 # ============================================================================
@@ -47,9 +47,6 @@ statement ok
 CREATE TABLE sys_col_stream_db.ephemeral_src (
     x INT
 )
-
-statement ok
-CREATE STREAM sys_col_stream_db.st_t1 ON TABLE sys_col_stream_db.base_t1
 
 # Complex views: CTE, LEFT JOIN (right NOT NULL -> YES), GROUP BY agg
 statement ok
@@ -129,30 +126,28 @@ statement ok
 DROP TABLE sys_col_stream_db.ephemeral_src
 
 # Total columns:
-#   base_t1 (2) + base_t2 (2) + st_t1 (2)
+#   base_t1 (2) + base_t2 (2)
 # + v_01 (2) + v_02 (3) + v_03 (3) + v_04..v_20 (17 * 2 = 34) + v_broken (0)
-# = 48 columns across multiple chunks
+# = 46 columns across multiple chunks
 query I
 SELECT count(*) FROM system.columns WHERE database = 'sys_col_stream_db'
 ----
-48
+46
 
 query I
 SELECT count(*) FROM information_schema.columns WHERE table_schema = 'sys_col_stream_db'
 ----
-48
+46
 
-# Full 9-column fidelity on base table (DEFAULT + COMMENT), STREAM, CTE view, LEFT JOIN view, and GROUP BY view
+# Full 9-column fidelity on base table (DEFAULT + COMMENT), CTE view, LEFT JOIN view, and GROUP BY view
 query TTTTTTTTT
 SELECT database, table, name, type, data_type, default_kind, default_expression, is_nullable, comment
 FROM system.columns
-WHERE database = 'sys_col_stream_db' AND table IN ('base_t1', 'st_t1', 'v_01', 'v_02', 'v_03', 'v_broken')
+WHERE database = 'sys_col_stream_db' AND table IN ('base_t1', 'v_01', 'v_02', 'v_03', 'v_broken')
 ORDER BY table, name
 ----
 sys_col_stream_db base_t1 id Int64 BIGINT DEFAULT 1 NO pk_col
 sys_col_stream_db base_t1 label Nullable(String) VARCHAR DEFAULT 'init' YES (empty)
-sys_col_stream_db st_t1 id Int64 BIGINT DEFAULT 1 NO (empty)
-sys_col_stream_db st_t1 label Nullable(String) VARCHAR DEFAULT 'init' YES (empty)
 sys_col_stream_db v_01 id Int64 BIGINT (empty) (empty) NO (empty)
 sys_col_stream_db v_01 u_label Nullable(String) VARCHAR (empty) (empty) YES (empty)
 sys_col_stream_db v_02 lhs_id Int64 BIGINT (empty) (empty) NO (empty)

@@ -13,14 +13,12 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_base::base::Progress;
-use databend_common_base::base::ProgressValues;
-use databend_common_base::runtime::profile::Profile;
-use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table_context::TableContext;
@@ -44,6 +42,7 @@ use log::warn;
 use super::block_builder::DatabaseRow;
 use super::block_builder::build_databases_batch_block;
 use super::table::DatabasesTable;
+use crate::table::record_system_scan_block;
 
 const BATCH_SIZE: usize = 1024;
 
@@ -173,7 +172,7 @@ impl<const WITH_HISTORY: bool> DatabasesTableSource<WITH_HISTORY> {
             } else {
                 for (catalog, dbs) in catalog_dbs {
                     let mut catalog_db_ids = Vec::new();
-                    let mut catalog_db_names = Vec::new();
+                    let mut catalog_db_names = BTreeSet::new();
                     let ctl = self.ctx.get_catalog(catalog).await?;
                     catalog_db_names.extend(
                         dbs.iter()
@@ -365,26 +364,7 @@ impl<const WITH_HISTORY: bool> Processor for DatabasesTableSource<WITH_HISTORY> 
             return Ok(());
         }
 
-        #[cfg(debug_assertions)]
-        {
-            use databend_common_expression::types::DataType;
-            let data_types: Vec<DataType> = block.columns().iter().map(|v| v.data_type()).collect();
-            let schema_types: Vec<DataType> = self
-                .schema
-                .fields()
-                .iter()
-                .map(|f| f.data_type().into())
-                .collect();
-            assert_eq!(data_types, schema_types);
-        }
-
-        let bytes = block.memory_size();
-        self.scan_progress.incr(&ProgressValues {
-            rows: block.num_rows(),
-            bytes,
-        });
-        Profile::record_usize_profile(ProfileStatisticsName::ScanBytes, bytes);
-
+        record_system_scan_block(&self.schema, &self.scan_progress, &block);
         self.state = SourceState::PushOutput(block);
         Ok(())
     }

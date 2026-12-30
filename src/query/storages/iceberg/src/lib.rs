@@ -27,13 +27,11 @@ mod iceberg_inspect;
 mod parquet_schema;
 mod partition;
 mod predicate;
+mod schema;
 mod statistics;
 mod storage_policy;
 pub mod table;
 
-pub use append::IcebergCommitSink;
-pub use append::IcebergDataFileMeta;
-pub use append::IcebergDataFileWriter;
 pub use catalog::ICEBERG_CATALOG;
 pub use catalog::IcebergMutableCatalog;
 pub use catalog::IcebergMutableCreator;

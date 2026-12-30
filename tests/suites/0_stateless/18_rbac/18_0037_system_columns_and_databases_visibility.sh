@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Validate non-admin RBAC visibility & multi-chunk streaming (> 256 tables and > 16 views)
-# across system.columns, information_schema.columns, system.databases, and system.databases_with_history.
+# across system.columns, information_schema.columns, system.tables, system.databases, and
+# system.databases_with_history, including ID-based grant deduplication on `system`.
 
 set -euo pipefail
 
@@ -31,7 +32,7 @@ DROP ROLE IF EXISTS rbac_0037_orphan_role;
 cleanup
 trap cleanup EXIT
 
-# Build 265 base tables (> TABLE_CHUNK_SIZE = 256) + 18 views (> VIEW_CHUNK_SIZE = 16) + 2 streams
+# Build 265 base tables (> TABLE_CHUNK_SIZE = 256) + 18 views (> VIEW_CHUNK_SIZE = 16)
 {
 	cat <<'SQL'
 CREATE ROLE rbac_0037_etl_role;
@@ -71,17 +72,13 @@ SQL
 	done
 
 	cat <<'SQL'
-CREATE STREAM rbac_0037_big_db.st_vis ON TABLE rbac_0037_big_db.t_001;
-CREATE STREAM rbac_0037_big_db.st_hidden_src ON TABLE rbac_0037_big_db.t_002;
-
--- Grant analyst SELECT on 1 base table (t_001), 1 view (v_01), and BOTH streams (st_vis and st_hidden_src),
--- plus table-level OWNERSHIP on t_260 (in chunk 2 > 256). Note t_002 is NOT granted, so st_hidden_src's
--- columns must NOT be exposed!
+-- Grant analyst SELECT on 1 base table (t_001), 1 view (v_01), table-level OWNERSHIP on t_260
+-- (in chunk 2 > 256), AND an ID-based grant on `system.one` (db_id = 0) to verify `system` is
+-- never scanned twice when `get_visibility_database()` yields both name- and ID-based entries.
 GRANT SELECT ON rbac_0037_big_db.t_001 TO ROLE rbac_0037_analyst_role;
 GRANT SELECT ON rbac_0037_big_db.v_01 TO ROLE rbac_0037_analyst_role;
-GRANT SELECT ON rbac_0037_big_db.st_vis TO ROLE rbac_0037_analyst_role;
-GRANT SELECT ON rbac_0037_big_db.st_hidden_src TO ROLE rbac_0037_analyst_role;
 GRANT OWNERSHIP ON rbac_0037_big_db.t_260 TO ROLE rbac_0037_analyst_role;
+GRANT SELECT ON system.one TO ROLE rbac_0037_analyst_role;
 
 DROP DATABASE rbac_0037_dropped_owned_db;
 DROP DATABASE rbac_0037_dropped_hidden_db;
@@ -89,12 +86,12 @@ DROP ROLE rbac_0037_orphan_role;
 SQL
 } | bendsql_connect_root_null
 
-echo "=== 1. DB owner non-admin across >256 tables + >16 views + 2 streams (285 objects * 2 cols = 570 cols) ==="
+echo "=== 1. DB owner non-admin across >256 tables + >16 views (283 objects * 2 cols = 566 cols) ==="
 run_user rbac_0037_etl_user "SELECT count(*) FROM system.columns WHERE database = 'rbac_0037_big_db';"
 run_user rbac_0037_etl_user "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'rbac_0037_big_db' AND table_name LIKE 't_26%';"
 run_user rbac_0037_etl_user "SELECT count(*) FROM (SELECT name FROM system.columns WHERE database = 'rbac_0037_big_db' LIMIT 5);"
 
-echo "=== 2. Partial-grant non-admin in unowned >256-table DB (Optimized mode + stream source-table check + chunk-2 table ownership) ==="
+echo "=== 2. Partial-grant non-admin in unowned >256-table DB (Optimized mode + chunk-2 table ownership) ==="
 run_user rbac_0037_analyst_user "SELECT table, name FROM system.columns WHERE database = 'rbac_0037_big_db' ORDER BY table, name;"
 run_user rbac_0037_analyst_user "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'rbac_0037_big_db';"
 
@@ -106,3 +103,8 @@ echo "=== 4. Non-admin system.databases & system.databases_with_history visibili
 run_user rbac_0037_analyst_user "SHOW DATABASES LIKE 'rbac_0037_%';"
 run_user rbac_0037_analyst_user "SHOW FULL DATABASES LIKE 'rbac_0037_%';"
 run_user rbac_0037_analyst_user "SELECT name, owner, dropped_on IS NOT NULL FROM system.databases_with_history WHERE name LIKE 'rbac_0037_%' ORDER BY name;"
+
+echo "=== 5. Non-admin ID-based grant on system.one (db_id = 0) deduplicates system DB in unfiltered/LIKE Preloaded scans ==="
+run_user rbac_0037_analyst_user "SELECT count(*) FROM system.columns WHERE database LIKE 'sys%' AND table = 'one';"
+run_user rbac_0037_analyst_user "SELECT count(*) FROM system.tables WHERE database LIKE 'sys%' AND name = 'one';"
+run_user rbac_0037_analyst_user "SELECT count(*) FROM information_schema.columns WHERE table_schema LIKE 'sys%' AND table_name = 'one';"

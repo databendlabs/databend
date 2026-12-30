@@ -16,15 +16,15 @@ use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::utils::FromData;
+
+use crate::table::build_count_only_block;
+use crate::table::default_const_entry;
 
 pub(super) enum ResolvedTableColumns {
     Table {
@@ -216,22 +216,9 @@ pub(super) fn build_columns_batch_block(
     Ok(DataBlock::new(entries, emitted))
 }
 
-fn build_count_only_block(schema: &TableSchemaRef, rows: usize) -> DataBlock {
-    let entries = schema
-        .fields()
-        .iter()
-        .map(|field| default_const_entry(field.data_type().into(), rows))
-        .collect();
-    DataBlock::new(entries, rows)
-}
-
-fn default_const_entry(data_type: DataType, rows: usize) -> BlockEntry {
-    let scalar = Scalar::default_value(&data_type);
-    BlockEntry::new_const_column(data_type, scalar, rows)
-}
-
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::BlockEntry;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableSchemaRefExt;
     use databend_common_expression::types::NumberDataType;

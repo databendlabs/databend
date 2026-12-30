@@ -565,18 +565,13 @@ impl IcebergTable {
                 })
                 .collect();
 
-            Ok::<(PartStatistics, Partitions), ErrorCode>((
+            Ok((
                 PartStatistics::new_exact(read_rows, read_bytes, parts.len(), total_files),
                 Partitions::create(PartitionsShuffleKind::Mod, parts),
             ))
         };
 
-        match GlobalQueryRuntime::try_instance() {
-            Some(rt) => rt.runtime().spawn(plan_fut).await.map_err(|err| {
-                ErrorCode::Internal(format!("iceberg table scan plan task failed: {err}"))
-            })?,
-            None => plan_fut.await,
-        }
+        GlobalQueryRuntime::run("IcebergTable::do_read_partitions", plan_fut).await
     }
 
     fn projection_to_iceberg_select_fields(

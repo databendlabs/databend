@@ -18,12 +18,9 @@ use std::sync::Arc;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableStatistics;
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::BooleanType;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::number::UInt64Type;
@@ -34,6 +31,9 @@ use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_fuse::FuseTable;
 use databend_storages_common_table_meta::table::is_internal_opt_key;
+
+use crate::table::build_count_only_block;
+use crate::table::default_const_entry;
 
 pub(super) enum BatchOwners {
     None,
@@ -107,20 +107,6 @@ pub(super) fn build_batch_block(
             names,
         } => build_external_names_batch_block(schema, needed_cols, &catalog_name, &db_name, names),
     }
-}
-
-fn build_count_only_block(schema: &TableSchemaRef, rows: usize) -> DataBlock {
-    let entries = schema
-        .fields()
-        .iter()
-        .map(|field| default_const_entry(field.data_type().into(), rows))
-        .collect();
-    DataBlock::new(entries, rows)
-}
-
-fn default_const_entry(data_type: DataType, rows: usize) -> BlockEntry {
-    let scalar = Scalar::default_value(&data_type);
-    BlockEntry::new_const_column(data_type, scalar, rows)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -416,6 +402,7 @@ fn format_table_options(info: &databend_common_meta_app::schema::TableInfo) -> S
 mod tests {
     use std::collections::BTreeMap;
 
+    use databend_common_expression::BlockEntry;
     use databend_common_meta_app::schema::TableIdent;
     use databend_common_meta_app::schema::TableInfo;
     use databend_common_meta_app::schema::TableMeta;

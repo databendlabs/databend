@@ -18,27 +18,19 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_base::base::Progress;
-use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::GlobalQueryRuntime;
-use databend_common_base::runtime::profile::Profile;
-use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::database::TableInfoFilter;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::infer_table_schema;
-use databend_common_meta_app::principal::OwnershipObject;
-use databend_common_meta_app::principal::RoleInfo;
-use databend_common_meta_app::schema::CatalogType;
-use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::OutputPort;
@@ -50,41 +42,28 @@ use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_storages_stream::stream_table::StreamTable;
-use databend_common_users::GrantObjectVisibilityChecker;
-use databend_common_users::Object;
-use databend_common_users::TableVisibilityTarget;
-use databend_common_users::UserApiProvider;
-use databend_common_users::filter_db_tables_by_visibility;
-use databend_common_users::has_table_name_grants;
 use databend_common_users::is_invisible_history_table;
-use databend_common_users::is_role_owner;
+use futures::FutureExt;
 use log::warn;
-use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::block_builder::ReadyColumnsBatch;
 use super::block_builder::ResolvedTableColumns;
 use super::block_builder::build_columns_batch_block;
 use super::plan::ColumnsScanPlan;
+use crate::table::record_system_scan_block;
 use crate::util::NameFilter;
 use crate::util::disable_catalog_refresh;
-use crate::util::should_use_optimized_visibility_path;
+use crate::visibility::CatalogVisibility;
+use crate::visibility::should_use_optimized_visibility_path;
+use crate::work_queue::CatalogWorkItem;
+use crate::work_queue::CatalogWorkQueue;
+use crate::work_queue::clamp_catalog_workers;
 
 /// Base tables loaded per chunk (~256 * 20 = ~5,120 columns per DataBlock).
 const TABLE_CHUNK_SIZE: usize = 256;
 /// Views bound per chunk so `LIMIT 100` over 50k+ views stops after <= 16 view binds.
 const VIEW_CHUNK_SIZE: usize = 16;
-
-#[derive(Clone)]
-enum VisibilityMode {
-    NoCheck,
-    Preloaded(Arc<GrantObjectVisibilityChecker>),
-    Optimized {
-        grants_checker: Arc<GrantObjectVisibilityChecker>,
-        effective_roles: Arc<Vec<RoleInfo>>,
-        tenant: Tenant,
-    },
-}
 
 struct DbTask {
     catalog: Arc<dyn Catalog>,
@@ -116,31 +95,9 @@ enum ChunkTask {
     },
 }
 
-enum WorkItem {
-    Db(DbTask),
-    Chunk(ChunkTask),
-}
-
-enum InitState {
-    Uninitialized,
-    Initializing,
-    Ready,
-    Failed(ErrorCode),
-}
-
 struct RuntimeMeta {
-    visibility: VisibilityMode,
+    visibility: CatalogVisibility,
     table_names: Vec<String>,
-}
-
-struct QueueState {
-    init: InitState,
-    runtime: Option<Arc<RuntimeMeta>>,
-    pending_dbs: VecDeque<DbTask>,
-    pending_chunks: VecDeque<ChunkTask>,
-    active_db_listers: usize,
-    claimed_rows: usize,
-    generation: u64,
 }
 
 pub(super) struct ColumnsScanShared {
@@ -150,22 +107,7 @@ pub(super) struct ColumnsScanShared {
     pub(super) schema: TableSchemaRef,
     func_ctx: FunctionContext,
     pub(super) plan: ColumnsScanPlan,
-    state: Mutex<QueueState>,
-    watch_tx: watch::Sender<u64>,
-    watch_rx: watch::Receiver<u64>,
-}
-
-struct ActiveDbListerGuard<'a> {
-    shared: &'a ColumnsScanShared,
-}
-
-impl Drop for ActiveDbListerGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self.shared.state.lock();
-        state.active_db_listers = state.active_db_listers.saturating_sub(1);
-        state.generation = state.generation.wrapping_add(1);
-        let _ = self.shared.watch_tx.send(state.generation);
-    }
+    queue: Arc<CatalogWorkQueue<DbTask, ChunkTask, RuntimeMeta>>,
 }
 
 impl ColumnsScanShared {
@@ -176,8 +118,8 @@ impl ColumnsScanShared {
         func_ctx: FunctionContext,
         plan: ColumnsScanPlan,
     ) -> Arc<Self> {
-        let (watch_tx, watch_rx) = watch::channel(0u64);
         let tenant = ctx.get_tenant();
+        let queue = CatalogWorkQueue::new(plan.safe_limit);
         Arc::new(Self {
             ctx,
             tenant,
@@ -185,17 +127,7 @@ impl ColumnsScanShared {
             schema,
             func_ctx,
             plan,
-            state: Mutex::new(QueueState {
-                init: InitState::Uninitialized,
-                runtime: None,
-                pending_dbs: VecDeque::new(),
-                pending_chunks: VecDeque::new(),
-                active_db_listers: 0,
-                claimed_rows: 0,
-                generation: 0,
-            }),
-            watch_tx,
-            watch_rx,
+            queue,
         })
     }
 
@@ -214,14 +146,7 @@ impl ColumnsScanShared {
         {
             return Ok(1);
         }
-        let settings = self.ctx.get_settings();
-        let max_threads = (settings.get_max_threads()? as usize).max(1);
-        let db_concurrency = (settings.get_system_tables_count_db_concurrency()? as usize).max(1);
-        Ok(max_threads.min(db_concurrency).clamp(1, 16))
-    }
-
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.watch_rx.clone()
+        clamp_catalog_workers(&self.ctx)
     }
 
     fn name_filter(&self) -> Option<NameFilter<'_>> {
@@ -231,137 +156,25 @@ impl ColumnsScanShared {
             .map(|filter| NameFilter::for_table(filter, &self.func_ctx))
     }
 
-    fn claim_rows(&self, available: usize) -> usize {
-        let Some(limit) = self.plan.safe_limit else {
-            return available;
-        };
-        let mut state = self.state.lock();
-        let remaining = limit.saturating_sub(state.claimed_rows);
-        let claimed = available.min(remaining);
-        state.claimed_rows += claimed;
-        if state.claimed_rows >= limit {
-            state.pending_dbs.clear();
-            state.pending_chunks.clear();
-            state.generation = state.generation.wrapping_add(1);
-            let _ = self.watch_tx.send(state.generation);
-        }
-        claimed
-    }
-
-    fn limit_reached(state: &QueueState, safe_limit: Option<usize>) -> bool {
-        safe_limit.is_some_and(|limit| state.claimed_rows >= limit)
-    }
-
-    fn enqueue_chunks(&self, chunks: impl IntoIterator<Item = ChunkTask>) {
-        let mut state = self.state.lock();
-        if Self::limit_reached(&state, self.plan.safe_limit) {
-            return;
-        }
-        let mut added = false;
-        for chunk in chunks {
-            state.pending_chunks.push_back(chunk);
-            added = true;
-        }
-        if added {
-            state.generation = state.generation.wrapping_add(1);
-            let _ = self.watch_tx.send(state.generation);
-        }
-    }
-
-    async fn next_work(
-        &self,
-        watch_rx: &mut watch::Receiver<u64>,
-    ) -> Result<Option<(WorkItem, Arc<RuntimeMeta>)>> {
-        loop {
-            check_interrupt()?;
-            let mut should_init = false;
-            let mut should_wait = false;
-
-            {
-                let mut state = self.state.lock();
-                if Self::limit_reached(&state, self.plan.safe_limit) {
-                    return Ok(None);
-                }
-
-                match &state.init {
-                    InitState::Failed(err) => return Err(err.clone()),
-                    InitState::Uninitialized => {
-                        state.init = InitState::Initializing;
-                        should_init = true;
-                    }
-                    InitState::Initializing => {
-                        watch_rx.borrow_and_update();
-                        should_wait = true;
-                    }
-                    InitState::Ready => {
-                        let runtime = state
-                            .runtime
-                            .as_ref()
-                            .expect("runtime initialized when Ready")
-                            .clone();
-                        if let Some(chunk) = state.pending_chunks.pop_front() {
-                            return Ok(Some((WorkItem::Chunk(chunk), runtime)));
-                        }
-                        if let Some(db) = state.pending_dbs.pop_front() {
-                            state.active_db_listers += 1;
-                            return Ok(Some((WorkItem::Db(db), runtime)));
-                        }
-                        if state.active_db_listers == 0 {
-                            return Ok(None);
-                        }
-                        watch_rx.borrow_and_update();
-                        should_wait = true;
-                    }
-                }
-            }
-
-            if should_init {
-                match self.initialize().await {
-                    Ok((runtime, dbs)) => {
-                        let mut state = self.state.lock();
-                        state.runtime = Some(Arc::new(runtime));
-                        state.pending_dbs = dbs;
-                        state.init = InitState::Ready;
-                        state.generation = state.generation.wrapping_add(1);
-                        let _ = self.watch_tx.send(state.generation);
-                    }
-                    Err(err) => {
-                        let mut state = self.state.lock();
-                        state.init = InitState::Failed(err.clone());
-                        state.generation = state.generation.wrapping_add(1);
-                        let _ = self.watch_tx.send(state.generation);
-                        return Err(err);
-                    }
-                }
-                continue;
-            }
-
-            if should_wait {
-                let _ = watch_rx.changed().await;
-            }
-        }
-    }
-
-    async fn initialize(&self) -> Result<(RuntimeMeta, VecDeque<DbTask>)> {
+    async fn initialize(&self) -> Result<(RuntimeMeta, VecDeque<DbTask>, VecDeque<ChunkTask>)> {
         if self.plan.safe_limit == Some(0) {
             return Ok((
                 RuntimeMeta {
-                    visibility: VisibilityMode::NoCheck,
+                    visibility: CatalogVisibility::NoCheck,
                     table_names: Vec::new(),
                 },
+                VecDeque::new(),
                 VecDeque::new(),
             ));
         }
 
-        let catalog_mgr = CatalogManager::instance();
-        let catalog = catalog_mgr
+        let catalog = CatalogManager::instance()
             .get_catalog(
                 self.tenant.tenant_name(),
                 &self.catalog_name,
                 self.ctx.session_state()?,
             )
             .await?;
-
         let refresh = self.ctx.get_settings().get_enable_table_schema_refresh()?;
         let catalog = if refresh {
             catalog
@@ -370,48 +183,28 @@ impl ColumnsScanShared {
         };
         let ctl_name = catalog.name();
 
-        let visibility = if catalog.is_external() {
-            VisibilityMode::NoCheck
-        } else {
-            let grants_checker = self.ctx.get_visibility_checker(true, Object::All).await?;
-            if grants_checker.has_global_db_table_privilege() {
-                VisibilityMode::NoCheck
-            } else {
-                let bounded_filter = should_use_optimized_visibility_path(
-                    self.plan.db_names.len(),
-                    self.plan.table_names.len(),
-                );
-                let effective_roles = self.ctx.get_all_effective_roles().await?;
-                let can_use_optimized = bounded_filter
-                    && !self.ctx.ownerships_listed()
-                    && !has_table_name_grants(&self.ctx.get_current_user()?, &effective_roles);
-                if can_use_optimized {
-                    VisibilityMode::Optimized {
-                        grants_checker,
-                        effective_roles: Arc::new(effective_roles),
-                        tenant: self.tenant.clone(),
-                    }
-                } else {
-                    let checker = self.ctx.get_visibility_checker(false, Object::All).await?;
-                    VisibilityMode::Preloaded(checker)
-                }
-            }
-        };
+        let bounded_filter = should_use_optimized_visibility_path(
+            self.plan.db_names.len(),
+            self.plan.table_names.len(),
+        );
+        let visibility =
+            CatalogVisibility::resolve(&self.ctx, &catalog, bounded_filter, true).await?;
 
-        let dbs = self
-            .resolve_databases(&catalog, &ctl_name, &visibility)
+        let dbs = visibility
+            .resolve_databases(
+                &self.ctx,
+                &catalog,
+                &self.tenant,
+                &ctl_name,
+                &self.plan.db_names,
+                false,
+            )
             .await?;
         let mut db_tasks = VecDeque::with_capacity(dbs.len());
         for db in dbs {
             let db_id = db.get_db_info().database_id.db_id;
             let db_name = db.name().to_string();
-            let db_visible = match &visibility {
-                VisibilityMode::NoCheck | VisibilityMode::Optimized { .. } => true,
-                VisibilityMode::Preloaded(checker) => {
-                    checker.check_database_visibility(&ctl_name, &db_name, db_id)
-                }
-            };
-            if db_visible {
+            if visibility.is_database_visible(&ctl_name, &db_name, db_id) {
                 db_tasks.push_back(DbTask {
                     catalog: catalog.clone(),
                     catalog_name: ctl_name.clone(),
@@ -429,71 +222,8 @@ impl ColumnsScanShared {
                 table_names,
             },
             db_tasks,
+            VecDeque::new(),
         ))
-    }
-
-    async fn resolve_databases(
-        &self,
-        catalog: &Arc<dyn Catalog>,
-        ctl_name: &str,
-        visibility: &VisibilityMode,
-    ) -> Result<Vec<Arc<dyn Database>>> {
-        if !self.plan.db_names.is_empty() {
-            let idents: Vec<DatabaseNameIdent> = self
-                .plan
-                .db_names
-                .iter()
-                .map(|name| DatabaseNameIdent::new(&self.tenant, name))
-                .collect();
-            return match catalog.mget_databases(&self.tenant, &idents).await {
-                Ok(dbs) => Ok(dbs),
-                Err(err) if catalog.is_external() => {
-                    warn!("Get databases failed on catalog {}: {}", ctl_name, err);
-                    Ok(Vec::new())
-                }
-                Err(err) => Err(err),
-            };
-        }
-
-        let default_catalog = catalog.info().catalog_type() == CatalogType::Default;
-        if default_catalog {
-            if let VisibilityMode::Preloaded(checker) = visibility {
-                if let Some(catalog_dbs) = checker.get_visibility_database() {
-                    let mut final_dbs = Vec::new();
-                    for (vis_ctl_name, dbs) in catalog_dbs {
-                        if ctl_name == vis_ctl_name {
-                            let mut db_names: Vec<String> = dbs
-                                .iter()
-                                .filter_map(|(name, _)| (*name).map(str::to_string))
-                                .collect();
-                            let db_ids: Vec<u64> =
-                                dbs.iter().filter_map(|(_, id)| (*id).copied()).collect();
-                            if !db_ids.is_empty() {
-                                match catalog
-                                    .mget_database_names_by_ids(&self.tenant, &db_ids)
-                                    .await
-                                {
-                                    Ok(resolved) => {
-                                        db_names.extend(resolved.into_iter().flatten());
-                                    }
-                                    Err(_) => {
-                                        warn!("Failed to get database name by id: {}", ctl_name);
-                                    }
-                                }
-                            }
-                            let idents: Vec<DatabaseNameIdent> = db_names
-                                .iter()
-                                .map(|name| DatabaseNameIdent::new(&self.tenant, name))
-                                .collect();
-                            final_dbs.extend(catalog.mget_databases(&self.tenant, &idents).await?);
-                        }
-                    }
-                    return Ok(final_dbs);
-                }
-            }
-        }
-
-        catalog.list_databases(&self.tenant).await
     }
 
     async fn process_db_task(
@@ -501,8 +231,6 @@ impl ColumnsScanShared {
         db_task: DbTask,
         runtime: &RuntimeMeta,
     ) -> Result<Option<ReadyColumnsBatch>> {
-        let _guard = ActiveDbListerGuard { shared: self };
-
         // 1. Explicit table name filter path.
         if !runtime.table_names.is_empty() {
             let tables = match db_task
@@ -519,13 +247,14 @@ impl ColumnsScanShared {
                     return Ok(None);
                 }
             };
-            let visible = self
-                .filter_visible_loaded_tables(
+            let visible = runtime
+                .visibility
+                .filter_loaded_tables(
                     &db_task.catalog_name,
                     &db_task.db_name,
                     db_task.db_id,
+                    TableInfoFilter::All,
                     tables,
-                    runtime,
                 )
                 .await?;
             return self
@@ -547,25 +276,10 @@ impl ColumnsScanShared {
                     return Ok(None);
                 }
                 let db_owned_in_optimized = if ids.len() > TABLE_CHUNK_SIZE {
-                    match &runtime.visibility {
-                        VisibilityMode::Optimized {
-                            effective_roles,
-                            tenant,
-                            ..
-                        } => {
-                            let db_ownership = UserApiProvider::instance()
-                                .get_ownership(tenant, &OwnershipObject::Database {
-                                    catalog_name: db_task.catalog_name.clone(),
-                                    db_id: db_task.db_id,
-                                })
-                                .await?;
-                            Some(
-                                db_ownership
-                                    .is_some_and(|o| is_role_owner(Some(&o.role), effective_roles)),
-                            )
-                        }
-                        _ => None,
-                    }
+                    runtime
+                        .visibility
+                        .check_db_owned_in_optimized(&db_task.catalog_name, db_task.db_id)
+                        .await?
                 } else {
                     None
                 };
@@ -589,7 +303,7 @@ impl ColumnsScanShared {
                     });
                 }
                 if !rest_chunks.is_empty() {
-                    self.enqueue_chunks(rest_chunks);
+                    self.queue.enqueue_chunks(rest_chunks);
                 }
 
                 return self
@@ -631,13 +345,14 @@ impl ColumnsScanShared {
                 return Ok(None);
             }
         };
-        let visible = self
-            .filter_visible_loaded_tables(
+        let visible = runtime
+            .visibility
+            .filter_loaded_tables(
                 &db_task.catalog_name,
                 &db_task.db_name,
                 db_task.db_id,
+                TableInfoFilter::All,
                 tables,
-                runtime,
             )
             .await?;
         self.split_and_resolve_tables(
@@ -674,15 +389,9 @@ impl ColumnsScanShared {
             }
         }
 
-        ids = self
-            .filter_visible_ids(
-                &catalog_name,
-                &db_name,
-                db_id,
-                ids,
-                db_owned_in_optimized,
-                runtime,
-            )
+        ids = runtime
+            .visibility
+            .filter_table_ids(&catalog_name, &db_name, db_id, ids, db_owned_in_optimized)
             .await?;
         if ids.is_empty() {
             return Ok(None);
@@ -698,175 +407,6 @@ impl ColumnsScanShared {
 
         self.split_and_resolve_tables(&catalog, &catalog_name, &db_name, tables, runtime)
             .await
-    }
-
-    async fn filter_visible_ids(
-        &self,
-        catalog_name: &str,
-        db_name: &str,
-        db_id: u64,
-        mut ids: Vec<(String, u64)>,
-        db_owned_in_optimized: Option<bool>,
-        runtime: &RuntimeMeta,
-    ) -> Result<Vec<(String, u64)>> {
-        match &runtime.visibility {
-            VisibilityMode::NoCheck => Ok(ids),
-            VisibilityMode::Preloaded(checker) => {
-                ids.retain(|(name, id)| {
-                    checker.check_table_visibility(catalog_name, db_name, name, db_id, *id)
-                });
-                Ok(ids)
-            }
-            VisibilityMode::Optimized {
-                grants_checker,
-                effective_roles,
-                tenant,
-            } => {
-                if db_owned_in_optimized == Some(true) {
-                    return Ok(ids);
-                }
-                let targets: Vec<TableVisibilityTarget> = ids
-                    .iter()
-                    .map(|(name, id)| TableVisibilityTarget {
-                        table_name: name.as_str(),
-                        table_id: *id,
-                    })
-                    .collect();
-
-                let visible_indices = if db_owned_in_optimized == Some(false) {
-                    Self::filter_table_owners_only(
-                        grants_checker,
-                        effective_roles,
-                        tenant,
-                        catalog_name,
-                        db_name,
-                        db_id,
-                        &targets,
-                    )
-                    .await?
-                } else {
-                    filter_db_tables_by_visibility(
-                        grants_checker,
-                        effective_roles,
-                        tenant,
-                        catalog_name,
-                        db_name,
-                        db_id,
-                        &targets,
-                    )
-                    .await?
-                };
-
-                Ok(visible_indices
-                    .into_iter()
-                    .map(|i| std::mem::take(&mut ids[i]))
-                    .collect())
-            }
-        }
-    }
-
-    async fn filter_table_owners_only(
-        checker: &GrantObjectVisibilityChecker,
-        effective_roles: &[RoleInfo],
-        tenant: &Tenant,
-        catalog_name: &str,
-        db_name: &str,
-        db_id: u64,
-        targets: &[TableVisibilityTarget<'_>],
-    ) -> Result<Vec<usize>> {
-        let mut visible = Vec::with_capacity(targets.len());
-        let mut unresolved = Vec::new();
-        for (idx, t) in targets.iter().enumerate() {
-            if checker.check_table_visibility(
-                catalog_name,
-                db_name,
-                t.table_name,
-                db_id,
-                t.table_id,
-            ) {
-                visible.push(idx);
-            } else {
-                unresolved.push(idx);
-            }
-        }
-        if unresolved.is_empty() {
-            return Ok(visible);
-        }
-
-        let user_api = UserApiProvider::instance();
-        for batch in unresolved.chunks(databend_common_users::MGET_OWNERSHIP_BATCH_SIZE) {
-            let objects: Vec<OwnershipObject> = batch
-                .iter()
-                .map(|&idx| OwnershipObject::Table {
-                    catalog_name: catalog_name.to_string(),
-                    db_id,
-                    table_id: targets[idx].table_id,
-                })
-                .collect();
-            let ownerships = user_api.mget_ownerships(tenant, &objects).await?;
-            for (&idx, ownership) in batch.iter().zip(ownerships) {
-                if let Some(owner) = ownership
-                    && is_role_owner(Some(&owner.role), effective_roles)
-                {
-                    visible.push(idx);
-                }
-            }
-        }
-        visible.sort_unstable();
-        Ok(visible)
-    }
-
-    async fn filter_visible_loaded_tables(
-        &self,
-        catalog_name: &str,
-        db_name: &str,
-        db_id: u64,
-        mut tables: Vec<Arc<dyn Table>>,
-        runtime: &RuntimeMeta,
-    ) -> Result<Vec<Arc<dyn Table>>> {
-        tables.retain(|t| !is_invisible_history_table(catalog_name, db_name, t.name()));
-        if tables.is_empty() {
-            return Ok(tables);
-        }
-        match &runtime.visibility {
-            VisibilityMode::NoCheck => Ok(tables),
-            VisibilityMode::Preloaded(checker) => {
-                tables.retain(|t| {
-                    checker.check_table_visibility(
-                        catalog_name,
-                        db_name,
-                        t.name(),
-                        db_id,
-                        t.get_id(),
-                    )
-                });
-                Ok(tables)
-            }
-            VisibilityMode::Optimized {
-                grants_checker,
-                effective_roles,
-                tenant,
-            } => {
-                let targets: Vec<TableVisibilityTarget> = tables
-                    .iter()
-                    .map(|t| TableVisibilityTarget {
-                        table_name: t.name(),
-                        table_id: t.get_id(),
-                    })
-                    .collect();
-                let visible = filter_db_tables_by_visibility(
-                    grants_checker,
-                    effective_roles,
-                    tenant,
-                    catalog_name,
-                    db_name,
-                    db_id,
-                    &targets,
-                )
-                .await?;
-                Ok(visible.into_iter().map(|i| tables[i].clone()).collect())
-            }
-        }
     }
 
     /// Split `tables` into bounded base/stream chunks (`TABLE_CHUNK_SIZE`) and view chunks
@@ -943,7 +483,7 @@ impl ColumnsScanShared {
         };
 
         if !extra_chunks.is_empty() {
-            self.enqueue_chunks(extra_chunks);
+            self.queue.enqueue_chunks(extra_chunks);
         }
 
         if let Some(non_views) = first_non_views {
@@ -953,7 +493,7 @@ impl ColumnsScanShared {
         }
         if let Some(view_batch) = first_views {
             return self
-                .resolve_views_chunk(db_name.to_string(), view_batch, runtime)
+                .resolve_views_chunk(db_name.to_string(), view_batch)
                 .await;
         }
         Ok(None)
@@ -1000,7 +540,7 @@ impl ColumnsScanShared {
         if total_cols == 0 {
             return Ok(None);
         }
-        let claimed = self.claim_rows(total_cols);
+        let claimed = self.queue.claim_rows(total_cols);
         if claimed == 0 {
             return Ok(None);
         }
@@ -1053,13 +593,14 @@ impl ColumnsScanShared {
 
         let mut visible = HashMap::new();
         for ((src_db_name, src_db_id), group) in groups {
-            let vis_sources = self
-                .filter_visible_loaded_tables(
+            let vis_sources = runtime
+                .visibility
+                .filter_loaded_tables(
                     catalog_name,
                     &src_db_name,
                     src_db_id,
+                    TableInfoFilter::All,
                     group.tables,
-                    runtime,
                 )
                 .await?;
             for source in vis_sources {
@@ -1078,36 +619,17 @@ impl ColumnsScanShared {
         &self,
         db_name: String,
         views: Vec<Arc<dyn Table>>,
-        _runtime: &RuntimeMeta,
     ) -> Result<Option<ReadyColumnsBatch>> {
         if views.is_empty() {
             return Ok(None);
         }
 
-        let bound_views = match GlobalQueryRuntime::try_instance() {
-            Some(rt) => {
-                let mut handles = Vec::with_capacity(views.len());
-                for table in views {
-                    let ctx = self.ctx.clone();
-                    handles.push(rt.runtime().spawn(bind_one_view(ctx, table)));
-                }
-                let mut results = Vec::with_capacity(handles.len());
-                for handle in handles {
-                    let item = handle.await.map_err(|err| {
-                        ErrorCode::Internal(format!("system.columns view bind task failed: {err}"))
-                    })??;
-                    results.push(item);
-                }
-                results
-            }
-            None => {
-                let mut results = Vec::with_capacity(views.len());
-                for table in views {
-                    results.push(bind_one_view(self.ctx.clone(), table).await?);
-                }
-                results
-            }
-        };
+        let ctx = self.ctx.clone();
+        let tasks: Vec<_> = views
+            .into_iter()
+            .map(|table| bind_one_view(ctx.clone(), table).boxed())
+            .collect();
+        let bound_views = GlobalQueryRuntime::run_all("system.columns::bind_view", tasks).await?;
 
         let mut resolved = Vec::with_capacity(bound_views.len());
         let mut total_cols = 0usize;
@@ -1125,7 +647,7 @@ impl ColumnsScanShared {
         if total_cols == 0 {
             return Ok(None);
         }
-        let claimed = self.claim_rows(total_cols);
+        let claimed = self.queue.claim_rows(total_cols);
         if claimed == 0 {
             return Ok(None);
         }
@@ -1178,7 +700,7 @@ impl ColumnsTableSource {
         output: Arc<OutputPort>,
         scan_progress: Arc<Progress>,
     ) -> Result<ProcessorPtr> {
-        let watch_rx = shared.subscribe();
+        let watch_rx = shared.queue.subscribe();
         Ok(ProcessorPtr::create(Box::new(Self {
             shared,
             watch_rx,
@@ -1251,27 +773,7 @@ impl Processor for ColumnsTableSource {
             return Ok(());
         }
 
-        #[cfg(debug_assertions)]
-        {
-            use databend_common_expression::types::DataType;
-            let data_types: Vec<DataType> = block.columns().iter().map(|v| v.data_type()).collect();
-            let schema_types: Vec<DataType> = self
-                .shared
-                .schema
-                .fields()
-                .iter()
-                .map(|f| f.data_type().into())
-                .collect();
-            assert_eq!(data_types, schema_types);
-        }
-
-        let bytes = block.memory_size();
-        self.scan_progress.incr(&ProgressValues {
-            rows: block.num_rows(),
-            bytes,
-        });
-        Profile::record_usize_profile(ProfileStatisticsName::ScanBytes, bytes);
-
+        record_system_scan_block(&self.shared.schema, &self.scan_progress, &block);
         self.state = SourceState::PushOutput(block);
         Ok(())
     }
@@ -1285,14 +787,26 @@ impl Processor for ColumnsTableSource {
                 return Ok(());
             }
 
-            let Some((work, runtime)) = self.shared.next_work(&mut self.watch_rx).await? else {
+            let shared = self.shared.clone();
+            let Some((work, runtime)) = self
+                .shared
+                .queue
+                .next_work(&mut self.watch_rx, move || {
+                    let shared = shared.clone();
+                    async move { shared.initialize().await }
+                })
+                .boxed()
+                .await?
+            else {
                 self.state = SourceState::Finished;
                 return Ok(());
             };
 
             let maybe_batch = match work {
-                WorkItem::Db(db_task) => self.shared.process_db_task(db_task, &runtime).await?,
-                WorkItem::Chunk(ChunkTask::TableIds {
+                CatalogWorkItem::Db(db_task, _guard) => {
+                    self.shared.process_db_task(db_task, &runtime).await?
+                }
+                CatalogWorkItem::Chunk(ChunkTask::TableIds {
                     catalog,
                     catalog_name,
                     db,
@@ -1314,7 +828,7 @@ impl Processor for ColumnsTableSource {
                         )
                         .await?
                 }
-                WorkItem::Chunk(ChunkTask::LoadedTables {
+                CatalogWorkItem::Chunk(ChunkTask::LoadedTables {
                     catalog,
                     catalog_name,
                     db_name,
@@ -1324,18 +838,16 @@ impl Processor for ColumnsTableSource {
                         .resolve_non_view_chunk(&catalog, &catalog_name, &db_name, tables, &runtime)
                         .await?
                 }
-                WorkItem::Chunk(ChunkTask::Views { db_name, views }) => {
-                    self.shared
-                        .resolve_views_chunk(db_name, views, &runtime)
-                        .await?
+                CatalogWorkItem::Chunk(ChunkTask::Views { db_name, views }) => {
+                    self.shared.resolve_views_chunk(db_name, views).await?
                 }
             };
 
-            if let Some(batch) = maybe_batch {
-                if batch.row_count > 0 {
-                    self.state = SourceState::BuildSync(batch);
-                    return Ok(());
-                }
+            if let Some(batch) = maybe_batch
+                && batch.row_count > 0
+            {
+                self.state = SourceState::BuildSync(batch);
+                return Ok(());
             }
         }
     }

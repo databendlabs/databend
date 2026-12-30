@@ -19,7 +19,6 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::DistributionLevel;
 use databend_common_catalog::table::Table;
@@ -42,7 +41,7 @@ use super::plan::ColumnsScanPlan;
 use super::source::ColumnsScanShared;
 use super::source::ColumnsTableSource;
 use crate::generate_default_catalog_meta;
-use crate::table::SystemTablePart;
+use crate::table::single_system_partition;
 
 pub struct ColumnsTable {
     table_info: TableInfo,
@@ -108,12 +107,7 @@ impl Table for ColumnsTable {
         _push_downs: Option<PushDownInfo>,
         _dry_run: bool,
     ) -> Result<(PartStatistics, Partitions)> {
-        Ok((
-            PartStatistics::default(),
-            Partitions::create(PartitionsShuffleKind::Seq, vec![Arc::new(Box::new(
-                SystemTablePart,
-            ))]),
-        ))
+        Ok(single_system_partition())
     }
 
     fn read_data(
