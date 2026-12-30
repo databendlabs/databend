@@ -390,15 +390,14 @@ impl InteractiveWorkerBase {
         let need_change = user_api
             .check_login_password(&tenant, identity.clone(), &user)
             .await?;
-        if need_change {
-            user.update_auth_need_change_password();
-        }
-
         let authed = user.auth_info.auth_mysql(&info.user_password, salt)?;
         user_api
             .update_user_login_result(tenant, identity, authed, &user)
             .await?;
         if authed {
+            if need_change {
+                user.update_auth_need_change_password();
+            }
             self.session.set_authed_user(user, None).await?;
         }
         Ok(authed)

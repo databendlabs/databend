@@ -172,13 +172,13 @@ impl UserApi for UserMgr {
     }
 
     #[async_backtrace::framed]
-    async fn update_user_with<F>(
+    async fn try_update_user_with<F>(
         &self,
         user: &UserIdentity,
         mut f: F,
     ) -> Result<Result<u64, UserUpdateError>, MetaError>
     where
-        F: FnMut(&mut UserInfo) + Send,
+        F: FnMut(&mut UserInfo) -> Result<bool, UserUpdateError> + Send,
     {
         const MAX_ATTEMPTS: usize = 8;
         let ident = self.user_ident(user);
@@ -200,7 +200,11 @@ impl UserApi for UserMgr {
                 break;
             }
 
-            f(&mut user_info);
+            match f(&mut user_info) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(seq)),
+                Err(err) => return Ok(Err(err)),
+            }
             match self.upsert_user_info(&user_info, seq).await? {
                 Err(UserUpdateError::Conflict(_)) => continue,
                 result => return Ok(result),

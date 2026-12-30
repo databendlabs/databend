@@ -21,6 +21,7 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_management::UserApi;
+use databend_common_management::UserUpdateError;
 use databend_common_management::errors::meta_service_error;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
@@ -592,15 +593,35 @@ impl UserApiProvider {
             return Ok(());
         }
 
-        self.update_user_once(&tenant, user, |ui| {
-            if authed {
-                ui.clear_login_fail_history()
-            } else {
-                ui.update_login_fail_history()
-            }
-        })
-        .await
-        .map_err(|e| e.add_message_back("(while update user login result)."))?;
+        self.user_api(&tenant)
+            .try_update_user_with(&user, |current| {
+                // The password check cannot be replayed on another account or after
+                // a change to the credentials or login policy used by the caller.
+                if current.stage_id != user_info.stage_id
+                    || current.created_on != user_info.created_on
+                    || current.auth_info != user_info.auth_info
+                    || current.password_update_on != user_info.password_update_on
+                    || current.option.password_policy() != user_info.option.password_policy()
+                    || current.option.network_policy() != user_info.option.network_policy()
+                    || current.option.disabled() != user_info.option.disabled()
+                    || (authed && current.lockout_time.is_some_and(|until| until > Utc::now()))
+                {
+                    return Err(UserUpdateError::Conflict(user.clone()));
+                }
+                if authed {
+                    if current.password_fails.is_empty() && current.lockout_time.is_none() {
+                        return Ok(false);
+                    }
+                    current.clear_login_fail_history();
+                } else {
+                    current.update_login_fail_history();
+                }
+                Ok(true)
+            })
+            .await
+            .map_err(meta_service_error)
+            .and_then(|result| result.map_err(ErrorCode::from))
+            .map_err(|e| e.add_message_back("(while update user login result)."))?;
         Ok(())
     }
 

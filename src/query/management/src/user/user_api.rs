@@ -65,10 +65,27 @@ pub trait UserApi: Sync + Send {
     async fn update_user_with<F>(
         &self,
         user: &UserIdentity,
+        mut f: F,
+    ) -> Result<Result<u64, UserUpdateError>, MetaError>
+    where
+        F: FnMut(&mut UserInfo) + Send,
+    {
+        self.try_update_user_with(user, |current| {
+            f(current);
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Like `update_user_with`, but the mutation can reject a stale snapshot with
+    /// an error, or return `Ok(false)` when the latest state needs no write.
+    async fn try_update_user_with<F>(
+        &self,
+        user: &UserIdentity,
         f: F,
     ) -> Result<Result<u64, UserUpdateError>, MetaError>
     where
-        F: FnMut(&mut UserInfo) + Send;
+        F: FnMut(&mut UserInfo) -> Result<bool, UserUpdateError> + Send;
 
     /// Update only at `seq`, or insert only if absent when `seq` is zero.
     async fn upsert_user_info(

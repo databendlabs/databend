@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use base64::engine::general_purpose;
 use base64::prelude::*;
 use databend_common_meta_app::principal::AuthInfo;
+use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserSetting;
 use databend_common_meta_app::principal::UserSettingValue;
@@ -32,6 +35,69 @@ use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_password_policy_logins() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let tenant = fixture.default_tenant();
+    fixture
+        .execute_command("CREATE PASSWORD POLICY concurrent_login_policy PASSWORD_MAX_RETRIES = 3")
+        .await?;
+    fixture
+        .execute_command(
+            "CREATE USER concurrent_login IDENTIFIED BY 'LoginTest123' \
+             WITH SET PASSWORD POLICY = 'concurrent_login_policy'",
+        )
+        .await?;
+
+    let auth = AuthMgr::instance();
+    let users = UserApiProvider::instance();
+    let identity = UserIdentity::new("concurrent_login", "%");
+    let credential = |password: &str| Credential::Password {
+        name: identity.username.clone(),
+        password: Some(password.as_bytes().to_vec()),
+        client_ip: None,
+    };
+    let mut session = TestFixture::create_dummy_session().await;
+    assert!(
+        auth.auth(&mut session, &credential("WrongTest123"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        users
+            .get_user(&tenant, identity.clone())
+            .await?
+            .password_fails
+            .len(),
+        1
+    );
+
+    const LOGINS: usize = 8;
+    let barrier = Arc::new(tokio::sync::Barrier::new(LOGINS));
+    let mut logins = Vec::with_capacity(LOGINS);
+    for _ in 0..LOGINS {
+        let mut session = TestFixture::create_dummy_session().await;
+        let auth = auth.clone();
+        let credential = credential("LoginTest123");
+        let barrier = barrier.clone();
+        logins.push(databend_common_base::runtime::spawn(async move {
+            barrier.wait().await;
+            auth.auth(&mut session, &credential).await
+        }));
+    }
+    for login in logins {
+        assert_eq!(login.await??, identity.username);
+    }
+    assert!(
+        users
+            .get_user(&tenant, identity)
+            .await?
+            .password_fails
+            .is_empty()
+    );
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct NonCustomClaims {

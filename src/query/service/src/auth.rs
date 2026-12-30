@@ -317,10 +317,6 @@ impl AuthMgr {
                 let need_change = UserApiProvider::instance()
                     .check_login_password(&tenant, identity.clone(), &user)
                     .await?;
-                if need_change {
-                    user.update_auth_need_change_password();
-                }
-
                 let authed = match &user.auth_info {
                     AuthInfo::None => Ok(()),
                     AuthInfo::Password {
@@ -350,7 +346,9 @@ impl AuthMgr {
                     .await?;
 
                 authed?;
-
+                if need_change {
+                    user.update_auth_need_change_password();
+                }
                 session.set_authed_user(user, None).await?;
                 Ok(name.to_string())
             }

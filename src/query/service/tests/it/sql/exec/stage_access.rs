@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::Utc;
+use concurrent_queue::ConcurrentQueue;
 use databend_common_base::runtime::CaptureLogSettings;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
@@ -49,6 +51,7 @@ use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_query;
 use databend_query::test_kits::set_meta_user;
 use futures_util::TryStreamExt;
+use log::LevelFilter;
 
 async fn query_error(fixture: &TestFixture, sql: &str) -> ErrorCode {
     let result = match fixture.execute_query(sql).await {
@@ -275,6 +278,56 @@ async fn test_drop_user_does_not_stat_listed_files() -> Result<()> {
     assert_eq!(fault.hits(), 0);
     fault.remove();
     assert!(!op.exists("nested/file.csv").await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_drop_user_logs_retired_stage_after_permanent_purge_failure() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("SET GLOBAL enable_stage_instance_id = 1")
+        .await?;
+    let tenant = fixture.default_tenant();
+    let users = UserApiProvider::instance();
+    let identity = UserIdentity::new("purge_failure", "%");
+    fixture
+        .execute_command("CREATE USER purge_failure IDENTIFIED BY 'password'")
+        .await?;
+    let user = users.get_meta_user(&tenant, identity.clone()).await?.data;
+    let id = user.stage_id.expect("an isolated user stage");
+    let stage = StageInfo::new_user_stage(&user.name, Some(id));
+    let prefix = stage.stage_prefix();
+    let op = init_stage_operator(&stage)?;
+    op.write("file.csv", "1\n").await?;
+    let fault = FaultInjection::install(
+        FaultRule::new(
+            FaultOp::Delete,
+            prefix.trim_start_matches('/'),
+            FaultKind::Permanent,
+        )
+        .in_root(fixture.storage_root()),
+    );
+    let logs = Arc::new(ConcurrentQueue::unbounded());
+    let mut payload = ThreadTracker::new_tracking_payload();
+    payload.capture_log_settings = Some(CaptureLogSettings::capture_query(
+        LevelFilter::Warn,
+        logs.clone(),
+    ));
+    payload
+        .tracking(fixture.execute_command("DROP USER purge_failure"))
+        .await?;
+    assert!(fault.hits() > 0);
+    fault.remove();
+
+    let err = users.get_meta_user(&tenant, identity).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNKNOWN_USER);
+    assert!(op.exists("file.csv").await?);
+    let expected = format!("Failed to purge retired user stage {prefix} for ");
+    assert!(std::iter::from_fn(|| logs.pop().ok()).any(|log| log.contains(&expected)));
+    op.delete("file.csv").await?;
+    fixture
+        .execute_command("UNSET GLOBAL enable_stage_instance_id")
+        .await?;
     Ok(())
 }
 
