@@ -86,24 +86,14 @@ impl BlockReader {
         meta: &BlockMeta,
         storage_format: &FuseStorageFormat,
     ) -> Result<DataBlock> {
-        self.read_projected_files(
-            settings,
+        let files = meta.data_files();
+        let data = self.read_files_by_merge_io(settings, &files, &None).await?;
+        self.deserialize_files(
             meta.row_count as usize,
-            &meta.data_files(),
+            &files,
+            data.columns_chunks()?,
             storage_format,
         )
-        .await
-    }
-
-    pub(crate) async fn read_projected_files(
-        &self,
-        settings: &ReadSettings,
-        rows: usize,
-        files: &[BlockDataFile<'_>],
-        storage_format: &FuseStorageFormat,
-    ) -> Result<DataBlock> {
-        let data = self.read_files_by_merge_io(settings, files, &None).await?;
-        self.deserialize_files(rows, files, data.columns_chunks()?, storage_format)
     }
 
     pub fn deserialize_chunks_with_meta(

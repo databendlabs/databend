@@ -56,12 +56,11 @@ use crate::pruning::BloomIndexFile;
 use crate::pruning::PruningContext;
 
 fn column_meta(column: &Column, row: usize) -> ColumnMeta {
-    let meta = column.index(row).unwrap();
-    let meta = meta.as_tuple().unwrap();
+    let fields = column.as_tuple().unwrap();
     ColumnMeta::Parquet(ColumnMetaV0 {
-        offset: *meta[0].as_number().unwrap().as_u_int64().unwrap(),
-        len: *meta[1].as_number().unwrap().as_u_int64().unwrap(),
-        num_values: *meta[2].as_number().unwrap().as_u_int64().unwrap(),
+        offset: fields[0].as_number().unwrap().as_u_int64().unwrap()[row],
+        len: fields[1].as_number().unwrap().as_u_int64().unwrap()[row],
+        num_values: fields[2].as_number().unwrap().as_u_int64().unwrap()[row],
     })
 }
 
@@ -91,8 +90,8 @@ async fn text_column_metas(
     segment: &ColumnOrientedSegment,
     location: &str,
 ) -> Result<TextColumnMetas> {
-    let mut ids = reader.schema().to_leaf_column_id_set();
-    if let Some(stored) = reader.read_context().stored_fallback() {
+    let mut ids = reader.projected_schema.to_leaf_column_id_set();
+    if let Some(stored) = reader.stored_fallback.as_deref() {
         ids.extend(stored.missing_with_deps(|_| false).1);
     }
     let mut cols = segment.col_meta_cols(&ids);
@@ -354,30 +353,28 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                                     row_count,
                                     block_size,
                                     async |reader, settings| {
-                                        let col_metas = block_text_metas(
-                                            text_metas,
-                                            block_idx,
-                                            text_column_metas(
-                                                &pruning_ctx,
-                                                reader,
-                                                &segment,
-                                                &segment_location.location.0,
-                                            ),
-                                        )
-                                        .await?;
+                                        let load = text_column_metas(
+                                            &pruning_ctx,
+                                            reader,
+                                            &segment,
+                                            &segment_location.location.0,
+                                        );
+                                        let col_metas =
+                                            block_text_metas(text_metas, block_idx, load).await?;
                                         let files = [BlockDataFile {
                                             location: &location_path,
                                             col_metas: &col_metas,
                                             compression,
                                         }];
-                                        reader
-                                            .read_projected_files(
-                                                settings,
-                                                row_count as usize,
-                                                &files,
-                                                &FuseStorageFormat::Parquet,
-                                            )
-                                            .await
+                                        let data = reader
+                                            .read_files_by_merge_io(settings, &files, &None)
+                                            .await?;
+                                        reader.deserialize_files(
+                                            row_count as usize,
+                                            &files,
+                                            data.columns_chunks()?,
+                                            &FuseStorageFormat::Parquet,
+                                        )
                                     },
                                 )
                                 .await?;

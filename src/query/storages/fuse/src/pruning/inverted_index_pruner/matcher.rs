@@ -20,6 +20,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::types::F32;
+use indexmap::IndexMap;
 use parking_lot::Mutex;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::query::AllQuery;
@@ -48,16 +49,14 @@ enum Predicate {
     },
 }
 
-struct TextField {
-    name: String,
-    terms: AHashMap<String, usize>,
-}
+// Insertion order is the column order of the block reader's projection.
+type TextFields = IndexMap<String, AHashMap<String, usize>>;
 
 impl Predicate {
     fn compile(
         query: &dyn Query,
         schema: &Schema,
-        fields: &mut Vec<TextField>,
+        fields: &mut TextFields,
         count: &mut usize,
     ) -> Option<Self> {
         if let Some(q) = query.downcast_ref::<TermQuery>() {
@@ -67,17 +66,11 @@ impl Predicate {
                 return None;
             }
             let text = term.value().as_str()?.to_owned();
-            let pos = fields
-                .iter()
-                .position(|f| f.name == entry.name())
-                .unwrap_or_else(|| {
-                    fields.push(TextField {
-                        name: entry.name().to_owned(),
-                        terms: AHashMap::new(),
-                    });
-                    fields.len() - 1
-                });
-            let slot = fields[pos].terms.entry(text).or_insert_with(|| {
+            let terms = match fields.get_mut(entry.name()) {
+                Some(terms) => terms,
+                None => fields.entry(entry.name().to_owned()).or_default(),
+            };
+            let slot = terms.entry(text).or_insert_with(|| {
                 let slot = *count;
                 *count += 1;
                 slot
@@ -143,7 +136,7 @@ const ABORT_CHECK_BYTES: usize = 64 * 1024;
 const ABORT_CHECK_TOKENS: usize = 4096;
 
 pub(super) struct TextMatcher {
-    fields: Vec<TextField>,
+    fields: TextFields,
     predicate: Predicate,
     term_count: usize,
     // No term slots means the entire predicate is independent of the row.
@@ -166,7 +159,7 @@ impl TextMatcher {
         if score && !query.is::<TermQuery>() {
             return None;
         }
-        let mut fields = Vec::new();
+        let mut fields = TextFields::new();
         let mut term_count = 0;
         let predicate = Predicate::compile(query, schema, &mut fields, &mut term_count)?;
         // AllQuery and EmptyQuery no longer carry their target fields. Validate
@@ -193,7 +186,7 @@ impl TextMatcher {
     }
 
     pub fn columns(&self) -> impl Iterator<Item = &str> {
-        self.fields.iter().map(|field| field.name.as_str())
+        self.fields.keys().map(String::as_str)
     }
 
     /// Estimate peak scratch for an all-hit block, including growing Vec capacity.
@@ -256,7 +249,7 @@ impl TextMatcher {
             hits.fill(false);
             let mut length = 0u32;
             let mut freq = 0u32;
-            for (entry, field) in block.columns().iter().zip(&self.fields) {
+            for (entry, terms) in block.columns().iter().zip(self.fields.values()) {
                 let text = match entry.index(row) {
                     Some(ScalarRef::String(text)) => text,
                     Some(ScalarRef::Null) => "",
@@ -289,9 +282,9 @@ impl TextMatcher {
                         continue;
                     }
                     length += 1;
-                    if let Some(&slot) = field.terms.get(token) {
+                    if let Some(&slot) = terms.get(token) {
                         hits[slot] = true;
-                        if self.score_with_freqs.is_none() && field.terms.len() == 1 {
+                        if self.score_with_freqs.is_none() && terms.len() == 1 {
                             break;
                         }
                         freq += 1;
