@@ -362,7 +362,7 @@ mod update {
             let mgr = user_mgr.clone();
             let ident = ident.clone();
             let barrier = barrier.clone();
-            tokio::spawn(async move {
+            databend_common_base::runtime::spawn(async move {
                 let mut attempts = 0;
                 mgr.update_user_with(&ident, |current| {
                     attempts += 1;
