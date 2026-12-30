@@ -449,7 +449,9 @@ fn handle_flight_decode_error(func_name: &str, err: FlightError) -> ErrorCode {
 
     match issue {
         FlightDecodeIssue::TransportInterrupted => ErrorCode::UDFDataError(format!(
-            "The user-defined function \"{func_name}\" stopped responding before it finished. Retry the query; if it keeps failing, ensure the UDF server is running or review its logs. (details: {err_text})"
+            "The response stream for the user-defined function \"{func_name}\" was interrupted. \
+             The function may already have executed. Check the UDF server and any intermediaries. \
+             Retry only if replay is safe. (details: {err_text})"
         )),
         FlightDecodeIssue::ServerStatus(status) => ErrorCode::UDFDataError(format!(
             "The user-defined function \"{func_name}\" reported an error: {status}. Review the UDF server logs."
@@ -630,10 +632,9 @@ mod tests {
             ))),
         );
         let message = err.message();
-        assert!(
-            message.contains("stopped responding before it finished"),
-            "unexpected transport hint: {message}"
-        );
+        assert_eq!(err.code(), ErrorCode::U_D_F_DATA_ERROR);
+        assert!(message.contains("was interrupted"), "{message}");
+        assert!(message.contains("h2 protocol error"), "{message}");
     }
 
     #[test]
@@ -689,7 +690,6 @@ mod tests {
             let status = local_status("h2 protocol error: error reading a body", source);
             let message =
                 handle_flight_decode_error("f", FlightError::Tonic(Box::new(status))).message();
-            assert!(message.contains("stopped responding"), "{message}");
             assert!(is_transport_error_message(&message), "{message}");
             assert_eq!(error_kind(&message), expected, "{message}");
         };

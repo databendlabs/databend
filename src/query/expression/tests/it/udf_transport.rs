@@ -74,7 +74,11 @@ async fn local_request_timeout() -> anyhow::Result<()> {
 #[tokio::test]
 async fn remote_reset_after_response_headers() -> anyhow::Result<()> {
     let message = exchange_failure(true).await?;
-    assert!(message.contains("stopped responding"), "{message}");
+    assert!(message.contains("may already have executed"), "{message}");
+    assert!(
+        message.contains("Retry only if replay is safe"),
+        "{message}"
+    );
     assert_eq!(error_kind(&message), "ConnectionReset", "{message}");
     Ok(())
 }
