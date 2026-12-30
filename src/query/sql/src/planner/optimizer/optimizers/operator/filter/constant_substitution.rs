@@ -15,13 +15,10 @@
 use databend_common_exception::Result;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
-use databend_common_expression::Domain;
 use databend_common_expression::Expr;
 use databend_common_expression::ExprVisitor;
 use databend_common_expression::FoldRules;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::FunctionDomain;
-use databend_common_expression::FunctionEval;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_expression::visit_expr;
@@ -31,7 +28,9 @@ use indexmap::IndexMap;
 use super::normalize_comparison::normalize_comparison;
 use crate::ColumnBinding;
 use crate::ScalarExpr;
+use crate::binder::Any;
 use crate::plans::ConstantExpr;
+use crate::plans::Visitor;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
@@ -46,20 +45,46 @@ pub fn rewrite_filter_constants(
 ) {
     let mut facts = Facts::new();
     let mut targets = Vec::new();
-    for predicate in predicates.iter_mut().filter(|p| can_rewrite(p)) {
-        collect_conjuncts(predicate, &mut facts, &mut targets);
+    let mut excluded = Vec::new();
+    for predicate in predicates {
+        if can_rewrite(predicate) {
+            collect_conjuncts(predicate, &mut facts, &mut targets);
+        } else {
+            excluded.push(&*predicate);
+        }
+    }
+    rewrite_conjunction(&mut targets, &mut facts, &excluded, func_ctx);
+}
+
+/// A later equality can turn an earlier guard into TRUE on a rejected row.
+/// Even siblings that are not substitution targets (such as join keys) may
+/// then run. Only propagate across a conjunction if all siblings are safe.
+#[recursive::recursive]
+fn rewrite_conjunction(
+    targets: &mut [&mut ScalarExpr],
+    facts: &mut Facts,
+    excluded: &[&ScalarExpr],
+    func_ctx: &FunctionContext,
+) {
+    if !facts.is_empty()
+        && targets.iter().any(|p| references_fact(p, facts))
+        && !targets
+            .iter()
+            .map(|p| &**p)
+            .chain(excluded.iter().copied())
+            .all(|p| safe_to_short_circuit(p, func_ctx))
+    {
+        return;
     }
     for target in targets {
-        // Substituting an outer fact in one arm can change whether a later
-        // arm runs on rows rejected by the outer guard. Check the entire OR.
-        if !facts.is_empty()
-            && matches!(&*target, ScalarExpr::FunctionCall(call) if matches!(call.func_name.as_str(), "or" | "or_filters"))
-            && !safe_to_short_circuit(target, func_ctx)
-        {
-            continue;
-        }
-        rewrite_target(target, &mut facts, func_ctx);
+        rewrite_target(target, facts, func_ctx);
     }
+}
+
+fn references_fact(expr: &ScalarExpr, facts: &Facts) -> bool {
+    let matches = |node: &ScalarExpr| matches!(node, ScalarExpr::BoundColumnRef(col) if facts.contains_key(&col.column));
+    let mut visitor = Any::new(&matches);
+    visitor.visit(expr).is_ok() && visitor.result()
 }
 
 fn safe_to_short_circuit(expr: &ScalarExpr, func_ctx: &FunctionContext) -> bool {
@@ -68,7 +93,7 @@ fn safe_to_short_circuit(expr: &ScalarExpr, func_ctx: &FunctionContext) -> bool 
         && expr
             .as_expr()
             .ok()
-            .and_then(|expr| total_domain(&expr, func_ctx))
+            .and_then(|expr| FoldRules::total_domain(func_ctx, &BUILTIN_FUNCTIONS, &expr))
             .is_some()
 }
 
@@ -89,15 +114,9 @@ fn rewrite_target(target: &mut ScalarExpr, facts: &mut Facts, func_ctx: &Functio
                 rewrite_target(arm, facts, func_ctx);
                 continue;
             }
-            // Rewriting a conjunct before its guard may change which siblings
-            // short-circuit. Do not expose an error or a volatile evaluation.
-            if inherited == 0 && !safe_to_short_circuit(arm, func_ctx) {
-                continue;
-            }
             collect_conjuncts(arm, facts, &mut targets);
-            for child in targets.drain(..) {
-                rewrite_target(child, facts, func_ctx);
-            }
+            rewrite_conjunction(&mut targets, facts, &[], func_ctx);
+            targets.clear();
             // collect_conjuncts only appends new bindings, never overwrites.
             facts.truncate(inherited);
         }
@@ -214,7 +233,7 @@ fn substitute_constants(
     facts: &Facts,
     func_ctx: &FunctionContext,
 ) -> Option<ScalarExpr> {
-    if !predicate.is_deterministic() || predicate.depends_on_other_rows() {
+    if !references_fact(predicate, facts) {
         return None;
     }
     let mut candidate = predicate.clone();
@@ -243,49 +262,6 @@ fn substitute_constants(
 
     // A pushed predicate can run before its guard, including on inputs the guard
     // would reject. Do not introduce or hide errors on those inputs.
-    total_domain(&original, func_ctx)?;
-    total_domain(&expected, func_ctx)?;
+    FoldRules::total_domain(func_ctx, &BUILTIN_FUNCTIONS, &expected)?;
     Some(candidate)
-}
-
-#[recursive::recursive]
-fn total_domain(expr: &Expr<ColumnBinding>, func_ctx: &FunctionContext) -> Option<Domain> {
-    match expr {
-        Expr::Constant(c) => Some(c.scalar.as_ref().domain(&c.data_type)),
-        Expr::ColumnRef(c) => Some(Domain::full(&c.data_type)),
-        Expr::Cast(cast) => FoldRules::cast_domain(
-            func_ctx,
-            &BUILTIN_FUNCTIONS,
-            cast.expr.data_type(),
-            &cast.dest_type,
-            cast.is_try,
-            &total_domain(&cast.expr, func_ctx)?,
-        ),
-        Expr::FunctionCall(call) => {
-            let FunctionEval::Scalar { calc_domain, .. } = &call.function.eval else {
-                return None;
-            };
-            let domains = call
-                .args
-                .iter()
-                .map(|arg| total_domain(arg, func_ctx))
-                .collect::<Option<Vec<_>>>()?;
-            // Filter combinators are evaluated specially; their registered
-            // domain callbacks are unreachable. All children are total here.
-            if matches!(
-                call.function.signature.name.as_str(),
-                "and_filters" | "or_filters"
-            ) {
-                return Some(Domain::full(&call.return_type));
-            }
-            // Use the declared domain directly. In particular, do not use
-            // monotonicity on the interval endpoints as proof of no errors.
-            match calc_domain.domain_eval(func_ctx, &domains) {
-                FunctionDomain::Domain(domain) => Some(domain),
-                FunctionDomain::Full => Some(Domain::full(&call.return_type)),
-                FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_) => None,
-            }
-        }
-        Expr::LambdaFunctionCall(_) => None,
-    }
 }

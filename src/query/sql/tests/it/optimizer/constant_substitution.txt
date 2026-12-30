@@ -95,7 +95,7 @@ EvalScalar
 ├── scalars: [t.k (#1) AS (#1), t.x (#0) AS (#3), t.v (#2) AS (#4)]
 └── Scan
     ├── table: default.t (#0)
-    ├── filters: [or_filters(and_filters(eq(CAST(5.00 AS String NULL), t.v (#2)), eq(t.x (#0), 5.00)), and_filters(gt(CAST(t.x (#0) AS String NULL), t.v (#2)), gt(CAST(t.v (#2) AS Int32), 0), eq(t.x (#0), 6)))]
+    ├── filters: [or_filters(and_filters(eq(CAST(5.00 AS String NULL), t.v (#2)), eq(t.x (#0), 5.00)), and_filters(gt(CAST(t.x (#0) AS String NULL), t.v (#2)), gt(CAST(t.v (#2) AS Int32), 0), eq(t.x (#0), 6.00)))]
     ├── order by: []
     └── limit: NONE
 
@@ -124,6 +124,30 @@ EvalScalar
     ├── filters: [not(is_not_null(or(and(eq(t.x (#0), 5), eq(CAST(t.x (#0) AS String NULL), t.v (#2))), eq(t.k (#1), 3))))]
     ├── order by: []
     └── limit: NONE
+
+
+=== scan_keeps_guard_before_fallible_sibling ===
+description: A later equality must not turn the guard before a failing cast into a constant.
+sql: SELECT v FROM t WHERE lower(v) = 'a' AND CAST(s AS INT) > k AND v = 'A'
+optimized_plan:
+EvalScalar
+├── scalars: [t.v (#1) AS (#1), t.s (#2) AS (#3), t.k (#0) AS (#4)]
+└── Scan
+    ├── table: default.t (#0)
+    ├── filters: [eq(lower(t.v (#1)), 'a'), gt(CAST(t.s (#2) AS Int32), t.k (#0)), eq(t.v (#1), 'A')]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== scan_keeps_guard_before_volatile_sibling ===
+description: The guard must not change which rows evaluate rand().
+sql: SELECT v FROM t WHERE lower(v) = 'a' AND rand() > 0.5 AND v = 'A'
+optimized_plan:
+Scan
+├── table: default.t (#0)
+├── filters: [eq(lower(t.v (#1)), 'a'), gt(rand(), 0.5), eq(t.v (#1), 'A')]
+├── order by: []
+└── limit: NONE
 
 
 === scan_leaves_a_fallible_consumer_unchanged ===
@@ -174,6 +198,32 @@ EvalScalar
         ├── order by: []
         ├── limit: NONE
         └── runtime filters: [#0: t.k (#1)]
+
+
+=== left_preserved_keeps_guard ===
+description: Preserve short-circuit evaluation on the left input before Scan pushdown.
+sql: SELECT t.v FROM t LEFT JOIN u ON t.k = u.k WHERE lower(t.v) = 'a' AND CAST(t.s AS INT) > t.k AND t.v = 'A'
+after_join_pushdown:
+EvalScalar
+├── scalars: [t.v (#1) AS (#1)]
+└── Join(Left)
+    ├── build keys: [k (#5)]
+    ├── probe keys: [t.k (#0)]
+    ├── other filters: []
+    ├── EvalScalar
+    │   ├── scalars: [CAST(u.k (#3) AS Int32 NULL) AS (#5), CAST(u.v (#4) AS String NULL) AS (#6)]
+    │   └── Scan
+    │       ├── table: default.u (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Filter
+        ├── filters: [eq(lower(t.v (#1)), 'a'), gt(CAST(t.s (#2) AS Int32), t.k (#0)), eq(t.v (#1), 'A')]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
 
 
 === left_preserved_only ===

@@ -28,6 +28,7 @@ use crate::framework::golden::write_case_header;
 
 const T: &str = "CREATE TABLE t(x DECIMAL(15, 2), k INT NOT NULL, v STRING NOT NULL)";
 const U: &str = "CREATE TABLE u(k INT NOT NULL, v STRING NOT NULL)";
+const GUARDED: &str = "CREATE TABLE t(k INT NOT NULL, v STRING NOT NULL, s STRING NOT NULL)";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_filter_constant_substitution() -> Result<()> {
@@ -94,6 +95,18 @@ async fn test_filter_constant_substitution() -> Result<()> {
             sql: "SELECT k FROM t WHERE ((x = 5 AND to_string(x) = v) OR k = 3) IS NULL",
         },
         SqlTestCase {
+            name: "scan_keeps_guard_before_fallible_sibling",
+            description: "A later equality must not turn the guard before a failing cast into a constant.",
+            setup_sqls: &[GUARDED],
+            sql: "SELECT v FROM t WHERE lower(v) = 'a' AND CAST(s AS INT) > k AND v = 'A'",
+        },
+        SqlTestCase {
+            name: "scan_keeps_guard_before_volatile_sibling",
+            description: "The guard must not change which rows evaluate rand().",
+            setup_sqls: &[GUARDED],
+            sql: "SELECT v FROM t WHERE lower(v) = 'a' AND rand() > 0.5 AND v = 'A'",
+        },
+        SqlTestCase {
             name: "scan_leaves_a_fallible_consumer_unchanged",
             description: "The cast from String can fail on rows that have not yet been checked against k = 5.",
             setup_sqls: &[T],
@@ -126,6 +139,12 @@ async fn test_filter_constant_substitution() -> Result<()> {
     // Inspect the Join rule alone: Scan pushdown would otherwise mask missing
     // substitutions on the preserved side.
     for case in [
+        SqlTestCase {
+            name: "left_preserved_keeps_guard",
+            description: "Preserve short-circuit evaluation on the left input before Scan pushdown.",
+            setup_sqls: &[GUARDED, U],
+            sql: "SELECT t.v FROM t LEFT JOIN u ON t.k = u.k WHERE lower(t.v) = 'a' AND CAST(t.s AS INT) > t.k AND t.v = 'A'",
+        },
         SqlTestCase {
             name: "left_preserved_only",
             description: "Rewrite the left filter but keep the mixed NULL-accepting condition above the join.",

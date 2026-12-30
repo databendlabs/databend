@@ -108,6 +108,26 @@ SELECT t.id FROM filter_const_t t LEFT ANTI JOIN filter_const_u u ON t.id = u.id
 ----
 1
 
+# The last equality must not remove the first guard before the failing cast.
+statement ok
+CREATE OR REPLACE TABLE filter_const_guard (k INT NOT NULL, v STRING NOT NULL, s STRING NOT NULL)
+
+statement ok
+INSERT INTO filter_const_guard VALUES (1, 'B', 'invalid'), (2, 'A', '3')
+
+query T
+SELECT v FROM filter_const_guard WHERE lower(v) = 'a' AND CAST(s AS INT) > k AND v = 'A'
+----
+A
+
+query T
+SELECT t.v FROM filter_const_guard t LEFT JOIN filter_const_u u ON t.k = u.id WHERE lower(t.v) = 'a' AND CAST(t.s AS INT) > t.k AND t.v = 'A'
+----
+A
+
+statement ok
+DROP TABLE filter_const_guard
+
 statement ok
 DROP TABLE filter_const_t
 
