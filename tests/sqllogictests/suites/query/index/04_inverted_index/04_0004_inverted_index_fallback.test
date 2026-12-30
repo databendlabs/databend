@@ -108,6 +108,24 @@ SELECT id FROM docs WHERE query('body: IN [run blue]')
 statement error 1602
 SELECT score() FROM docs WHERE match(body, 'run blue')
 
+# Run exactly the same predicates before, during and after REFRESH. Keep
+# duplicate ids so that matching a repeated term twice cannot go unnoticed.
+statement ok
+CREATE VIEW bool_hits AS
+SELECT label, array_sort(array_agg(id)) AS ids FROM (
+    SELECT 'nested' AS label, id FROM docs WHERE query('body:(+run -blue) OR title:red')
+    UNION ALL SELECT 'optional', id FROM docs WHERE query('+body:run title:red')
+    UNION ALL SELECT 'exclude', id FROM docs WHERE query('body:run -body:blue')
+    UNION ALL SELECT 'repeated', id FROM docs WHERE query('body:run OR body:runs OR body:run')
+    UNION ALL SELECT 'same_term', id FROM docs WHERE query('body:run OR title:run')
+    UNION ALL SELECT 'both', id FROM docs WHERE query('+title:red +body:blue')
+    UNION ALL SELECT 'stop_word', id FROM docs WHERE query('body:(run AND the)')
+    UNION ALL SELECT 'all_except', id FROM docs WHERE match(body, '* -blue')
+) AS hits GROUP BY label
+
+statement ok
+CREATE TABLE unbuilt_bool AS SELECT * FROM bool_hits
+
 statement ok
 CREATE TABLE unbuilt AS SELECT id, score() AS s FROM docs WHERE match(body, 'run')
 
@@ -125,15 +143,8 @@ CREATE TABLE mixed AS SELECT id, score() AS s FROM docs WHERE query('body:run')
 statement ok
 CREATE TABLE mixed_top AS SELECT id, score() AS s FROM docs WHERE match(body, 'run') ORDER BY score() DESC LIMIT 1 OFFSET 1
 
-query I
-SELECT id FROM docs WHERE query('body:(+run -blue) OR title:red') ORDER BY id
-----
-1
-2
-3
-5
-7
-8
+statement ok
+CREATE TABLE mixed_bool AS SELECT * FROM bool_hits
 
 query I
 REFRESH INVERTED INDEX ft ON docs
@@ -155,15 +166,20 @@ SELECT count(*), count_if(u.s = b.s AND m.s = b.s) FROM best b FULL JOIN unbuilt
 ----
 1 1
 
-query I
-SELECT id FROM docs WHERE query('body:(+run -blue) OR title:red') ORDER BY id
+# Compare each sorted list of ids against the fully indexed Tantivy result.
+query TBB
+SELECT b.label, u.ids = b.ids, m.ids = b.ids
+FROM bool_hits b FULL JOIN unbuilt_bool u ON b.label = u.label
+FULL JOIN mixed_bool m ON b.label = m.label ORDER BY b.label
 ----
-1
-2
-3
-5
-7
-8
+all_except 1 1
+both 1 1
+exclude 1 1
+nested 1 1
+optional 1 1
+repeated 1 1
+same_term 1 1
+stop_word 1 1
 
 query I
 SELECT id FROM docs WHERE query('body:"run blue"') ORDER BY id

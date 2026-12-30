@@ -50,26 +50,14 @@ enum Predicate {
 }
 
 // Insertion order is the column order of the block reader's projection.
-type TextFields = IndexMap<String, AHashMap<String, usize>>;
+type TextFields = IndexMap<Field, AHashMap<String, usize>>;
 
 impl Predicate {
-    fn compile(
-        query: &dyn Query,
-        schema: &Schema,
-        fields: &mut TextFields,
-        count: &mut usize,
-    ) -> Option<Self> {
+    fn compile(query: &dyn Query, fields: &mut TextFields, count: &mut usize) -> Option<Self> {
         if let Some(q) = query.downcast_ref::<TermQuery>() {
             let term = q.term();
-            let entry = schema.get_field_entry(term.field());
-            if !matches!(entry.field_type(), FieldType::Str(_)) {
-                return None;
-            }
             let text = term.value().as_str()?.to_owned();
-            let terms = match fields.get_mut(entry.name()) {
-                Some(terms) => terms,
-                None => fields.entry(entry.name().to_owned()).or_default(),
-            };
+            let terms = fields.entry(term.field()).or_default();
             let slot = terms.entry(text).or_insert_with(|| {
                 let slot = *count;
                 *count += 1;
@@ -85,10 +73,7 @@ impl Predicate {
         let mut has_must = false;
         for (occur, child) in q.clauses() {
             has_must |= *occur == Occur::Must;
-            clauses.push((
-                *occur,
-                Self::compile(child.as_ref(), schema, fields, count)?,
-            ));
+            clauses.push((*occur, Self::compile(child.as_ref(), fields, count)?));
         }
         // Without a required positive clause, at least one SHOULD must hit,
         // even when the parser set minimum_should_match to zero for MUST_NOT.
@@ -161,11 +146,11 @@ impl TextMatcher {
         }
         let mut fields = TextFields::new();
         let mut term_count = 0;
-        let predicate = Predicate::compile(query, schema, &mut fields, &mut term_count)?;
-        // AllQuery and EmptyQuery no longer carry their target fields. Validate
-        // the original search targets too, not unrelated columns in the index.
+        let predicate = Predicate::compile(query, &mut fields, &mut term_count)?;
+        // Check both explicit term fields and the original targets: AllQuery
+        // and EmptyQuery no longer carry their fields after parsing.
         let mut options = None;
-        for &field in query_fields {
+        for &field in fields.keys().chain(query_fields) {
             let FieldType::Str(text) = schema.get_field_entry(field).field_type() else {
                 return None;
             };
@@ -185,8 +170,8 @@ impl TextMatcher {
         })
     }
 
-    pub fn columns(&self) -> impl Iterator<Item = &str> {
-        self.fields.keys().map(String::as_str)
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = Field> + '_ {
+        self.fields.keys().copied()
     }
 
     /// Estimate peak scratch for an all-hit block, including growing Vec capacity.

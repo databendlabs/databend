@@ -69,7 +69,8 @@ impl InvertedColumnReader {
             ))
         })?;
         let projection = matcher
-            .columns()
+            .fields()
+            .map(|field| pruner.index_schema.get_field_name(field))
             .map(|name| pruner.table_schema.index_of(name))
             .collect::<Result<Vec<_>>>()?;
         let reader = if projection.is_empty() {
@@ -131,9 +132,7 @@ impl InvertedColumnReader {
             Some(reader) => read(reader, &self.settings).await?,
             None => DataBlock::empty_with_rows(rows as usize),
         };
-        if block.num_rows() != rows as usize
-            || block.num_columns() != self.matcher.columns().count()
-        {
+        if block.num_rows() != rows as usize || block.num_columns() != self.matcher.fields().len() {
             return Err(ErrorCode::StorageOther("Invalid full-text column read"));
         }
         let start = Instant::now();
