@@ -204,7 +204,7 @@ Exchange(Merge)
     │                                                           │       │       ├── Exchange(Broadcast)
     │                                                           │       │       │   └── Scan
     │                                                           │       │       │       ├── table: default.item (#18)
-    │                                                           │       │       │       ├── filters: [gte(item.i_current_price (#322), 24), lte(item.i_current_price (#322), 33), contains(['blanched', 'medium', 'brown', 'chocolate', 'burlywood', 'drab'], item.i_color (#334))]
+    │                                                           │       │       │       ├── filters: [gte(item.i_current_price (#322), 24.00), lte(item.i_current_price (#322), 33.00), contains(['blanched', 'medium', 'brown', 'chocolate', 'burlywood', 'drab'], item.i_color (#334))]
     │                                                           │       │       │       ├── order by: []
     │                                                           │       │       │       └── limit: NONE
     │                                                           │       │       └── Filter
