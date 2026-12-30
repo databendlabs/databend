@@ -269,7 +269,7 @@ impl From<prost::EncodeError> for ErrorCode {
     }
 }
 
-// ===  ser/de to/from tonic::Status ===
+/// Wire representation of a Databend error.
 #[derive(thiserror::Error, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SerializedError {
     pub code: u16,
@@ -400,34 +400,6 @@ impl From<tonic::Status> for ErrorCode {
             tonic::Code::Unimplemented => ErrorCode::Unimplemented(status.to_string()),
             // Other RPC failures do not imply a missing feature or a retryable connection loss.
             _ => ErrorCode::Internal(status.to_string()),
-        }
-    }
-}
-
-impl From<ErrorCode> for tonic::Status {
-    fn from(err: ErrorCode) -> Self {
-        let serialized_error = SerializedError {
-            code: err.code(),
-            name: err.name(),
-            message: err.message(),
-            span: err.span(),
-            stacks: err.stacks().iter().map(|f| f.into()).collect(),
-            backtrace: err.backtrace,
-        };
-
-        let error_json = serde_json::to_vec::<SerializedError>(&serialized_error);
-
-        match error_json {
-            Ok(serialized_error_json) => {
-                // Code::Internal will be used by h2, if something goes wrong internally.
-                // To distinguish from that, we use Code::Unknown here
-                tonic::Status::with_details(
-                    tonic::Code::Unknown,
-                    serialized_error.message,
-                    serialized_error_json.into(),
-                )
-            }
-            Err(error) => tonic::Status::unknown(error.to_string()),
         }
     }
 }

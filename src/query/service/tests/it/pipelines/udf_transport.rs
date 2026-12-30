@@ -244,7 +244,7 @@ async fn trailers_only_status_is_server_error() -> Result<()> {
         Status::cancelled("Timeout expired"),
         ErrorCode::PermissionDenied("Access denied")
             .add_detail("missing grant")
-            .into(),
+            .into_flight_status(),
     ] {
         let expected = ErrorCode::from(status.clone());
         let err = run_mock_exchange(MockMode::ImmediateStatus(status)).await?;
