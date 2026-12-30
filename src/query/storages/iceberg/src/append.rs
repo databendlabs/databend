@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -26,16 +28,20 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
-use databend_common_expression::types::Bitmap;
-use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NumberScalar;
 use databend_common_meta_app::schema::CatalogInfo;
+use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
+use databend_common_pipeline::core::OutputPort;
+use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline::sinks::AsyncSink;
 use databend_common_pipeline::sinks::AsyncSinker;
-use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
 use databend_common_storage::MutationStatus;
+use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::DataFileFormat;
 use iceberg::spec::Datum;
@@ -56,8 +62,6 @@ use iceberg::writer::file_writer::ParquetWriterBuilder;
 use iceberg::writer::file_writer::location_generator::DefaultFileNameGenerator;
 use iceberg::writer::file_writer::location_generator::DefaultLocationGenerator;
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
-use iceberg::writer::partitioning::PartitioningWriter;
-use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use parquet::file::properties::WriterProperties;
 
 use crate::IcebergTable;
@@ -83,145 +87,134 @@ impl BlockMetaInfo for IcebergDataFileMeta {
     }
 }
 
-/// Transform that writes data blocks to iceberg parquet files.
-/// Accumulates all blocks and outputs data file metadata when finished.
+/// Bound concurrent open `ParquetWriter`s per processor so wide partitioned tables (e.g. 88+
+/// columns across hundreds of distinct partition keys in one block) close and free each
+/// partition's Parquet page buffers immediately instead of keeping hundreds of writers alive.
+const MAX_CONCURRENT_PARTITION_WRITERS: usize = 8;
+
+struct PreparedPartitionBatch {
+    partition_key: Option<PartitionKey>,
+    record_batch: arrow_array::RecordBatch,
+}
+
+enum WriterState {
+    ConsumeInput,
+    PrepareSync(DataBlock),
+    WriteAsync(Vec<PreparedPartitionBatch>),
+    PushFinish(DataBlock),
+    Finished,
+}
+
+/// Processor that prepares partitioned Arrow `RecordBatch`es synchronously on `QueryWorkerPool`
+/// (`Event::Sync`) and offloads Parquet encoding + S3 file uploads onto `GlobalQueryRuntime`,
+/// keeping `GlobalIORuntime` (`IO-worker`) free of synchronous CPU work and bounding writer RSS.
 pub struct IcebergDataFileWriter {
     ctx: Arc<dyn TableContext>,
+    input: Arc<InputPort>,
+    output: Arc<OutputPort>,
     iceberg_table: iceberg::table::Table,
+    arrow_schema: Arc<ArrowSchema>,
     data_files_json: Vec<String>,
+    state: WriterState,
 }
 
 impl IcebergDataFileWriter {
-    pub fn create(ctx: Arc<dyn TableContext>, table: &IcebergTable) -> Self {
-        Self {
+    pub fn try_create(
+        ctx: Arc<dyn TableContext>,
+        table: &IcebergTable,
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+    ) -> Result<ProcessorPtr> {
+        let iceberg_table = table.iceberg_table().clone();
+        let arrow_schema = schema_to_arrow_schema(
+            iceberg_table.metadata().current_schema().as_ref(),
+        )
+        .map_err(|e| {
+            ErrorCode::Internal(format!("Failed to convert iceberg schema to arrow: {e:?}"))
+        })?;
+        Ok(ProcessorPtr::create(Box::new(Self {
             ctx,
-            iceberg_table: table.iceberg_table().clone(),
+            input,
+            output,
+            iceberg_table,
+            arrow_schema: Arc::new(arrow_schema),
             data_files_json: Vec::new(),
-        }
+            state: WriterState::ConsumeInput,
+        })))
     }
 
-    async fn write_block(&mut self, block: DataBlock) -> Result<()> {
+    fn prepare_batches_sync(&self, block: DataBlock) -> Result<Vec<PreparedPartitionBatch>> {
         if block.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
-        let table = &self.iceberg_table;
-        let metadata = table.metadata();
+        let metadata = self.iceberg_table.metadata();
         let iceberg_schema = metadata.current_schema();
         let partition_spec = metadata.default_partition_spec();
 
-        // Check if the table is partitioned
-        let is_partitioned = !partition_spec.fields().is_empty();
-
-        let location_generator = DefaultLocationGenerator::new(metadata.clone()).map_err(|e| {
-            ErrorCode::Internal(format!("Failed to create location generator: {e:?}"))
-        })?;
-
-        // Use UUID suffix to ensure unique file names across different write operations
-        let uuid = uuid::Uuid::new_v4().to_string();
-        let file_name_generator =
-            DefaultFileNameGenerator::new("data".to_string(), Some(uuid), DataFileFormat::Parquet);
-
-        let parquet_writer_builder =
-            ParquetWriterBuilder::new(WriterProperties::default(), iceberg_schema.clone());
-
-        let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
-            parquet_writer_builder,
-            table.file_io().clone(),
-            location_generator,
-            file_name_generator,
-        );
-
-        let data_file_writer_builder = DataFileWriterBuilder::new(rolling_writer_builder);
-
-        let arrow_schema = schema_to_arrow_schema(iceberg_schema.as_ref()).map_err(|e| {
-            ErrorCode::Internal(format!("Failed to convert iceberg schema to arrow: {e:?}"))
-        })?;
-
-        let files = if is_partitioned {
-            self.write_partitioned_block(
-                block,
-                Arc::new(arrow_schema),
-                data_file_writer_builder,
-                partition_spec.clone(),
-                iceberg_schema.clone(),
-            )
-            .await?
-        } else {
-            self.write_unpartitioned_block(block, Arc::new(arrow_schema), data_file_writer_builder)
-                .await?
-        };
-
-        // Track write progress
-        let rows: usize = files.iter().map(|f| f.record_count() as usize).sum();
-        let bytes: usize = files.iter().map(|f| f.file_size_in_bytes() as usize).sum();
-        self.ctx
-            .get_write_progress()
-            .incr(&ProgressValues { rows, bytes });
-
-        let partition_type = metadata.default_partition_type().clone();
-        let format_version = metadata.format_version();
-        for file in files {
-            let json =
-                iceberg::spec::serialize_data_file_to_json(file, &partition_type, format_version)
-                    .map_err(|e| {
-                    ErrorCode::Internal(format!("Failed to serialize data file: {e:?}"))
-                })?;
-            self.data_files_json.push(json);
+        if partition_spec.fields().is_empty() {
+            let record_batch = block_to_record_batch(block, self.arrow_schema.clone())?;
+            return Ok(vec![PreparedPartitionBatch {
+                partition_key: None,
+                record_batch,
+            }]);
         }
 
-        Ok(())
+        let partition_sources =
+            Self::bind_partition_sources(partition_spec, iceberg_schema, &self.arrow_schema)?;
+
+        let num_rows = block.num_rows();
+        let mut group_map: HashMap<IcebergStruct, usize> = HashMap::new();
+        let mut groups: Vec<(IcebergStruct, Vec<u32>)> = Vec::new();
+
+        for row_idx in 0..num_rows {
+            let partition_value = extract_partition_value(&block, row_idx, &partition_sources)?;
+            if let Some(&group_idx) = group_map.get(&partition_value) {
+                groups[group_idx].1.push(row_idx as u32);
+            } else {
+                let idx = groups.len();
+                group_map.insert(partition_value.clone(), idx);
+                groups.push((partition_value, vec![row_idx as u32]));
+            }
+        }
+
+        let total_groups = groups.len();
+        let mut prepared = Vec::with_capacity(total_groups);
+        let mut block_opt = Some(block);
+
+        for (partition_value, row_indices) in groups {
+            let partition_key = PartitionKey::new(
+                partition_spec.as_ref().clone(),
+                iceberg_schema.clone(),
+                partition_value,
+            );
+            let part_block = if total_groups == 1 {
+                block_opt.take().expect("single partition consumes block")
+            } else {
+                block_opt
+                    .as_ref()
+                    .expect("multi-partition borrows block")
+                    .take_with_optimize_size(row_indices.as_slice())?
+            };
+            let record_batch = block_to_record_batch(part_block, self.arrow_schema.clone())?;
+            prepared.push(PreparedPartitionBatch {
+                partition_key: Some(partition_key),
+                record_batch,
+            });
+        }
+
+        Ok(prepared)
     }
 
-    async fn write_unpartitioned_block<B>(
-        &self,
-        block: DataBlock,
-        arrow_schema: Arc<ArrowSchema>,
-        data_file_writer_builder: B,
-    ) -> Result<Vec<iceberg::spec::DataFile>>
-    where
-        B: IcebergWriterBuilder<arrow_array::RecordBatch, Vec<iceberg::spec::DataFile>>
-            + Send
-            + Sync,
-        B::R: Send,
-    {
-        let mut data_file_writer = data_file_writer_builder.build(None).await.map_err(|e| {
-            ErrorCode::Internal(format!("Failed to create data file writer: {e:?}"))
-        })?;
-
-        let record_batch = self.build_record_batch_with_schema(block, arrow_schema)?;
-
-        data_file_writer
-            .write(record_batch)
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to write record batch: {e:?}")))?;
-
-        data_file_writer
-            .close()
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to close data file writer: {e:?}")))
-    }
-
-    async fn write_partitioned_block<B>(
-        &self,
-        block: DataBlock,
-        arrow_schema: Arc<ArrowSchema>,
-        data_file_writer_builder: B,
-        partition_spec: Arc<iceberg::spec::PartitionSpec>,
-        iceberg_schema: Arc<iceberg::spec::Schema>,
-    ) -> Result<Vec<iceberg::spec::DataFile>>
-    where
-        B: IcebergWriterBuilder<arrow_array::RecordBatch, Vec<iceberg::spec::DataFile>>
-            + Send
-            + Sync,
-        B::R: Send,
-    {
-        // Get partition column indices and field info
+    fn bind_partition_sources(
+        partition_spec: &Arc<iceberg::spec::PartitionSpec>,
+        iceberg_schema: &Arc<iceberg::spec::Schema>,
+        arrow_schema: &Arc<ArrowSchema>,
+    ) -> Result<Vec<PartitionSource>> {
         let partition_fields = partition_spec.fields();
         let mut partition_sources = Vec::with_capacity(partition_fields.len());
 
         for field in partition_fields {
-            // Find the source column index in the schema
             let source_id = field.source_id;
             let schema_field = iceberg_schema.field_by_id(source_id).ok_or_else(|| {
                 ErrorCode::Internal(format!(
@@ -229,7 +222,6 @@ impl IcebergDataFileWriter {
                 ))
             })?;
 
-            // Find column index by name in our block
             let field_name = &schema_field.name;
             let col_idx = arrow_schema
                 .fields()
@@ -250,8 +242,6 @@ impl IcebergDataFileWriter {
                 }
             };
 
-            // The stored partition value is the transformed source value, which is not
-            // necessarily the raw column value (bucket, truncate, temporal transforms).
             let transform = create_transform_function(&field.transform).map_err(|err| {
                 ErrorCode::TableEngineNotSupported(format!(
                     "Iceberg partition transform '{}' on column '{field_name}' is not supported: {err}",
@@ -266,87 +256,131 @@ impl IcebergDataFileWriter {
             });
         }
 
-        // Group rows by partition values
-        let num_rows = block.num_rows();
-        let mut partition_groups: HashMap<IcebergStruct, MutableBitmap> = HashMap::new();
-
-        for row_idx in 0..num_rows {
-            // Build partition value for this row
-            let partition_value =
-                self.extract_partition_value(&block, row_idx, &partition_sources)?;
-            let bitmap = partition_groups.entry(partition_value).or_insert_with(|| {
-                let mut bitmap = MutableBitmap::new();
-                bitmap.extend_constant(num_rows, false);
-                bitmap
-            });
-            bitmap.set(row_idx, true);
-        }
-
-        // Create FanoutWriter
-        let mut fanout_writer: FanoutWriter<
-            B,
-            arrow_array::RecordBatch,
-            Vec<iceberg::spec::DataFile>,
-        > = FanoutWriter::new(data_file_writer_builder);
-
-        // Write each partition group
-        for (partition_value, mutable_bitmap) in partition_groups {
-            // Create partition key
-            let partition_key = PartitionKey::new(
-                (*partition_spec).clone(),
-                iceberg_schema.clone(),
-                partition_value,
-            );
-
-            // Convert MutableBitmap to Bitmap and filter the block
-            let bitmap: Bitmap = mutable_bitmap.into();
-            let filtered_block = block.clone().filter_with_bitmap(&bitmap)?;
-            let record_batch =
-                self.build_record_batch_with_schema(filtered_block, arrow_schema.clone())?;
-
-            fanout_writer
-                .write(partition_key, record_batch)
-                .await
-                .map_err(|e| {
-                    ErrorCode::Internal(format!("Failed to write partitioned data: {e:?}"))
-                })?;
-        }
-
-        fanout_writer
-            .close()
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to close fanout writer: {e:?}")))
+        Ok(partition_sources)
     }
 
-    fn extract_partition_value(
-        &self,
-        block: &DataBlock,
-        row_idx: usize,
-        partition_sources: &[PartitionSource],
-    ) -> Result<IcebergStruct> {
-        let mut literals: Vec<Option<Literal>> = Vec::with_capacity(partition_sources.len());
-
-        for source in partition_sources {
-            let entry = &block.columns()[source.column_index];
-            let column = entry.to_column();
-            let value = column.index(row_idx);
-            literals.push(transform_partition_literal(
-                value,
-                &source.source_type,
-                source.transform.as_ref(),
-            )?);
+    async fn write_prepared_batches_off_io(
+        &mut self,
+        batches: Vec<PreparedPartitionBatch>,
+    ) -> Result<()> {
+        if batches.is_empty() {
+            return Ok(());
         }
 
-        Ok(IcebergStruct::from_iter(literals))
+        let table = self.iceberg_table.clone();
+        let concurrency = MAX_CONCURRENT_PARTITION_WRITERS.min(batches.len()).max(1);
+
+        let write_fut = async move {
+            let metadata = table.metadata().clone();
+            let iceberg_schema = metadata.current_schema().clone();
+            let file_io = table.file_io().clone();
+            let partition_type = metadata.default_partition_type().clone();
+            let format_version = metadata.format_version();
+
+            let per_batch_files = stream::iter(batches)
+                .map(|batch| {
+                    let metadata = metadata.clone();
+                    let iceberg_schema = iceberg_schema.clone();
+                    let file_io = file_io.clone();
+                    async move {
+                        let location_generator =
+                            DefaultLocationGenerator::new(metadata).map_err(|e| {
+                                ErrorCode::Internal(format!(
+                                    "Failed to create location generator: {e:?}"
+                                ))
+                            })?;
+                        let file_name_generator = DefaultFileNameGenerator::new(
+                            "data".to_string(),
+                            Some(uuid::Uuid::new_v4().to_string()),
+                            DataFileFormat::Parquet,
+                        );
+                        let parquet_writer_builder =
+                            ParquetWriterBuilder::new(WriterProperties::default(), iceberg_schema);
+                        let rolling_writer_builder =
+                            RollingFileWriterBuilder::new_with_default_file_size(
+                                parquet_writer_builder,
+                                file_io,
+                                location_generator,
+                                file_name_generator,
+                            );
+                        let data_file_writer_builder =
+                            DataFileWriterBuilder::new(rolling_writer_builder);
+
+                        let mut writer = data_file_writer_builder
+                            .build(batch.partition_key)
+                            .await
+                            .map_err(|e| {
+                                ErrorCode::Internal(format!(
+                                    "Failed to create data file writer: {e:?}"
+                                ))
+                            })?;
+                        writer.write(batch.record_batch).await.map_err(|e| {
+                            ErrorCode::Internal(format!("Failed to write record batch: {e:?}"))
+                        })?;
+                        writer.close().await.map_err(|e| {
+                            ErrorCode::Internal(format!("Failed to close data file writer: {e:?}"))
+                        })
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .try_collect::<Vec<Vec<iceberg::spec::DataFile>>>()
+                .await?;
+
+            let mut rows = 0usize;
+            let mut bytes = 0usize;
+            let mut jsons = Vec::new();
+            for files in per_batch_files {
+                for file in files {
+                    rows += file.record_count() as usize;
+                    bytes += file.file_size_in_bytes() as usize;
+                    let json = iceberg::spec::serialize_data_file_to_json(
+                        file,
+                        &partition_type,
+                        format_version,
+                    )
+                    .map_err(|e| {
+                        ErrorCode::Internal(format!("Failed to serialize data file: {e:?}"))
+                    })?;
+                    jsons.push(json);
+                }
+            }
+            Ok::<(usize, usize, Vec<String>), ErrorCode>((rows, bytes, jsons))
+        };
+
+        let (rows, bytes, jsons) = match GlobalQueryRuntime::try_instance() {
+            Some(rt) => rt.runtime().spawn(write_fut).await.map_err(|err| {
+                ErrorCode::Internal(format!("IcebergDataFileWriter task failed: {err}"))
+            })??,
+            None => write_fut.await?,
+        };
+
+        self.ctx
+            .get_write_progress()
+            .incr(&ProgressValues { rows, bytes });
+        self.data_files_json.extend(jsons);
+        Ok(())
+    }
+}
+
+fn extract_partition_value(
+    block: &DataBlock,
+    row_idx: usize,
+    partition_sources: &[PartitionSource],
+) -> Result<IcebergStruct> {
+    let mut literals: Vec<Option<Literal>> = Vec::with_capacity(partition_sources.len());
+
+    for source in partition_sources {
+        let entry = &block.columns()[source.column_index];
+        let column = entry.to_column();
+        let value = column.index(row_idx);
+        literals.push(transform_partition_literal(
+            value,
+            &source.source_type,
+            source.transform.as_ref(),
+        )?);
     }
 
-    fn build_record_batch_with_schema(
-        &self,
-        block: DataBlock,
-        arrow_schema: Arc<ArrowSchema>,
-    ) -> Result<arrow_array::RecordBatch> {
-        block_to_record_batch(block, arrow_schema)
-    }
+    Ok(IcebergStruct::from_iter(literals))
 }
 
 /// Convert a databend block into a record batch of the iceberg table schema.
@@ -506,25 +540,98 @@ fn scalar_to_iceberg_literal(scalar: Option<ScalarRef>) -> Result<Option<Literal
 }
 
 #[async_trait]
-impl AsyncAccumulatingTransform for IcebergDataFileWriter {
-    const NAME: &'static str = "IcebergDataFileWriter";
-
-    async fn transform(&mut self, data: DataBlock) -> Result<Option<DataBlock>> {
-        self.write_block(data).await?;
-        // Don't output anything during transform - we accumulate and output on finish
-        Ok(None)
+impl Processor for IcebergDataFileWriter {
+    fn name(&self) -> String {
+        "IcebergDataFileWriter".to_string()
     }
 
-    async fn on_finish(&mut self, _output: bool) -> Result<Option<DataBlock>> {
-        if self.data_files_json.is_empty() {
-            return Ok(None);
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn event(&mut self) -> Result<Event> {
+        if self.output.is_finished() {
+            self.input.finish();
+            self.data_files_json.clear();
+            self.state = WriterState::Finished;
+            return Ok(Event::Finished);
         }
 
-        // Output the accumulated data files as metadata
-        let meta = IcebergDataFileMeta {
-            data_files_json: std::mem::take(&mut self.data_files_json),
+        loop {
+            match &self.state {
+                WriterState::Finished => {
+                    self.input.finish();
+                    self.output.finish();
+                    return Ok(Event::Finished);
+                }
+                WriterState::PushFinish(_) => {
+                    if !self.output.can_push() {
+                        return Ok(Event::NeedConsume);
+                    }
+                    let WriterState::PushFinish(meta_block) =
+                        std::mem::replace(&mut self.state, WriterState::Finished)
+                    else {
+                        unreachable!()
+                    };
+                    self.output.push_data(Ok(meta_block));
+                    return Ok(Event::NeedConsume);
+                }
+                WriterState::PrepareSync(_) => return Ok(Event::Sync),
+                WriterState::WriteAsync(_) => return Ok(Event::Async),
+                WriterState::ConsumeInput => {
+                    if self.input.has_data() {
+                        let block = self.input.pull_data().expect("checked has_data")?;
+                        if block.is_empty() {
+                            continue;
+                        }
+                        self.state = WriterState::PrepareSync(block);
+                        return Ok(Event::Sync);
+                    }
+                    if self.input.is_finished() {
+                        if self.data_files_json.is_empty() {
+                            self.state = WriterState::Finished;
+                            self.output.finish();
+                            return Ok(Event::Finished);
+                        }
+                        let meta = IcebergDataFileMeta {
+                            data_files_json: std::mem::take(&mut self.data_files_json),
+                        };
+                        self.state =
+                            WriterState::PushFinish(DataBlock::empty_with_meta(Box::new(meta)));
+                        continue;
+                    }
+                    self.input.set_need_data();
+                    return Ok(Event::NeedData);
+                }
+            }
+        }
+    }
+
+    fn process(&mut self) -> Result<()> {
+        check_interrupt()?;
+        let WriterState::PrepareSync(block) =
+            std::mem::replace(&mut self.state, WriterState::ConsumeInput)
+        else {
+            return Ok(());
         };
-        Ok(Some(DataBlock::empty_with_meta(Box::new(meta))))
+
+        let batches = self.prepare_batches_sync(block)?;
+        if !batches.is_empty() {
+            self.state = WriterState::WriteAsync(batches);
+        }
+        Ok(())
+    }
+
+    #[async_backtrace::framed]
+    async fn async_process(&mut self) -> Result<()> {
+        check_interrupt()?;
+        let WriterState::WriteAsync(batches) =
+            std::mem::replace(&mut self.state, WriterState::ConsumeInput)
+        else {
+            return Ok(());
+        };
+
+        self.write_prepared_batches_off_io(batches).await
     }
 }
 
@@ -592,45 +699,54 @@ impl AsyncSink for IcebergCommitSink {
 
     async fn on_finish(&mut self) -> Result<()> {
         if self.data_files_json.is_empty() {
-            // Nothing to commit
             return Ok(());
         }
 
-        let table = &self.iceberg_table;
-        let metadata = table.metadata();
-        let spec_id = metadata.default_partition_spec_id();
-        let partition_type = metadata.default_partition_type().clone();
-        let current_schema = metadata.current_schema().clone();
+        let data_files_json = std::mem::take(&mut self.data_files_json);
+        let table = self.iceberg_table.clone();
+        let catalog = self.catalog.clone();
 
-        // Deserialize data files from JSON
-        let mut data_files = Vec::with_capacity(self.data_files_json.len());
-        for json in &self.data_files_json {
-            let file = iceberg::spec::deserialize_data_file_from_json(
-                json,
-                spec_id,
-                &partition_type,
-                &current_schema,
-            )
-            .map_err(|e| ErrorCode::Internal(format!("Failed to deserialize data file: {e:?}")))?;
-            data_files.push(file);
-        }
+        let commit_fut = async move {
+            let metadata = table.metadata();
+            let spec_id = metadata.default_partition_spec_id();
+            let partition_type = metadata.default_partition_type().clone();
+            let current_schema = metadata.current_schema().clone();
 
-        // Sum up the record counts for mutation status
-        let insert_rows: u64 = data_files.iter().map(|f| f.record_count()).sum();
+            let mut data_files = Vec::with_capacity(data_files_json.len());
+            for json in &data_files_json {
+                let file = iceberg::spec::deserialize_data_file_from_json(
+                    json,
+                    spec_id,
+                    &partition_type,
+                    &current_schema,
+                )
+                .map_err(|e| {
+                    ErrorCode::Internal(format!("Failed to deserialize data file: {e:?}"))
+                })?;
+                data_files.push(file);
+            }
 
-        // Create a transaction and commit the data files
-        let tx = Transaction::new(table);
-        let action = tx.fast_append().add_data_files(data_files);
+            let insert_rows: u64 = data_files.iter().map(|f| f.record_count()).sum();
+            let tx = Transaction::new(&table);
+            let action = tx.fast_append().add_data_files(data_files);
 
-        // Apply the action and commit the transaction
-        action
-            .apply(tx)
-            .map_err(|e| ErrorCode::Internal(format!("Failed to apply transaction: {e:?}")))?
-            .commit(self.catalog.as_ref())
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to commit transaction: {e:?}")))?;
+            action
+                .apply(tx)
+                .map_err(|e| ErrorCode::Internal(format!("Failed to apply transaction: {e:?}")))?
+                .commit(catalog.as_ref())
+                .await
+                .map_err(|e| ErrorCode::Internal(format!("Failed to commit transaction: {e:?}")))?;
 
-        // Report mutation status
+            Ok::<u64, ErrorCode>(insert_rows)
+        };
+
+        let insert_rows = match GlobalQueryRuntime::try_instance() {
+            Some(rt) => rt.runtime().spawn(commit_fut).await.map_err(|err| {
+                ErrorCode::Internal(format!("IcebergCommitSink task failed: {err}"))
+            })??,
+            None => commit_fut.await?,
+        };
+
         self.ctx
             .mutation_state()
             .add_mutation_status(MutationStatus {
@@ -639,7 +755,6 @@ impl AsyncSink for IcebergCommitSink {
                 deleted_rows: 0,
             });
 
-        // Invalidate cache after successful commit so that subsequent reads see the new data
         let cache_key = cache::table_cache_key(
             self.catalog_info.catalog_name(),
             &self.db_name,

@@ -20,6 +20,7 @@ use std::sync::Arc;
 use arrow_schema::Schema;
 use async_trait::async_trait;
 use chrono::Utc;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::plan::DataSourcePlan;
@@ -482,14 +483,6 @@ impl IcebergTable {
         _: Arc<dyn TableContext>,
         push_downs: Option<PushDownInfo>,
     ) -> Result<(PartStatistics, Partitions)> {
-        // Some means navigate is valid
-        let mut scan = if let Some(snapshot_id) = self.snapshot_id {
-            let scan = self.table.scan();
-            scan.snapshot_id(snapshot_id)
-        } else {
-            self.table.scan()
-        };
-
         // iceberg-rust binds select/filter against the snapshot's schema, which
         // can lag behind the current schema (rename-only transactions, time
         // travel). Databend plans with current names, so translate them through
@@ -508,6 +501,9 @@ impl IcebergTable {
                 ErrorCode::TableSchemaMismatch(format!("Iceberg snapshot schema: {error}"))
             })?
             .unwrap_or_else(|| current_schema.clone());
+
+        let mut select_fields_opt = None;
+        let mut filter_predicate_opt = None;
         if let Some(push_downs) = &push_downs {
             if let Some(projection) = &push_downs.projection {
                 // Columns added after the snapshot are not selectable there.
@@ -520,42 +516,67 @@ impl IcebergTable {
                             snapshot_schema.name_by_field_id(id).map(str::to_owned)
                         })
                         .collect::<Vec<_>>();
-                scan = scan.select(select_fields);
+                select_fields_opt = Some(select_fields);
             }
             if let Some(filter) = &push_downs.filters {
                 let (_, predicate) = PredicateBuilder::new(&self.schema())
                     .bind_to_snapshot(current_schema, &snapshot_schema)
                     .build(&filter.filter);
-                scan = scan.with_filter(predicate)
+                filter_predicate_opt = Some(predicate);
             }
         }
 
-        let tasks: Vec<iceberg::scan::FileScanTask> = scan
-            .build()
-            .map_err(|err| ErrorCode::Internal(format!("iceberg table scan build: {err:?}")))?
-            .plan_files()
-            .await
-            .map_err(|err| ErrorCode::Internal(format!("iceberg table scan plan: {err:?}")))?
-            .try_collect()
-            .await
-            .map_err(|err| ErrorCode::Internal(format!("iceberg table scan collect: {err:?}")))?;
+        let table = self.table.clone();
+        let snapshot_id = self.snapshot_id;
+        let plan_fut = async move {
+            let mut scan = if let Some(snapshot_id) = snapshot_id {
+                table.scan().snapshot_id(snapshot_id)
+            } else {
+                table.scan()
+            };
+            if let Some(select_fields) = select_fields_opt {
+                scan = scan.select(select_fields);
+            }
+            if let Some(predicate) = filter_predicate_opt {
+                scan = scan.with_filter(predicate);
+            }
 
-        let mut read_rows = 0;
-        let mut read_bytes = 0;
-        let total_files = tasks.len();
-        let parts: Vec<_> = tasks
-            .into_iter()
-            .map(|v: iceberg::scan::FileScanTask| {
-                read_rows += v.record_count.unwrap_or_default() as usize;
-                read_bytes += v.length as usize;
-                Arc::new(convert_file_scan_task(v))
-            })
-            .collect();
+            let tasks: Vec<iceberg::scan::FileScanTask> = scan
+                .build()
+                .map_err(|err| ErrorCode::Internal(format!("iceberg table scan build: {err:?}")))?
+                .plan_files()
+                .await
+                .map_err(|err| ErrorCode::Internal(format!("iceberg table scan plan: {err:?}")))?
+                .try_collect()
+                .await
+                .map_err(|err| {
+                    ErrorCode::Internal(format!("iceberg table scan collect: {err:?}"))
+                })?;
 
-        Ok((
-            PartStatistics::new_exact(read_rows, read_bytes, parts.len(), total_files),
-            Partitions::create(PartitionsShuffleKind::Mod, parts),
-        ))
+            let mut read_rows = 0;
+            let mut read_bytes = 0;
+            let total_files = tasks.len();
+            let parts: Vec<_> = tasks
+                .into_iter()
+                .map(|v: iceberg::scan::FileScanTask| {
+                    read_rows += v.record_count.unwrap_or_default() as usize;
+                    read_bytes += v.length as usize;
+                    Arc::new(convert_file_scan_task(v))
+                })
+                .collect();
+
+            Ok::<(PartStatistics, Partitions), ErrorCode>((
+                PartStatistics::new_exact(read_rows, read_bytes, parts.len(), total_files),
+                Partitions::create(PartitionsShuffleKind::Mod, parts),
+            ))
+        };
+
+        match GlobalQueryRuntime::try_instance() {
+            Some(rt) => rt.runtime().spawn(plan_fut).await.map_err(|err| {
+                ErrorCode::Internal(format!("iceberg table scan plan task failed: {err}"))
+            })?,
+            None => plan_fut.await,
+        }
     }
 
     fn projection_to_iceberg_select_fields(
@@ -742,10 +763,9 @@ impl Table for IcebergTable {
         _table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
         let table = self.clone();
-        pipeline.add_async_accumulating_transformer(move || {
-            IcebergDataFileWriter::create(ctx.clone(), &table)
-        });
-        Ok(())
+        pipeline.add_transform(|input, output| {
+            IcebergDataFileWriter::try_create(ctx.clone(), &table, input, output)
+        })
     }
 
     fn commit_insertion(

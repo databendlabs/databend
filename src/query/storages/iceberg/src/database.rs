@@ -27,7 +27,6 @@ use databend_common_catalog::database::Database;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableDataType::Null;
 use databend_common_expression::TableDataType::Timestamp;
@@ -60,6 +59,7 @@ use crate::IcebergMutableCatalog;
 use crate::cache;
 
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
+type IcebergFieldId = i32;
 
 #[derive(Clone, Educe)]
 #[educe(Debug)]
@@ -317,19 +317,18 @@ fn convert_table_schema(
     db_name: &str,
     table_name: &str,
 ) -> Result<IcebergSchema> {
-    // Nested fields have no column id of their own, but iceberg requires a unique id on every
-    // field of the schema, including struct members, list elements and map keys/values.
-    let mut next_field_id = schema
-        .fields()
-        .iter()
-        .map(|f| f.column_id)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    // Iceberg field IDs must be strictly positive (>= 1) and unique across all top-level and
+    // nested struct/list/map fields, whereas Databend's `TableSchema` uses 0-based `column_id`s.
+    let mut next_field_id = IcebergFieldId::try_from(schema.fields().len() + 1).map_err(|_| {
+        ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+    })?;
     let mut fields = Vec::with_capacity(schema.fields().len());
-    for f in schema.fields() {
+    for (idx, f) in schema.fields().iter().enumerate() {
+        let top_field_id = IcebergFieldId::try_from(idx + 1).map_err(|_| {
+            ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+        })?;
         let field =
-            databend_field_to_arrow(&f.name, &f.data_type, f.column_id, &mut next_field_id)?;
+            databend_field_to_arrow(&f.name, &f.data_type, top_field_id, &mut next_field_id)?;
         fields.push(field.with_nullable(f.is_nullable() || f.data_type.is_nullable()));
     }
     let metadata = schema
@@ -356,8 +355,8 @@ fn convert_table_schema(
 fn databend_field_to_arrow(
     name: &str,
     ty: &TableDataType,
-    field_id: ColumnId,
-    next_field_id: &mut ColumnId,
+    field_id: IcebergFieldId,
+    next_field_id: &mut IcebergFieldId,
 ) -> Result<Field> {
     let arrow_ty = databend_type_to_arrow(ty, next_field_id)?;
     let metadata = HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())]);
@@ -367,16 +366,18 @@ fn databend_field_to_arrow(
 fn next_nested_field(
     name: &str,
     ty: &TableDataType,
-    next_field_id: &mut ColumnId,
+    next_field_id: &mut IcebergFieldId,
 ) -> Result<Field> {
     let field_id = *next_field_id;
-    *next_field_id += 1;
+    *next_field_id = next_field_id.checked_add(1).ok_or_else(|| {
+        ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+    })?;
     databend_field_to_arrow(name, ty, field_id, next_field_id)
 }
 
 fn databend_type_to_arrow(
     ty: &TableDataType,
-    next_field_id: &mut ColumnId,
+    next_field_id: &mut IcebergFieldId,
 ) -> Result<ArrowDataType> {
     use databend_common_expression::types::DecimalDataType;
     use databend_common_expression::types::NumberDataType;
@@ -482,7 +483,7 @@ fn build_identity_partition_spec(
 ) -> Result<PartitionSpec> {
     let mut fields = vec![];
 
-    for (i, col) in columns.iter().enumerate() {
+    for col in columns.iter() {
         // Use req_schema for type validation
         let origin_ty = &req_schema.field_with_name(col)?.data_type;
         if is_invalid_partition_type(origin_ty) {
@@ -497,7 +498,8 @@ fn build_identity_partition_spec(
             fields.push(UnboundPartitionField {
                 source_id: field.id,
                 name: field.name.to_string(),
-                field_id: Some(i as i32),
+                // Let PartitionSpec::builder assign Iceberg v2 partition field IDs (>= 1000).
+                field_id: None,
                 transform: Transform::Identity,
             });
         } else {
@@ -666,5 +668,28 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), total, "nested field ids must be unique");
+        assert!(
+            ids.iter().all(|&id| id >= 1),
+            "all Iceberg field ids must be strictly positive: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn test_identity_partition_spec_uses_positive_field_ids() {
+        let req_schema = TableSchema::new(vec![
+            TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
+            TableField::new("bucket_id", TableDataType::Number(NumberDataType::Int32)),
+        ]);
+        let ice_schema = convert_table_schema(&req_schema, "db", "t").unwrap();
+        let spec =
+            build_identity_partition_spec(&["bucket_id".to_string()], &req_schema, &ice_schema)
+                .unwrap();
+        assert_eq!(spec.fields().len(), 1);
+        assert_eq!(spec.fields()[0].source_id, 2);
+        assert!(
+            spec.fields()[0].field_id >= 1000,
+            "Iceberg partition field IDs must start at 1000, got {}",
+            spec.fields()[0].field_id
+        );
     }
 }

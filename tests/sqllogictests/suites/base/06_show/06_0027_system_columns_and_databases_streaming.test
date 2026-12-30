@@ -1,0 +1,128 @@
+statement ok
+DROP DATABASE IF EXISTS sys_col_stream_db
+
+statement ok
+DROP DATABASE IF EXISTS sys_db_owner_fallback
+
+statement ok
+DROP ROLE IF EXISTS sys_tmp_owner_role
+
+statement ok
+CREATE DATABASE sys_col_stream_db
+
+statement ok
+CREATE TABLE sys_col_stream_db.base_t1 (
+    id BIGINT NOT NULL DEFAULT 1 COMMENT 'pk_col',
+    label VARCHAR NULL DEFAULT 'init'
+)
+
+statement ok
+CREATE TABLE sys_col_stream_db.base_t2 (
+    k INT NOT NULL,
+    v DOUBLE
+)
+
+statement ok
+CREATE TABLE sys_col_stream_db.ephemeral_src (
+    x INT
+)
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_t1 AS
+SELECT id, upper(label) AS u_label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_t2 AS
+SELECT k + 1 AS next_k, v FROM sys_col_stream_db.base_t2
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_broken AS
+SELECT x FROM sys_col_stream_db.ephemeral_src
+
+statement ok
+DROP TABLE sys_col_stream_db.ephemeral_src
+
+statement ok
+CREATE STREAM sys_col_stream_db.st_t1 ON TABLE sys_col_stream_db.base_t1
+
+# Empty-projection COUNT(*) across base tables (4 cols), valid views (4 cols), broken view (0 cols), and stream (2 cols) = 10 cols
+query I
+SELECT count(*) FROM system.columns WHERE database = 'sys_col_stream_db'
+----
+10
+
+query I
+SELECT count(*) FROM information_schema.columns WHERE table_schema = 'sys_col_stream_db'
+----
+10
+
+# Table-name LIKE prefilter before metadata expansion
+query TT
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_schema = 'sys_col_stream_db' AND table_name LIKE 'base_%'
+ORDER BY 1, 2
+----
+base_t1 id
+base_t1 label
+base_t2 k
+base_t2 v
+
+# View & Stream columns resolution
+query TTT
+SELECT table, name, is_nullable
+FROM system.columns
+WHERE database = 'sys_col_stream_db' AND table IN ('v_t1', 'v_broken', 'st_t1')
+ORDER BY 1, 2
+----
+st_t1 id NO
+st_t1 label YES
+v_t1 id NO
+v_t1 u_label YES
+
+# LIMIT early-stop path
+query I
+SELECT count(*) FROM (
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'sys_col_stream_db'
+    LIMIT 3
+)
+----
+3
+
+# Database ownership projection skipping & dropped-role fallback to account_admin
+statement ok
+CREATE ROLE sys_tmp_owner_role
+
+statement ok
+CREATE DATABASE sys_db_owner_fallback
+
+statement ok
+GRANT OWNERSHIP ON sys_db_owner_fallback.* TO ROLE sys_tmp_owner_role
+
+query TTT
+SHOW FULL DATABASES LIKE 'sys_db_owner_fallback'
+----
+default sys_tmp_owner_role sys_db_owner_fallback
+
+statement ok
+DROP ROLE sys_tmp_owner_role
+
+query TTT
+SHOW FULL DATABASES LIKE 'sys_db_owner_fallback'
+----
+default account_admin sys_db_owner_fallback
+
+query TT
+SELECT schema_name, schema_owner
+FROM information_schema.schemata
+WHERE schema_name = 'sys_db_owner_fallback'
+----
+sys_db_owner_fallback default
+
+statement ok
+DROP DATABASE sys_col_stream_db
+
+statement ok
+DROP DATABASE sys_db_owner_fallback

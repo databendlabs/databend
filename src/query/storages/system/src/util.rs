@@ -175,14 +175,31 @@ where
         .flatten()
 }
 
-/// Filter on `database` and `name` before reading table metadata.
+/// Filter on `database` and `table_column` (`name` or `table`) before reading table metadata.
 #[derive(Clone, Copy)]
 pub(crate) struct NameFilter<'a> {
     pub filter: &'a Expr<String>,
     pub func_ctx: &'a FunctionContext,
+    pub table_column: &'static str,
 }
 
-impl NameFilter<'_> {
+impl<'a> NameFilter<'a> {
+    pub(crate) fn for_name(filter: &'a Expr<String>, func_ctx: &'a FunctionContext) -> Self {
+        Self {
+            filter,
+            func_ctx,
+            table_column: "name",
+        }
+    }
+
+    pub(crate) fn for_table(filter: &'a Expr<String>, func_ctx: &'a FunctionContext) -> Self {
+        Self {
+            filter,
+            func_ctx,
+            table_column: "table",
+        }
+    }
+
     pub(crate) async fn select(
         &self,
         db_name: &str,
@@ -200,9 +217,10 @@ impl NameFilter<'_> {
             ],
             rows,
         );
+        let table_column = self.table_column;
         let column_index = |name: &str| match name {
             "database" => Some(0),
-            "name" => Some(1),
+            col if col == table_column => Some(1),
             _ => None,
         };
         match prefilter_rows(self.filter, block, column_index, self.func_ctx).await {
@@ -663,4 +681,44 @@ async fn list_visible_tables_by_ids(
 /// Disable table info refresh for catalog (for performance).
 pub fn disable_catalog_refresh(catalog: Arc<dyn Catalog>) -> Result<Arc<dyn Catalog>> {
     catalog.disable_table_info_refresh()
+}
+
+pub(crate) async fn dump_tables(
+    ctx: &Arc<dyn TableContext>,
+    push_downs: Option<PushDownInfo>,
+    catalog: &Arc<dyn Catalog>,
+) -> Result<(Vec<DatabaseWithTables>, VisibilityStrategy)> {
+    // An ATTACH table's current schema only exists in its source storage. Use the original catalog
+    // when freshness is requested; otherwise avoid remote storage access and use the schema kept
+    // in the meta server.
+    let refresh = ctx.get_settings().get_enable_table_schema_refresh()?;
+    let catalog = if refresh {
+        catalog.clone()
+    } else {
+        disable_catalog_refresh(catalog.clone())?
+    };
+
+    let func_ctx = ctx.get_function_context()?;
+    let filter_expr = push_downs
+        .as_ref()
+        .and_then(|p| p.filters.as_ref())
+        .map(|f| f.filter.as_expr(&BUILTIN_FUNCTIONS));
+
+    let (db_names, table_names) = match &filter_expr {
+        Some(expr) => extract_leveled_strings(expr, &["database", "table"], &func_ctx)?,
+        None => (vec![], vec![]),
+    };
+    let name_filter = filter_expr
+        .as_ref()
+        .map(|expr| NameFilter::for_table(expr, &func_ctx));
+
+    collect_visible_tables(
+        ctx,
+        &catalog,
+        &db_names,
+        &table_names,
+        name_filter,
+        TableInfoFilter::All,
+    )
+    .await
 }

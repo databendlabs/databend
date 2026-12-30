@@ -243,10 +243,10 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
     }
 
     fn name_filter(&self) -> Option<NameFilter<'_>> {
-        self.plan.filter_expr.as_ref().map(|filter| NameFilter {
-            filter,
-            func_ctx: &self.func_ctx,
-        })
+        self.plan
+            .filter_expr
+            .as_ref()
+            .map(|filter| NameFilter::for_name(filter, &self.func_ctx))
     }
 
     fn claim_rows(&self, available: usize) -> usize {

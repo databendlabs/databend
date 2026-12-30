@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use databend_common_base::base::OrderedFloat;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::statistics;
 use databend_common_catalog::statistics::BasicColumnStatistics;
 use databend_common_catalog::table::ColumnStatisticsProvider;
@@ -31,6 +32,9 @@ use databend_common_expression::types::F64;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::Number;
 use databend_common_statistics::NdvEstimate;
+use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream;
 use iceberg::spec::DataContentType;
 use iceberg::spec::Datum;
 use iceberg::spec::ManifestStatus;
@@ -141,88 +145,75 @@ impl IcebergStatistics {
         table: &iceberg::table::Table,
         snapshot: &iceberg::spec::Snapshot,
     ) -> Result<IcebergStatistics> {
-        // Map from column id to the total size on disk of all regions that
-        // store the column. Does not include bytes necessary to read other
-        // columns, like footers. Leave null for row-oriented formats (Avro)
-        let mut column_sizes: HashMap<i32, u64> = HashMap::new();
-        // Map from column id to number of values in the column (including null
-        // and NaN values)
-        let mut value_counts: HashMap<i32, u64> = HashMap::new();
-        // Map from column id to number of null values in the column
-        let mut null_value_counts: HashMap<i32, u64> = HashMap::new();
-        // Map from column id to number of NaN values in the column
-        let mut nan_value_counts: HashMap<i32, u64> = HashMap::new();
-        // Map from column id to lower bound in the column serialized as biary.
-        // Each value must be less than or equal to all non-null, non-NaN values
-        // in the column for the file.
-        // Reference:
-        //
-        // - [Binary single-value serialization](https://iceberg.apache.org/spec/#binary-single-value-serialization)
-        let mut lower_bounds: HashMap<i32, Datum> = HashMap::new();
-        // Map from column id to upper bound in the column serialized as binary.
-        // Each value must be greater than or equal to all non-null, non-Nan
-        // values in the column for the file.
-        //
-        // Reference:
-        //
-        // - [Binary single-value serialization](https://iceberg.apache.org/spec/#binary-single-value-serialization)
-        let mut upper_bounds: HashMap<i32, Datum> = HashMap::new();
+        const MANIFEST_LOAD_CONCURRENCY: usize = 32;
 
-        let mut statistics = IcebergStatistics::default();
+        let table = table.clone();
+        let snapshot = snapshot.clone();
+        let fut = async move {
+            let mut column_sizes: HashMap<i32, u64> = HashMap::new();
+            let mut value_counts: HashMap<i32, u64> = HashMap::new();
+            let mut null_value_counts: HashMap<i32, u64> = HashMap::new();
+            let mut nan_value_counts: HashMap<i32, u64> = HashMap::new();
+            let mut lower_bounds: HashMap<i32, Datum> = HashMap::new();
+            let mut upper_bounds: HashMap<i32, Datum> = HashMap::new();
 
-        let manifest = snapshot
-            .load_manifest_list(table.file_io(), table.metadata())
-            .await
-            .map_err(|err| ErrorCode::Internal(format!("load manifest list error: {err:?}")))?;
+            let mut statistics = IcebergStatistics::default();
 
-        let snapshot_schema = snapshot.schema(table.metadata()).map_err(|err| {
-            ErrorCode::TableSchemaMismatch(format!("Iceberg snapshot schema: {err}"))
-        })?;
-
-        for manifest_file in manifest.entries() {
-            statistics.number_of_manifest_files += 1;
-
-            let manifest = manifest_file
-                .load_manifest(table.file_io())
+            let manifest_list = snapshot
+                .load_manifest_list(table.file_io(), table.metadata())
                 .await
-                .map_err(|err| ErrorCode::Internal(format!("load manifest file error: {err:?}")))?;
+                .map_err(|err| ErrorCode::Internal(format!("load manifest list error: {err:?}")))?;
 
-            manifest.entries().iter().for_each(|entry| {
-                if entry.status() == ManifestStatus::Deleted {
-                    return;
-                }
-                let data_file = entry.data_file();
-                if data_file.content_type() != DataContentType::Data {
-                    return;
-                }
+            let snapshot_schema = snapshot.schema(table.metadata()).map_err(|err| {
+                ErrorCode::TableSchemaMismatch(format!("Iceberg snapshot schema: {err}"))
+            })?;
 
-                statistics.record_count += data_file.record_count();
-                statistics.file_size_in_bytes += data_file.file_size_in_bytes();
-                statistics.number_of_data_files += 1;
+            let manifest_entries = manifest_list.entries().to_vec();
+            statistics.number_of_manifest_files = manifest_entries.len() as u64;
+            let concurrency = MANIFEST_LOAD_CONCURRENCY.min(manifest_entries.len()).max(1);
+            let file_io = table.file_io().clone();
 
-                data_file.column_sizes().iter().for_each(|(col_id, size)| {
-                    *column_sizes.entry(*col_id).or_default() += size;
-                });
-                data_file.value_counts().iter().for_each(|(col_id, count)| {
-                    *value_counts.entry(*col_id).or_default() += count;
-                });
-                data_file
-                    .null_value_counts()
-                    .iter()
-                    .for_each(|(col_id, count)| {
+            let loaded_manifests = stream::iter(manifest_entries)
+                .map(|manifest_file| {
+                    let file_io = file_io.clone();
+                    async move {
+                        manifest_file.load_manifest(&file_io).await.map_err(|err| {
+                            ErrorCode::Internal(format!("load manifest file error: {err:?}"))
+                        })
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .try_collect::<Vec<_>>()
+                .await?;
+
+            for manifest in loaded_manifests {
+                for entry in manifest.entries() {
+                    if entry.status() == ManifestStatus::Deleted {
+                        continue;
+                    }
+                    let data_file = entry.data_file();
+                    if data_file.content_type() != DataContentType::Data {
+                        continue;
+                    }
+
+                    statistics.record_count += data_file.record_count();
+                    statistics.file_size_in_bytes += data_file.file_size_in_bytes();
+                    statistics.number_of_data_files += 1;
+
+                    for (col_id, size) in data_file.column_sizes() {
+                        *column_sizes.entry(*col_id).or_default() += size;
+                    }
+                    for (col_id, count) in data_file.value_counts() {
+                        *value_counts.entry(*col_id).or_default() += count;
+                    }
+                    for (col_id, count) in data_file.null_value_counts() {
                         *null_value_counts.entry(*col_id).or_default() += count;
-                    });
-                data_file
-                    .nan_value_counts()
-                    .iter()
-                    .for_each(|(col_id, count)| {
+                    }
+                    for (col_id, count) in data_file.nan_value_counts() {
                         *nan_value_counts.entry(*col_id).or_default() += *count;
-                    });
+                    }
 
-                data_file
-                    .lower_bounds()
-                    .iter()
-                    .for_each(|(&col_id, new_value)| {
+                    for (&col_id, new_value) in data_file.lower_bounds() {
                         lower_bounds
                             .entry(col_id)
                             .and_modify(|existing_value| {
@@ -231,12 +222,9 @@ impl IcebergStatistics {
                                 }
                             })
                             .or_insert_with(|| new_value.clone());
-                    });
+                    }
 
-                data_file
-                    .upper_bounds()
-                    .iter()
-                    .for_each(|(&col_id, new_value)| {
+                    for (&col_id, new_value) in data_file.upper_bounds() {
                         upper_bounds
                             .entry(col_id)
                             .and_modify(|existing_value| {
@@ -245,43 +233,51 @@ impl IcebergStatistics {
                                 }
                             })
                             .or_insert_with(|| new_value.clone());
-                    });
-            });
-        }
-
-        let mut computed_statistics = HashMap::new();
-        for field in IcebergTable::get_schema(table)?.fields() {
-            // A column that the scanned snapshot does not know about has no files in it, so
-            // it can only report nulls. Lookups stay on the field id, which both schemas share.
-            let known_in_snapshot = snapshot_schema
-                .field_by_id(field.column_id as i32)
-                .is_some();
-            let column_stats = if known_in_snapshot {
-                get_column_stats(
-                    field,
-                    &column_sizes,
-                    &lower_bounds,
-                    &upper_bounds,
-                    &null_value_counts,
-                    statistics.record_count,
-                )
-            } else {
-                column_statistics(
-                    field.column_id,
-                    None,
-                    None,
-                    statistics.record_count,
-                    0,
-                    statistics.record_count,
-                )
-            };
-            if let Some(column_stats) = column_stats {
-                computed_statistics.insert(field.column_id, column_stats);
+                    }
+                }
             }
-        }
 
-        statistics.computed_statistics = computed_statistics;
-        Ok(statistics)
+            let mut computed_statistics = HashMap::new();
+            for field in IcebergTable::get_schema(&table)?.fields() {
+                // A column that the scanned snapshot does not know about has no files in it, so
+                // it can only report nulls. Lookups stay on the field id, which both schemas share.
+                let known_in_snapshot = snapshot_schema
+                    .field_by_id(field.column_id as i32)
+                    .is_some();
+                let column_stats = if known_in_snapshot {
+                    get_column_stats(
+                        field,
+                        &column_sizes,
+                        &lower_bounds,
+                        &upper_bounds,
+                        &null_value_counts,
+                        statistics.record_count,
+                    )
+                } else {
+                    column_statistics(
+                        field.column_id,
+                        None,
+                        None,
+                        statistics.record_count,
+                        0,
+                        statistics.record_count,
+                    )
+                };
+                if let Some(column_stats) = column_stats {
+                    computed_statistics.insert(field.column_id, column_stats);
+                }
+            }
+
+            statistics.computed_statistics = computed_statistics;
+            Ok::<IcebergStatistics, ErrorCode>(statistics)
+        };
+
+        match GlobalQueryRuntime::try_instance() {
+            Some(rt) => rt.runtime().spawn(fut).await.map_err(|err| {
+                ErrorCode::Internal(format!("Iceberg parse_snapshot task failed: {err}"))
+            })?,
+            None => fut.await,
+        }
     }
 }
 

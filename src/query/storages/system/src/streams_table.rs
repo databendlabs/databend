@@ -122,10 +122,9 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
             Some(expr) => extract_leveled_strings(expr, &["database", "name"], &func_ctx)?,
             None => (vec![], vec![]),
         };
-        let name_filter = filter.as_ref().map(|filter| NameFilter {
-            filter,
-            func_ctx: &func_ctx,
-        });
+        let name_filter = filter
+            .as_ref()
+            .map(|filter| NameFilter::for_name(filter, &func_ctx));
 
         let mut dbs = Vec::new();
         for db in &db_names {

@@ -43,10 +43,10 @@ use databend_common_storages_fuse::TableContext;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use log::warn;
 
-use crate::columns_table::dump_tables;
 use crate::generate_default_catalog_meta;
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
+use crate::util::dump_tables;
 
 pub struct StatisticsTable {
     table_info: TableInfo,
