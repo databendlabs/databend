@@ -842,7 +842,8 @@ mod tests {
             let meta = fs::metadata(path)?;
             // A writer publishes and evicts this key before reload takes the index lock.
             assert!(pool.reserve(&rel, 100).reserved);
-            pool.publish(rel.clone(), 100, 100, || Ok(()))?;
+            let published = pool.publish(rel.clone(), 100, 100, || Ok(()))?;
+            assert!(published.indexed && published.victims.is_empty());
             pool.delete(&pool.evict_bytes(100));
             assert!(!path.exists());
             Ok(meta)
