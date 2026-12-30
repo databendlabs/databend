@@ -4830,6 +4830,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "databend-common-base",
  "databend-common-config",
  "databend-common-storage",
  "databend-common-tracing",
