@@ -256,17 +256,30 @@ impl Catalog for PaimonCatalog {
         tenant: &Tenant,
         db_names: &[DatabaseNameIdent],
     ) -> Result<Vec<Arc<dyn Database>>> {
-        let res = self
+        let sys_dbs = self.immutable_catalog.list_databases(tenant).await?;
+        let sys_db_names: Vec<_> = sys_dbs
+            .iter()
+            .map(|sys_db| sys_db.get_db_info().name_ident.database_name())
+            .collect();
+
+        let ext_db_names: Vec<_> = db_names
+            .iter()
+            .filter(|db_name| !sys_db_names.contains(&db_name.database_name()))
+            .cloned()
+            .collect();
+
+        let mut dbs = self
             .immutable_catalog
             .mget_databases(tenant, db_names)
-            .await
-            .or_unknown_database()?;
-        if let Some(dbs) = res {
-            if !dbs.is_empty() {
-                return Ok(dbs);
-            }
+            .await?;
+        if !ext_db_names.is_empty() {
+            dbs.extend(
+                self.paimon_catalog
+                    .mget_databases(tenant, &ext_db_names)
+                    .await?,
+            );
         }
-        self.paimon_catalog.mget_databases(tenant, db_names).await
+        Ok(dbs)
     }
 
     async fn mget_database_names_by_ids(
@@ -331,9 +344,7 @@ impl Catalog for PaimonCatalog {
             .await
             .or_unknown_database()?;
         if let Some(tables) = res {
-            if !tables.is_empty() {
-                return Ok(tables);
-            }
+            return Ok(tables);
         }
         self.paimon_catalog
             .mget_tables(tenant, db_name, table_names)

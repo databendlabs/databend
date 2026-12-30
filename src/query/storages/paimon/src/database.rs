@@ -144,7 +144,11 @@ impl Database for PaimonDatabase {
     async fn mget_tables(&self, table_names: &[String]) -> Result<Vec<Arc<dyn Table>>> {
         let mut tables = Vec::with_capacity(table_names.len());
         for name in table_names {
-            tables.push(self.get_table(name).await?);
+            match self.get_table(name).await {
+                Ok(table) => tables.push(table),
+                Err(err) if err.code() == databend_common_exception::ErrorCode::UNKNOWN_TABLE => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(tables)
     }
