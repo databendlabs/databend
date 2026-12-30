@@ -28,6 +28,7 @@ use databend_common_pipeline::sinks::AsyncMpscSinker;
 use databend_common_storage::DataOperator;
 use databend_meta_client::types::MatchSeq;
 use log::info;
+use opendal::Buffer;
 use tokio::time::Instant;
 
 use super::writer::ResultCacheWriter;
@@ -45,6 +46,7 @@ pub struct WriteResultCacheSink {
     meta_mgr: ResultCacheMetaManager,
     meta_key: String,
     cache_writer: ResultCacheWriter,
+    serialized: Option<Buffer>,
 
     // The time when the sink is created.
     create_time: Instant,
@@ -58,8 +60,7 @@ pub struct WriteResultCacheSink {
 impl AsyncMpscSink for WriteResultCacheSink {
     const NAME: &'static str = "WriteResultCacheSink";
 
-    #[async_backtrace::framed]
-    async fn consume(&mut self, block: DataBlock) -> Result<bool> {
+    fn consume(&mut self, block: DataBlock) -> Result<bool> {
         if self.terminated {
             return Ok(true);
         }
@@ -83,8 +84,7 @@ impl AsyncMpscSink for WriteResultCacheSink {
         }
     }
 
-    #[async_backtrace::framed]
-    async fn on_finish(&mut self) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
         if self.terminated || self.cache_writer.num_rows() == 0 {
             return Ok(());
         }
@@ -99,8 +99,19 @@ impl AsyncMpscSink for WriteResultCacheSink {
             return Ok(());
         }
 
-        // 1. Write the result cache to the storage, blocks must be !empty.
-        let location = self.cache_writer.write_to_storage().await?;
+        // Blocks must be !empty.
+        self.serialized = Some(self.cache_writer.serialize()?);
+        Ok(())
+    }
+
+    #[async_backtrace::framed]
+    async fn on_finish(&mut self) -> Result<()> {
+        let Some(serialized) = self.serialized.take() else {
+            return Ok(());
+        };
+
+        // 1. Write the result cache to the storage.
+        let location = self.cache_writer.write_to_storage(serialized).await?;
 
         // 2. Set result cache key-value pair to meta.
         let now = SystemTime::now()
@@ -167,6 +178,7 @@ impl WriteResultCacheSink {
                 meta_mgr: ResultCacheMetaManager::create(kv_store, ttl),
                 meta_key,
                 cache_writer,
+                serialized: None,
                 create_time: Instant::now(),
                 consumed_one_block: false,
                 terminated: false,

@@ -20,7 +20,6 @@ includes = [
     "src/binaries/query/ee_main.rs",
     "src/meta/binaries/meta/ee_main.rs",
     "src/query/ee",
-    "src/bendsave",
 ]
 
 excludes = [

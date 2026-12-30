@@ -2841,36 +2841,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "databend-bendsave"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "databend-common-base",
- "databend-common-config",
- "databend-common-license",
- "databend-common-meta-control",
- "databend-common-settings",
- "databend-common-storage",
- "databend-common-users",
- "databend-common-version",
- "databend-enterprise-license",
- "databend-meta",
- "databend-meta-cli-config",
- "databend-meta-client",
- "databend-meta-runtime",
- "form_urlencoded",
- "futures",
- "http 1.6.0",
- "log",
- "logforth",
- "opendal 0.55.0",
- "tokio",
- "toml 0.8.22",
-]
-
-[[package]]
 name = "databend-binaries"
 version = "0.1.0"
 dependencies = [
@@ -3485,7 +3455,7 @@ dependencies = [
  "micromarshal",
  "proptest",
  "rand 0.8.5",
- "rmp-serde",
+ "rmp-serde 1.3.0",
  "roaring 0.10.12",
  "serde",
  "smallvec",
@@ -3771,7 +3741,6 @@ dependencies = [
  "databend-common-pipeline",
  "databend-common-sql",
  "databend-common-tracing",
- "databend-storages-common-cache",
  "divan",
  "enum-as-inner",
  "fastrace",
@@ -4309,6 +4278,7 @@ dependencies = [
  "futures",
  "log",
  "opendal 0.55.0",
+ "parking_lot 0.12.3",
  "parquet",
  "rand 0.8.5",
  "serde",
@@ -4860,6 +4830,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "databend-common-base",
  "databend-common-config",
  "databend-common-storage",
  "databend-common-tracing",
@@ -5130,7 +5101,7 @@ dependencies = [
  "log",
  "openraft",
  "raft-log",
- "rmp-serde",
+ "rmp-serde 1.3.0",
  "serde",
  "thiserror 1.0.69",
  "tokio",
@@ -5784,6 +5755,7 @@ dependencies = [
 name = "databend-storages-common-pruner"
 version = "0.1.0"
 dependencies = [
+ "databend-common-base",
  "databend-common-catalog",
  "databend-common-exception",
  "databend-common-expression",
@@ -5793,6 +5765,7 @@ dependencies = [
  "jsonb",
  "log",
  "serde",
+ "tokio",
  "typetag",
 ]
 
@@ -5855,7 +5828,7 @@ dependencies = [
  "half",
  "log",
  "parquet",
- "rmp-serde",
+ "rmp-serde 1.3.1",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -12261,13 +12234,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmp"
+version = "0.8.15"
+source = "git+https://github.com/databendlabs/msgpack-rust?rev=14e421850676a3ac7cf02bc9cbc67f56dc573abe#14e421850676a3ac7cf02bc9cbc67f56dc573abe"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "rmp-serde"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52e599a477cf9840e92f2cde9a7189e67b42c57532749bf90aea6ec10facd4db"
 dependencies = [
  "byteorder",
- "rmp",
+ "rmp 0.8.14",
+ "serde",
+]
+
+[[package]]
+name = "rmp-serde"
+version = "1.3.1"
+source = "git+https://github.com/databendlabs/msgpack-rust?rev=14e421850676a3ac7cf02bc9cbc67f56dc573abe#14e421850676a3ac7cf02bc9cbc67f56dc573abe"
+dependencies = [
+ "rmp 0.8.15",
  "serde",
 ]
 

@@ -37,7 +37,6 @@
 use databend_common_exception::ErrorCode;
 
 use super::select_clauses::SelectClauseExprs;
-use super::select_clauses::SelectItemSource;
 use crate::plans::ScalarExpr;
 
 /// The state of the pre-aggregate form of each SELECT item.
@@ -115,14 +114,5 @@ impl<'s> SelectItems<'s> {
 
     pub(crate) fn set_form(&mut self, position: usize, form: ItemForm) {
         self.forms.forms[position] = form;
-    }
-
-    /// The pre-aggregate form of the item at `position` if it is bound.
-    pub(crate) fn bound_form(&self, position: usize) -> Option<ScalarExpr> {
-        match (&self.exprs.item(position).source, self.form(position)) {
-            (SelectItemSource::Star { scalar, .. }, _) => Some(scalar.clone()),
-            (SelectItemSource::Expr { .. }, ItemForm::Bound(scalar)) => Some(scalar.clone()),
-            (SelectItemSource::Expr { .. }, _) => None,
-        }
     }
 }

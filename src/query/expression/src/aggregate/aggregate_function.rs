@@ -865,7 +865,28 @@ pub trait AggregateEval: Send + Sync + 'static {
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()>;
 
+    /// Merges the states at `rhs[i]` into `states[i]`, with a single dynamic call.
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        for (state, rhs) in states.iter().zip(rhs) {
+            let rhs = AggrState::new(*rhs, states.loc);
+            self.merge_states(MergeStatesInput { state, rhs })?;
+        }
+        Ok(())
+    }
+
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()>;
+
+    /// Appends the result of every state in order, with a single dynamic call.
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        for state in states.iter() {
+            self.merge_result(MergeResultInput { state, builder })?;
+        }
+        Ok(())
+    }
 
     /// Default for implementations whose result path does not consume state.
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
@@ -876,6 +897,68 @@ pub trait AggregateEval: Send + Sync + 'static {
     /// The caller must ensure the state belongs to this aggregate
     /// implementation.
     unsafe fn drop_state(&self, state: AggrState<'_>);
+}
+
+impl AggregateEval for Box<dyn AggregateEval> {
+    fn init_state(&self, state: AggrState<'_>) {
+        (**self).init_state(state)
+    }
+
+    fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
+        (**self).accumulate(input)
+    }
+
+    fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
+        (**self).accumulate_keys(input)
+    }
+
+    fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
+        (**self).accumulate_row(input)
+    }
+
+    fn accumulate_row_count(&self, input: AccumulateRowCountInput<'_>) -> Result<()> {
+        (**self).accumulate_row_count(input)
+    }
+
+    fn accumulate_row_count_keys(&self, input: AccumulateRowCountKeysInput<'_>) -> Result<()> {
+        (**self).accumulate_row_count_keys(input)
+    }
+
+    fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
+        (**self).serialize(input)
+    }
+
+    fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        (**self).merge_serialized(input)
+    }
+
+    fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
+        (**self).merge_states(input)
+    }
+
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        (**self).merge_states_keys(states, rhs)
+    }
+
+    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
+        (**self).merge_result(input)
+    }
+
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        (**self).merge_result_keys(states, builder)
+    }
+
+    fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
+        (**self).merge_result_read_only(input)
+    }
+
+    unsafe fn drop_state(&self, state: AggrState<'_>) {
+        unsafe { (**self).drop_state(state) }
+    }
 }
 
 /// A completed aggregate call exposed to the execution engine.
@@ -933,6 +1016,18 @@ pub trait AggregateCall: fmt::Display + Send + Sync + 'static {
 
     fn merge_result(&self, state: AggrState<'_>, builder: &mut ColumnBuilder) -> Result<()>;
 
+    /// Appends the result of every state in order, with a single dynamic call.
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        for state in states.iter() {
+            self.merge_result(state, builder)?;
+        }
+        Ok(())
+    }
+
     fn merge_result_read_only(
         &self,
         state: AggrState<'_>,
@@ -944,23 +1039,21 @@ pub trait AggregateCall: fmt::Display + Send + Sync + 'static {
     unsafe fn drop_state(&self, state: AggrState<'_>);
 }
 
-pub struct AggregateCallInstance<I> {
+pub struct AggregateCallInstance {
     signature: AggregateSignature,
     input_layout: FunctionInputLayout,
     features: AggregateFeatures,
     state: AggregateStateDescription,
-    implementation: I,
+    implementation: Box<dyn AggregateEval>,
 }
 
-impl<I> AggregateCallInstance<I>
-where I: AggregateEval
-{
+impl AggregateCallInstance {
     pub fn new(
         signature: AggregateSignature,
         input_layout: FunctionInputLayout,
         features: AggregateFeatures,
         state: AggregateStateDescription,
-        implementation: I,
+        implementation: Box<dyn AggregateEval>,
     ) -> Self {
         Self {
             signature,
@@ -972,9 +1065,7 @@ where I: AggregateEval
     }
 }
 
-impl<I> AggregateCall for AggregateCallInstance<I>
-where I: AggregateEval
-{
+impl AggregateCall for AggregateCallInstance {
     fn signature(&self) -> &AggregateSignature {
         &self.signature
     }
@@ -1055,9 +1146,21 @@ where I: AggregateEval
             .merge_states(MergeStatesInput { state, rhs })
     }
 
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        self.implementation.merge_states_keys(states, rhs)
+    }
+
     fn merge_result(&self, state: AggrState<'_>, builder: &mut ColumnBuilder) -> Result<()> {
         self.implementation
             .merge_result(MergeResultInput { state, builder })
+    }
+
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        self.implementation.merge_result_keys(states, builder)
     }
 
     fn merge_result_read_only(
@@ -1074,7 +1177,7 @@ where I: AggregateEval
     }
 }
 
-impl<I> fmt::Display for AggregateCallInstance<I> {
+impl fmt::Display for AggregateCallInstance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.signature.name)
     }

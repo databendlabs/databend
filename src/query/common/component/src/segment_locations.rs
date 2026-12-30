@@ -12,30 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::RwLock;
 
 use databend_storages_common_table_meta::meta::Location;
 
 #[derive(Default)]
 pub struct SegmentLocationsState {
-    locations: RwLock<HashSet<Location>>,
+    locations: RwLock<HashMap<u64, Vec<Location>>>,
 }
 
 impl SegmentLocationsState {
-    pub fn add(&self, location: Location) {
-        self.locations.write().unwrap().insert(location);
+    pub fn extend(&self, table_id: u64, locations: impl IntoIterator<Item = Location>) {
+        self.locations
+            .write()
+            .unwrap()
+            .entry(table_id)
+            .or_default()
+            .extend(locations);
     }
 
-    pub fn extend(&self, locations: impl IntoIterator<Item = Location>) {
-        self.locations.write().unwrap().extend(locations);
-    }
-
-    pub fn clear(&self) {
-        self.locations.write().unwrap().clear();
-    }
-
-    pub fn list(&self) -> Vec<Location> {
-        self.locations.read().unwrap().iter().cloned().collect()
+    pub fn get(&self, table_id: u64) -> Vec<Location> {
+        self.locations
+            .read()
+            .unwrap()
+            .get(&table_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }

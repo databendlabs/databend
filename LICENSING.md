@@ -9,7 +9,6 @@ and unlocked with a paid license key. Only the following directories and files a
 src/binaries/query/ee_main.rs
 src/meta/binaries/meta/ee_main.rs
 src/query/ee/
-src/bendsave/
 ```
 
 Everything else in this repository is Apache-2.0. The `databend-query-oss` and `databend-meta-oss`

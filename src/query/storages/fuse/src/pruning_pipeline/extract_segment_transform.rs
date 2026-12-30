@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
@@ -35,7 +37,7 @@ use crate::pruning_pipeline::pruned_segment_meta::PrunedCompactSegmentMeta;
 pub struct ExtractSegmentTransform {
     policy: CachePolicy,
     pruning_ctx: Arc<PruningContext>,
-    pruning_cost: PruningCostController,
+    stat_columns: Option<Arc<HashSet<ColumnId>>>,
 }
 
 impl ExtractSegmentTransform {
@@ -44,13 +46,13 @@ impl ExtractSegmentTransform {
         output: Arc<OutputPort>,
         policy: CachePolicy,
         pruning_ctx: Arc<PruningContext>,
-        pruning_cost: PruningCostController,
+        stat_columns: Option<Arc<HashSet<ColumnId>>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(
             BlockMetaAccumulatingTransformer::create(input, output, ExtractSegmentTransform {
                 policy,
                 pruning_ctx,
-                pruning_cost,
+                stat_columns,
             }),
         ))
     }
@@ -66,7 +68,8 @@ impl BlockMetaAccumulatingTransform<PrunedCompactSegmentMeta> for ExtractSegment
             &segment_location.location.0,
             &info,
             self.policy,
-            &self.pruning_cost,
+            &self.pruning_ctx.pruning_cost,
+            self.stat_columns.as_deref(),
         )?;
 
         if block_metas.is_empty() {
@@ -90,8 +93,17 @@ impl ExtractSegmentTransform {
         segment: &CompactSegmentInfo,
         policy: CachePolicy,
         pruning_cost: &PruningCostController,
+        stat_columns: Option<&HashSet<ColumnId>>,
     ) -> Result<Arc<Vec<Arc<BlockMeta>>>> {
         let cache = FuseCaches::instance().segments.with_policy(policy);
+        // The decoded cache is keyed solely by segment path and must hold complete blocks.
+        if let Some(columns) = stat_columns
+            && !cache.caches_block_metas()
+        {
+            return pruning_cost.measure(PruningCostKind::SegmentsDecompress, || {
+                segment.block_metas_with_stats(columns).map(Arc::new)
+            });
+        }
         cache.block_metas(segment_path, || {
             pruning_cost.measure(PruningCostKind::SegmentsDecompress, || {
                 segment.block_metas()

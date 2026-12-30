@@ -373,6 +373,8 @@ impl BlockPartitionStream {
                     }
                 }
                 BlockEntry::Column(column) => {
+                    // Once for all partitions, `copy_column` would decode it for each.
+                    let column = column.decode_owned();
                     for (partition_id, indices) in scatter_indices.iter().enumerate() {
                         if indices.is_empty() {
                             continue;

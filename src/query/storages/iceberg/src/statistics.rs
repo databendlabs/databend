@@ -337,7 +337,10 @@ fn get_column_stats(
     )
 }
 
-/// Iceberg supplies no NDV: only the row count and bounds constrain it.
+/// Iceberg supplies no NDV: only the row count and bounds constrain it. A discrete domain that is
+/// no larger than the rows is taken as densely filled, as surrogate keys, dates and small codes
+/// are, so its size is a point NDV. A sparser domain, such as of timestamps or random IDs, only
+/// leaves an upper.
 /// One-sided bounds are dropped; invalid statistics drop the column.
 fn column_statistics(
     column_id: ColumnId,
@@ -351,22 +354,19 @@ fn column_statistics(
         (Some(min), Some(max)) => (Some(min), Some(max)),
         _ => (None, None),
     };
-    let upper = BasicColumnStatistics::ndv_upper_bound(
-        min.as_ref(),
-        max.as_ref(),
-        null_count,
-        Some(num_rows),
-    );
-    BasicColumnStatistics::new(
-        min,
-        max,
-        null_count,
-        in_memory_size,
-        NdvEstimate::upper_bound(upper).bound(upper),
-        Some(num_rows),
-    )
-    .inspect_err(|err| warn!("drop invalid iceberg statistics of column {column_id}: {err}"))
-    .ok()
+    let upper = |num_rows| {
+        BasicColumnStatistics::ndv_upper_bound(min.as_ref(), max.as_ref(), null_count, num_rows)
+    };
+    let domain = upper(None);
+    let upper = upper(Some(num_rows));
+    let ndv = if domain <= upper {
+        NdvEstimate::exact(domain)
+    } else {
+        NdvEstimate::upper_bound(upper).bound(upper)
+    };
+    BasicColumnStatistics::new(min, max, null_count, in_memory_size, ndv, Some(num_rows))
+        .inspect_err(|err| warn!("drop invalid iceberg statistics of column {column_id}: {err}"))
+        .ok()
 }
 
 /// Try to parse iceberg [`Datum`] to databend [`Scalar`].
@@ -418,8 +418,8 @@ mod tests {
             100,
         )
         .unwrap();
-        // Without an Iceberg NDV, the row and domain bounds give the upper.
-        assert_eq!(column.ndv(), NdvEstimate::upper_bound(50.0));
+        // 80 non-NULL rows over 50 values are taken to hold all of them.
+        assert_eq!(column.ndv(), NdvEstimate::exact(50.0));
         let stats = IcebergStatistics {
             record_count: 100,
             file_size_in_bytes: 800,
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(replay.number_of_data_files, stats.number_of_data_files);
         assert_eq!(replay.column_statistics(7), Some(&column));
 
-        // Runtime NDV points are ignored; the reader reconstructs the upper.
+        // Runtime NDV points are ignored; the reader reconstructs the NDV.
         let mut with_ndv = stats;
         with_ndv.computed_statistics.insert(
             7,
@@ -479,6 +479,35 @@ mod tests {
             assert_eq!(replay.column_statistics(7), Some(&column));
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_ndv_of_dense_and_sparse_domains() {
+        use databend_common_statistics::Datum;
+        let ndv = |min, max, num_rows| {
+            column_statistics(7, Some(min), Some(max), 0, 0, num_rows)
+                .unwrap()
+                .ndv()
+        };
+        // A dense key, up to one row per value.
+        assert_eq!(
+            ndv(Datum::Int(1), Datum::Int(100), 100),
+            NdvEstimate::exact(100.0)
+        );
+        // A sparse key can have any number of values.
+        assert_eq!(
+            ndv(Datum::Int(1), Datum::Int(101), 100),
+            NdvEstimate::upper_bound(100.0)
+        );
+        // Strings have no discrete domain.
+        assert_eq!(
+            ndv(
+                Datum::Bytes(b"a".to_vec()),
+                Datum::Bytes(b"b".to_vec()),
+                100
+            ),
+            NdvEstimate::upper_bound(100.0)
+        );
     }
 
     #[test]

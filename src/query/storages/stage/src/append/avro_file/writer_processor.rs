@@ -299,7 +299,7 @@ impl Processor for AvroFileWriter {
             while start < rows {
                 let end = (start + AVRO_WRITE_CHUNK_ROWS).min(rows);
                 let chunk = block.slice(start..end);
-                self.input_bytes += chunk.memory_size();
+                self.input_bytes += chunk.stored_memory_size();
                 self.row_counts += chunk.num_rows();
                 self.append_block(&chunk)?;
                 start = end;

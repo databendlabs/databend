@@ -13,19 +13,21 @@ use mv_refresh_duplicate_groups
 statement ok
 create table base(k int, v int, s string)
 
-# Two blocks sharing the same group keys.
+# Two blocks sharing the same group keys, with more rows than are buffered before the final
+# aggregate.
 statement ok
-insert into base values (1, 10, 'a'), (2, 20, 'b')
+insert into base select number % 2 + 1, number, concat('s', number::string) from numbers(70000)
 
 statement ok
-insert into base values (1, 30, 'c'), (2, 5, 'd')
+insert into base select number % 2 + 1, number + 100000, concat('s', (number + 100000)::string) from numbers(70000)
 
 statement ok
 create materialized view mv_agg as
 select k, max(v) as max_v, count(*) as cnt, arg_max(s, v) as top_s from base group by k
 
-# Every memory check reports pressure and the partial aggregate forwards each block as it is,
-# so the final aggregate of the refresh outputs the groups of each block as soon as it holds them.
+# Every memory check reports pressure and the partial aggregate forwards the rows as they are,
+# so the final aggregate of the refresh outputs the groups of each buffered block as soon as it
+# holds them.
 statement ok
 set force_aggregate_data_spill = 1
 
@@ -51,14 +53,14 @@ unset max_threads
 query IIIT
 select k, max_v, cnt, top_s from mv_agg order by k
 ----
-1 30 2 c
-2 20 2 b
+1 169998 70000 s169998
+2 169999 70000 s169999
 
 query IIIT
 select k, max(v), count(*), arg_max(s, v) from base group by k order by k
 ----
-1 30 2 c
-2 20 2 b
+1 169998 70000 s169998
+2 169999 70000 s169999
 
 # The storage holds a group as several state rows, one per block the refresh output.
 query B
@@ -68,7 +70,7 @@ select sum(row_count) > 2 from fuse_block('mv_refresh_duplicate_groups', 'mv_agg
 
 # An incremental refresh appends the states of the new rows.
 statement ok
-insert into base values (1, 40, 'e'), (3, 1, 'f')
+insert into base values (1, 200000, 'e'), (3, 1, 'f')
 
 statement ok
 refresh materialized view mv_agg
@@ -76,8 +78,8 @@ refresh materialized view mv_agg
 query IIIT
 select k, max_v, cnt, top_s from mv_agg order by k
 ----
-1 40 3 e
-2 20 2 b
+1 200000 70001 e
+2 169999 70000 s169999
 3 1 1 f
 
 # Compaction merges the state rows of a group back into one.
@@ -92,8 +94,8 @@ select sum(row_count) from fuse_block('mv_refresh_duplicate_groups', 'mv_agg')
 query IIIT
 select k, max_v, cnt, top_s from mv_agg order by k
 ----
-1 40 3 e
-2 20 2 b
+1 200000 70001 e
+2 169999 70000 s169999
 3 1 1 f
 
 statement ok

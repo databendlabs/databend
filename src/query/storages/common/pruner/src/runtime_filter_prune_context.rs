@@ -24,15 +24,14 @@ use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchemaRef;
-use databend_common_sql::IndexType;
 
-use crate::operations::read::runtime_filter_wait::wait_runtime_filters_for_pruning;
-use crate::pruning::RuntimeStatsPruner;
+use crate::RuntimeStatsPruner;
+use crate::runtime_filter_wait::wait_runtime_filters;
 
 #[derive(Clone)]
 pub struct RuntimeFilterPruneContext {
     ctx: Arc<dyn TableContext>,
-    scan_id: IndexType,
+    scan_id: usize,
     func_ctx: FunctionContext,
     table_schema: TableSchemaRef,
     runtime_filter_ready: Vec<Arc<RuntimeFilterReady>>,
@@ -44,7 +43,7 @@ pub struct RuntimeFilterPruneContext {
 impl RuntimeFilterPruneContext {
     pub fn try_create(
         ctx: Arc<dyn TableContext>,
-        scan_id: IndexType,
+        scan_id: usize,
         table_schema: TableSchemaRef,
     ) -> Result<Option<Self>> {
         let runtime_filter_ready = Self::statistics_ready(&ctx.get_runtime_filter_ready(scan_id));
@@ -78,8 +77,9 @@ impl RuntimeFilterPruneContext {
         if !self.runtime_filter_wait_finished.load(Ordering::Acquire)
             && !Self::all_runtime_filters_ready(&self.runtime_filter_ready)
         {
-            wait_runtime_filters_for_pruning(
+            wait_runtime_filters(
                 self.scan_id,
+                || false,
                 self.ctx.get_abort_notify(),
                 &self.runtime_filter_ready,
             )

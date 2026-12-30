@@ -231,6 +231,12 @@ impl SimpleTableFunc for FuseSnapshotFunc {
                 .push_downs
                 .as_ref()
                 .and_then(|v| if v.order_by.is_empty() { v.limit } else { None });
+            // A consumer of a shared table sees only its current snapshot, see
+            // `FuseTable::check_shared_history`.
+            let limit = match table.table_info.is_shared() {
+                true => Some(limit.map_or(1, |limit| limit.min(1))),
+                false => limit,
+            };
             let snapshot_lite = if limit.is_none() {
                 info!("getting snapshots, using parallel strategy");
                 // Use SnapshotsIO::read_snapshot_lites only if limit is None

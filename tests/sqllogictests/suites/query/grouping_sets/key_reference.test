@@ -1,0 +1,738 @@
+# Matrix `key_reference`: which value a node reads after the aggregate of
+# grouping sets, by how it is written compared with the keys and where it is.
+#
+# After the aggregate, a node written as a key, with its names resolving to
+# the same columns, reads the output of the key, the outermost node first,
+# with SELECT aliases expanded to the expressions of their items. Any other
+# node is computed over the key outputs under it, and a column that no key
+# covers is an error. A key of grouping sets is NULL in the rows of the sets
+# without it. Ordinary keys are matched the same way, and a few cases here are
+# over them. The clause of a node does not change the match; clauses are in
+# clauses.test.
+#
+# Each case is labeled `# key_reference: <form>, <place>`. Forms:
+# - key: written as a key.
+# - respelled-key: as a key, with names spelled otherwise: qualified, in
+#   another case, with other lambda parameter names.
+# - like-key: binds to the same expression as a key but is written otherwise,
+#   such as `1 + a` for `a + 1`, or a cast for the call it binds to.
+# - not-key: no key, computed over the keys under it.
+# - alias-to-key, alias-to-not-key: over a SELECT alias, which expands to the
+#   expression of its item where that makes a key, and else stands for the
+#   value of its item.
+# - access-past-key: an access whose paths extend an access that is a key.
+# - constant-key: a key without columns; its cases in a subquery and a lambda
+#   body are in null_injection.test.
+# Places: direct, subquery, lambda-body. A subquery sees the keys of the
+# enclosing SELECT with the aliases of that SELECT expanded, while its own
+# aliases stand for their values. A name in a lambda body is never an alias,
+# so the alias forms do not occur there.
+
+statement ok
+CREATE OR REPLACE DATABASE grouping_sets_key_reference
+
+statement ok
+USE grouping_sets_key_reference
+
+statement ok
+CREATE TABLE t(a INT NOT NULL)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE u(n INT NOT NULL)
+
+statement ok
+INSERT INTO u VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE w(s STRING NOT NULL)
+
+statement ok
+INSERT INTO w VALUES ('1'), ('[2]')
+
+statement ok
+CREATE TABLE p(j VARIANT)
+
+statement ok
+INSERT INTO p VALUES (parse_json('{"x":{"y":7}}')), (parse_json('{"x":{"y":8}}'))
+
+statement ok
+CREATE TABLE ab(a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO ab VALUES (1, 3), (1, 4), (2, 5)
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_key_reference_inc AS (x) -> x + 1
+
+## Written as a key
+
+# The outermost node written as a key reads it: `a + 1` is a key of its own,
+# not the key `a` plus one.
+# key_reference: key, direct
+query II rowsort
+SELECT a, a + 1 FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 NULL
+2 NULL
+NULL 2
+NULL 3
+
+# A call written as the key is the key, though it binds as a cast:
+# `parse_json(s)` reads the key, not its ungrouped argument `s`.
+# key_reference: key, direct
+query TI rowsort
+SELECT parse_json(s), count(*) FROM w GROUP BY ROLLUP(parse_json(s))
+----
+1 1
+NULL 2
+[2] 1
+
+# A key that folds to a constant, since `a` is NOT NULL, is still a key,
+# NULL in the grand total.
+# key_reference: key, direct
+query BI rowsort
+SELECT a IS NULL, count(*) FROM t GROUP BY ROLLUP(a IS NULL)
+----
+0 2
+NULL 2
+
+# A key that is not deterministic is read, not evaluated again.
+# key_reference: key, direct
+query I
+SELECT count(*) FROM (SELECT a + rand() AS k FROM t GROUP BY ROLLUP(a + rand())) WHERE k IS NULL
+----
+1
+
+# key_reference: key, direct
+query BI rowsort
+SELECT now() > '2000-01-01'::TIMESTAMP + a, count(*) FROM t GROUP BY ROLLUP(now() > '2000-01-01'::TIMESTAMP + a)
+----
+1 2
+NULL 2
+
+# key_reference: key, direct
+query I
+SELECT count(*) FROM (SELECT a + rand() * 0 AS k, grouping(k) AS g FROM t GROUP BY ROLLUP(k)) WHERE g = 1
+----
+1
+
+# key_reference: key, direct
+query I
+SELECT count(*) FROM (SELECT a + rand() * 0, grouping(a) AS g FROM t GROUP BY ROLLUP(1, a)) WHERE g = 1
+----
+3
+
+# A hierarchy of keys, see the same with an alias below.
+# key_reference: key, direct
+query TTI rowsort
+SELECT d AS day, date_trunc(month, d) AS m, count(*) FROM (SELECT to_date('2024-01-01') + a AS d FROM t) s GROUP BY GROUPING SETS ((date_trunc(month, d)), (d))
+----
+2024-01-02 NULL 1
+2024-01-03 NULL 1
+NULL 2024-01-01 2
+
+# A longer access that is a key itself is that key.
+# key_reference: key, direct
+query TI rowsort
+SELECT j['x']['y'], count(*) FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+----
+7 1
+8 1
+NULL 1
+NULL 1
+
+# An access over an alias of an access is one access: `k['y']` is the key
+# `j['x']['y']`, in every clause and in grouping().
+# key_reference: key, direct
+query TTTII rowsort
+SELECT j['x'] AS k, k['y'], j['x']['y'], grouping(j['x']), grouping(j['x']['y']) FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+----
+NULL 7 7 1 0
+NULL 8 8 1 0
+{"y":7} NULL NULL 0 1
+{"y":8} NULL NULL 0 1
+
+# key_reference: key, direct
+query TI rowsort
+SELECT j['x'] AS k, grouping(k['y']) FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+----
+NULL 0
+NULL 0
+{"y":7} 1
+{"y":8} 1
+
+# key_reference: key, direct
+query TT
+SELECT j['x'] AS k, k['y'] FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y'])) HAVING k['y'] = 7 ORDER BY k['y']
+----
+NULL 7
+
+# key_reference: key, direct
+query TT rowsort
+SELECT j['x'] AS k, k:y AS m FROM p GROUP BY GROUPING SETS ((m), (k))
+----
+NULL 7
+NULL 8
+{"y":7} NULL
+{"y":8} NULL
+
+# In a subquery, a node written as a key of the enclosing SELECT reads it.
+# key_reference: key, subquery
+query T rowsort
+SELECT (SELECT j['x'] FROM numbers(1)) FROM p GROUP BY ROLLUP(j['x'])
+----
+NULL
+{"y":7}
+{"y":8}
+
+# `b` in a lambda body is `t.b`, not the alias.
+# key_reference: key, lambda-body
+query II
+SELECT 1 AS b, count(*) FROM (VALUES (10), (20)) t(b) GROUP BY t.b, array_transform([1], x -> x + 1) HAVING array_transform([1], x -> x + b) = [2]
+----
+
+# key_reference: key, lambda-body
+query III
+SELECT 1 AS b, t.b AS c, count(*) FROM (VALUES (10), (20)) t(b) GROUP BY t.b, array_transform([1], x -> x + 1) ORDER BY array_transform([1], x -> x + b)[1] DESC
+----
+1 20 1
+1 10 1
+
+## Written as a key with names spelled otherwise
+
+# A name written another way that resolves to the same column is the same.
+# key_reference: respelled-key, direct
+query II rowsort
+SELECT t.a + 1, count(*) FROM t GROUP BY ROLLUP(a + 1)
+----
+2 1
+3 1
+NULL 2
+
+# A lambda parameter is identified by its lambda, counted out from the
+# innermost, and its position, not by its name, so the parameters of a
+# lambda key may be named otherwise.
+# key_reference: respelled-key, direct
+query TI rowsort
+SELECT array_transform([a], p -> array_transform([b], q -> p + q)), count(*) FROM ab GROUP BY array_transform([a], x -> array_transform([b], y -> x + y))
+----
+[[4]] 1
+[[5]] 1
+[[7]] 1
+
+# An inner parameter that shadows an outer one is the inner one.
+# key_reference: respelled-key, direct
+query TI rowsort
+SELECT array_transform([a], x -> array_transform([b], x -> x)), count(*) FROM ab GROUP BY array_transform([a], y -> array_transform([b], z -> z))
+----
+[[3]] 1
+[[4]] 1
+[[5]] 1
+
+# In a subquery, a column of the enclosing SELECT is qualified, and the
+# expression over it is matched to the keys, with their aliases expanded:
+# `t.a + 1` is the key `k`, `a + 1`, or `k + 1`.
+# key_reference: respelled-key, subquery
+query II rowsort
+SELECT a + 1 AS k, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(k)
+----
+2 2
+3 3
+NULL NULL
+
+# key_reference: respelled-key, subquery
+query II rowsort
+SELECT a, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(a + 1), a
+----
+1 2
+1 NULL
+2 3
+2 NULL
+
+# key_reference: respelled-key, subquery
+query II rowsort
+SELECT a AS k, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY GROUPING SETS ((k), (k + 1))
+----
+1 NULL
+2 NULL
+NULL 2
+NULL 3
+
+# So is a qualified column in a lambda body.
+# key_reference: respelled-key, lambda-body
+query T rowsort
+SELECT array_transform([10], x -> t.a + 1) FROM t GROUP BY ROLLUP(a + 1)
+----
+[2]
+[3]
+[NULL]
+
+## Binding like a key but written otherwise
+
+# Anything else is written differently, so `1 + a` is the key `a` plus one,
+# even where it would bind to the same expression as `a + 1`.
+# key_reference: like-key, direct
+query II rowsort
+SELECT a, 1 + a FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 2
+2 3
+NULL NULL
+NULL NULL
+
+# key_reference: like-key, direct
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT 1 + a FROM t GROUP BY ROLLUP(a + 1)
+
+# key_reference: like-key, direct
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a + (1 + 1) FROM t GROUP BY ROLLUP(a + 2)
+
+# Keys of an ordinary GROUP BY are matched as written too, not as folded.
+# key_reference: like-key, direct
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a + (1 + 1), count(*) FROM ab GROUP BY a + 2
+
+# A cast is not the call it binds to.
+# key_reference: like-key, direct
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a::INT32, count(*) FROM t GROUP BY ROLLUP(to_int32(a))
+
+# A SQL UDF call is not the key that its body is.
+# key_reference: like-key, direct
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT grouping_key_reference_inc(a) FROM t GROUP BY ROLLUP(a + 1)
+
+# A parameter of another lambda is another parameter, whatever its name.
+# key_reference: like-key, direct
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT array_transform([a], x -> array_transform([b], y -> x)), count(*) FROM ab GROUP BY array_transform([a], y -> array_transform([b], z -> z))
+
+# `get(j, 'x')` is not written as the key `j['x']`, so it is a call over the
+# ungrouped `j`.
+# key_reference: like-key, direct
+statement error (?s)1065.*column "j" must appear in the GROUP BY clause
+SELECT get(j, 'x') FROM p GROUP BY ROLLUP(j['x'])
+
+# In a subquery and a lambda body too, `1 + a` is not the key `a + 1`.
+# key_reference: like-key, subquery
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT (SELECT 1 + t.a) FROM t GROUP BY ROLLUP(a + 1)
+
+# key_reference: like-key, lambda-body
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT array_transform([10], x -> 1 + a) FROM t GROUP BY ROLLUP(a + 1)
+
+## No key: computed over the keys under it
+
+# Each node matches its outermost key.
+# key_reference: not-key, direct
+query I rowsort
+SELECT coalesce(a + 1, 0) + coalesce(a, 0) * 10 FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+10
+2
+20
+3
+
+# A call that is not written as the key converts the key output, NULL in the
+# grand total, to its own type.
+# key_reference: not-key, direct
+query II rowsort
+SELECT to_int32(a), count(*) FROM t GROUP BY ROLLUP(a)
+----
+1 1
+2 1
+NULL 2
+
+# key_reference: not-key, direct
+query II rowsort
+SELECT s.2::INT, count(*) FROM (SELECT (a, a + 1) AS s FROM t) d GROUP BY ROLLUP(s.2)
+----
+2 1
+3 1
+NULL 2
+
+# Over a key that is a column, an access reads the key output.
+# key_reference: not-key, direct
+query TI rowsort
+SELECT j['x']['y'], count(*) FROM p GROUP BY ROLLUP(j)
+----
+7 1
+8 1
+NULL 2
+
+# `get` is an ordinary call, so over the key `get(j, 'x')` it reads the key
+# output, as an alias of the key does.
+# key_reference: not-key, direct
+query IT rowsort
+SELECT grouping(get(j, 'x')), get(get(j, 'x'), 'y') FROM p GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+0 7
+0 8
+1 NULL
+1 NULL
+
+# key_reference: not-key, direct
+query TT rowsort
+SELECT get(j, 'x') AS k, get(k, 'y') FROM p GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+NULL NULL
+NULL NULL
+{"y":7} 7
+{"y":8} 8
+
+# key_reference: not-key, direct
+query T rowsort
+SELECT get(get(j, 'x'), 'y') FROM p GROUP BY ROLLUP(get(j, 'x'))
+----
+7
+8
+NULL
+
+# The same over an ordinary key.
+# key_reference: not-key, direct
+query T
+SELECT get(get(j, 'x'), 'y') FROM (SELECT parse_json('{"x":{"y":7}}') AS j) s GROUP BY get(j, 'x')
+----
+7
+
+# Subqueries and lambda bodies read the keys of the enclosing SELECT.
+# key_reference: not-key, subquery
+query II rowsort
+SELECT a, (SELECT max(m) FROM (SELECT coalesce(t.a, 100) + n AS m FROM u) s) FROM t GROUP BY ROLLUP(a)
+----
+1 4
+2 5
+NULL 103
+
+# The `get` chain in a subquery.
+# key_reference: not-key, subquery
+query IT rowsort
+SELECT grouping(get(j, 'x')), (SELECT get(get(j, 'x'), 'y') FROM numbers(1)) FROM p GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+0 7
+0 8
+1 NULL
+1 NULL
+
+# key_reference: not-key, subquery
+query T rowsort
+SELECT (SELECT get(get(j, 'x'), 'y') FROM numbers(1)) FROM p GROUP BY ROLLUP(get(j, 'x'))
+----
+7
+8
+NULL
+
+# key_reference: not-key, subquery
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT a, (SELECT t.b) FROM (SELECT a, a * 10 AS b FROM t) t GROUP BY ROLLUP(a)
+
+# TODO: a lambda in a subquery can't capture an outer column yet, see lambda.rs.
+# key_reference: not-key, subquery
+statement error (?s)1065.*lambda functions in a subquery can't reference column "a" of an outer query
+SELECT a, (SELECT array_transform([10], x -> x + t.a)) FROM t GROUP BY ROLLUP(a)
+
+# A lambda body reads the keys of the enclosing SELECT too.
+# key_reference: not-key, lambda-body
+query IT rowsort
+SELECT a, array_transform([10], x -> array_transform([20], y -> x + y + a)) FROM t GROUP BY ROLLUP(a)
+----
+1 [[31]]
+2 [[32]]
+NULL [[NULL]]
+
+# So does a lambda body over an ordinary key.
+# key_reference: not-key, lambda-body
+query TI rowsort
+SELECT array_transform([1], x -> x + a), count(*) FROM ab GROUP BY a
+----
+[2] 2
+[3] 1
+
+# key_reference: not-key, lambda-body
+query TI rowsort
+SELECT array_transform([1, 2], x -> x + a), sum(b) FROM ab GROUP BY a
+----
+[2,3] 7
+[3,4] 5
+
+## Over an alias that expands to a key
+
+# After the aggregate, an alias stands for the expression of its item where
+# expressions are matched to keys, in every clause, as in Snowflake: `k + 1`
+# is the key `a + 1`. Where an expression over an alias is no key, the alias
+# stands for the value of its item, NULL in the rows of the sets without the
+# key it reads.
+# key_reference: alias-to-key, direct
+query II rowsort
+SELECT a AS k, k + 1 AS j FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 NULL
+2 NULL
+NULL 2
+NULL 3
+
+# key_reference: alias-to-key, direct
+query III rowsort
+SELECT a AS k, k AS m, m + 1 FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 1 NULL
+2 2 NULL
+NULL NULL 2
+NULL NULL 3
+
+# An item is expanded once however often aliases name it, here 2^30 times.
+# key_reference: alias-to-key, direct
+query II
+SELECT count(*), sum(g) FROM (SELECT 0 AS k0, k0 + k0 AS k1, k1 + k1 AS k2, k2 + k2 AS k3, k3 + k3 AS k4, k4 + k4 AS k5, k5 + k5 AS k6, k6 + k6 AS k7, k7 + k7 AS k8, k8 + k8 AS k9, k9 + k9 AS k10, k10 + k10 AS k11, k11 + k11 AS k12, k12 + k12 AS k13, k13 + k13 AS k14, k14 + k14 AS k15, k15 + k15 AS k16, k16 + k16 AS k17, k17 + k17 AS k18, k18 + k18 AS k19, k19 + k19 AS k20, k20 + k20 AS k21, k21 + k21 AS k22, k22 + k22 AS k23, k23 + k23 AS k24, k24 + k24 AS k25, k25 + k25 AS k26, k26 + k26 AS k27, k27 + k27 AS k28, k28 + k28 AS k29, k29 + k29 AS k30, grouping(k30) AS g FROM t GROUP BY ROLLUP(k30))
+----
+2 1
+
+# In every clause after the aggregate.
+# key_reference: alias-to-key, direct
+query II rowsort
+SELECT a AS k, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING k + 1 = 2
+----
+NULL 1
+
+# key_reference: alias-to-key, direct
+query II rowsort
+SELECT a AS k, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) QUALIFY k + 1 = 2
+----
+NULL 1
+
+# key_reference: alias-to-key, direct
+query II
+SELECT a AS k, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY k + 1 NULLS LAST, k NULLS LAST
+----
+NULL 1
+NULL 1
+1 1
+2 1
+
+# key_reference: alias-to-key, direct
+query II rowsort
+SELECT a AS k, row_number() OVER (ORDER BY k + 1 NULLS FIRST, k NULLS FIRST) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 1
+2 2
+NULL 3
+NULL 4
+
+# The item of `k` is the column `a`, which is no key here.
+# key_reference: alias-to-key, direct
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a AS k, k + 1 FROM t GROUP BY ROLLUP(a + 1)
+
+# A hierarchy of keys can be labeled through the alias of the finer key:
+# `date_trunc(month, day)` is the key `date_trunc(month, d)`.
+# key_reference: alias-to-key, direct
+query TTI rowsort
+SELECT d AS day, date_trunc(month, day) AS m, count(*) FROM (SELECT to_date('2024-01-01') + a AS d FROM t) s GROUP BY GROUPING SETS ((date_trunc(month, d)), (d))
+----
+2024-01-02 NULL 1
+2024-01-03 NULL 1
+NULL 2024-01-01 2
+
+# key_reference: alias-to-key, direct
+query TTI rowsort
+SELECT d AS day, date_trunc(month, day) AS m, count(*) FROM (SELECT to_date('2024-01-01') + a AS d FROM t) s GROUP BY GROUPING SETS ((date_trunc(month, day)), (day))
+----
+2024-01-02 NULL 1
+2024-01-03 NULL 1
+NULL 2024-01-01 2
+
+# HAVING and ORDER BY resolve aliases before columns. An alias of the column
+# of its name, `a` or `a AS a`, stands for the column, so `a + 1` is the key.
+# key_reference: alias-to-key, direct
+query II rowsort
+SELECT a, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING a + 1 IS NOT NULL
+----
+NULL 1
+NULL 1
+
+# key_reference: alias-to-key, direct
+query II rowsort
+SELECT a AS a, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING a + 1 IS NOT NULL
+----
+NULL 1
+NULL 1
+
+# key_reference: alias-to-key, direct
+query I
+SELECT a FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY a + 1 NULLS FIRST, a
+----
+1
+2
+NULL
+NULL
+
+# Another alias of the column stands for its item, which expands for the
+# keys of its SELECT: `k + 1` with `SELECT a AS k` is the key `a + 1` too.
+# key_reference: alias-to-key, direct
+query II rowsort
+SELECT a AS k, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING k + 1 IS NOT NULL
+----
+NULL 1
+NULL 1
+
+# key_reference: alias-to-key, direct
+query I
+SELECT a AS k FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY k + 1 NULLS FIRST, k
+----
+1
+2
+NULL
+NULL
+
+# Only the aliases of the SELECT of the keys expand. In a subquery, `a + 1`
+# over the item `t.a AS a` is the key `a + 1` of the enclosing SELECT, as `a`
+# is the column; `k + 1` over the item `t.a AS k` is `k` plus one, the key
+# `a` plus one.
+# key_reference: alias-to-key, subquery
+query III
+SELECT a, a + 1, (SELECT t.a AS a FROM u GROUP BY n HAVING a + 1 IS NOT NULL ORDER BY n LIMIT 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2
+----
+1 NULL NULL
+2 NULL NULL
+NULL 2 NULL
+NULL 3 NULL
+
+## Over an alias that expands to no key
+
+# An expression over an alias that is no key computes over the value of the
+# alias.
+# key_reference: alias-to-not-key, direct
+query II rowsort
+SELECT a AS k, k * 2 AS j FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 2
+2 4
+NULL NULL
+NULL NULL
+
+# A cast of the column, though named after it, or another item named like the
+# column, stands for the value of its item.
+# key_reference: alias-to-not-key, direct
+query I rowsort
+SELECT a::BIGINT FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING a + 1 IS NOT NULL
+----
+1
+2
+
+# key_reference: alias-to-not-key, direct
+query II rowsort
+SELECT b AS a, count(*) FROM (SELECT a, a * 10 AS b FROM t) t GROUP BY GROUPING SETS ((b), (t.a + 1)) HAVING a + 1 IS NOT NULL
+----
+10 1
+20 1
+
+# An item with an aggregate function has a value after the aggregate only.
+# key_reference: alias-to-not-key, direct
+query III rowsort
+SELECT a AS k, sum(a) AS s, s + k FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 1 2
+2 2 4
+NULL 1 NULL
+NULL 2 NULL
+
+# key_reference: alias-to-not-key, subquery
+query III
+SELECT a, a + 1, (SELECT t.a AS k FROM u GROUP BY n HAVING k + 1 IS NOT NULL ORDER BY n LIMIT 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2
+----
+1 NULL 1
+2 NULL 2
+NULL 2 NULL
+NULL 3 NULL
+
+## An access past an access that is a key
+
+# An access that extends the paths of a key that is an access reads the key
+# output, NULL in the sets without the key, and takes the rest of its paths
+# from it: `j['x']['y']` is `y` of the key `j['x']`, the longest key over `j`,
+# as in v1.2.967 and Snowflake.
+# key_reference: access-past-key, direct
+query T rowsort
+SELECT j['x']['y'] FROM p GROUP BY GROUPING SETS ((j['x']), (j))
+----
+7
+8
+NULL
+NULL
+
+# key_reference: access-past-key, direct
+query T rowsort
+SELECT j:x:y FROM p GROUP BY ROLLUP(j['x'])
+----
+7
+8
+NULL
+
+# key_reference: access-past-key, direct
+query I rowsort
+SELECT j['x']['y']::INT FROM p GROUP BY ROLLUP(j['x'])
+----
+7
+8
+NULL
+
+# Over a shorter key, the alias reads it and the access the rest.
+# key_reference: access-past-key, direct
+query TT rowsort
+SELECT j['x'] AS k, k['y'] FROM p GROUP BY ROLLUP(j['x'])
+----
+NULL NULL
+{"y":7} 7
+{"y":8} 8
+
+# An access in a subquery extends a key of the enclosing SELECT too.
+# key_reference: access-past-key, subquery
+query T rowsort
+SELECT (SELECT j['x']['y'] FROM numbers(1)) FROM p GROUP BY ROLLUP(j['x'])
+----
+7
+8
+NULL
+
+# And in a lambda body.
+# key_reference: access-past-key, lambda-body
+query T rowsort
+SELECT array_transform([1], x -> j['x']['y']) FROM p GROUP BY ROLLUP(j['x'])
+----
+[7]
+[8]
+[NULL]
+
+## A key without columns
+
+# A key without columns, or one that folds to a constant since `a` is NOT
+# NULL, is still a key, NULL in the grand total. The constant `2` is not.
+# key_reference: constant-key, direct
+query III rowsort
+SELECT 1 + 1, 2, count(*) FROM t GROUP BY ROLLUP(1 + 1)
+----
+2 2 2
+NULL 2 2
+
+# key_reference: constant-key, direct
+query TI rowsort
+SELECT parse_json('1'), count(*) FROM numbers(1) GROUP BY ROLLUP(parse_json('1'))
+----
+1 1
+NULL 1
+
+## Cleanup
+
+statement ok
+DROP FUNCTION grouping_key_reference_inc
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE grouping_sets_key_reference

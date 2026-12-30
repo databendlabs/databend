@@ -350,19 +350,29 @@ async fn test_shared_stream_create_and_independent_offsets() -> anyhow::Result<(
     fixture
         .execute_command("INSERT INTO provider.t VALUES (3)")
         .await?;
-    command(&consumer, &format!(
+    // Consumers cannot travel back on a shared table: a stream starts at its current
+    // snapshot or at another stream.
+    let error = command(&consumer, &format!(
         "CREATE STREAM local_db.history ON TABLE shared.t AT(TIMESTAMP => '{boundary:?}'::TIMESTAMP)"
-    )).await?;
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("Time travel is not supported on shared table"),
+        "{error}"
+    );
     assert_eq!(
-        rows(&consumer, "SELECT a FROM local_db.history WHERE a = 3").await?,
+        rows(&consumer, "SELECT a FROM local_db.s WHERE a = 3").await?,
         1
     );
-    assert_eq!(rows(&consumer, "SELECT a FROM local_db.history").await?, 1);
+    assert_eq!(rows(&consumer, "SELECT a FROM local_db.s").await?, 1);
     fixture
         .execute_command("ALTER DATABASE provider RENAME TO provider_renamed")
         .await?;
     command(&consumer, "ALTER DATABASE shared RENAME TO shared_renamed").await?;
-    assert_eq!(rows(&consumer, "SELECT a FROM local_db.history").await?, 1);
+    assert_eq!(rows(&consumer, "SELECT a FROM local_db.s").await?, 1);
     Ok(())
 }
 
