@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::plan::TopK;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -41,6 +42,7 @@ use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
 
 use crate::read_schema::ParquetReadSchema;
+use crate::read_schema::ParquetSchemaResolver;
 use crate::statistics::convert_column_statistics;
 
 /// Prunes the row groups of files whose columns are matched by file field IDs, with the pushed
@@ -159,6 +161,34 @@ impl RowGroupPruner {
             })
             .collect()
     }
+}
+
+/// Exact non-null `(min, max)` bounds of the TopK sort column for a row group, allowing
+/// `TopKSorter::never_match` to skip entire row groups once `K` better rows have been seen.
+pub(crate) fn row_group_sort_min_max(
+    file_schema: &SchemaDescriptor,
+    row_group: &RowGroupMetaData,
+    topk: &TopK,
+    resolver: Option<&Arc<dyn ParquetSchemaResolver>>,
+) -> Option<(Scalar, Scalar)> {
+    let data_type = topk.field.data_type();
+    if data_type.is_nullable_or_null() || !can_prune_by(data_type) {
+        return None;
+    }
+    let leaf = match resolver {
+        Some(resolver) => {
+            let field_id = resolver.read_schema().field_id(topk.field.name()).ok()?;
+            find_root_leaf(file_schema, field_id)?
+        }
+        None => file_schema.columns().iter().position(|col| {
+            col.path().parts().len() == 1 && col.path().parts()[0] == *topk.field.name()
+        })?,
+    };
+    let stats = column_statistics(row_group.column(leaf), data_type)?;
+    if stats.null_count != 0 {
+        return None;
+    }
+    Some((stats.min, stats.max))
 }
 
 /// Floats are left out: Parquet statistics ignore NaN, which is the greatest value in SQL.

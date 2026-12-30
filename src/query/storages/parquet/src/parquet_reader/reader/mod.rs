@@ -13,16 +13,17 @@
 // limitations under the License.
 
 mod builder;
+mod deletes;
 mod full_reader;
 mod row_group_read;
 mod row_group_reader;
 mod streaming_load_reader;
 
 pub use builder::ParquetReaderBuilder;
+pub(crate) use deletes::DeleteFilter;
 pub use full_reader::ParquetFileReader;
 pub use full_reader::ParquetWholeFileReader;
 pub(crate) use row_group_read::ReadTurn;
 pub(crate) use row_group_read::RowGroupRead;
-pub(crate) use row_group_reader::DeleteFilter;
 pub use row_group_reader::RowGroupReader;
 pub use streaming_load_reader::InmMemoryFile;

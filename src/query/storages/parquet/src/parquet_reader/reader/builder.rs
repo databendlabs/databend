@@ -29,6 +29,7 @@ use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescPtr;
 
 use super::RowGroupReader;
+use super::deletes::DeleteCache;
 use crate::ParquetPruner;
 use crate::ParquetSourceType;
 use crate::parquet_reader::NoPretchPolicyBuilder;
@@ -64,6 +65,7 @@ pub struct ParquetReaderBuilder<'a> {
 
     push_downs: Option<&'a PushDownInfo>,
     delete_files: Option<Vec<String>>,
+    delete_cache: Option<Arc<DeleteCache>>,
     options: ParquetReadOptions,
     // only for full file reader
     pruner: Option<ParquetPruner>,
@@ -132,6 +134,7 @@ impl<'a> ParquetReaderBuilder<'a> {
             schema_desc_from_arrow_fallback,
             push_downs: None,
             delete_files: None,
+            delete_cache: None,
             options: Default::default(),
             pruner: None,
             topk: None,
@@ -154,6 +157,11 @@ impl<'a> ParquetReaderBuilder<'a> {
 
     pub fn with_delete_files(mut self, delete_files: Option<Vec<String>>) -> Self {
         self.delete_files = delete_files;
+        self
+    }
+
+    pub(crate) fn with_delete_cache(mut self, delete_cache: Arc<DeleteCache>) -> Self {
+        self.delete_cache = Some(delete_cache);
         self
     }
 
@@ -349,7 +357,7 @@ impl<'a> ParquetReaderBuilder<'a> {
         let (_, output_leaves, _, _) = self.built_output.as_ref().unwrap();
         let mut read_leaves = output_leaves.clone();
         read_leaves.extend(self.built_predicate.iter().flat_map(|(_, leaves)| leaves));
-        read_leaves.extend(self.built_topk.iter().map(|topk| topk.leaf_id));
+        read_leaves.extend(self.built_topk.iter().filter_map(|topk| topk.leaf_id));
         read_leaves.sort_unstable();
         read_leaves.dedup();
 
@@ -366,6 +374,7 @@ impl<'a> ParquetReaderBuilder<'a> {
             policy_builders,
             default_policy,
             table_schema: self.table_schema.clone(),
+            delete_cache: self.delete_cache.clone().unwrap_or_default(),
         })
     }
 

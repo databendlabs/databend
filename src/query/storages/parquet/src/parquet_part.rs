@@ -136,27 +136,28 @@ impl PartInfo for ParquetPart {
     }
 
     fn hash(&self) -> u64 {
-        let paths = match self {
-            ParquetPart::File(p) => vec![&p.file],
+        let mut s = DefaultHasher::new();
+        match self {
+            // Single-bucket `File` and `FileWithDeletes` hash the data file path identically so
+            // adding row-level delete files preserves node cache affinity, while multi-bucket
+            // splits (`bucket_num > 1`) include `(bucket, bucket_num)` to spread across nodes.
+            ParquetPart::File(p) | ParquetPart::FileWithDeletes { inner: p, .. } => {
+                vec![&p.file].hash(&mut s);
+                if let Some((bucket, num)) = p.bucket_option.filter(|&(_, n)| n > 1) {
+                    bucket.hash(&mut s);
+                    num.hash(&mut s);
+                }
+            }
             ParquetPart::SmallFiles(p) => {
-                let mut s = DefaultHasher::new();
                 for part in p.iter() {
                     part.file.hash(&mut s);
                 }
-                return s.finish();
             }
-            ParquetPart::RowGroup(p) => vec![&p.location],
-            ParquetPart::FileWithDeletes { inner, deletes } => {
-                let mut paths = Vec::with_capacity(deletes.len() + 1);
-                paths.push(&inner.file);
-                for delete in deletes {
-                    paths.push(&delete.path);
-                }
-                paths
+            ParquetPart::RowGroup(p) => {
+                vec![&p.location].hash(&mut s);
+                p.start_row.hash(&mut s);
             }
-        };
-        let mut s = DefaultHasher::new();
-        paths.hash(&mut s);
+        }
         s.finish()
     }
 }
@@ -366,4 +367,54 @@ pub(crate) fn collect_parts(
     }
 
     Ok((stats, partitions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_part(file: &str, bucket_option: Option<(usize, usize)>) -> ParquetFilePart {
+        ParquetFilePart {
+            file: file.to_string(),
+            compressed_size: 256 << 20,
+            estimated_uncompressed_size: 1024 << 20,
+            dedup_key: file.to_string(),
+            bucket_option,
+            meta: ParquetFileMeta::default(),
+        }
+    }
+
+    #[test]
+    fn test_parquet_part_hash_preserves_cache_affinity_and_spreads_buckets() {
+        let plain = ParquetPart::File(file_part("s3://b/data-0.parquet", None));
+        let single_bucket = ParquetPart::File(file_part("s3://b/data-0.parquet", Some((0, 1))));
+        let with_deletes = ParquetPart::FileWithDeletes {
+            inner: file_part("s3://b/data-0.parquet", None),
+            deletes: vec![DeleteTask {
+                path: "s3://b/pos-del-1.parquet".to_string(),
+                ty: DeleteType::Position,
+                equality_ids: vec![],
+            }],
+        };
+        assert_eq!(plain.hash(), single_bucket.hash());
+        assert_eq!(plain.hash(), with_deletes.hash());
+
+        let bucket_0 = ParquetPart::FileWithDeletes {
+            inner: file_part("s3://b/data-0.parquet", Some((0, 4))),
+            deletes: vec![DeleteTask {
+                path: "s3://b/pos-del-1.parquet".to_string(),
+                ty: DeleteType::Position,
+                equality_ids: vec![],
+            }],
+        };
+        let bucket_1 = ParquetPart::FileWithDeletes {
+            inner: file_part("s3://b/data-0.parquet", Some((1, 4))),
+            deletes: vec![DeleteTask {
+                path: "s3://b/pos-del-1.parquet".to_string(),
+                ty: DeleteType::Position,
+                equality_ids: vec![],
+            }],
+        };
+        assert_ne!(bucket_0.hash(), bucket_1.hash());
+    }
 }

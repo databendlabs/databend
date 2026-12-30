@@ -33,6 +33,12 @@ DROP TABLE IF EXISTS t_tuple_stats;
 statement ok
 DROP TABLE IF EXISTS t_multi_manifest;
 
+statement ok
+DROP TABLE IF EXISTS t_hidden_part;
+
+statement ok
+DROP TABLE IF EXISTS t_ctas_hidden;
+
 # ============================================================================
 # 1. Single-block wide partition fanout (> MAX_CONCURRENT_PARTITION_WRITERS = 8)
 #    + NULL partition key + empty INSERT (0 snapshots) + aborted INSERT (0 snapshots)
@@ -223,6 +229,85 @@ SELECT count(*) FROM t_multi_manifest WHERE id > 99999;
 ----
 0
 
+# ============================================================================
+# 4. Hidden v2 Partition DDL (year, month, day, bucket, truncate) + CTAS +
+#    Decimal / IN / NOT IN / BETWEEN / prefix LIKE pushdown + Prewhere + TopK
+# ============================================================================
+
+statement error
+CREATE TABLE t_bad_part (id BIGINT, score DOUBLE) PARTITION BY (score);
+
+statement error
+CREATE TABLE t_bad_part (id BIGINT) PARTITION BY (bucket(0, id));
+
+statement ok
+CREATE TABLE t_hidden_part (
+    id BIGINT,
+    dt DATE,
+    ts TIMESTAMP,
+    region VARCHAR,
+    amt DECIMAL(18, 2)
+) PARTITION BY (year(dt), day(ts), bucket(4, id), truncate(2, region));
+
+statement ok
+INSERT INTO t_hidden_part
+SELECT
+    number::BIGINT AS id,
+    if(number < 8, '2025-06-10'::DATE, '2026-03-15'::DATE) AS dt,
+    if(number % 2 = 0, '2026-03-15 08:30:00'::TIMESTAMP, '2026-03-16 14:45:00'::TIMESTAMP) AS ts,
+    CASE number % 4
+        WHEN 0 THEN 'BR-SP'
+        WHEN 1 THEN 'BR-RJ'
+        WHEN 2 THEN 'AR-BA'
+        ELSE 'CL-RM'
+    END AS region,
+    ((number + 1) * 25)::DECIMAL(18, 2) AS amt
+FROM numbers(16);
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_hidden_part');
+----
+1
+
+query IIR
+SELECT count(*), sum(id), sum(amt) FROM t_hidden_part;
+----
+16 120 3400.00
+
+query ITR
+SELECT id, region, amt
+FROM t_hidden_part
+WHERE dt = '2026-03-15'
+  AND region LIKE 'BR%'
+  AND id IN (8, 9, 12, 15)
+  AND amt BETWEEN 200.00 AND 350.00
+ORDER BY id;
+----
+8 BR-SP 225.00
+9 BR-RJ 250.00
+12 BR-SP 325.00
+
+query I
+SELECT count(*) FROM t_hidden_part WHERE region NOT IN ('AR-BA', 'CL-RM');
+----
+8
+
+query IR
+SELECT id, amt FROM t_hidden_part ORDER BY id DESC LIMIT 3;
+----
+15 400.00
+14 375.00
+13 350.00
+
+statement ok
+CREATE TABLE t_ctas_hidden PARTITION BY (month(dt), bucket(4, id)) AS
+SELECT id, dt, region, amt FROM t_hidden_part WHERE dt = '2026-03-15';
+
+query III
+SELECT count(*), min(id), max(id) FROM t_ctas_hidden;
+----
+8 8 15
+
 # Cleanup
 statement ok
 DROP TABLE t_fanout_24;
@@ -235,6 +320,12 @@ DROP TABLE t_tuple_stats;
 
 statement ok
 DROP TABLE t_multi_manifest;
+
+statement ok
+DROP TABLE t_hidden_part;
+
+statement ok
+DROP TABLE t_ctas_hidden;
 
 statement ok
 DROP DATABASE db_write_stats;

@@ -14,6 +14,7 @@
 
 use std::any::Any;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchemaRef;
@@ -21,31 +22,35 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
+use databend_common_storages_iceberg::ICEBERG_ENGINE;
+use databend_common_storages_iceberg::IcebergTable;
+use databend_common_storages_iceberg::TransformIcebergWriteRoute;
+use databend_common_storages_paimon::PAIMON_ENGINE;
 use databend_common_storages_paimon::PaimonTable;
 use databend_common_storages_paimon::TransformPaimonWriteRoute;
 
-use crate::physical_plans::format::PaimonWriteRouteFormatter;
 use crate::physical_plans::format::PhysicalFormat;
+use crate::physical_plans::format::TableWriteRouteFormatter;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 
-pub const PAIMON_ROUTE_KEY_NAME: &str = "__paimon_route_key";
+pub const WRITE_ROUTE_KEY_NAME: &str = "__table_write_route_key";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct PaimonWriteRoute {
+pub struct TableWriteRoute {
     pub meta: PhysicalPlanMeta,
     pub input: PhysicalPlan,
     pub table_info: TableInfo,
     pub route_column_offset: usize,
 }
 
-impl PaimonWriteRoute {
+impl TableWriteRoute {
     pub fn try_create(input: PhysicalPlan, table_info: TableInfo) -> Result<Self> {
         let route_column_offset = input.output_schema()?.num_fields();
         Ok(Self {
-            meta: PhysicalPlanMeta::new("PaimonWriteRoute"),
+            meta: PhysicalPlanMeta::new("TableWriteRoute"),
             input,
             table_info,
             route_column_offset,
@@ -54,7 +59,7 @@ impl PaimonWriteRoute {
 }
 
 #[typetag::serde]
-impl IPhysicalPlan for PaimonWriteRoute {
+impl IPhysicalPlan for TableWriteRoute {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -70,7 +75,7 @@ impl IPhysicalPlan for PaimonWriteRoute {
     fn output_schema(&self) -> Result<DataSchemaRef> {
         let input_schema = self.input.output_schema()?;
         let mut fields = input_schema.fields().clone();
-        fields.push(DataField::new(PAIMON_ROUTE_KEY_NAME, DataType::Binary));
+        fields.push(DataField::new(WRITE_ROUTE_KEY_NAME, DataType::Binary));
         Ok(DataSchemaRefExt::create(fields))
     }
 
@@ -83,13 +88,13 @@ impl IPhysicalPlan for PaimonWriteRoute {
     }
 
     fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
-        Ok(PaimonWriteRouteFormatter::create(self))
+        Ok(TableWriteRouteFormatter::create(self))
     }
 
     fn derive(&self, mut children: Vec<PhysicalPlan>) -> PhysicalPlan {
         assert_eq!(children.len(), 1);
         let input = children.remove(0);
-        PhysicalPlan::new(PaimonWriteRoute {
+        PhysicalPlan::new(TableWriteRoute {
             meta: self.meta.clone(),
             input,
             table_info: self.table_info.clone(),
@@ -103,12 +108,25 @@ impl IPhysicalPlan for PaimonWriteRoute {
         let table = builder
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
-        let paimon_table = PaimonTable::try_from_table(table.as_ref())?;
-        let schema = paimon_table.paimon_schema().clone();
+        let engine = &self.table_info.meta.engine;
 
-        builder
-            .main_pipeline
-            .try_add_transformer(move || TransformPaimonWriteRoute::try_create(&schema))?;
+        if engine.eq_ignore_ascii_case(PAIMON_ENGINE) {
+            let paimon_table = PaimonTable::try_from_table(table.as_ref())?;
+            let schema = paimon_table.paimon_schema().clone();
+            builder
+                .main_pipeline
+                .try_add_transformer(move || TransformPaimonWriteRoute::try_create(&schema))?;
+        } else if engine.eq_ignore_ascii_case(ICEBERG_ENGINE) {
+            let iceberg_table = IcebergTable::try_from_table(table.as_ref())?;
+            let inner = iceberg_table.iceberg_table().clone();
+            builder
+                .main_pipeline
+                .try_add_transformer(move || TransformIcebergWriteRoute::try_create(&inner))?;
+        } else {
+            return Err(ErrorCode::UnsupportedEngineParams(format!(
+                "TableWriteRoute is not supported for engine {engine}"
+            )));
+        }
 
         Ok(())
     }

@@ -1,0 +1,1150 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::Array;
+use arrow_array::Int64Array;
+use arrow_array::RecordBatch;
+use arrow_array::StringArray;
+use arrow_cast::cast;
+use databend_common_base::base::GlobalInstance;
+use databend_common_base::runtime::GlobalQueryRuntime;
+use databend_common_catalog::plan::PrewhereInfo;
+use databend_common_catalog::plan::Projection;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnRef;
+use databend_common_expression::Constant;
+use databend_common_expression::Expr;
+use databend_common_expression::Scalar;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
+use databend_common_expression::types::DataType;
+use databend_common_functions::local::LocalFunction;
+use databend_common_functions::local_fn;
+use databend_common_storage::read_metadata_async;
+use databend_storages_common_cache::CacheManager;
+use futures::StreamExt;
+use futures::future::try_join_all;
+use opendal::Operator;
+use opendal::Reader;
+use parking_lot::Mutex;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::arrow_reader::RowSelection;
+use parquet::arrow::arrow_reader::RowSelector;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::RowGroupMetaData;
+use parquet::file::statistics::Statistics as ParquetColumnStats;
+use parquet::schema::types::SchemaDescriptor;
+use tokio::sync::OnceCell;
+
+use super::RowGroupReader;
+use crate::DeleteType;
+use crate::ParquetFileReader;
+use crate::meta::read_metadata_async_cached;
+use crate::parquet_part::DeleteTask;
+use crate::parquet_reader::predicate::ParquetPredicate;
+use crate::parquet_reader::predicate::build_predicate;
+use crate::read_schema::ParquetReadSchema;
+
+/// Iceberg v2 reserved field IDs in position delete files (`file_path`, `pos`).
+const POS_DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
+const POS_DELETE_POS_ID: i32 = 2_147_483_545;
+
+#[derive(Clone, Debug)]
+struct EqualityDeleteField {
+    id: i32,
+    table_field: TableField,
+    arrow_field: arrow_schema::Field,
+}
+
+#[derive(Clone)]
+struct EqualityDeleteClause {
+    predicate: Expr<String>,
+    fields: Vec<EqualityDeleteField>,
+}
+
+type PositionDeleteRgMap = Arc<HashMap<String, Vec<i64>>>;
+type PositionDeleteRgKey = (String, usize);
+type EqualityDeleteKey = (String, Vec<i32>);
+type PosFooterCell = Arc<OnceCell<ArrowReaderMetadata>>;
+type PosRgCell = Arc<OnceCell<PositionDeleteRgMap>>;
+type EqClauseCell = Arc<OnceCell<Option<EqualityDeleteClause>>>;
+
+/// Node-level single-flight cache of decoded Iceberg delete files shared across all files and
+/// row-group buckets in a scan. Position-delete footers and overlapping row groups are decoded
+/// at most once per `(delete_path, rg_idx)`, and equality-delete clauses at most once per
+/// `(delete_path, equality_ids)`.
+#[derive(Default)]
+pub(crate) struct DeleteCache {
+    pos_footers: Mutex<HashMap<String, PosFooterCell>>,
+    pos_row_groups: Mutex<HashMap<PositionDeleteRgKey, PosRgCell>>,
+    eq_clauses: Mutex<HashMap<EqualityDeleteKey, EqClauseCell>>,
+}
+
+impl DeleteCache {
+    fn pos_footer_cell(&self, key: &str) -> Arc<OnceCell<ArrowReaderMetadata>> {
+        let mut map = self.pos_footers.lock();
+        map.entry(key.to_owned())
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone()
+    }
+
+    fn pos_rg_cell(&self, key: &str, rg_idx: usize) -> Arc<OnceCell<PositionDeleteRgMap>> {
+        let mut map = self.pos_row_groups.lock();
+        map.entry((key.to_owned(), rg_idx))
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone()
+    }
+
+    fn eq_clause_cell(
+        &self,
+        key: &str,
+        equality_ids: &[i32],
+    ) -> Arc<OnceCell<Option<EqualityDeleteClause>>> {
+        let mut map = self.eq_clauses.lock();
+        map.entry((key.to_owned(), equality_ids.to_vec()))
+            .or_insert_with(|| Arc::new(OnceCell::new()))
+            .clone()
+    }
+}
+
+enum DeleteResult {
+    Positions(Vec<i64>),
+    Equality(Option<EqualityDeleteClause>),
+}
+
+/// The rows of a data file, or of a run of its row groups, kept by its delete files.
+#[derive(Debug)]
+pub struct DeleteFilter {
+    pub(super) row_selection: RowSelection,
+    /// Passes the rows kept by the equality delete files, if there are any.
+    pub(super) predicate: Option<Arc<ParquetPredicate>>,
+}
+
+impl DeleteFilter {
+    /// Split off the first `num_rows` rows. Positions in delete files are global in the data
+    /// file, so every row group must be split off in order, even the ones that are not read.
+    pub(crate) fn split_off(&mut self, num_rows: usize) -> Self {
+        Self {
+            row_selection: self.row_selection.split_off(num_rows),
+            predicate: self.predicate.clone(),
+        }
+    }
+}
+
+impl RowGroupReader {
+    /// Load the deletes of a data file off `GlobalIORuntime`, to be split by row group
+    /// with [`DeleteFilter::split_off`].
+    pub(crate) async fn load_deletes(
+        self: &Arc<Self>,
+        parquet_meta: &ParquetMetaData,
+        data_file_path: &str,
+        delete_files: &[DeleteTask],
+    ) -> Result<DeleteFilter> {
+        let num_rows: u64 = parquet_meta
+            .row_groups()
+            .iter()
+            .map(|row_group| row_group.num_rows() as u64)
+            .sum();
+        let reader = self.clone();
+        let data_file_path = data_file_path.to_owned();
+        let delete_files = delete_files.to_vec();
+
+        GlobalQueryRuntime::run("Parquet::load_deletes", async move {
+            let batch_size = reader.ctx.get_settings().get_parquet_max_block_size()? as usize;
+            let futures = delete_files.iter().map(|delete| {
+                let reader = reader.clone();
+                let data_file_path = data_file_path.as_str();
+                async move {
+                    let (op, path) = reader.op_registry.get_operator_path(&delete.path)?;
+                    match delete.ty {
+                        DeleteType::Position => {
+                            let positions = load_position_deletes_cached(
+                                &reader.delete_cache,
+                                &delete.path,
+                                op,
+                                path,
+                                data_file_path,
+                                batch_size,
+                            )
+                            .await?;
+                            Result::Ok(DeleteResult::Positions(positions))
+                        }
+                        DeleteType::Equality => {
+                            let eq = load_equality_deletes_cached(
+                                &reader.delete_cache,
+                                &delete.path,
+                                &reader.table_schema,
+                                &delete.equality_ids,
+                                op,
+                                path,
+                                batch_size,
+                            )
+                            .await?;
+                            Result::Ok(DeleteResult::Equality(eq))
+                        }
+                    }
+                }
+            });
+
+            let mut positional_deletes = Vec::new();
+            let mut equality_predicates = Vec::new();
+            let mut equality_fields: BTreeMap<i32, (TableField, arrow_schema::Field)> =
+                BTreeMap::new();
+
+            for result in try_join_all(futures).await? {
+                match result {
+                    DeleteResult::Positions(positions) => {
+                        positional_deletes.extend_from_slice(&positions);
+                    }
+                    DeleteResult::Equality(Some(clause)) => {
+                        equality_predicates.push(clause.predicate);
+                        for field in clause.fields {
+                            equality_fields
+                                .entry(field.id)
+                                .or_insert((field.table_field, field.arrow_field));
+                        }
+                    }
+                    DeleteResult::Equality(None) => {}
+                }
+            }
+
+            let row_selection = build_deletes_row_selection(num_rows, positional_deletes);
+            let Some(equality_expr) = balanced_bool_tree(equality_predicates, local_fn!("and"))?
+            else {
+                return Ok(DeleteFilter {
+                    row_selection,
+                    predicate: None,
+                });
+            };
+
+            let (table_fields, arrow_fields): (Vec<_>, Vec<_>) =
+                equality_fields.into_values().unzip();
+            let indices: Vec<usize> = (0..table_fields.len()).collect();
+            let delete_table_schema =
+                TableSchema::new_from_column_ids(table_fields, Default::default(), 0);
+            let delete_read_schema =
+                ParquetReadSchema::new(arrow_schema::Schema::new(arrow_fields));
+            let prewhere_info = PrewhereInfo {
+                output_columns: Projection::Columns(indices.clone()),
+                prewhere_columns: Projection::Columns(indices),
+                remain_columns: Projection::Columns(vec![]),
+                filter: equality_expr.as_remote_expr(),
+                virtual_column_ids: None,
+            };
+            let (predicate, _) = build_predicate(
+                reader.ctx.get_function_context()?,
+                &prewhere_info,
+                &delete_table_schema,
+                &reader.schema_desc,
+                reader.arrow_schema.as_ref(),
+                Some(&delete_read_schema),
+            )?;
+            Ok(DeleteFilter {
+                row_selection,
+                predicate: Some(predicate),
+            })
+        })
+        .await
+    }
+}
+
+async fn read_delete_arrow_metadata(op: &Operator, path: &str) -> Result<ArrowReaderMetadata> {
+    let meta = if GlobalInstance::try_get::<Arc<CacheManager>>().is_some() {
+        read_metadata_async_cached(path, op, None, path).await?
+    } else {
+        Arc::new(read_metadata_async(path, op, None).await?)
+    };
+    Ok(ArrowReaderMetadata::try_new(
+        meta,
+        ArrowReaderOptions::new(),
+    )?)
+}
+
+async fn decode_position_delete_row_group(
+    op: Operator,
+    path: &str,
+    arrow_meta: ArrowReaderMetadata,
+    rg_idx: usize,
+    path_leaf: usize,
+    pos_leaf: usize,
+    batch_size: usize,
+) -> Result<PositionDeleteRgMap> {
+    let reader: Reader = op.reader(path).await?;
+    // `ParquetRecordBatchStreamBuilder::new_with_metadata` never calls `get_metadata`,
+    // so `size = 0` avoids an extra `op.stat(path)` round-trip per row group.
+    let file_reader = ParquetFileReader::new(reader, 0);
+    let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(file_reader, arrow_meta);
+    let projection = ProjectionMask::leaves(builder.parquet_schema(), [path_leaf, pos_leaf]);
+    let (path_col_idx, pos_col_idx) = if path_leaf < pos_leaf { (0, 1) } else { (1, 0) };
+    let mut stream = builder
+        .with_row_groups(vec![rg_idx])
+        .with_projection(projection)
+        .with_batch_size(batch_size)
+        .build()?;
+
+    let mut by_file: HashMap<String, Vec<i64>> = HashMap::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        let raw_paths = batch.column(path_col_idx);
+        let paths_arr = if raw_paths.data_type() == &arrow_schema::DataType::Utf8 {
+            raw_paths.clone()
+        } else {
+            cast(raw_paths.as_ref(), &arrow_schema::DataType::Utf8)?
+        };
+        let raw_pos = batch.column(pos_col_idx);
+        let pos_arr = if raw_pos.data_type() == &arrow_schema::DataType::Int64 {
+            raw_pos.clone()
+        } else {
+            cast(raw_pos.as_ref(), &arrow_schema::DataType::Int64)?
+        };
+
+        let file_paths = paths_arr
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                ErrorCode::ParquetFileInvalid("Invalid file_path column in position delete file")
+            })?;
+        let positions = pos_arr
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                ErrorCode::ParquetFileInvalid("Invalid pos column in position delete file")
+            })?;
+
+        for row in 0..batch.num_rows() {
+            if !file_paths.is_null(row) && !positions.is_null(row) {
+                let target = file_paths.value(row);
+                let pos = positions.value(row);
+                if let Some(vec) = by_file.get_mut(target) {
+                    vec.push(pos);
+                } else {
+                    by_file.insert(target.to_owned(), vec![pos]);
+                }
+            }
+        }
+    }
+    Ok(Arc::new(by_file))
+}
+
+async fn load_position_deletes_cached(
+    cache: &DeleteCache,
+    cache_key: &str,
+    op: Operator,
+    path: &str,
+    data_file_path: &str,
+    batch_size: usize,
+) -> Result<Vec<i64>> {
+    let footer_cell = cache.pos_footer_cell(cache_key);
+    let arrow_meta = footer_cell
+        .get_or_try_init(|| read_delete_arrow_metadata(&op, path))
+        .await?;
+
+    let file_schema = arrow_meta.parquet_schema();
+    let (path_leaf, pos_leaf) = resolve_position_delete_leaves(file_schema, path)?;
+    let selected_rgs = prune_position_delete_row_groups(
+        arrow_meta.metadata().row_groups(),
+        path_leaf,
+        data_file_path.as_bytes(),
+    );
+    if selected_rgs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rg_futures = selected_rgs.into_iter().map(|rg_idx| {
+        let rg_cell = cache.pos_rg_cell(cache_key, rg_idx);
+        let op = op.clone();
+        let arrow_meta = arrow_meta.clone();
+        async move {
+            let map = rg_cell
+                .get_or_try_init(|| {
+                    decode_position_delete_row_group(
+                        op, path, arrow_meta, rg_idx, path_leaf, pos_leaf, batch_size,
+                    )
+                })
+                .await?;
+            Result::Ok(map.clone())
+        }
+    });
+
+    let mut positional_deletes = Vec::new();
+    for rg_map in try_join_all(rg_futures).await? {
+        if let Some(positions) = rg_map.get(data_file_path) {
+            positional_deletes.extend_from_slice(positions);
+        }
+    }
+    Ok(positional_deletes)
+}
+
+#[cfg(test)]
+async fn load_position_deletes(
+    op: Operator,
+    path: &str,
+    data_file_path: &str,
+    batch_size: usize,
+) -> Result<Vec<i64>> {
+    let cache = DeleteCache::default();
+    load_position_deletes_cached(&cache, path, op, path, data_file_path, batch_size).await
+}
+
+fn resolve_position_delete_leaves(
+    file_schema: &SchemaDescriptor,
+    path: &str,
+) -> Result<(usize, usize)> {
+    let find_leaf = |id: i32, fallback_name: &str| {
+        file_schema
+            .columns()
+            .iter()
+            .position(|col| {
+                let info = col.self_type().get_basic_info();
+                col.path().parts().len() == 1 && info.has_id() && info.id() == id
+            })
+            .or_else(|| {
+                file_schema
+                    .columns()
+                    .iter()
+                    .position(|col| col.path().parts() == [fallback_name])
+            })
+            .ok_or_else(|| {
+                ErrorCode::ParquetFileInvalid(format!(
+                    "Position delete file {path} is missing column '{fallback_name}' (field ID {id})"
+                ))
+            })
+    };
+    let path_leaf = find_leaf(POS_DELETE_FILE_PATH_ID, "file_path")?;
+    let pos_leaf = find_leaf(POS_DELETE_POS_ID, "pos")?;
+    Ok((path_leaf, pos_leaf))
+}
+
+fn prune_position_delete_row_groups(
+    row_groups: &[RowGroupMetaData],
+    path_leaf: usize,
+    target_path: &[u8],
+) -> Vec<usize> {
+    row_groups
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, rg)| {
+            if let Some(col_stats) = rg.column(path_leaf).statistics()
+                && !col_stats.is_min_max_deprecated()
+                && let ParquetColumnStats::ByteArray(stats) = col_stats
+                && let (Some(min), Some(max)) = (stats.min_bytes_opt(), stats.max_bytes_opt())
+                && (target_path < min || target_path > max)
+            {
+                return None;
+            }
+            Some(idx)
+        })
+        .collect()
+}
+
+async fn load_equality_deletes_cached(
+    cache: &DeleteCache,
+    cache_key: &str,
+    table_schema: &TableSchema,
+    equality_ids: &[i32],
+    op: Operator,
+    path: &str,
+    batch_size: usize,
+) -> Result<Option<EqualityDeleteClause>> {
+    let cell = cache.eq_clause_cell(cache_key, equality_ids);
+    cell.get_or_try_init(|| load_equality_deletes(table_schema, equality_ids, op, path, batch_size))
+        .await
+        .cloned()
+}
+
+async fn load_equality_deletes(
+    table_schema: &TableSchema,
+    equality_ids: &[i32],
+    op: Operator,
+    path: &str,
+    batch_size: usize,
+) -> Result<Option<EqualityDeleteClause>> {
+    let arrow_meta = read_delete_arrow_metadata(&op, path).await?;
+    let reader: Reader = op.reader(path).await?;
+    let reader = ParquetFileReader::new(reader, 0);
+    let mut stream = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta)
+        .with_batch_size(batch_size)
+        .build()?;
+
+    let mut row_matches = Vec::new();
+    let mut fields = Vec::new();
+    while let Some(record_batch) = stream.next().await {
+        let record_batch = record_batch?;
+        if record_batch.num_columns() == 0 {
+            return Ok(None);
+        }
+        let batch_fields = collect_equality_delete_rows(
+            table_schema,
+            equality_ids,
+            path,
+            &record_batch,
+            &mut row_matches,
+        )?;
+        if fields.is_empty() {
+            fields = batch_fields;
+        }
+    }
+    if row_matches.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(EqualityDeleteClause {
+        predicate: build_equality_delete_filter(row_matches)?,
+        fields,
+    }))
+}
+
+/// Build the row selection of a data file from the positions deleted in it.
+///
+/// Positions may come unsorted and repeated, since several position delete
+/// files can delete the same row. Positions out of the file are ignored.
+pub(super) fn build_deletes_row_selection(
+    num_rows: u64,
+    positional_deletes: Vec<i64>,
+) -> RowSelection {
+    // The selection covers the whole file, and is split by row group when
+    // reading each of them.
+    RowSelection::from(deletes_row_selectors(num_rows, positional_deletes))
+}
+
+fn deletes_row_selectors(num_rows: u64, mut positional_deletes: Vec<i64>) -> Vec<RowSelector> {
+    positional_deletes.sort_unstable();
+    positional_deletes.dedup();
+
+    let mut results: Vec<RowSelector> = Vec::new();
+    let mut current_idx: u64 = 0;
+    for deleted_idx in positional_deletes
+        .into_iter()
+        .filter_map(|pos| u64::try_from(pos).ok())
+        .take_while(|pos| *pos < num_rows)
+    {
+        if current_idx < deleted_idx {
+            results.push(RowSelector::select((deleted_idx - current_idx) as usize));
+            results.push(RowSelector::skip(1));
+        } else {
+            match results.last_mut() {
+                Some(last) if last.skip => last.row_count += 1,
+                _ => results.push(RowSelector::skip(1)),
+            }
+        }
+        current_idx = deleted_idx + 1;
+    }
+    if current_idx < num_rows {
+        results.push(RowSelector::select((num_rows - current_idx) as usize));
+    }
+    results
+}
+
+fn true_expr() -> Expr<String> {
+    Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Boolean(true),
+        data_type: DataType::Boolean,
+    })
+}
+
+/// Combine boolean expressions with the binary function `func` (`and` / `or`)
+/// as a balanced tree, so its depth is `log2(exprs.len())`.
+fn balanced_bool_tree(
+    mut exprs: Vec<Expr<String>>,
+    func: &LocalFunction,
+) -> Result<Option<Expr<String>>> {
+    while exprs.len() > 1 {
+        let mut combined = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut iter = exprs.into_iter();
+        while let Some(lhs) = iter.next() {
+            match iter.next() {
+                Some(rhs) => combined.push(func.call(vec![lhs, rhs])?),
+                None => combined.push(lhs),
+            }
+        }
+        exprs = combined;
+    }
+    Ok(exprs.pop())
+}
+
+/// The filter keeping the rows that match none of the equality delete rows.
+fn build_equality_delete_filter(row_matches: Vec<Expr<String>>) -> Result<Expr<String>> {
+    match balanced_bool_tree(row_matches, local_fn!("or"))? {
+        Some(any_match) => local_fn!("not").call(vec![any_match]),
+        None => Ok(true_expr()),
+    }
+}
+
+fn eq_delete_col_name(field_id: i32) -> String {
+    format!("__iceberg_eq_del_{field_id}")
+}
+
+/// Append to `row_matches` one predicate per row of an equality delete batch,
+/// true when a data row equals the delete row on all the equality columns.
+/// A NULL in the delete row matches a NULL in the data row.
+fn collect_equality_delete_rows(
+    table_schema: &TableSchema,
+    equality_ids: &[i32],
+    path: &str,
+    record_batch: &RecordBatch,
+    row_matches: &mut Vec<Expr<String>>,
+) -> Result<Vec<EqualityDeleteField>> {
+    if equality_ids.is_empty() {
+        return Err(ErrorCode::StorageOther(format!(
+            "Iceberg equality delete file {path} has no equality field ids"
+        )));
+    }
+
+    let schema = record_batch.schema_ref();
+    let mut columns = Vec::with_capacity(equality_ids.len());
+    let mut resolved_fields = Vec::with_capacity(equality_ids.len());
+
+    for &field_id in equality_ids {
+        let field_idx = schema
+            .fields()
+            .iter()
+            .position(|field| parquet_field_id(field) == Some(field_id))
+            .ok_or_else(|| {
+                if schema
+                    .fields()
+                    .iter()
+                    .any(|field| has_nested_field_id(field, field_id))
+                {
+                    ErrorCode::Unimplemented(format!(
+                        "Iceberg equality delete on nested field id {field_id} is not supported, in delete file {path}"
+                    ))
+                } else {
+                    ErrorCode::StorageOther(format!(
+                        "Iceberg equality delete file {path} has no column with field id {field_id}"
+                    ))
+                }
+            })?;
+
+        let col_name = eq_delete_col_name(field_id);
+        // Bind by field ID: if the column still exists in `table_schema`, use its current
+        // (possibly promoted) type; if it was later dropped, fall back to the delete file's
+        // type so historical rows deleted before `DROP COLUMN` are still filtered out.
+        let target_data_type = match table_schema
+            .fields()
+            .iter()
+            .find(|field| field.column_id() as i32 == field_id)
+        {
+            Some(table_field) => table_field.data_type().wrap_nullable(),
+            None => TableField::from_foreign_arrow(schema.field(field_idx))?
+                .data_type()
+                .wrap_nullable(),
+        };
+        let target_table_field =
+            TableField::new_from_column_id(&col_name, target_data_type, field_id as u32);
+        let target_arrow_field = arrow_schema::Field::from(&target_table_field).with_metadata(
+            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())]),
+        );
+
+        let raw_col = record_batch.column(field_idx);
+        let aligned_col = if raw_col.data_type() == target_arrow_field.data_type() {
+            raw_col.clone()
+        } else {
+            cast(raw_col.as_ref(), target_arrow_field.data_type())?
+        };
+        let expr_type = DataType::from(target_table_field.data_type());
+        let values = Column::from_foreign_arrow(aligned_col, &expr_type)?;
+        let column_expr = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: col_name.clone(),
+            data_type: expr_type.clone(),
+            display_name: col_name,
+        });
+        columns.push((column_expr, values, expr_type.remove_nullable()));
+        resolved_fields.push(EqualityDeleteField {
+            id: field_id,
+            table_field: target_table_field,
+            arrow_field: target_arrow_field,
+        });
+    }
+
+    row_matches.reserve(record_batch.num_rows());
+    for row in 0..record_batch.num_rows() {
+        let mut column_matches = Vec::with_capacity(columns.len());
+        for (column_expr, values, value_type) in &columns {
+            let value = values.index(row).ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "Row {row} out of the equality delete column of length {}",
+                    values.len()
+                ))
+            })?;
+            column_matches.push(equality_delete_column_match(
+                column_expr.clone(),
+                value.to_owned(),
+                value_type,
+            )?);
+        }
+        if let Some(row_match) = balanced_bool_tree(column_matches, local_fn!("and"))? {
+            row_matches.push(row_match);
+        }
+    }
+    Ok(resolved_fields)
+}
+
+fn parquet_field_id(field: &arrow_schema::Field) -> Option<i32> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .and_then(|value| value.parse::<i32>().ok())
+}
+
+fn has_nested_field_id(field: &arrow_schema::Field, field_id: i32) -> bool {
+    use arrow_schema::DataType as ArrowType;
+    let children: &[arrow_schema::FieldRef] = match field.data_type() {
+        ArrowType::Struct(fields) => &fields[..],
+        ArrowType::List(f)
+        | ArrowType::LargeList(f)
+        | ArrowType::FixedSizeList(f, _)
+        | ArrowType::Map(f, _) => std::slice::from_ref(f),
+        _ => &[],
+    };
+    children.iter().any(|child| {
+        parquet_field_id(child) == Some(field_id) || has_nested_field_id(child, field_id)
+    })
+}
+
+fn equality_delete_column_match(
+    column_expr: Expr<String>,
+    value: Scalar,
+    value_type: &DataType,
+) -> Result<Expr<String>> {
+    if matches!(value, Scalar::Null) {
+        let is_not_null = local_fn!("is_not_null").call(vec![column_expr])?;
+        return local_fn!("not").call(vec![is_not_null]);
+    }
+
+    let value_expr = Expr::Constant(Constant {
+        span: None,
+        scalar: value,
+        data_type: value_type.clone(),
+    });
+    let eq = local_fn!("eq").call(vec![column_expr, value_expr])?;
+    local_fn!("is_true").call(vec![eq])
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::Int32Array;
+    use databend_common_expression::DataBlock;
+    use databend_common_expression::Evaluator;
+    use databend_common_expression::FromData;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+
+    use super::*;
+
+    fn selectors(selection: RowSelection) -> Vec<(bool, usize)> {
+        Vec::<RowSelector>::from(selection)
+            .into_iter()
+            .map(|selector| (selector.skip, selector.row_count))
+            .collect()
+    }
+
+    #[test]
+    fn test_deletes_row_selection_repeated_positions() {
+        let selection = build_deletes_row_selection(10, vec![5, 2, 5, -1, 3, 2, 9, 9, 42]);
+        assert_eq!(selectors(selection), vec![
+            (false, 2),
+            (true, 2),
+            (false, 1),
+            (true, 1),
+            (false, 3),
+            (true, 1),
+        ]);
+    }
+
+    #[test]
+    fn test_deletes_row_selectors_dense_range() {
+        let pairs = |selectors: Vec<RowSelector>| {
+            selectors
+                .into_iter()
+                .map(|selector| (selector.skip, selector.row_count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(deletes_row_selectors(
+                1_000_002,
+                (1..1_000_001).rev().collect()
+            )),
+            vec![(false, 1), (true, 1_000_000), (false, 1)]
+        );
+        assert_eq!(pairs(deletes_row_selectors(3, vec![1, 0])), vec![
+            (true, 2),
+            (false, 1)
+        ]);
+    }
+
+    #[test]
+    fn test_deletes_row_selection_split_by_row_group() {
+        let mut selection = build_deletes_row_selection(20, vec![15]);
+        assert_eq!(selectors(selection.split_off(10)), vec![(false, 10)]);
+        assert_eq!(selectors(selection.split_off(10)), vec![
+            (false, 5),
+            (true, 1),
+            (false, 4)
+        ]);
+
+        assert_eq!(selectors(build_deletes_row_selection(3, vec![])), vec![(
+            false, 3
+        )]);
+        assert_eq!(
+            selectors(build_deletes_row_selection(3, vec![0, 1, 2])),
+            vec![(true, 3)]
+        );
+    }
+
+    fn expr_depth(expr: &Expr<String>) -> usize {
+        match expr {
+            Expr::FunctionCall(call) => 1 + call.args.iter().map(expr_depth).max().unwrap_or(0),
+            Expr::Cast(cast) => 1 + expr_depth(&cast.expr),
+            _ => 1,
+        }
+    }
+
+    fn table_schema() -> TableSchema {
+        TableSchema::new_from_column_ids(
+            vec![
+                TableField::new_from_column_id(
+                    "a",
+                    TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32))),
+                    1,
+                ),
+                TableField::new_from_column_id(
+                    "b",
+                    TableDataType::Nullable(Box::new(TableDataType::String)),
+                    2,
+                ),
+            ],
+            Default::default(),
+            3,
+        )
+    }
+
+    fn delete_batch(a: Vec<Option<i32>>, b: Vec<Option<&str>>) -> RecordBatch {
+        let field = |name: &str, data_type, field_id: i32| {
+            arrow_schema::Field::new(name, data_type, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                field_id.to_string(),
+            )]))
+        };
+        let schema = arrow_schema::Schema::new(vec![
+            field("a", arrow_schema::DataType::Int32, 1),
+            field("b", arrow_schema::DataType::Utf8, 2),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![
+            Arc::new(Int32Array::from(a)),
+            Arc::new(StringArray::from(b)),
+        ])
+        .unwrap()
+    }
+
+    fn eval_filter(
+        delete_fields: &[EqualityDeleteField],
+        filter: &Expr<String>,
+        block: &DataBlock,
+    ) -> Vec<bool> {
+        let delete_schema = TableSchema::new_from_column_ids(
+            delete_fields
+                .iter()
+                .map(|field| field.table_field.clone())
+                .collect(),
+            Default::default(),
+            0,
+        );
+        let filter = filter
+            .clone()
+            .project_column_ref(|name| delete_schema.index_of(name))
+            .unwrap();
+        let func_ctx = FunctionContext::default();
+        let evaluator = Evaluator::new(block, &func_ctx, &BUILTIN_FUNCTIONS);
+        evaluator
+            .run(&filter)
+            .unwrap()
+            .convert_to_full_column(&DataType::Boolean, block.num_rows())
+            .as_boolean()
+            .unwrap()
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn test_equality_deletes_match_all_columns() {
+        let table_schema = table_schema();
+        let batch = delete_batch(vec![Some(1), None], vec![Some("x"), Some("y")]);
+        let mut row_matches = Vec::new();
+        let fields = collect_equality_delete_rows(
+            &table_schema,
+            &[1, 2],
+            "delete.parquet",
+            &batch,
+            &mut row_matches,
+        )
+        .unwrap();
+        let filter = build_equality_delete_filter(row_matches).unwrap();
+
+        let block = DataBlock::new_from_columns(vec![
+            Int32Type::from_opt_data(vec![Some(1), Some(1), Some(2), None, None, Some(3)]),
+            StringType::from_opt_data(vec![
+                Some("x"),
+                Some("z"),
+                Some("x"),
+                Some("y"),
+                Some("x"),
+                None,
+            ]),
+        ]);
+        assert_eq!(eval_filter(&fields, &filter, &block), vec![
+            false, true, true, false, true, true
+        ]);
+    }
+
+    #[test]
+    fn test_equality_deletes_follow_field_id_after_rename_promotion_and_drop() {
+        // Field 1 renamed a -> k and promoted Int32 -> Int64; field 2 dropped from current schema.
+        let table_schema = TableSchema::new_from_column_ids(
+            vec![TableField::new_from_column_id(
+                "k",
+                TableDataType::Number(NumberDataType::Int64),
+                1,
+            )],
+            Default::default(),
+            3,
+        );
+        let batch = delete_batch(vec![Some(3)], vec![Some("gone")]);
+        let mut row_matches = Vec::new();
+        let fields = collect_equality_delete_rows(
+            &table_schema,
+            &[1, 2],
+            "delete.parquet",
+            &batch,
+            &mut row_matches,
+        )
+        .unwrap();
+        let filter = build_equality_delete_filter(row_matches).unwrap();
+
+        let block = DataBlock::new_from_columns(vec![
+            Int64Type::from_opt_data(vec![Some(1), Some(3), Some(3)]),
+            StringType::from_opt_data(vec![Some("gone"), Some("keep"), Some("gone")]),
+        ]);
+        assert_eq!(eval_filter(&fields, &filter, &block), vec![
+            true, true, false
+        ]);
+    }
+
+    #[test]
+    fn test_equality_deletes_missing_field_id() {
+        let table_schema = table_schema();
+        let batch = delete_batch(vec![Some(1)], vec![Some("x")]);
+        for equality_ids in [&[][..], &[3][..]] {
+            let result = collect_equality_delete_rows(
+                &table_schema,
+                equality_ids,
+                "delete.parquet",
+                &batch,
+                &mut Vec::new(),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn test_equality_deletes_nested_field_id() {
+        let field_id = |field: arrow_schema::Field, id: i32| {
+            field.with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let child = Arc::new(field_id(
+            arrow_schema::Field::new("x", arrow_schema::DataType::Int32, true),
+            4,
+        ));
+        let column = arrow_array::StructArray::from(vec![(
+            child,
+            Arc::new(Int32Array::from(vec![Some(1)])) as arrow_array::ArrayRef,
+        )]);
+        let schema = arrow_schema::Schema::new(vec![field_id(
+            arrow_schema::Field::new("s", column.data_type().clone(), true),
+            3,
+        )]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(column)]).unwrap();
+
+        let err = collect_equality_delete_rows(
+            &table_schema(),
+            &[4],
+            "delete.parquet",
+            &batch,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UNIMPLEMENTED);
+        assert!(err.message().contains("nested field id 4"), "{err}");
+    }
+
+    #[test]
+    fn test_equality_deletes_many_rows() {
+        const NUM_DELETES: i32 = 20_000;
+
+        let table_schema = table_schema();
+        let batch = delete_batch(
+            (0..NUM_DELETES).map(Some).collect(),
+            (0..NUM_DELETES).map(|_| Some("x")).collect(),
+        );
+        let mut row_matches = Vec::new();
+        let fields = collect_equality_delete_rows(
+            &table_schema,
+            &[1, 2],
+            "delete.parquet",
+            &batch,
+            &mut row_matches,
+        )
+        .unwrap();
+        let filter = build_equality_delete_filter(row_matches).unwrap();
+        assert!(expr_depth(&filter) < 64, "depth {}", expr_depth(&filter));
+
+        let remote = filter.as_remote_expr();
+        let filter = remote.as_expr(&BUILTIN_FUNCTIONS);
+        let block = DataBlock::new_from_columns(vec![
+            Int32Type::from_opt_data(vec![Some(7), Some(NUM_DELETES), Some(7)]),
+            StringType::from_opt_data(vec![Some("x"), Some("x"), Some("y")]),
+        ]);
+        assert_eq!(eval_filter(&fields, &filter, &block), vec![
+            false, true, true
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_load_position_deletes_with_optional_row_struct_and_rg_pruning() {
+        use bytes::Bytes;
+        use opendal::services::Memory;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let field_id = |field: arrow_schema::Field, id: i32| {
+            field.with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let row_struct_type = arrow_schema::DataType::Struct(
+            vec![Arc::new(field_id(
+                arrow_schema::Field::new("payload", arrow_schema::DataType::Utf8, true),
+                1,
+            ))]
+            .into(),
+        );
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            field_id(
+                arrow_schema::Field::new("file_path", arrow_schema::DataType::Utf8, false),
+                POS_DELETE_FILE_PATH_ID,
+            ),
+            field_id(
+                arrow_schema::Field::new("pos", arrow_schema::DataType::Int64, false),
+                POS_DELETE_POS_ID,
+            ),
+            field_id(
+                arrow_schema::Field::new("row", row_struct_type.clone(), true),
+                2_147_483_544,
+            ),
+        ]));
+
+        let make_batch = |paths: Vec<&str>, pos: Vec<i64>| {
+            let row_col = arrow_array::new_null_array(&row_struct_type, paths.len());
+            RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(StringArray::from(paths)),
+                Arc::new(Int64Array::from(pos)),
+                row_col,
+            ])
+            .unwrap()
+        };
+
+        // Write 2 row groups sorted by file_path: RG 0 covers file-a, RG 1 covers file-c.
+        let mut buf = Vec::new();
+        let props = WriterProperties::builder()
+            .set_max_row_group_size(2)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+        writer
+            .write(&make_batch(
+                vec!["s3://b/file-a.parquet", "s3://b/file-a.parquet"],
+                vec![1, 4],
+            ))
+            .unwrap();
+        writer
+            .write(&make_batch(
+                vec!["s3://b/file-c.parquet", "s3://b/file-c.parquet"],
+                vec![0, 2],
+            ))
+            .unwrap();
+        let meta = writer.close().unwrap();
+        assert_eq!(meta.row_groups().len(), 2);
+
+        let op = Operator::new(Memory::default()).unwrap().finish();
+        op.write("pos_del.parquet", Bytes::from(buf)).await.unwrap();
+
+        let deleted_a =
+            load_position_deletes(op.clone(), "pos_del.parquet", "s3://b/file-a.parquet", 128)
+                .await
+                .unwrap();
+        assert_eq!(deleted_a, vec![1, 4]);
+
+        // file-b lies outside both row groups' min/max and file-z > max: pruned to 0 row groups.
+        let deleted_z =
+            load_position_deletes(op.clone(), "pos_del.parquet", "s3://b/file-z.parquet", 128)
+                .await
+                .unwrap();
+        assert!(deleted_z.is_empty());
+
+        // DeleteCache reuses decoded footer and row groups even after the underlying delete object
+        // is deleted from storage, proving subsequent data files / buckets do 0 extra S3 reads.
+        let cache = DeleteCache::default();
+        let cached_a = load_position_deletes_cached(
+            &cache,
+            "s3://b/pos_del.parquet",
+            op.clone(),
+            "pos_del.parquet",
+            "s3://b/file-a.parquet",
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_a, vec![1, 4]);
+        op.delete("pos_del.parquet").await.unwrap();
+        let cached_a_again = load_position_deletes_cached(
+            &cache,
+            "s3://b/pos_del.parquet",
+            op,
+            "pos_del.parquet",
+            "s3://b/file-a.parquet",
+            128,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_a_again, vec![1, 4]);
+    }
+}

@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Wrapping of the parent directory containing iceberg tables
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -35,18 +33,23 @@ use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::types::SeqV;
 use educe::Educe;
+use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream;
 use iceberg::TableIdent;
 
-use crate::IcebergMutableCatalog;
-use crate::cache;
-use crate::schema::build_table_creation_option;
-use crate::schema::convert_table_schema;
+use super::mutable_catalog::IcebergMutableCatalog;
+use crate::IcebergTable;
+use crate::meta::cache::invalidate_table_statistics;
+use crate::meta::schema::build_table_creation_option;
+use crate::meta::schema::convert_table_schema;
+
+const TABLE_LOAD_CONCURRENCY: usize = 16;
 
 #[derive(Clone, Educe)]
 #[educe(Debug)]
 pub struct IcebergDatabase {
     ctl: IcebergMutableCatalog,
-
     info: DatabaseInfo,
     ident: iceberg::NamespaceIdent,
 }
@@ -81,26 +84,27 @@ impl Database for IcebergDatabase {
 
     #[async_backtrace::framed]
     async fn get_table(&self, table_name: &str) -> Result<Arc<dyn Table>> {
-        let cache_key =
-            cache::table_cache_key(self.ctl.info().catalog_name(), self.name(), table_name);
-        let reader =
-            super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog()?, self.ctl.info());
-        reader.read(&cache_key).await.map(|v| v.table())
+        let table = IcebergTable::try_create_from_iceberg_catalog(
+            self.ctl.iceberg_catalog()?,
+            self.ctl.info(),
+            self.name(),
+            table_name,
+        )
+        .await?;
+        Ok(Arc::new(table))
     }
 
     #[async_backtrace::framed]
     async fn trigger_use(&self) -> Result<()> {
-        let _ = self.list_tables().await?;
         Ok(())
     }
 
     #[async_backtrace::framed]
     async fn refresh_table(&self, table_name: &str) -> Result<()> {
-        let cache_key =
-            cache::table_cache_key(self.ctl.info().catalog_name(), self.name(), table_name);
-        let reader =
-            super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog()?, self.ctl.info());
-        reader.refresh(&cache_key).await?;
+        let table =
+            IcebergTable::load_iceberg_table(self.ctl.iceberg_catalog()?, self.name(), table_name)
+                .await?;
+        invalidate_table_statistics(table.metadata().uuid());
         Ok(())
     }
 
@@ -115,9 +119,12 @@ impl Database for IcebergDatabase {
                 ErrorCode::UnknownException(format!("Iceberg list tables failed: {err:?}"))
             })?;
 
-        for name in table_names {
-            let _ = self.refresh_table(&name.name).await?;
-        }
+        let concurrency = TABLE_LOAD_CONCURRENCY.min(table_names.len()).max(1);
+        stream::iter(table_names)
+            .map(|ident| async move { self.refresh_table(&ident.name).await })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
         Ok(())
     }
 
@@ -132,23 +139,38 @@ impl Database for IcebergDatabase {
                 ErrorCode::UnknownException(format!("Iceberg list tables failed: {err:?}"))
             })?;
 
-        let mut tables = vec![];
-        for table_name in table_names {
-            let table = self.get_table(&table_name.name).await?;
-            tables.push(table);
-        }
-        Ok(tables)
+        let concurrency = TABLE_LOAD_CONCURRENCY.min(table_names.len()).max(1);
+        stream::iter(table_names.into_iter().enumerate())
+            .map(|(idx, table_ident)| async move {
+                let table = self.get_table(&table_ident.name).await?;
+                Ok::<_, ErrorCode>((idx, table))
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await
+            .map(|mut indexed| {
+                indexed.sort_unstable_by_key(|(idx, _)| *idx);
+                indexed.into_iter().map(|(_, table)| table).collect()
+            })
     }
 
     #[async_backtrace::framed]
     async fn mget_tables(&self, table_names: &[String]) -> Result<Vec<Arc<dyn Table>>> {
-        let mut tables = vec![];
-        for table_name in table_names {
-            if let Ok(table) = self.get_table(table_name).await {
-                tables.push(table);
-            }
-        }
-        Ok(tables)
+        let names = table_names.to_vec();
+        let concurrency = TABLE_LOAD_CONCURRENCY.min(names.len()).max(1);
+        let mut loaded: Vec<(usize, Arc<dyn Table>)> = stream::iter(names.into_iter().enumerate())
+            .map(|(idx, table_name)| async move {
+                self.get_table(&table_name)
+                    .await
+                    .ok()
+                    .map(|table| (idx, table))
+            })
+            .buffer_unordered(concurrency)
+            .filter_map(futures::future::ready)
+            .collect()
+            .await;
+        loaded.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(loaded.into_iter().map(|(_, table)| table).collect())
     }
 
     #[async_backtrace::framed]
@@ -250,34 +272,28 @@ impl Database for IcebergDatabase {
     #[async_backtrace::framed]
     async fn drop_table_by_id(&self, req: DropTableByIdReq) -> Result<DropTableReply> {
         let table_name = TableIdent::new(self.ident.clone(), req.table_name.to_string());
-        if let Err(err) = self
-            .ctl
-            .iceberg_catalog()?
-            .drop_table(&table_name)
+        let catalog = self.ctl.iceberg_catalog()?;
+        let prev_uuid = catalog
+            .load_table(&table_name)
             .await
-            .map_err(|err| {
-                ErrorCode::Internal(format!(
-                    "Iceberg drop table {}.{} failed: {err:?}",
-                    req.db_name, req.table_name
-                ))
-            })
-        {
+            .ok()
+            .map(|tbl| tbl.metadata().uuid());
+
+        if let Err(err) = catalog.drop_table(&table_name).await.map_err(|err| {
+            ErrorCode::Internal(format!(
+                "Iceberg drop table {}.{} failed: {err:?}",
+                req.db_name, req.table_name
+            ))
+        }) {
             if req.if_exists {
                 Ok(DropTableReply {})
             } else {
                 Err(err)
             }
         } else {
-            let cache_key = cache::table_cache_key(
-                self.ctl.info().catalog_name(),
-                self.name(),
-                &req.table_name,
-            );
-            let reader = super::cache::iceberg_table_cache_reader(
-                self.ctl.iceberg_catalog()?,
-                self.ctl.info(),
-            );
-            reader.remove(&cache_key);
+            if let Some(uuid) = prev_uuid {
+                invalidate_table_statistics(uuid);
+            }
             Ok(DropTableReply {})
         }
     }

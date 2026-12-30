@@ -56,23 +56,32 @@ impl ParquetReadSchema {
     /// Keep the requested runtime types and tuple names while restoring only
     /// file-format IDs from the explicit logical schema, including nested IDs.
     pub(crate) fn field_for_read(&self, field: &TableField) -> Result<Field> {
-        with_field_ids(&Field::from(field), self.field(field.name())?)
+        with_field_ids(
+            &Field::from(field),
+            self.field_with_nullability(field.name())?.0,
+        )
     }
 
     fn field(&self, path: &str) -> Result<&Field> {
+        Ok(self.field_with_nullability(path)?.0)
+    }
+
+    fn field_with_nullability(&self, path: &str) -> Result<(&Field, bool)> {
         fn visit<'a>(
             field: &'a Field,
             prefix: &str,
             path: &str,
-            found: &mut Option<&'a Field>,
+            ancestor_nullable: bool,
+            found: &mut Option<(&'a Field, bool)>,
         ) -> Result<()> {
+            let nullable = ancestor_nullable || field.is_nullable();
             if prefix == path {
                 if found.is_some() {
                     return Err(ErrorCode::TableSchemaMismatch(format!(
                         "Ambiguous field path {path}"
                     )));
                 }
-                *found = Some(field);
+                *found = Some((field, nullable));
                 return Ok(());
             }
             if !path
@@ -83,14 +92,20 @@ impl ParquetReadSchema {
             }
             if let DataType::Struct(fields) = field.data_type() {
                 for child in fields {
-                    visit(child, &format!("{prefix}:{}", child.name()), path, found)?;
+                    visit(
+                        child,
+                        &format!("{prefix}:{}", child.name()),
+                        path,
+                        nullable,
+                        found,
+                    )?;
                 }
             }
             Ok(())
         }
         let mut found = None;
         for field in self.schema.fields() {
-            visit(field, field.name(), path, &mut found)?;
+            visit(field, field.name(), path, false, &mut found)?;
         }
         found.ok_or_else(|| ErrorCode::TableSchemaMismatch(format!("Unknown field path {path}")))
     }
@@ -101,16 +116,31 @@ impl ParquetReadSchema {
         table: &TableSchema,
         file: &SchemaDescriptor,
     ) -> Result<(ProjectionMask, Vec<usize>)> {
+        if !file.root_schema().get_fields().is_empty() && !has_any_field_id(file.root_schema()) {
+            return Err(ErrorCode::TableSchemaMismatch(
+                "Parquet file has no Iceberg field IDs",
+            ));
+        }
         let output = projection.project_schema(table);
         let mut leaves = Vec::new();
         for field in output.fields() {
-            let id = self.field_id(field.name())?;
-            let node = find_field(file.root_schema(), id).ok_or_else(|| {
+            let (logical_field, logical_nullable) = self.field_with_nullability(field.name())?;
+            let id = parquet_field_id(logical_field)?.ok_or_else(|| {
                 ErrorCode::TableSchemaMismatch(format!(
-                    "Field {} (file ID {id}) does not exist in the Parquet file",
+                    "Missing file field ID for {}",
                     field.name()
                 ))
             })?;
+            let Some(node) = find_field(file.root_schema(), id) else {
+                if field.is_nullable() && logical_nullable {
+                    // Column or inner field added after this Parquet file was written.
+                    continue;
+                }
+                return Err(ErrorCode::TableSchemaMismatch(format!(
+                    "Field {} (file ID {id}) does not exist in the Parquet file",
+                    field.name()
+                )));
+            };
             let mut field_leaves = Vec::new();
             collect_leaf_ids(node, &mut field_leaves);
             leaves.extend((0..file.num_columns()).filter(|&idx| {
@@ -192,6 +222,16 @@ pub(crate) fn parquet_field_id(field: &Field) -> Result<Option<i32>> {
             })
         })
         .transpose()
+}
+
+fn has_any_field_id(field: &Type) -> bool {
+    if field.get_basic_info().has_id() {
+        return true;
+    }
+    match field {
+        Type::GroupType { fields, .. } => fields.iter().any(|child| has_any_field_id(child)),
+        Type::PrimitiveType { .. } => false,
+    }
 }
 
 fn find_field(field: &Type, id: i32) -> Option<&Type> {
@@ -321,6 +361,71 @@ mod tests {
         assert_eq!(
             parquet_field_id(&schema.field_for_read(&nested.fields()[0]).unwrap()).unwrap(),
             Some(30)
+        );
+    }
+
+    #[test]
+    fn added_optional_columns_and_nested_fields_project_zero_leaves_on_older_files() {
+        use std::collections::BTreeMap;
+
+        use parquet::schema::parser::parse_message_type;
+
+        let logical = Schema::new(vec![
+            field("id", DataType::Int64, 1).with_nullable(false),
+            field("added_top", DataType::Utf8, 2),
+            field(
+                "added_struct",
+                DataType::Struct(
+                    vec![field("req_child", DataType::Int64, 4).with_nullable(false)].into(),
+                ),
+                3,
+            ),
+            field(
+                "existing_req_struct",
+                DataType::Struct(
+                    vec![
+                        field("keep", DataType::Int64, 6).with_nullable(false),
+                        field("added_opt_child", DataType::Utf8, 7),
+                    ]
+                    .into(),
+                ),
+                5,
+            )
+            .with_nullable(false),
+            field("missing_req", DataType::Int64, 8).with_nullable(false),
+        ]);
+        let table = TableSchema::try_from(&logical).unwrap();
+        let read_schema = ParquetReadSchema::new(logical);
+        let old_file = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "message old { REQUIRED INT64 id = 1; REQUIRED group existing_req_struct = 5 { REQUIRED INT64 keep = 6; } }",
+            )
+            .unwrap(),
+        ));
+
+        // Projecting existing + newly added optional top-level & optional struct selects only existing leaf 0.
+        let (_, leaves) = read_schema
+            .project(&Projection::Columns(vec![0, 1, 2]), &table, &old_file)
+            .unwrap();
+        assert_eq!(leaves, vec![0]);
+
+        // Projecting ONLY added optional columns selects 0 physical leaves without error.
+        let (_, leaves) = read_schema
+            .project(&Projection::Columns(vec![1]), &table, &old_file)
+            .unwrap();
+        assert!(leaves.is_empty());
+
+        // Inner projection on a required child of an added nullable struct, or an added optional
+        // child of an existing required struct, also selects 0 physical leaves.
+        let inner = Projection::InnerColumns(BTreeMap::from([(0, vec![2, 0]), (1, vec![3, 1])]));
+        let (_, leaves) = read_schema.project(&inner, &table, &old_file).unwrap();
+        assert!(leaves.is_empty());
+
+        // Missing required top-level column still fails.
+        assert!(
+            read_schema
+                .project(&Projection::Columns(vec![4]), &table, &old_file)
+                .is_err()
         );
     }
 }

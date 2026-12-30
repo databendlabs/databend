@@ -614,6 +614,12 @@ pub trait ColumnStatisticsProvider: Send {
 
     fn stats_num_rows(&self) -> Option<u64>;
 
+    /// Whether `num_rows` and column `null_count`s are upper-bound estimates rather than
+    /// exact surviving counts (e.g. an Iceberg snapshot with active delete files).
+    fn has_inexact_row_count(&self) -> bool {
+        false
+    }
+
     fn average_size(&self, _column_id: ColumnId) -> Option<u64>;
 
     /// Returns the exact sum of the non-NULL values of a top-level integer or

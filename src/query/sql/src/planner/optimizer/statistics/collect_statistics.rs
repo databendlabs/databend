@@ -367,8 +367,10 @@ impl CollectStatisticsOptimizer {
                 }
 
                 let mut scan = scan.clone();
+                let num_rows_is_estimate = column_statistics_provider.has_inexact_row_count();
                 scan.statistics = Arc::new(Statistics {
                     table_stats,
+                    num_rows_is_estimate,
                     column_stats,
                     histograms,
                     top_n,

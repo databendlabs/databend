@@ -82,8 +82,8 @@ impl TopkOnlyPolicyBuilder {
         // Prefetch the topk column. Compute the remain columns.
         let remain_leaves = output_leaves
             .iter()
-            .cloned()
-            .filter(|i| i != leaf_id)
+            .copied()
+            .filter(|i| Some(*i) != *leaf_id)
             .collect::<Vec<_>>();
         let remain_projection = ProjectionMask::leaves(schema_desc, remain_leaves);
 

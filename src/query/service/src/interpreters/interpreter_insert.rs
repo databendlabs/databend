@@ -56,6 +56,8 @@ use databend_common_sql::plans::InsertValue;
 use databend_common_sql::plans::Plan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformConstraintVerify;
+use databend_common_storages_iceberg::ICEBERG_ENGINE;
+use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_paimon::PAIMON_ENGINE;
 use databend_common_storages_paimon::PaimonTable;
 #[cfg(feature = "storage-stage")]
@@ -76,13 +78,13 @@ use crate::physical_plans::DistributedInsertSelect;
 use crate::physical_plans::EvalScalar;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::IPhysicalPlan;
-use crate::physical_plans::PAIMON_ROUTE_KEY_NAME;
-use crate::physical_plans::PaimonWriteRoute;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::physical_plans::TableWritePrepare;
+use crate::physical_plans::TableWriteRoute;
+use crate::physical_plans::WRITE_ROUTE_KEY_NAME;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::RawValueSource;
@@ -97,22 +99,46 @@ use crate::sessions::TableContextTableManagement;
 use crate::stream::DataBlockStream;
 
 fn is_fixed_bucket_primary_key(table: &Arc<dyn Table>) -> Result<bool> {
+    if !table
+        .get_table_info()
+        .meta
+        .engine
+        .eq_ignore_ascii_case(PAIMON_ENGINE)
+    {
+        return Ok(false);
+    }
     match PaimonTable::try_from_table(table.as_ref()) {
         Ok(paimon) => Ok(paimon.is_fixed_bucket_primary_key()),
         Err(_) => Ok(false),
     }
 }
 
-fn wrap_paimon_write_distribution(
+fn is_partitioned_iceberg(table: &Arc<dyn Table>) -> bool {
+    if !table
+        .get_table_info()
+        .meta
+        .engine
+        .eq_ignore_ascii_case(ICEBERG_ENGINE)
+    {
+        return false;
+    }
+    IcebergTable::try_from_table(table.as_ref()).is_ok_and(IcebergTable::is_partitioned)
+}
+
+fn needs_table_write_route(table: &Arc<dyn Table>, distributed: bool) -> Result<bool> {
+    Ok(is_fixed_bucket_primary_key(table)? || (distributed && is_partitioned_iceberg(table)))
+}
+
+fn wrap_table_write_distribution(
     input: PhysicalPlan,
     table: Arc<dyn Table>,
+    distributed: bool,
 ) -> Result<PhysicalPlan> {
-    if table.get_table_info().meta.engine != PAIMON_ENGINE || !is_fixed_bucket_primary_key(&table)?
-    {
+    if !needs_table_write_route(&table, distributed)? {
         return Ok(input);
     }
 
-    let routed = PhysicalPlan::new(PaimonWriteRoute::try_create(
+    let routed = PhysicalPlan::new(TableWriteRoute::try_create(
         input,
         table.get_table_info().clone(),
     )?);
@@ -120,7 +146,7 @@ fn wrap_paimon_write_distribution(
         span: None,
         id: routed.output_schema()?.num_fields() - 1,
         data_type: DataType::Binary,
-        display_name: PAIMON_ROUTE_KEY_NAME.to_string(),
+        display_name: WRITE_ROUTE_KEY_NAME.to_string(),
     };
     Ok(PhysicalPlan::new(Exchange {
         input: routed,
@@ -151,7 +177,7 @@ fn prepare_table_write_input(
     })
 }
 
-/// Build the INSERT SELECT physical plan (including Paimon route/exchange when needed).
+/// Build the INSERT SELECT physical plan (including Paimon / partitioned Iceberg write route & exchange).
 pub fn build_insert_select_physical_plan(
     select_plan: PhysicalPlan,
     select_schema: DataSchemaRef,
@@ -164,7 +190,7 @@ pub fn build_insert_select_physical_plan(
     distributed: bool,
 ) -> Result<PhysicalPlan> {
     let table_info = table.get_table_info().clone();
-    let needs_pk_route = is_fixed_bucket_primary_key(&table)?;
+    let needs_write_route = needs_table_write_route(&table, distributed)?;
 
     let prepare_and_route = |input: PhysicalPlan| -> Result<PhysicalPlan> {
         let prepared = prepare_table_write_input(
@@ -175,16 +201,16 @@ pub fn build_insert_select_physical_plan(
             insert_schema.clone(),
             cast_needed,
         );
-        wrap_paimon_write_distribution(prepared, table.clone())
+        wrap_table_write_distribution(prepared, table.clone(), distributed)
     };
-    let input_prepared = input_prepared || needs_pk_route;
+    let input_prepared = input_prepared || needs_write_route;
 
     if table.support_distributed_insert()
         && !requires_local_write(&table_info)
         && let Some(exchange) = Exchange::from_physical_plan(&select_plan)
         && exchange.kind == FragmentKind::Merge
     {
-        let input = if needs_pk_route {
+        let input = if needs_write_route {
             prepare_and_route(exchange.input.clone())?
         } else {
             exchange.input.clone()
@@ -203,13 +229,13 @@ pub fn build_insert_select_physical_plan(
         // Keep the outer Merge in a cluster so writer metas gather on the coordinator.
         // A single node has no self flight edge, so the local writer pipeline is already
         // the coordinator pipeline and must not retain that Merge.
-        if needs_pk_route && !distributed {
+        if needs_write_route && !distributed {
             Ok(insert)
         } else {
             Ok(exchange.derive(vec![insert]))
         }
     } else {
-        let input = if needs_pk_route {
+        let input = if needs_write_route {
             prepare_and_route(select_plan)?
         } else {
             select_plan

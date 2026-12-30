@@ -96,6 +96,7 @@ mod operator;
 pub use operator::DataOperator;
 pub use operator::DatabendRetryInterceptor;
 pub use operator::IcebergFileIO;
+pub use operator::IcebergPropsRefresher;
 pub use operator::OperatorRegistry;
 pub use operator::check_operator;
 pub use operator::init_operator;

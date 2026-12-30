@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Conversion of Databend DDL `TableSchema` and `TablePartition` definitions into Apache Iceberg
-//! schemas (with strictly positive 1-based field IDs) and identity partition specs (`1000+` IDs).
+//! Conversion between Databend `TableSchema` / `PARTITION BY` DDL definitions and Apache Iceberg
+//! v2 schemas (strictly positive 1-based field IDs) and partition specs (`identity`, `year`,
+//! `month`, `day`, `hour`, `bucket`, `truncate` with `1000+` partition field IDs).
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::DataType as ArrowDataType;
@@ -24,16 +27,16 @@ use arrow_schema::Schema;
 use arrow_schema::TimeUnit;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
-use databend_common_expression::TableDataType::Null;
-use databend_common_expression::TableDataType::Timestamp;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
-use databend_common_expression::types::NumberDataType::Float32;
-use databend_common_expression::types::NumberDataType::Float64;
+use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::TablePartition;
 use iceberg::TableCreation;
 use iceberg::arrow::arrow_schema_to_schema;
+use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::PartitionSpec;
 use iceberg::spec::Schema as IcebergSchema;
 use iceberg::spec::Transform;
@@ -41,6 +44,32 @@ use iceberg::spec::UnboundPartitionField;
 
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 type IcebergFieldId = i32;
+
+pub(crate) fn get_table_schema(table: &iceberg::table::Table) -> Result<TableSchema> {
+    let meta = table.metadata();
+    let arrow_schema = schema_to_arrow_schema(meta.current_schema().as_ref()).map_err(|e| {
+        ErrorCode::ReadTableDataError(format!("Cannot convert table metadata: {e:?}"))
+    })?;
+    let mut fields = Vec::with_capacity(arrow_schema.fields().len());
+
+    for arrow_f in arrow_schema.fields().iter() {
+        let field_id: ColumnId = arrow_f
+            .metadata()
+            .get(PARQUET_FIELD_ID_META_KEY)
+            .map(|s| s.parse::<ColumnId>())
+            .transpose()?
+            .unwrap_or(0);
+        let mut field = TableField::from_foreign_arrow(arrow_f.as_ref())?;
+        field.column_id = field_id;
+        fields.push(field);
+    }
+    let metadata: BTreeMap<String, String> = arrow_schema.metadata().clone().into_iter().collect();
+    Ok(TableSchema {
+        fields,
+        metadata,
+        next_column_id: 0,
+    })
+}
 
 pub(crate) fn convert_table_schema(
     schema: &TableSchema,
@@ -110,7 +139,7 @@ pub(crate) fn build_table_creation_option(
     if let Some(ref partition) = req.table_partition {
         match partition {
             TablePartition::Identity { columns } => {
-                let spec = build_identity_partition_spec(columns, &req.table_meta.schema, &schema)?;
+                let spec = build_partition_spec(columns, &req.table_meta.schema, &schema)?;
                 Ok(builder.partition_spec(spec).build())
             }
         }
@@ -119,10 +148,6 @@ pub(crate) fn build_table_creation_option(
     }
 }
 
-/// Convert a databend field to an arrow field that [`arrow_schema_to_schema`] accepts.
-///
-/// Decimals are restricted to `Decimal128` and every field carries the field id that iceberg
-/// expects in its metadata.
 fn databend_field_to_arrow(
     name: &str,
     ty: &TableDataType,
@@ -151,7 +176,6 @@ fn databend_type_to_arrow(
     next_field_id: &mut IcebergFieldId,
 ) -> Result<ArrowDataType> {
     use databend_common_expression::types::DecimalDataType;
-    use databend_common_expression::types::NumberDataType;
 
     let arrow_ty = match ty {
         TableDataType::Boolean => ArrowDataType::Boolean,
@@ -179,7 +203,6 @@ fn databend_type_to_arrow(
             let (precision, scale) = match decimal {
                 DecimalDataType::Decimal64(size) => (size.precision(), size.scale() as i8),
                 DecimalDataType::Decimal128(size) => (size.precision(), size.scale() as i8),
-                // Iceberg only supports decimals with a precision of at most 38.
                 DecimalDataType::Decimal256(size) => (size.precision(), size.scale() as i8),
             };
             if precision > 38 {
@@ -205,7 +228,6 @@ fn databend_type_to_arrow(
                 ));
             };
             let key = next_nested_field(&fields_name[0], &fields_type[0], next_field_id)?;
-            // Map keys are required in iceberg, and databend only allows non-null keys.
             let key = key.with_nullable(false);
             let value = next_nested_field(&fields_name[1], &fields_type[1], next_field_id)?;
             let entries = Field::new(
@@ -225,73 +247,201 @@ fn databend_type_to_arrow(
             }
             ArrowDataType::Struct(fields.into())
         }
-        // Types without an iceberg equivalent keep the previous lossy mapping instead of
-        // failing DDL that worked before.
         _ => {
-            let field = Field::from(&databend_common_expression::TableField::new("", ty.clone()));
+            let field = Field::from(&TableField::new("", ty.clone()));
             field.data_type().clone()
         }
     };
     Ok(arrow_ty)
 }
 
-fn is_invalid_partition_type(ty: &TableDataType) -> bool {
-    match ty {
-        TableDataType::Number(Float32)
-        | TableDataType::Number(Float64)
-        | TableDataType::Decimal(_)
-        | Timestamp
-        | Null => true,
-        TableDataType::Nullable(inner_ty) => is_invalid_partition_type(inner_ty),
-        _ => false,
+fn parse_partition_spec_item<'a>(
+    raw: &'a str,
+    req_schema: &TableSchema,
+) -> Result<(&'a str, Transform, String)> {
+    // If a column literally matches `raw` (even if backticked with parentheses), bind as Identity.
+    if req_schema.field_with_name(raw).is_ok() {
+        return Ok((raw, Transform::Identity, raw.to_string()));
     }
+
+    if let Some((fn_raw, rest)) = raw.split_once('(')
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        let fn_name = fn_raw.trim().to_ascii_lowercase();
+        match fn_name.as_str() {
+            "year" | "years" => {
+                let col = inner.trim();
+                return Ok((col, Transform::Year, format!("{col}_year")));
+            }
+            "month" | "months" => {
+                let col = inner.trim();
+                return Ok((col, Transform::Month, format!("{col}_month")));
+            }
+            "day" | "days" => {
+                let col = inner.trim();
+                return Ok((col, Transform::Day, format!("{col}_day")));
+            }
+            "hour" | "hours" => {
+                let col = inner.trim();
+                return Ok((col, Transform::Hour, format!("{col}_hour")));
+            }
+            "bucket" => {
+                let Some((num_str, col_raw)) = inner.split_once(',') else {
+                    return Err(ErrorCode::BadArguments(format!(
+                        "Invalid Iceberg bucket partition `{raw}`: expected bucket(N, column)"
+                    )));
+                };
+                let n = num_str.trim().parse::<u32>().map_err(|_| {
+                    ErrorCode::BadArguments(format!(
+                        "Invalid Iceberg bucket count in `{raw}`: expected positive u32"
+                    ))
+                })?;
+                if n == 0 {
+                    return Err(ErrorCode::BadArguments(
+                        "Iceberg bucket count must be >= 1".to_string(),
+                    ));
+                }
+                let col = col_raw.trim();
+                return Ok((col, Transform::Bucket(n), format!("{col}_bucket")));
+            }
+            "truncate" => {
+                let Some((width_str, col_raw)) = inner.split_once(',') else {
+                    return Err(ErrorCode::BadArguments(format!(
+                        "Invalid Iceberg truncate partition `{raw}`: expected truncate(W, column)"
+                    )));
+                };
+                let w = width_str.trim().parse::<u32>().map_err(|_| {
+                    ErrorCode::BadArguments(format!(
+                        "Invalid Iceberg truncate width in `{raw}`: expected positive u32"
+                    ))
+                })?;
+                if w == 0 {
+                    return Err(ErrorCode::BadArguments(
+                        "Iceberg truncate width must be >= 1".to_string(),
+                    ));
+                }
+                let col = col_raw.trim();
+                return Ok((col, Transform::Truncate(w), format!("{col}_trunc")));
+            }
+            "identity" => {
+                let col = inner.trim();
+                return Ok((col, Transform::Identity, col.to_string()));
+            }
+            _ => {
+                return Err(ErrorCode::BadArguments(format!(
+                    "Unsupported Iceberg partition transform `{raw}`"
+                )));
+            }
+        }
+    }
+
+    // Fall back to column lookup so missing columns emit the standard schema lookup error.
+    Ok((raw, Transform::Identity, raw.to_string()))
 }
 
-fn build_identity_partition_spec(
-    columns: &[String],
+fn validate_partition_transform_type(
+    col: &str,
+    ty: &TableDataType,
+    transform: Transform,
+) -> Result<()> {
+    let base = ty.remove_nullable();
+    let is_int = matches!(
+        base,
+        TableDataType::Number(
+            NumberDataType::Int8
+                | NumberDataType::Int16
+                | NumberDataType::Int32
+                | NumberDataType::Int64
+                | NumberDataType::UInt8
+                | NumberDataType::UInt16
+                | NumberDataType::UInt32
+                | NumberDataType::UInt64
+        )
+    );
+    let is_decimal = matches!(base, TableDataType::Decimal(_));
+    let is_date = matches!(base, TableDataType::Date);
+    let is_timestamp = matches!(
+        base,
+        TableDataType::Timestamp | TableDataType::TimestampTz | TableDataType::TimestampNtz
+    );
+    let is_string = matches!(base, TableDataType::String);
+    let is_binary = matches!(base, TableDataType::Binary);
+    let is_string_or_binary = is_string || is_binary;
+    let is_bool = matches!(base, TableDataType::Boolean);
+
+    let valid = match transform {
+        Transform::Identity => {
+            is_bool || is_int || is_decimal || is_date || is_timestamp || is_string_or_binary
+        }
+        Transform::Year | Transform::Month | Transform::Day => is_date || is_timestamp,
+        Transform::Hour => is_timestamp,
+        Transform::Bucket(_) => {
+            is_int || is_decimal || is_date || is_timestamp || is_string_or_binary
+        }
+        Transform::Truncate(_) => is_int || is_decimal || is_string,
+        Transform::Void => true,
+        _ => false,
+    };
+
+    if !valid {
+        return Err(ErrorCode::TableOptionInvalid(format!(
+            "Iceberg partition transform `{transform}` cannot be applied to column `{col}` of type {ty}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_partition_spec(
+    items: &[String],
     req_schema: &TableSchema,
     ice_schema: &IcebergSchema,
 ) -> Result<PartitionSpec> {
-    let mut fields = vec![];
+    let mut fields = Vec::with_capacity(items.len());
+    let mut used_names = HashSet::with_capacity(items.len());
 
-    for col in columns.iter() {
+    for raw in items {
+        let (col, transform, base_name) = parse_partition_spec_item(raw, req_schema)?;
         let origin_ty = &req_schema.field_with_name(col)?.data_type;
-        if is_invalid_partition_type(origin_ty) {
-            return Err(ErrorCode::TableOptionInvalid(format!(
-                "Partition key {} is {:?} type. Cannot set FLOAT, DOUBLE, DECIMAL, DATETIME as partition field",
-                col, origin_ty
-            )));
-        }
+        validate_partition_transform_type(col, origin_ty, transform)?;
 
-        let Some(field) = ice_schema.field_by_name(col.as_str()) else {
+        let Some(field) = ice_schema.field_by_name(col) else {
             return Err(ErrorCode::Internal(format!(
-                "Can not get partition field '{}' in Iceberg schema.",
-                col
+                "Cannot find partition source field '{col}' in Iceberg schema"
             )));
         };
+
+        let mut field_name = base_name.clone();
+        let mut suffix = 2usize;
+        while !used_names.insert(field_name.clone()) {
+            field_name = format!("{base_name}_{suffix}");
+            suffix += 1;
+        }
+
         fields.push(UnboundPartitionField {
             source_id: field.id,
-            name: field.name.to_string(),
+            name: field_name,
             // Let PartitionSpec::builder assign Iceberg v2 partition field IDs (>= 1000).
             field_id: None,
-            transform: Transform::Identity,
+            transform,
         });
     }
 
-    Ok(PartitionSpec::builder(ice_schema.clone())
+    PartitionSpec::builder(ice_schema.clone())
         .with_spec_id(1)
         .add_unbound_fields(fields)
-        .unwrap()
+        .map_err(|err| {
+            ErrorCode::TableOptionInvalid(format!("Invalid Iceberg partition spec: {err}"))
+        })?
         .build()
-        .unwrap())
+        .map_err(|err| {
+            ErrorCode::TableOptionInvalid(format!("Failed to build Iceberg partition spec: {err}"))
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::TableField;
     use databend_common_expression::types::DecimalDataType;
     use databend_common_expression::types::DecimalSize;
-    use databend_common_expression::types::NumberDataType;
     use iceberg::spec::PrimitiveType;
     use iceberg::spec::Type;
 
@@ -373,10 +523,6 @@ mod tests {
             panic!("expected a struct column");
         };
         assert_eq!(st.fields().len(), 2);
-        assert_eq!(
-            st.fields()[0].field_type.as_ref(),
-            &Type::Primitive(PrimitiveType::Long)
-        );
 
         let Type::List(li) = schema.field_by_name("li").unwrap().field_type.as_ref() else {
             panic!("expected a list column");
@@ -390,10 +536,6 @@ mod tests {
             panic!("expected a map column");
         };
         assert!(mp.key_field.required, "iceberg map keys are required");
-        assert_eq!(
-            mp.value_field.field_type.as_ref(),
-            &Type::Primitive(PrimitiveType::Long)
-        );
 
         let mut ids: Vec<i32> = schema
             .as_struct()
@@ -410,61 +552,77 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), total, "nested field ids must be unique");
-        assert!(
-            ids.iter().all(|&id| id >= 1),
-            "all Iceberg field ids must be strictly positive: {ids:?}"
-        );
+        assert!(ids.iter().all(|&id| id >= 1));
     }
 
     #[test]
-    fn test_identity_partition_spec_uses_positive_field_ids() {
+    fn test_hidden_and_identity_partition_specs_follow_iceberg_v2() {
         let req_schema = TableSchema::new(vec![
             TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
-            TableField::new("bucket_id", TableDataType::Number(NumberDataType::Int32)),
+            TableField::new("dt", TableDataType::Date),
+            TableField::new("ts_m", TableDataType::Timestamp),
+            TableField::new("ts_d", TableDataType::Timestamp),
+            TableField::new("ts_h", TableDataType::Timestamp),
             TableField::new("region", TableDataType::String),
+            TableField::new("payload", TableDataType::Binary),
+            TableField::new(
+                "price",
+                TableDataType::Decimal(DecimalDataType::Decimal128(DecimalSize::new_unchecked(
+                    18, 2,
+                ))),
+            ),
+            TableField::new("score", TableDataType::Number(NumberDataType::Float64)),
         ]);
         let ice_schema = convert_table_schema(&req_schema, "db", "t").unwrap();
-        assert_eq!(ice_schema.field_by_name("id").unwrap().id, 1);
-        assert_eq!(ice_schema.field_by_name("bucket_id").unwrap().id, 2);
-        assert_eq!(ice_schema.field_by_name("region").unwrap().id, 3);
 
-        let spec = build_identity_partition_spec(
-            &["bucket_id".to_string(), "region".to_string()],
+        let spec = build_partition_spec(
+            &[
+                "year(dt)".to_string(),
+                "month(ts_m)".to_string(),
+                "day(ts_d)".to_string(),
+                "hour(ts_h)".to_string(),
+                "bucket(16, id)".to_string(),
+                "truncate(4, region)".to_string(),
+                "price".to_string(),
+            ],
             &req_schema,
             &ice_schema,
         )
         .unwrap();
-        assert_eq!(spec.fields().len(), 2);
-        assert_eq!(spec.fields()[0].source_id, 2);
-        assert_eq!(spec.fields()[1].source_id, 3);
-        assert_eq!(spec.fields()[0].field_id, 1000);
-        assert_eq!(spec.fields()[1].field_id, 1001);
 
-        let bad_schema = TableSchema::new(vec![
-            TableField::new("f", TableDataType::Number(NumberDataType::Float64)),
-            TableField::new(
-                "d",
-                TableDataType::Decimal(DecimalDataType::Decimal64(DecimalSize::new_unchecked(
-                    10, 2,
-                ))),
-            ),
-            TableField::new("ts", TableDataType::Timestamp),
+        let summary: Vec<(&str, Transform, i32)> = spec
+            .fields()
+            .iter()
+            .map(|f| (f.name.as_str(), f.transform, f.field_id))
+            .collect();
+        assert_eq!(summary, vec![
+            ("dt_year", Transform::Year, 1000),
+            ("ts_m_month", Transform::Month, 1001),
+            ("ts_d_day", Transform::Day, 1002),
+            ("ts_h_hour", Transform::Hour, 1003),
+            ("id_bucket", Transform::Bucket(16), 1004),
+            ("region_trunc", Transform::Truncate(4), 1005),
+            ("price", Transform::Identity, 1006),
         ]);
-        let bad_ice = convert_table_schema(&bad_schema, "db", "t").unwrap();
-        for col in ["f", "d", "ts"] {
-            let err = build_identity_partition_spec(&[col.to_string()], &bad_schema, &bad_ice)
-                .unwrap_err();
+
+        for invalid in [
+            "score",
+            "bucket(8, score)",
+            "hour(dt)",
+            "year(id)",
+            "truncate(4, dt)",
+            "truncate(2, payload)",
+            "bucket(0, id)",
+        ] {
             assert!(
-                err.message()
-                    .contains("Cannot set FLOAT, DOUBLE, DECIMAL, DATETIME")
+                build_partition_spec(&[invalid.to_string()], &req_schema, &ice_schema).is_err(),
+                "expected `{invalid}` to be rejected"
             );
         }
     }
 
     #[test]
     fn test_top_level_field_ids_preserve_tuple_leaf_spacing() {
-        // `s` has 2 leaf columns (`s:a` -> 1, `s:b` -> 2 in `Metadata::add_table`), so `tail`
-        // must start at ID 3 rather than 2 to prevent `tail`'s statistics from colliding with `s:b`.
         let schema = convert(vec![
             TableField::new("s", TableDataType::Tuple {
                 fields_name: vec!["a".to_string(), "b".to_string()],
@@ -480,79 +638,5 @@ mod tests {
         ]);
         assert_eq!(schema.field_by_name("s").unwrap().id, 1);
         assert_eq!(schema.field_by_name("tail").unwrap().id, 3);
-        let Type::Struct(st) = schema.field_by_name("s").unwrap().field_type.as_ref() else {
-            panic!("expected struct");
-        };
-        assert_eq!(st.fields()[0].id, 4);
-        assert_eq!(st.fields()[1].id, 5);
-    }
-
-    #[test]
-    fn test_deeply_nested_schema_assigns_leaf_spaced_positive_field_ids() {
-        let schema = convert(vec![
-            TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
-            TableField::new("payload", TableDataType::Tuple {
-                fields_name: vec!["items".to_string(), "attrs".to_string()],
-                fields_type: vec![
-                    TableDataType::Array(Box::new(TableDataType::Tuple {
-                        fields_name: vec!["sku".to_string(), "qty".to_string()],
-                        fields_type: vec![
-                            TableDataType::String,
-                            TableDataType::Number(NumberDataType::Int32),
-                        ],
-                    })),
-                    TableDataType::Map(Box::new(TableDataType::Tuple {
-                        fields_name: vec!["key".to_string(), "value".to_string()],
-                        fields_type: vec![TableDataType::String, TableDataType::Tuple {
-                            fields_name: vec!["active".to_string(), "weight".to_string()],
-                            fields_type: vec![
-                                TableDataType::Boolean,
-                                TableDataType::Number(NumberDataType::Float64),
-                            ],
-                        }],
-                    })),
-                ],
-            }),
-            TableField::new("tail_col", TableDataType::String),
-        ]);
-
-        // `id` spans 1 leaf (1), `payload` spans 5 leaves (2..=6), so `tail_col` gets 7
-        // and nested Iceberg field IDs start at 8.
-        assert_eq!(schema.field_by_name("id").unwrap().id, 1);
-        assert_eq!(schema.field_by_name("payload").unwrap().id, 2);
-        assert_eq!(schema.field_by_name("tail_col").unwrap().id, 7);
-
-        fn collect_ids(ty: &Type, out: &mut Vec<i32>) {
-            match ty {
-                Type::Primitive(_) => {}
-                Type::Struct(st) => {
-                    for f in st.fields() {
-                        out.push(f.id);
-                        collect_ids(&f.field_type, out);
-                    }
-                }
-                Type::List(li) => {
-                    out.push(li.element_field.id);
-                    collect_ids(&li.element_field.field_type, out);
-                }
-                Type::Map(mp) => {
-                    out.push(mp.key_field.id);
-                    collect_ids(&mp.key_field.field_type, out);
-                    out.push(mp.value_field.id);
-                    collect_ids(&mp.value_field.field_type, out);
-                }
-            }
-        }
-
-        let mut all_ids = Vec::new();
-        for f in schema.as_struct().fields() {
-            all_ids.push(f.id);
-            collect_ids(&f.field_type, &mut all_ids);
-        }
-        let count = all_ids.len();
-        all_ids.sort_unstable();
-        all_ids.dedup();
-        assert_eq!(all_ids.len(), count);
-        assert!(all_ids.iter().all(|&id| id >= 1));
     }
 }

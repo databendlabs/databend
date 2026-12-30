@@ -517,6 +517,17 @@ impl Catalog for DummyCatalog {
         self.info.clone()
     }
 
+    fn support_partition(&self) -> bool {
+        matches!(self.info.meta.catalog_option, CatalogOption::Iceberg(_))
+    }
+
+    fn default_table_engine(&self) -> Engine {
+        match self.info.meta.catalog_option {
+            CatalogOption::Iceberg(_) => Engine::Iceberg,
+            _ => Engine::Fuse,
+        }
+    }
+
     fn disable_table_info_refresh(self: Arc<Self>) -> Result<Arc<dyn Catalog>> {
         Ok(self)
     }
@@ -795,6 +806,7 @@ impl Catalog for DummyCatalog {
 pub struct LiteTableContext {
     catalog_manager: Arc<CatalogManager>,
     default_catalog: Arc<DummyCatalog>,
+    external_catalogs: RwLock<HashMap<String, Arc<dyn Catalog>>>,
     settings: Arc<Settings>,
     shared_settings: Arc<Settings>,
     tenant: Tenant,
@@ -1039,6 +1051,7 @@ impl LiteTableContext {
         let ctx = Arc::new(Self {
             catalog_manager,
             default_catalog,
+            external_catalogs: RwLock::new(HashMap::new()),
             settings,
             shared_settings,
             tenant,
@@ -1082,6 +1095,35 @@ impl LiteTableContext {
 
     pub fn enable_commercial_license_for_test(&self) {
         *self.license_key.write().unwrap() = LITE_COMMERCIAL_LICENSE_KEY.to_string();
+    }
+
+    pub fn register_iceberg_catalog(&self, name: &str) {
+        use databend_common_meta_app::schema::IcebergCatalogOption;
+        use databend_common_meta_app::schema::IcebergRestCatalogOption;
+        use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
+        use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
+
+        let catalog = Arc::new(DummyCatalog {
+            info: Arc::new(CatalogInfo::new(
+                CatalogNameIdent::new(self.tenant.clone(), name.to_string()),
+                CatalogId::new(1),
+                CatalogMeta {
+                    catalog_option: CatalogOption::Iceberg(IcebergCatalogOption::Rest(
+                        IcebergRestCatalogOption {
+                            uri: "https://iceberg.example.com".to_string(),
+                            warehouse: "default".to_string(),
+                            props: HashMap::new(),
+                        },
+                    )),
+                    created_on: Utc::now(),
+                },
+            )),
+            tables: Arc::new(RwLock::new(HashMap::new())),
+        });
+        self.external_catalogs
+            .write()
+            .unwrap()
+            .insert(name.to_string(), catalog);
     }
 
     pub fn set_table_warehouse_distribution(&self, enabled: bool) {
@@ -1997,6 +2039,9 @@ impl TableContextTableFactory for LiteTableContext {
 #[async_trait::async_trait]
 impl TableContextTableAccess for LiteTableContext {
     async fn get_catalog(&self, catalog_name: &str) -> Result<Arc<dyn Catalog>> {
+        if let Some(catalog) = self.external_catalogs.read().unwrap().get(catalog_name) {
+            return Ok(catalog.clone());
+        }
         self.catalog_manager
             .get_catalog(
                 self.tenant.tenant_name(),

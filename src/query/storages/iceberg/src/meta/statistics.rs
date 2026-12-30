@@ -43,7 +43,7 @@ use iceberg::spec::PrimitiveType;
 use log::warn;
 use uuid::Uuid;
 
-use crate::IcebergTable;
+use super::schema::get_table_schema;
 
 #[derive(Debug, Clone, Default)]
 pub struct IcebergStatistics {
@@ -55,6 +55,9 @@ pub struct IcebergStatistics {
     pub number_of_manifest_files: u64,
     /// Number of data files in this table
     pub number_of_data_files: u64,
+    /// Whether the snapshot has live position or equality delete files, making data-file
+    /// row/null counts upper bounds rather than exact surviving counts.
+    pub has_delete_files: bool,
 
     /// Computed statistics for each column
     pub computed_statistics: HashMap<ColumnId, statistics::BasicColumnStatistics>,
@@ -63,11 +66,13 @@ pub struct IcebergStatistics {
 // Only engine-options transport needs serde. Transport the base statistics,
 // ignoring runtime NDV estimates; the reader reconstructs NDV from these facts.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct IcebergStatisticsWire {
+pub(super) struct IcebergStatisticsWire {
     record_count: u64,
     file_size_in_bytes: u64,
     number_of_manifest_files: u64,
     number_of_data_files: u64,
+    #[serde(default)]
+    has_delete_files: bool,
     computed_statistics: HashMap<ColumnId, IcebergColumnStatisticsWire>,
 }
 
@@ -86,6 +91,7 @@ impl From<&IcebergStatistics> for IcebergStatisticsWire {
             file_size_in_bytes: stats.file_size_in_bytes,
             number_of_manifest_files: stats.number_of_manifest_files,
             number_of_data_files: stats.number_of_data_files,
+            has_delete_files: stats.has_delete_files,
             computed_statistics: stats
                 .computed_statistics
                 .iter()
@@ -109,6 +115,7 @@ impl From<IcebergStatisticsWire> for IcebergStatistics {
             file_size_in_bytes: stats.file_size_in_bytes,
             number_of_manifest_files: stats.number_of_manifest_files,
             number_of_data_files: stats.number_of_data_files,
+            has_delete_files: stats.has_delete_files,
             computed_statistics: stats
                 .computed_statistics
                 .into_iter()
@@ -192,6 +199,7 @@ impl IcebergStatistics {
                     }
                     let data_file = entry.data_file();
                     if data_file.content_type() != DataContentType::Data {
+                        statistics.has_delete_files = true;
                         continue;
                     }
 
@@ -236,7 +244,7 @@ impl IcebergStatistics {
                 }
             }
 
-            let table_schema = IcebergTable::get_schema(&table)?;
+            let table_schema = get_table_schema(&table)?;
             let mut tuple_leaf_ids = std::collections::HashSet::new();
             for f in table_schema.fields() {
                 if matches!(
@@ -315,6 +323,10 @@ impl ColumnStatisticsProvider for IcebergStatistics {
 
     fn stats_num_rows(&self) -> Option<u64> {
         Some(self.record_count)
+    }
+
+    fn has_inexact_row_count(&self) -> bool {
+        self.has_delete_files && self.record_count > 0
     }
 
     fn average_size(&self, column_id: ColumnId) -> Option<u64> {
@@ -444,6 +456,7 @@ mod tests {
             file_size_in_bytes: 800,
             number_of_manifest_files: 2,
             number_of_data_files: 3,
+            has_delete_files: true,
             computed_statistics: HashMap::from([(7, column.clone())]),
         };
         let json = serde_json::to_string(&IcebergStatisticsWire::from(&stats))?;
@@ -456,6 +469,7 @@ mod tests {
             stats.number_of_manifest_files
         );
         assert_eq!(replay.number_of_data_files, stats.number_of_data_files);
+        assert!(replay.has_delete_files);
         assert_eq!(replay.column_statistics(7), Some(&column));
 
         // Runtime NDV points are ignored; the reader reconstructs the NDV.

@@ -63,6 +63,7 @@ use crate::partition::ParquetRowGroupPart;
 use crate::read_schema::same_read_schema;
 use crate::read_settings::ReadSettings;
 use crate::row_group_pruner::RowGroupPruner;
+use crate::row_group_pruner::row_group_sort_min_max;
 use crate::row_group_queue::FetchedRowGroup;
 use crate::row_group_queue::OpenGuard;
 use crate::row_group_queue::RowGroupPrefetcher;
@@ -560,7 +561,8 @@ impl ParquetSource {
                 false,
             )
             .with_options(read_options)
-            .with_push_downs(self.push_downs.as_ref());
+            .with_push_downs(self.push_downs.as_ref())
+            .with_delete_cache(self.row_group_reader.delete_cache().clone());
 
             if let Some(resolver) = resolver {
                 builder = builder.with_schema_resolver(resolver.clone());
@@ -631,6 +633,10 @@ impl ParquetSource {
                 continue;
             }
 
+            let sort_min_max = self.topk.as_ref().as_ref().and_then(|topk| {
+                row_group_sort_min_max(&schema_desc, rg, topk, reader.schema_resolver())
+            });
+
             tasks.push(RowGroupTask {
                 reader: reader.clone(),
                 part: ParquetRowGroupPart {
@@ -640,7 +646,7 @@ impl ParquetSource {
                     schema_index: 0,
                     uncompressed_size: rg.total_byte_size() as u64,
                     compressed_size: rg.compressed_size() as u64,
-                    sort_min_max: None,
+                    sort_min_max,
                     omit_filter: false,
                     page_locations: None,
                     selectors: None,

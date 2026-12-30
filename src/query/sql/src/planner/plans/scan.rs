@@ -83,6 +83,9 @@ pub struct ScanColumnStatistics {
 pub struct Statistics {
     // statistics will be ignored in comparison and hashing
     pub table_stats: Option<TableStatistics>,
+    /// True when `table_stats.num_rows` and column `null_count`s are upper-bound estimates
+    /// (e.g. an Iceberg snapshot with active position/equality delete files).
+    pub num_rows_is_estimate: bool,
     // statistics will be ignored in comparison and hashing
     pub column_stats: HashMap<Symbol, Option<ScanColumnStatistics>>,
     pub histograms: HashMap<Symbol, Option<Histogram>>,
@@ -205,6 +208,7 @@ impl Scan {
             order_by: self.order_by.clone(),
             statistics: Arc::new(Statistics {
                 table_stats: self.statistics.table_stats,
+                num_rows_is_estimate: self.statistics.num_rows_is_estimate,
                 column_stats,
                 histograms,
                 top_n,
@@ -382,6 +386,8 @@ impl Operator for Scan {
             .table_stats
             .as_ref()
             .and_then(|s| s.num_rows);
+        let num_rows_is_estimate =
+            self.statistics.num_rows_is_estimate && num_rows.is_some_and(|rows| rows > 0);
 
         let mut column_stats: ColumnStatSet = Default::default();
         for (k, v) in &self.statistics.column_stats {
@@ -405,6 +411,17 @@ impl Operator for Scan {
                             num_rows.map_or(f64::INFINITY, |rows| rows.max(null_count) as f64);
                         column_stat.set_null_count(StatCount::estimate(null_count as f64, upper));
                     }
+                    // When delete files make `num_rows` an upper bound, only `null_count == 0`
+                    // stays exact; positive null counts are capped at the pre-delete count.
+                    if num_rows_is_estimate
+                        && let StatCount::Exact(null_count) = column_stat.null_count()
+                        && null_count > 0
+                    {
+                        column_stat.set_null_count(StatCount::estimate(
+                            null_count as f64,
+                            null_count as f64,
+                        ));
+                    }
                     column_stats.insert(*k, column_stat);
                 }
             }
@@ -413,23 +430,21 @@ impl Operator for Scan {
         let mut output_count_min_sketch: CountMinSketchSet =
             self.statistics.count_min_sketch.clone();
 
-        let precise_cardinality = self
-            .statistics
-            .table_stats
-            .as_ref()
-            .and_then(|stat| stat.num_rows);
+        let precise_cardinality = (!num_rows_is_estimate).then_some(num_rows).flatten();
+        let input_cardinality = match (precise_cardinality, num_rows) {
+            (Some(exact), _) => Some(StatCardinality::exact(exact)),
+            (None, Some(est)) => Some(StatCardinality::estimate(est as f64)),
+            (None, None) => None,
+        };
 
         let mut proven_empty = false;
-        let cardinality = match (precise_cardinality, &self.prewhere) {
-            (Some(precise_cardinality), Some(prewhere)) => {
+        let cardinality = match (input_cardinality, &self.prewhere) {
+            (Some(input_cardinality), Some(prewhere)) => {
                 // Derive cardinality
-                let mut sb = SelectivityEstimator::new(
-                    column_stats,
-                    StatCardinality::exact(precise_cardinality),
-                )
-                .with_top_n(std::mem::take(&mut output_top_n))
-                .with_count_min_sketch(std::mem::take(&mut output_count_min_sketch))
-                .with_and_strategy(stat_ctx.filter_and_strategy);
+                let mut sb = SelectivityEstimator::new(column_stats, input_cardinality)
+                    .with_top_n(std::mem::take(&mut output_top_n))
+                    .with_count_min_sketch(std::mem::take(&mut output_count_min_sketch))
+                    .with_and_strategy(stat_ctx.filter_and_strategy);
                 let cardinality = sb.apply(&prewhere.predicates, &stat_ctx.function_context)?;
                 proven_empty = sb.is_proven_empty();
                 column_stats = if proven_empty {
@@ -439,7 +454,7 @@ impl Operator for Scan {
                 };
                 cardinality
             }
-            (Some(precise_cardinality), None) => precise_cardinality as f64,
+            (Some(input_cardinality), None) => input_cardinality.value(),
             (_, _) => 0.0,
         };
 
@@ -754,6 +769,88 @@ mod tests {
             panic!("the supplied histogram must reach the column statistics");
         };
         assert_eq!(Histogram::Int(actual.clone()), histogram);
+        Ok(())
+    }
+
+    #[test]
+    fn test_derive_stats_inexact_num_rows_blocks_precise_cardinality_except_proven_empty()
+    -> Result<()> {
+        let non_null_col = Symbol::new(1);
+        let nullable_col = Symbol::new(2);
+        let basic_non_null = BasicColumnStatistics::new(
+            Some(Datum::Int(1)),
+            Some(Datum::Int(100)),
+            0,
+            800,
+            NdvEstimate::exact(100.0),
+            Some(100),
+        )
+        .unwrap();
+        let basic_nullable = BasicColumnStatistics::new(
+            Some(Datum::Int(1)),
+            Some(Datum::Int(50)),
+            20,
+            800,
+            NdvEstimate::exact(50.0),
+            Some(100),
+        )
+        .unwrap();
+
+        let scan = Scan {
+            columns: [non_null_col, nullable_col].into_iter().collect(),
+            statistics: Arc::new(Statistics {
+                table_stats: Some(TableStatistics {
+                    num_rows: Some(100),
+                    ..Default::default()
+                }),
+                num_rows_is_estimate: true,
+                column_stats: [
+                    (
+                        non_null_col,
+                        Some(ScanColumnStatistics {
+                            basic: basic_non_null,
+                            histogram_spacing_unit: 1.0,
+                            sum: None,
+                            null_count_lower_bound: false,
+                        }),
+                    ),
+                    (
+                        nullable_col,
+                        Some(ScanColumnStatistics {
+                            basic: basic_nullable,
+                            histogram_spacing_unit: 1.0,
+                            sum: None,
+                            null_count_lower_bound: false,
+                        }),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let s_expr = SExpr::create_leaf(RelOperator::Scan(scan.clone()));
+        let stats = scan.derive_stats(
+            &RelExpr::with_s_expr(&s_expr),
+            &StatContext::without_settings(Default::default()),
+        )?;
+        // CBO retains estimated cardinality 100.0, while `precise_cardinality` is suppressed
+        // so `RuleFoldCountAggregate` does not fold `COUNT(*)` / `COUNT(col)` over unapplied deletes.
+        assert_eq!(stats.cardinality, 100.0);
+        assert_eq!(stats.statistics.precise_cardinality, None);
+        assert_eq!(
+            stats.statistics.column_stats[&non_null_col].null_count(),
+            StatCount::exact(0)
+        );
+        assert_eq!(
+            stats.statistics.column_stats[&nullable_col]
+                .null_count()
+                .exact_value(),
+            None
+        );
+
         Ok(())
     }
 }

@@ -16,22 +16,22 @@ use databend_common_ast::ast::FormatTreeNode;
 use databend_common_exception::Result;
 
 use crate::physical_plans::IPhysicalPlan;
-use crate::physical_plans::PaimonWriteRoute;
 use crate::physical_plans::PhysicalPlanMeta;
+use crate::physical_plans::TableWriteRoute;
 use crate::physical_plans::format::FormatContext;
 use crate::physical_plans::format::PhysicalFormat;
 
-pub struct PaimonWriteRouteFormatter<'a> {
-    inner: &'a PaimonWriteRoute,
+pub struct TableWriteRouteFormatter<'a> {
+    inner: &'a TableWriteRoute,
 }
 
-impl<'a> PaimonWriteRouteFormatter<'a> {
-    pub fn create(inner: &'a PaimonWriteRoute) -> Box<dyn PhysicalFormat + 'a> {
-        Box::new(PaimonWriteRouteFormatter { inner })
+impl<'a> TableWriteRouteFormatter<'a> {
+    pub fn create(inner: &'a TableWriteRoute) -> Box<dyn PhysicalFormat + 'a> {
+        Box::new(TableWriteRouteFormatter { inner })
     }
 }
 
-impl<'a> PhysicalFormat for PaimonWriteRouteFormatter<'a> {
+impl<'a> PhysicalFormat for TableWriteRouteFormatter<'a> {
     fn get_meta(&self) -> &PhysicalPlanMeta {
         self.inner.get_meta()
     }
@@ -40,7 +40,7 @@ impl<'a> PhysicalFormat for PaimonWriteRouteFormatter<'a> {
     fn format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
         let input_formatter = self.inner.input.formatter()?;
         Ok(FormatTreeNode::with_children(
-            "PaimonWriteRoute".to_string(),
+            "TableWriteRoute".to_string(),
             vec![input_formatter.dispatch(ctx)?],
         ))
     }

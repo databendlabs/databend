@@ -53,6 +53,12 @@ struct ColumnSource {
     target_type: Option<DataType>,
 }
 
+#[derive(Debug, Clone)]
+enum ColumnOperation {
+    Source(ColumnSource),
+    Null(DataType),
+}
+
 type FieldIdMap = HashMap<i32, (FieldRef, usize, Vec<usize>)>;
 
 /// A conversion compiled once for an exact projected batch schema. This holds
@@ -60,7 +66,7 @@ type FieldIdMap = HashMap<i32, (FieldRef, usize, Vec<usize>)>;
 #[derive(Clone, Debug)]
 pub struct RecordBatchTransformer {
     target_schema: SchemaRef,
-    operations: Vec<ColumnSource>,
+    operations: Vec<ColumnOperation>,
     matching: FieldMatching,
 }
 
@@ -71,30 +77,64 @@ impl RecordBatchTransformer {
         matching: FieldMatching,
     ) -> Result<Self> {
         let id_map = match matching {
-            FieldMatching::FieldId => Self::build_field_id_map(&source)?,
+            FieldMatching::FieldId => {
+                let map = Self::build_field_id_map(&source)?;
+                if !source.fields().is_empty() && map.is_empty() {
+                    return Err(ErrorCode::TableSchemaMismatch(
+                        "Source batch schema has no Parquet field IDs for FieldId matching",
+                    ));
+                }
+                map
+            }
             FieldMatching::Path => HashMap::new(),
         };
         let mut operations = Vec::with_capacity(target.fields().len());
         for field in target.fields() {
-            let entry = match matching {
+            match matching {
                 FieldMatching::FieldId => {
-                    parquet_field_id(field)?.and_then(|id| id_map.get(&id).cloned())
+                    let id = parquet_field_id(field)?.ok_or_else(|| {
+                        ErrorCode::TableSchemaMismatch(format!(
+                            "Target field {} is missing Parquet field ID for FieldId matching",
+                            field.name()
+                        ))
+                    })?;
+                    if let Some((source_field, source_index, nested_indices)) =
+                        id_map.get(&id).cloned()
+                    {
+                        let target_type = (source_field.data_type() != field.data_type())
+                            .then(|| field.data_type().clone());
+                        operations.push(ColumnOperation::Source(ColumnSource {
+                            source_index,
+                            nested_indices,
+                            target_type,
+                        }));
+                    } else if field.is_nullable() {
+                        operations.push(ColumnOperation::Null(field.data_type().clone()));
+                    } else {
+                        return Err(ErrorCode::TableSchemaMismatch(format!(
+                            "Missing required field {} (field ID {id}) in the source batch schema",
+                            field.name()
+                        )));
+                    }
                 }
-                FieldMatching::Path => Self::find_field_by_path(&source, field.name()),
-            };
-            let Some((source_field, source_index, nested_indices)) = entry else {
-                return Err(ErrorCode::TableSchemaMismatch(format!(
-                    "Field {} cannot be resolved with {matching:?} matching in the source batch schema",
-                    field.name()
-                )));
-            };
-            let target_type =
-                (source_field.data_type() != field.data_type()).then(|| field.data_type().clone());
-            operations.push(ColumnSource {
-                source_index,
-                nested_indices,
-                target_type,
-            });
+                FieldMatching::Path => {
+                    let Some((source_field, source_index, nested_indices)) =
+                        Self::find_field_by_path(&source, field.name())
+                    else {
+                        return Err(ErrorCode::TableSchemaMismatch(format!(
+                            "Field {} cannot be resolved with {matching:?} matching in the source batch schema",
+                            field.name()
+                        )));
+                    };
+                    let target_type = (source_field.data_type() != field.data_type())
+                        .then(|| field.data_type().clone());
+                    operations.push(ColumnOperation::Source(ColumnSource {
+                        source_index,
+                        nested_indices,
+                        target_type,
+                    }));
+                }
+            }
         }
         Ok(Self {
             target_schema: target,
@@ -104,21 +144,25 @@ impl RecordBatchTransformer {
     }
 
     pub fn transform_record_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let num_rows = batch.num_rows();
         let columns = self
             .operations
             .iter()
-            .map(|operation| {
-                let array = nested_struct_field(
-                    batch.column(operation.source_index),
-                    &operation.nested_indices,
-                    |parent, index| {
-                        (*index < parent.num_columns()).then(|| parent.column(*index).clone())
-                    },
-                )?;
-                match &operation.target_type {
-                    Some(target) => align_array(array, target, self.matching),
-                    None => Ok(array),
+            .map(|operation| match operation {
+                ColumnOperation::Source(operation) => {
+                    let array = nested_struct_field(
+                        batch.column(operation.source_index),
+                        &operation.nested_indices,
+                        |parent, index| {
+                            (*index < parent.num_columns()).then(|| parent.column(*index).clone())
+                        },
+                    )?;
+                    match &operation.target_type {
+                        Some(target) => align_array(array, target, self.matching),
+                        None => Ok(array),
+                    }
                 }
+                ColumnOperation::Null(data_type) => Ok(new_null_array(data_type, num_rows)),
             })
             .collect::<Result<Vec<_>>>()?;
         // Field identities and child order were resolved by the plan. File-only
@@ -1046,5 +1090,60 @@ mod tests {
         .transform_record_batch(&batch)
         .unwrap();
         assert_eq!(int64(&output, 0, 0), 10);
+    }
+
+    #[test]
+    fn field_id_matching_fills_nulls_for_added_optional_columns_and_rejects_required() {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field("id", DataType::Int64, 1)])),
+            vec![Arc::new(Int64Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let added_struct = field(
+            "s",
+            DataType::Struct(vec![field("x", DataType::Int64, 4)].into()),
+            3,
+        );
+        let output = transformer(
+            &batch,
+            vec![
+                field("id", DataType::Int64, 1),
+                field("added", DataType::Utf8, 2),
+                added_struct,
+            ],
+            FieldMatching::FieldId,
+        )
+        .transform_record_batch(&batch)
+        .unwrap();
+        assert_eq!(int64(&output, 0, 1), 20);
+        assert_eq!(output.column(1).null_count(), 2);
+        assert_eq!(output.column(2).null_count(), 2);
+
+        // Projecting only added optional columns from an empty-column batch preserves row count.
+        let empty = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::default().with_row_count(Some(3)),
+        )
+        .unwrap();
+        let only_added = transformer(
+            &empty,
+            vec![field("added", DataType::Int64, 2)],
+            FieldMatching::FieldId,
+        )
+        .transform_record_batch(&empty)
+        .unwrap();
+        assert_eq!(only_added.num_rows(), 3);
+        assert_eq!(only_added.column(0).null_count(), 3);
+
+        // Missing required column must still fail.
+        let req_target = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, 1),
+            field("req", DataType::Int64, 9).with_nullable(false),
+        ]));
+        assert!(
+            RecordBatchTransformer::try_create(batch.schema(), req_target, FieldMatching::FieldId)
+                .is_err()
+        );
     }
 }

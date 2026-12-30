@@ -86,8 +86,8 @@ impl PredicateAndTopkPolicyBuilder {
 
         // Compute projections to read columns for each stage (prefetch and remain).
         let mut prefetch_leaves = predicate_leaves.iter().cloned().collect::<HashSet<_>>();
-        if let Some(topk) = topk {
-            prefetch_leaves.insert(topk.leaf_id);
+        if let Some(leaf_id) = topk.and_then(|t| t.leaf_id) {
+            prefetch_leaves.insert(leaf_id);
         }
         // Remove prefetch columns
         // TODO(parquet): reuse inner columns of a nested type.

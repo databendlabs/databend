@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod commit_sink;
-mod partition_batch;
-mod writer;
+mod inspect;
 
-pub(crate) use commit_sink::IcebergCommitSink;
-pub(crate) use writer::IcebergDataFileWriter;
+pub use inspect::IcebergInspectTable;

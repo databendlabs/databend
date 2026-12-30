@@ -25,6 +25,8 @@ use chrono::DateTime;
 use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_storage::IcebergFileIO;
+use databend_common_storage::IcebergPropsRefresher;
 use iceberg::TableIdent;
 use iceberg::io::AwsCredential;
 use iceberg::io::AwsCredentialLoad;
@@ -37,13 +39,40 @@ const CREDENTIAL_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 const CREDENTIAL_REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
-struct VendedCredential {
-    credential: AwsCredential,
+struct VendedExpiry {
     refresh_at: Instant,
     expires_at: Instant,
 }
 
-impl VendedCredential {
+impl VendedExpiry {
+    fn from_props(
+        props: &HashMap<String, String>,
+        now_system: SystemTime,
+        now_instant: Instant,
+    ) -> Option<Self> {
+        let expires_raw = property(props, "expires-at-ms")
+            .or_else(|| property(props, "oauth2.token-expires-at"))?;
+        let expires_at_ms = expires_raw.parse::<u64>().ok()?;
+        let expires_at_system = UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms))?;
+        let remaining = expires_at_system
+            .duration_since(now_system)
+            .unwrap_or_default();
+        let margin = CREDENTIAL_REFRESH_MARGIN.min(remaining / 10);
+
+        Some(Self {
+            refresh_at: now_instant.checked_add(remaining.saturating_sub(margin))?,
+            expires_at: now_instant.checked_add(remaining)?,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct VendedAwsCredential {
+    credential: AwsCredential,
+    expiry: VendedExpiry,
+}
+
+impl VendedAwsCredential {
     fn from_table(table: &iceberg::table::Table) -> Option<Self> {
         let (_, props, _) = table.file_io().clone().into_builder().into_parts();
         Self::from_props(&props, SystemTime::now(), Instant::now())
@@ -54,26 +83,27 @@ impl VendedCredential {
         now_system: SystemTime,
         now_instant: Instant,
     ) -> Option<Self> {
-        let expires_at_ms = property(props, "expires-at-ms")?.parse::<u64>().ok()?;
-        let expires_at_datetime =
-            DateTime::<Utc>::from_timestamp_millis(i64::try_from(expires_at_ms).ok()?)?;
-        let expires_at_system = UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms))?;
-        let remaining = expires_at_system
-            .duration_since(now_system)
-            .unwrap_or_default();
-        let margin = CREDENTIAL_REFRESH_MARGIN.min(remaining / 10);
+        let expiry = VendedExpiry::from_props(props, now_system, now_instant)?;
+        let expires_at_ms = property(props, "expires-at-ms")
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(DateTime::<Utc>::from_timestamp_millis);
 
         Some(Self {
             credential: AwsCredential {
                 access_key_id: props.get("s3.access-key-id")?.clone(),
                 secret_access_key: props.get("s3.secret-access-key")?.clone(),
                 session_token: props.get("s3.session-token").cloned(),
-                expires_in: Some(expires_at_datetime),
+                expires_in: expires_at_ms,
             },
-            refresh_at: now_instant.checked_add(remaining.saturating_sub(margin))?,
-            expires_at: now_instant.checked_add(remaining)?,
+            expiry,
         })
     }
+}
+
+fn has_vended_gcs_credential(props: &HashMap<String, String>) -> bool {
+    (props.contains_key("gcs.oauth2.token") || props.contains_key("gcs.token"))
+        && (property(props, "expires-at-ms").is_some()
+            || property(props, "oauth2.token-expires-at").is_some())
 }
 
 fn property<'a>(props: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
@@ -90,7 +120,8 @@ fn property<'a>(props: &'a HashMap<String, String>, suffix: &str) -> Option<&'a 
 
 #[async_trait]
 trait VendedCredentialProvider: Send + Sync {
-    async fn load(&self) -> anyhow::Result<VendedCredential>;
+    async fn load_aws(&self) -> anyhow::Result<VendedAwsCredential>;
+    async fn load_props(&self) -> anyhow::Result<(HashMap<String, String>, Option<Instant>)>;
 }
 
 struct CatalogCredentialProvider {
@@ -100,25 +131,51 @@ struct CatalogCredentialProvider {
 
 #[async_trait]
 impl VendedCredentialProvider for CatalogCredentialProvider {
-    async fn load(&self) -> anyhow::Result<VendedCredential> {
+    async fn load_aws(&self) -> anyhow::Result<VendedAwsCredential> {
         let table = self
             .catalog
             .load_table(&self.table_ident)
             .await
             .map_err(|error| anyhow!("failed to refresh Iceberg table credentials: {error:?}"))?;
-        VendedCredential::from_table(&table).ok_or_else(|| {
-            anyhow!("Iceberg load_table response did not contain vended credentials")
+        VendedAwsCredential::from_table(&table).ok_or_else(|| {
+            anyhow!("Iceberg load_table response did not contain vended AWS credentials")
         })
+    }
+
+    async fn load_props(&self) -> anyhow::Result<(HashMap<String, String>, Option<Instant>)> {
+        let table = self
+            .catalog
+            .load_table(&self.table_ident)
+            .await
+            .map_err(|error| anyhow!("failed to refresh Iceberg table credentials: {error:?}"))?;
+        let (_, props, _) = table.file_io().clone().into_builder().into_parts();
+        let refresh_at = VendedExpiry::from_props(&props, SystemTime::now(), Instant::now())
+            .map(|e| e.refresh_at);
+        Ok((props, refresh_at))
+    }
+}
+
+struct CatalogFileIORefresher {
+    provider: Arc<dyn VendedCredentialProvider>,
+}
+
+#[async_trait]
+impl IcebergPropsRefresher for CatalogFileIORefresher {
+    async fn refresh_props(&self) -> std::io::Result<(HashMap<String, String>, Option<Instant>)> {
+        self.provider
+            .load_props()
+            .await
+            .map_err(std::io::Error::other)
     }
 }
 
 struct RefreshingAwsCredentialLoader {
     provider: Arc<dyn VendedCredentialProvider>,
-    current: Mutex<VendedCredential>,
+    current: Mutex<VendedAwsCredential>,
 }
 
 impl RefreshingAwsCredentialLoader {
-    fn new(provider: Arc<dyn VendedCredentialProvider>, current: VendedCredential) -> Self {
+    fn new(provider: Arc<dyn VendedCredentialProvider>, current: VendedAwsCredential) -> Self {
         Self {
             provider,
             current: Mutex::new(current),
@@ -131,19 +188,20 @@ impl AwsCredentialLoad for RefreshingAwsCredentialLoader {
     async fn load_credential(&self, _client: Client) -> anyhow::Result<Option<AwsCredential>> {
         let mut current = self.current.lock().await;
         let now = Instant::now();
-        if now < current.refresh_at {
+        if now < current.expiry.refresh_at {
             return Ok(Some(current.credential.clone()));
         }
 
-        match self.provider.load().await {
+        match self.provider.load_aws().await {
             Ok(refreshed) => {
                 let credential = refreshed.credential.clone();
                 *current = refreshed;
                 Ok(Some(credential))
             }
-            Err(error) if now < current.expires_at => {
+            Err(error) if now < current.expiry.expires_at => {
                 log::warn!("failed to refresh Iceberg vended credentials early: {error}");
-                current.refresh_at = current
+                current.expiry.refresh_at = current
+                    .expiry
                     .expires_at
                     .min(now + CREDENTIAL_REFRESH_RETRY_INTERVAL);
                 Ok(Some(current.credential.clone()))
@@ -153,15 +211,40 @@ impl AwsCredentialLoad for RefreshingAwsCredentialLoader {
     }
 }
 
-pub(crate) fn credential_refresh_at(table: &iceberg::table::Table) -> Option<Instant> {
-    VendedCredential::from_table(table).map(|credential| credential.refresh_at)
+/// Builds a Databend [`IcebergFileIO`] wired with automatic vended-credential refreshing
+/// (for both AWS STS session tokens and GCS OAuth2 tokens) when the table carries expiring tokens.
+pub(crate) fn build_iceberg_file_io(
+    catalog: Arc<dyn iceberg::Catalog>,
+    table: &iceberg::table::Table,
+) -> IcebergFileIO {
+    let base = IcebergFileIO::new(table.file_io().clone(), table.metadata().location());
+    let (_, props, _) = table.file_io().clone().into_builder().into_parts();
+    let now_sys = SystemTime::now();
+    let now_inst = Instant::now();
+    let has_vended = VendedAwsCredential::from_props(&props, now_sys, now_inst).is_some()
+        || has_vended_gcs_credential(&props);
+    if !has_vended {
+        return base;
+    }
+    let refresh_at = VendedExpiry::from_props(&props, now_sys, now_inst).map(|e| e.refresh_at);
+    let provider = Arc::new(CatalogCredentialProvider {
+        catalog,
+        table_ident: table.identifier().clone(),
+    });
+    base.with_props_refresher(refresh_at, Arc::new(CatalogFileIORefresher { provider }))
+}
+
+/// Reports whether `table` carries expiring vended AWS STS credentials in its `FileIO` props.
+pub(crate) fn has_vended_aws_credential(table: &iceberg::table::Table) -> bool {
+    VendedAwsCredential::from_table(table).is_some()
 }
 
 pub(crate) fn with_refreshing_credentials(
     catalog: Arc<dyn iceberg::Catalog>,
     table: iceberg::table::Table,
 ) -> Result<iceberg::table::Table> {
-    let Some(credential) = VendedCredential::from_table(&table) else {
+    const OBJECT_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+    let Some(credential) = VendedAwsCredential::from_table(&table) else {
         return Ok(table);
     };
 
@@ -189,7 +272,8 @@ pub(crate) fn with_refreshing_credentials(
         .identifier(table_ident)
         .metadata(table.metadata_ref())
         .file_io(file_io)
-        .readonly(table.readonly());
+        .readonly(table.readonly())
+        .cache_size_bytes(OBJECT_CACHE_BYTES);
     let builder = match table.metadata_location() {
         Some(metadata_location) => builder.metadata_location(metadata_location),
         None => builder,
@@ -210,14 +294,19 @@ mod tests {
 
     struct StaticProvider {
         calls: AtomicUsize,
-        credential: VendedCredential,
+        credential: VendedAwsCredential,
     }
 
     #[async_trait]
     impl VendedCredentialProvider for StaticProvider {
-        async fn load(&self) -> anyhow::Result<VendedCredential> {
+        async fn load_aws(&self) -> anyhow::Result<VendedAwsCredential> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.credential.clone())
+        }
+
+        async fn load_props(&self) -> anyhow::Result<(HashMap<String, String>, Option<Instant>)> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok((HashMap::new(), Some(self.credential.expiry.refresh_at)))
         }
     }
 
@@ -225,38 +314,57 @@ mod tests {
         access_key_id: &str,
         refresh_at: Instant,
         expires_at: Instant,
-    ) -> VendedCredential {
-        VendedCredential {
+    ) -> VendedAwsCredential {
+        VendedAwsCredential {
             credential: AwsCredential {
                 access_key_id: access_key_id.to_string(),
                 secret_access_key: "secret".to_string(),
                 session_token: Some("token".to_string()),
                 expires_in: None,
             },
-            refresh_at,
-            expires_at,
+            expiry: VendedExpiry {
+                refresh_at,
+                expires_at,
+            },
         }
     }
 
     #[test]
-    fn test_vended_credential_uses_safety_margin() {
+    fn test_vended_credential_uses_safety_margin_for_aws_and_gcs() {
         let now_system = UNIX_EPOCH + Duration::from_secs(1_000);
         let now_instant = Instant::now();
         let props = HashMap::from([
             ("s3.access-key-id".to_string(), "access".to_string()),
             ("s3.secret-access-key".to_string(), "secret".to_string()),
             ("s3.session-token".to_string(), "token".to_string()),
-            ("expires-at-ms".to_string(), "4600000".to_string()),
+            (
+                "s3.session-token-expires-at-ms".to_string(),
+                "4600000".to_string(),
+            ),
         ]);
-        let credential = VendedCredential::from_props(&props, now_system, now_instant).unwrap();
+        let credential = VendedAwsCredential::from_props(&props, now_system, now_instant).unwrap();
 
         assert_eq!(
-            credential.refresh_at.duration_since(now_instant),
+            credential.expiry.refresh_at.duration_since(now_instant),
             Duration::from_secs(3_300)
         );
         assert_eq!(
-            credential.expires_at.duration_since(now_instant),
+            credential.expiry.expires_at.duration_since(now_instant),
             Duration::from_secs(3_600)
+        );
+
+        let gcs_props = HashMap::from([
+            ("gcs.oauth2.token".to_string(), "ya29.token".to_string()),
+            (
+                "gcs.oauth2.token-expires-at".to_string(),
+                "4600000".to_string(),
+            ),
+        ]);
+        assert!(has_vended_gcs_credential(&gcs_props));
+        let gcs_expiry = VendedExpiry::from_props(&gcs_props, now_system, now_instant).unwrap();
+        assert_eq!(
+            gcs_expiry.refresh_at.duration_since(now_instant),
+            Duration::from_secs(3_300)
         );
     }
 
