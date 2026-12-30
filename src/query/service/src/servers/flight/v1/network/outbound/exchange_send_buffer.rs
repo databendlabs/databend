@@ -1219,7 +1219,7 @@ mod tests {
         for (status, expected_code) in [
             (None, None),
             (
-                Some(ErrorCode::AbortedQuery("remote query failed").into()),
+                Some(ErrorCode::AbortedQuery("remote query failed").into_flight_status()),
                 Some(ErrorCode::ABORTED_QUERY),
             ),
             (

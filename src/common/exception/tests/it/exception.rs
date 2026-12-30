@@ -103,11 +103,10 @@ fn test_from_and_to_serialized_error() {
 }
 
 #[test]
-fn test_from_and_to_status() -> anyhow::Result<()> {
-    use databend_common_exception::exception::*;
-    let e = ErrorCode::IllegalDataType("foo");
-    let status: Status = e.into();
+fn test_flight_status_round_trip() -> anyhow::Result<()> {
+    let status = ErrorCode::IllegalDataType("foo").into_flight_status();
     assert_eq!(Code::Unknown, status.code());
+    assert_eq!("foo", status.message());
 
     // Only compare the code and message. Discard backtrace.
     assert_eq!(
