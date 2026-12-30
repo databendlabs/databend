@@ -1,5 +1,6 @@
-# Checklist: SQL wrappers of a JavaScript function. Compare the result of
-# the wrapped call with the direct call for literals, columns and filters.
+# Checklist: runtime calls in SQL UDF bodies and captured arguments.
+
+## Compare wrapped and direct JavaScript calls
 
 statement ok
 CREATE OR REPLACE FUNCTION script_add_one (INT) RETURNS INT LANGUAGE javascript HANDLER = 'add_one' AS $$
@@ -58,6 +59,42 @@ SELECT number FROM numbers(5) WHERE wrap_script_add_one(number) > 3 ORDER BY 1
 # a script udf inside a sql lambda body is rejected with a semantic error
 statement error 1065
 SELECT array_transform([number], x -> wrap_script_add_one(x)) FROM numbers(3)
+
+## A body subquery must rewrite runtime calls in captured parameters
+
+statement ok
+CREATE FUNCTION udf_capture_sum AS (x, y) -> sum(x) + (SELECT y)
+
+query I
+SELECT udf_capture_sum(1, script_add_one(1))
+----
+3
+
+statement ok
+CREATE FUNCTION udf_capture_scalar AS (x) -> (SELECT x)
+
+# The runtime call is nested inside both a scalar expression and a SQL UDF.
+query I
+SELECT udf_capture_scalar(10 + wrap_script_add_one(1))
+----
+12
+
+statement ok
+CREATE OR REPLACE SEQUENCE udf_capture_seq
+
+query I
+SELECT udf_capture_scalar(nextval(udf_capture_seq) + 10)
+----
+11
+
+statement ok
+DROP SEQUENCE udf_capture_seq
+
+statement ok
+DROP FUNCTION udf_capture_scalar
+
+statement ok
+DROP FUNCTION udf_capture_sum
 
 statement ok
 DROP FUNCTION IF EXISTS scalar_wrap_script_add_one

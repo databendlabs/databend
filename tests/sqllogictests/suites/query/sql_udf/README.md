@@ -93,8 +93,9 @@ See [procedure tests](../../base/15_procedure/) for procedure behavior itself.
 
 - `scalar.test`: untyped and typed arguments, NULL, return casts, unused
   arguments, long IN lists and lambda capture.
-- `runtime.test`: SQL wrappers of JavaScript functions, including calls in
-  filters and lambda bodies. Standalone JavaScript and SQL table functions
+- `runtime.test`: JavaScript wrappers, filters, lambda bodies and subquery
+  captures of script and async calls. Server captures use the fixture in
+  `udf_server/udf_server_test.test`. Standalone JavaScript and SQL table functions
   remain in `base/03_common/03_0013_select_udf.test`.
 
 Plan assertions live in `src/query/sql/tests/it/semantic/binder_nested_udf.txt`.

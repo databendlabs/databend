@@ -69,6 +69,7 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use super::resolve_names::ImplicitParam;
 use super::resolve_names::ImplicitParams;
+use crate::BindContext;
 use crate::ColumnBinding;
 use crate::DefinitionScope;
 use crate::NameResolutionContext;
@@ -76,6 +77,9 @@ use crate::binder::ParamId;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::ScalarExpr;
+use crate::plans::UDFType;
+use crate::plans::Visitor;
+use crate::plans::walk_expr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DefinitionKind {
@@ -430,6 +434,27 @@ impl DefinitionBinding {
     }
 }
 
+/// A body subquery rewrites its own plan. Captured arguments are already bound,
+/// so their runtime calls won't go through the usual call resolvers here.
+struct CapturedCalls<'a>(&'a mut BindContext);
+
+impl<'a> Visitor<'a> for CapturedCalls<'_> {
+    fn visit(&mut self, expr: &'a ScalarExpr) -> Result<()> {
+        match expr {
+            ScalarExpr::AsyncFunctionCall(_) => self.0.have_async_func = true,
+            ScalarExpr::UDFCall(call) => match &call.udf_type {
+                UDFType::Server(_) => self.0.have_udf_server = true,
+                UDFType::Script(_) | UDFType::ScriptWithExternalAccess(_) => {
+                    self.0.have_udf_script = true;
+                }
+            },
+            ScalarExpr::UDAFCall(_) => self.0.have_udf_script = true,
+            _ => {}
+        }
+        walk_expr(self, expr)
+    }
+}
+
 impl BindingScope {
     pub(super) fn query() -> Self {
         Self {
@@ -653,13 +678,15 @@ where A: TypeCheckAdapter
                 &mut binding.parameter_uses,
             ),
             ScopeKind::Query => {
-                return self
+                let value = self
                     .bind_context
                     .definition_scope
                     .udf_param_value(param.position())
                     .ok_or_else(|| ErrorCode::Internal("SQL UDF subquery parameter is missing"))?
                     .clone()
-                    .map_err(|err| err.set_span(span));
+                    .map_err(|err| err.set_span(span))?;
+                CapturedCalls(self.bind_context).visit(&value.0)?;
+                return Ok(value);
             }
         };
         let column = match argument {
