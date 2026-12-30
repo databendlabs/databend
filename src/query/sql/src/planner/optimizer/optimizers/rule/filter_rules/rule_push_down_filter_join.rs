@@ -190,8 +190,8 @@ fn try_push_down_filter_join(
     let rel_expr = RelExpr::with_s_expr(join_expr);
     let left_prop = rel_expr.derive_relational_prop_child(0)?;
     let right_prop = rel_expr.derive_relational_prop_child(1)?;
-    // These facts concern rows of the join result. Only push substitutions
-    // across an inner join, where no new NULL-extended rows can be created.
+    // Only inner/cross joins may turn a mixed predicate into a single-side
+    // predicate before classification. Single joins must still detect duplicates.
     if matches!(join_type, JoinType::Inner | JoinType::Cross) && join.single_to_inner.is_none() {
         rewrite_filter_constants(&mut predicates, func_ctx, |predicate| {
             !matches!(
@@ -393,6 +393,20 @@ fn try_push_down_filter_join(
     if !all_push_down.is_empty() {
         left_push_down.extend(all_push_down.clone());
         right_push_down.extend(all_push_down);
+    }
+
+    // Keep substitutions on the preserved/output side after routing. Even a
+    // predicate that becomes column-free must not move to the opposite input.
+    if join.single_to_inner.is_none() {
+        match join_type {
+            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                rewrite_filter_constants(&mut left_push_down, func_ctx, |_| true);
+            }
+            JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                rewrite_filter_constants(&mut right_push_down, func_ctx, |_| true);
+            }
+            _ => (),
+        }
     }
 
     let mut left_child = join_expr.left_child_arc();

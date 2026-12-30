@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
 use databend_common_exception::Result;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
@@ -28,6 +26,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_expression::visit_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use indexmap::IndexMap;
 
 use super::normalize_comparison::normalize_comparison;
 use crate::ColumnBinding;
@@ -36,38 +35,90 @@ use crate::plans::ConstantExpr;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
-/// A filter keeps a row only if every conjunct is TRUE. Keep the conjuncts that
-/// prove the facts unchanged, and substitute only in the other conjuncts. In
-/// particular an equality under OR, NOT, or IS NULL does not establish a fact.
-/// `can_rewrite` lets the join rule preserve predicates used as join keys.
+type Facts = IndexMap<ColumnBinding, Constant>;
+
+/// Collect all conjuncts before rewriting any of them. Join keys excluded by
+/// `can_rewrite` are neither sources nor targets of substitutions.
 pub fn rewrite_filter_constants(
     predicates: &mut [ScalarExpr],
     func_ctx: &FunctionContext,
     can_rewrite: impl Fn(&ScalarExpr) -> bool,
 ) {
-    let mut facts = HashMap::new();
+    let mut facts = Facts::new();
     let mut targets = Vec::new();
     for predicate in predicates.iter_mut().filter(|p| can_rewrite(p)) {
         collect_conjuncts(predicate, &mut facts, &mut targets);
     }
-    if facts.is_empty() {
-        return;
-    }
     for target in targets {
-        if let Some(rewritten) = substitute_constants(target, &facts, func_ctx) {
-            *target = rewritten;
+        // Substituting an outer fact in one arm can change whether a later
+        // arm runs on rows rejected by the outer guard. Check the entire OR.
+        if !facts.is_empty()
+            && matches!(&*target, ScalarExpr::FunctionCall(call) if matches!(call.func_name.as_str(), "or" | "or_filters"))
+            && !safe_to_short_circuit(target, func_ctx)
+        {
+            continue;
         }
+        rewrite_target(target, &mut facts, func_ctx);
     }
+}
+
+fn safe_to_short_circuit(expr: &ScalarExpr, func_ctx: &FunctionContext) -> bool {
+    expr.is_deterministic()
+        && !expr.depends_on_other_rows()
+        && expr
+            .as_expr()
+            .ok()
+            .and_then(|expr| total_domain(&expr, func_ctx))
+            .is_some()
+}
+
+/// In a filter only TRUE matters. Each OR arm may therefore assume its own
+/// conjuncts, but NOT, IS NULL and other consumers can distinguish FALSE from
+/// NULL. Treat them as opaque targets that may only use inherited facts.
+#[recursive::recursive]
+fn rewrite_target(target: &mut ScalarExpr, facts: &mut Facts, func_ctx: &FunctionContext) {
+    if let ScalarExpr::FunctionCall(call) = target
+        && matches!(call.func_name.as_str(), "or" | "or_filters")
+    {
+        let inherited = facts.len();
+        let mut targets = Vec::new();
+        for arm in &mut call.arguments {
+            // A lone equality cannot help another conjunct, but can itself
+            // consume a fact from the parent. Avoid normalizing large OR lists.
+            if !is_conjunction(arm) {
+                rewrite_target(arm, facts, func_ctx);
+                continue;
+            }
+            // Rewriting a conjunct before its guard may change which siblings
+            // short-circuit. Do not expose an error or a volatile evaluation.
+            if inherited == 0 && !safe_to_short_circuit(arm, func_ctx) {
+                continue;
+            }
+            collect_conjuncts(arm, facts, &mut targets);
+            for child in targets.drain(..) {
+                rewrite_target(child, facts, func_ctx);
+            }
+            // collect_conjuncts only appends new bindings, never overwrites.
+            facts.truncate(inherited);
+        }
+    } else if !facts.is_empty()
+        && let Some(rewritten) = substitute_constants(target, facts, func_ctx)
+    {
+        *target = rewritten;
+    }
+}
+
+fn is_conjunction(expr: &ScalarExpr) -> bool {
+    matches!(expr, ScalarExpr::FunctionCall(call) if matches!(call.func_name.as_str(), "and" | "and_filters"))
 }
 
 #[recursive::recursive]
 fn collect_conjuncts<'a>(
     predicate: &'a mut ScalarExpr,
-    facts: &mut HashMap<ColumnBinding, Constant>,
+    facts: &mut Facts,
     targets: &mut Vec<&'a mut ScalarExpr>,
 ) {
-    if matches!(&*predicate, ScalarExpr::FunctionCall(call) if matches!(call.func_name.as_str(), "and" | "and_filters"))
-    {
+    if is_conjunction(predicate) {
         let ScalarExpr::FunctionCall(call) = predicate else {
             unreachable!()
         };
@@ -135,7 +186,7 @@ impl<F: Fn(&ColumnBinding) -> Option<Constant>> ExprVisitor<ColumnBinding>
 }
 
 struct SubstituteScalar<'a> {
-    facts: &'a HashMap<ColumnBinding, Constant>,
+    facts: &'a Facts,
     changed: bool,
 }
 
@@ -160,7 +211,7 @@ impl VisitorMut<'_> for SubstituteScalar<'_> {
 
 fn substitute_constants(
     predicate: &ScalarExpr,
-    facts: &HashMap<ColumnBinding, Constant>,
+    facts: &Facts,
     func_ctx: &FunctionContext,
 ) -> Option<ScalarExpr> {
     if !predicate.is_deterministic() || predicate.depends_on_other_rows() {
@@ -219,6 +270,14 @@ fn total_domain(expr: &Expr<ColumnBinding>, func_ctx: &FunctionContext) -> Optio
                 .iter()
                 .map(|arg| total_domain(arg, func_ctx))
                 .collect::<Option<Vec<_>>>()?;
+            // Filter combinators are evaluated specially; their registered
+            // domain callbacks are unreachable. All children are total here.
+            if matches!(
+                call.function.signature.name.as_str(),
+                "and_filters" | "or_filters"
+            ) {
+                return Some(Domain::full(&call.return_type));
+            }
             // Use the declared domain directly. In particular, do not use
             // monotonicity on the interval endpoints as proof of no errors.
             match calc_domain.domain_eval(func_ctx, &domains) {

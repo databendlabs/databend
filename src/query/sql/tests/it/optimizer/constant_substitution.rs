@@ -14,7 +14,12 @@
 
 use std::io::Write;
 
+use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::Result;
+use databend_common_sql::optimizer::OptimizerContext;
+use databend_common_sql::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
+use databend_common_sql::optimizer::optimizers::rule::RuleID;
+use databend_common_sql::plans::Plan;
 
 use crate::framework::golden::SqlTestCase;
 use crate::framework::golden::open_golden_file;
@@ -65,6 +70,30 @@ async fn test_filter_constant_substitution() -> Result<()> {
             sql: "SELECT k FROM t WHERE (x = 5 OR k = 2) AND to_string(x) = v",
         },
         SqlTestCase {
+            name: "scan_scopes_or_facts",
+            description: "Each arm uses its own x and inherits k. Neither x escapes to the last arm.",
+            setup_sqls: &[T],
+            sql: "SELECT k FROM t WHERE k = 7 AND ((to_string(x) = v AND x = 5) OR (x = 6 AND to_string(x) > v) OR to_string(x) = to_string(k))",
+        },
+        SqlTestCase {
+            name: "scan_or_without_outer_facts",
+            description: "Only the total conjunction can substitute x. The other arm has a fallible sibling before its guard.",
+            setup_sqls: &[T],
+            sql: "SELECT k FROM t WHERE (to_string(x) = v AND x = 5) OR (to_string(x) > v AND CAST(v AS INT) > 0 AND x = 6)",
+        },
+        SqlTestCase {
+            name: "scan_or_fallible_sibling",
+            description: "Do not substitute an outer fact into the first arm if that can expose a failing second arm.",
+            setup_sqls: &[T],
+            sql: "SELECT k FROM t WHERE x = 5 AND (to_string(x) = v OR CAST(v AS INT) > 0)",
+        },
+        SqlTestCase {
+            name: "scan_or_under_is_null",
+            description: "IS NULL observes UNKNOWN, so the inner conjunction does not establish a local fact.",
+            setup_sqls: &[T],
+            sql: "SELECT k FROM t WHERE ((x = 5 AND to_string(x) = v) OR k = 3) IS NULL",
+        },
+        SqlTestCase {
             name: "scan_leaves_a_fallible_consumer_unchanged",
             description: "The cast from String can fail on rows that have not yet been checked against k = 5.",
             setup_sqls: &[T],
@@ -92,6 +121,50 @@ async fn test_filter_constant_substitution() -> Result<()> {
             file,
             "optimized_plan:\n{}\n",
             plan.format_indent(Default::default(), &ctx.stat_context()?)?
+        )?;
+    }
+    // Inspect the Join rule alone: Scan pushdown would otherwise mask missing
+    // substitutions on the preserved side.
+    for case in [
+        SqlTestCase {
+            name: "left_preserved_only",
+            description: "Rewrite the left filter but keep the mixed NULL-accepting condition above the join.",
+            setup_sqls: &[T, U],
+            sql: "SELECT t.k FROM t LEFT JOIN u ON t.k = u.k WHERE t.x = 5 AND to_string(t.x) = t.v AND coalesce(u.v, to_string(t.x)) = '5.00'",
+        },
+        SqlTestCase {
+            name: "right_semi_output",
+            description: "Substitute only on the right output of the semi join.",
+            setup_sqls: &[T, U],
+            sql: "SELECT t.k FROM u RIGHT SEMI JOIN t ON t.k = u.k WHERE t.x = 5 AND to_string(t.x) = t.v",
+        },
+        SqlTestCase {
+            name: "left_anti_output",
+            description: "Keep the anti join key intact while substituting in the output filter.",
+            setup_sqls: &[T, U],
+            sql: "SELECT t.k FROM t LEFT ANTI JOIN u ON t.k = u.k WHERE t.x = 5 AND to_string(t.x) = t.v",
+        },
+    ] {
+        let ctx = setup_context(&case).await?;
+        let plan = ctx.bind_sql(case.sql).await?;
+        let Plan::Query {
+            s_expr, metadata, ..
+        } = &plan
+        else {
+            unreachable!()
+        };
+        let opt_ctx =
+            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?);
+        let result = RecursiveRuleOptimizer::new(opt_ctx, &[RuleID::PushDownFilterJoin])
+            .optimize_sync(s_expr.logical()?.clone())?;
+        result.validate_types(metadata)?;
+        result.validate_column_scope(metadata)?;
+        write_case_header(&mut file, &case)?;
+        writeln!(
+            file,
+            "after_join_pushdown:\n{}\n",
+            plan.replace_query_s_expr(result)
+                .format_indent(Default::default(), &ctx.stat_context()?)?
         )?;
     }
     Ok(())

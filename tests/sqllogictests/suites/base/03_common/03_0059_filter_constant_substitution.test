@@ -65,6 +65,20 @@ SELECT id FROM filter_const_t WHERE (x = 5 OR id = 3) AND to_string(x) = v
 1
 3
 
+# Each branch has a different local x; the last arm has no equality on x.
+query I rowsort
+SELECT id FROM filter_const_t WHERE (to_string(x) = v AND x = 5) OR (x = 5.1 AND to_string(x) = v) OR (id = 4 AND x IS NULL)
+----
+1
+3
+4
+
+# For NULL x, changing UNKNOWN AND UNKNOWN into UNKNOWN AND FALSE is observable.
+query I
+SELECT id FROM filter_const_t WHERE ((x = 6 AND to_string(x) = v) OR id = 3) IS NULL
+----
+4
+
 statement ok
 CREATE OR REPLACE TABLE filter_const_u (id INT NOT NULL, v STRING NOT NULL)
 
@@ -77,6 +91,22 @@ SELECT t.id FROM filter_const_t t JOIN filter_const_u u ON t.id = u.id WHERE t.x
 ----
 1
 2
+
+# The right row matches but fails the WHERE condition. Filtering it before
+# the LEFT JOIN would produce a spurious NULL-extended row.
+query I
+SELECT t.id FROM filter_const_t t LEFT JOIN filter_const_u u ON t.id = u.id WHERE t.x = 5 AND to_string(t.x) = t.v AND coalesce(u.v, to_string(t.x)) = '5.00'
+----
+
+query I
+SELECT t.id FROM filter_const_u u RIGHT SEMI JOIN filter_const_t t ON t.id = u.id WHERE t.x = 5 AND to_string(t.x) = t.v
+----
+1
+
+query I
+SELECT t.id FROM filter_const_t t LEFT ANTI JOIN filter_const_u u ON t.id = u.id AND u.id > 1 WHERE t.x = 5 AND to_string(t.x) = t.v
+----
+1
 
 statement ok
 DROP TABLE filter_const_t
