@@ -1,0 +1,23 @@
+0
+48
+=== 1. 24-partition fanout + NULL partition + aborted write atomicity ===
+1
+24
+48	1128
+17	k_17
+41	k_41
+23	k_23
+47	k_47
+aborted_insert_rejected
+1
+48
+=== 2. Nested Tuple/Array/Map/Decimal schema field IDs (>= 1) & partition field IDs (>= 1000) ===
+3
+schema_ids_valid: top_count=5 total_unique=13 min=1 part_source=2 part_id_ge_1000=True
+1	1001	3	7	105.25
+3	1003	5	15	210.75
+=== 3. Multi-manifest concurrent snapshot statistics & time-travel snapshot stats ===
+100	20	10
+30	25350
+0
+30	29

@@ -20,7 +20,6 @@ use databend_common_catalog::database::TableInfoFilter;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::DistributionLevel;
 use databend_common_catalog::table::Table;
@@ -45,7 +44,7 @@ use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use super::plan::TablesScanPlan;
 use super::source::TablesScanShared;
 use super::source::TablesTableSource;
-use crate::table::SystemTablePart;
+use crate::table::single_system_partition;
 use crate::util::generate_default_catalog_meta;
 
 pub struct TablesTable<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> {
@@ -243,12 +242,7 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> Table
         _push_downs: Option<PushDownInfo>,
         _dry_run: bool,
     ) -> Result<(PartStatistics, Partitions)> {
-        Ok((
-            PartStatistics::default(),
-            Partitions::create(PartitionsShuffleKind::Seq, vec![Arc::new(Box::new(
-                SystemTablePart,
-            ))]),
-        ))
+        Ok(single_system_partition())
     }
 
     fn read_data(
