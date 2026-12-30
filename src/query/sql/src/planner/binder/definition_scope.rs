@@ -90,10 +90,12 @@ impl PartialEq for ScriptVarRefs {
 
 impl Eq for ScriptVarRefs {}
 
+type UdfQueryArg = (String, Result<(ScalarExpr, DataType)>);
+
 /// The bound parameter values visible from a SQL UDF's subqueries.
 #[derive(Clone, Debug)]
 struct UdfQueryScope {
-    args: Arc<[(String, Result<(ScalarExpr, DataType)>)]>,
+    args: Arc<[UdfQueryArg]>,
     used_params: Arc<Mutex<Vec<usize>>>,
     depth: usize,
 }
@@ -146,10 +148,7 @@ impl DefinitionScope {
         }
     }
 
-    pub(crate) fn udf_query(
-        args: Vec<(String, Result<(ScalarExpr, DataType)>)>,
-        depth: usize,
-    ) -> Self {
+    pub(crate) fn udf_query(args: Vec<UdfQueryArg>, depth: usize) -> Self {
         Self {
             udf_query: Some(UdfQueryScope {
                 args: args.into(),
