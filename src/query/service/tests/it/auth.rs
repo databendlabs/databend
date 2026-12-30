@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use base64::engine::general_purpose;
 use base64::prelude::*;
 use databend_common_meta_app::principal::AuthInfo;
@@ -28,6 +26,7 @@ use databend_common_users::UserApiProvider;
 use databend_query::auth::AuthMgr;
 use databend_query::auth::Credential;
 use databend_query::test_kits::*;
+use futures_util::future::try_join_all;
 use jwt_simple::prelude::*;
 use p256::EncodedPoint;
 use wiremock::Mock;
@@ -36,7 +35,7 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_concurrent_password_policy_logins() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let tenant = fixture.default_tenant();
@@ -74,20 +73,20 @@ async fn test_concurrent_password_policy_logins() -> anyhow::Result<()> {
     );
 
     const LOGINS: usize = 8;
-    let barrier = Arc::new(tokio::sync::Barrier::new(LOGINS));
+    let barrier = tokio::sync::Barrier::new(LOGINS);
+    let credential = credential("LoginTest123");
     let mut logins = Vec::with_capacity(LOGINS);
     for _ in 0..LOGINS {
         let mut session = TestFixture::create_dummy_session().await;
-        let auth = auth.clone();
-        let credential = credential("LoginTest123");
-        let barrier = barrier.clone();
-        logins.push(databend_common_base::runtime::spawn(async move {
+        let (auth, credential, barrier) = (&auth, &credential, &barrier);
+        logins.push(async move {
             barrier.wait().await;
-            auth.auth(&mut session, &credential).await
-        }));
+            auth.auth(&mut session, credential).await
+        });
     }
-    for login in logins {
-        assert_eq!(login.await??, identity.username);
+    // Poll all logins on the test thread, where TestFixture registered its services.
+    for username in try_join_all(logins).await? {
+        assert_eq!(username, identity.username);
     }
     assert!(
         users
