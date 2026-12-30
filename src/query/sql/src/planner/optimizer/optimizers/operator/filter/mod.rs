@@ -16,6 +16,7 @@ mod common;
 mod deduplicate_join_condition;
 mod equivalent_constants_visitor;
 mod infer_filter;
+mod normalize_comparison;
 mod normalize_disjunctive_filter;
 mod pull_up_filter;
 
