@@ -38,6 +38,7 @@ use databend_common_exception::Result;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::PasswordHashMethod;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_storages_basic::gen_result_cache_meta_key;
@@ -2071,12 +2072,12 @@ async fn test_auth_jwt_with_create_user() -> anyhow::Result<()> {
     let config = ConfigBuilder::create()
         .jwt_key_file(format!("http://{}{}", server.address(), json_path))
         .build();
-    let _fixture = TestFixture::setup_with_config(&config).await?;
+    let fixture = TestFixture::setup_with_config(&config).await?;
 
     let ep = create_endpoint()?;
 
     let now = Clock::now_since_epoch();
-    let claims = JWTClaims {
+    let claims = |user_name: &str| JWTClaims {
         issued_at: Some(now),
         expires_at: Some(now + jwt_simple::prelude::Duration::from_secs(10)),
         invalid_before: Some(now),
@@ -2092,7 +2093,22 @@ async fn test_auth_jwt_with_create_user() -> anyhow::Result<()> {
         },
     };
 
-    let token = key_pair.sign(claims)?;
+    let too_long = "名".repeat(86);
+    let token = key_pair.sign(claims(&too_long))?;
+    let mut headers = HeaderMap::new();
+    headers.typed_insert(headers::Authorization::bearer(&token)?);
+    let json = serde_json::json!({"sql": "select 1"});
+    let response = post_uri(&ep, "/v1/query", &json, headers).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.into_body().into_json().await?;
+    assert_eq!(body["error"]["code"], ErrorCode::ILLEGAL_USER);
+    let err = UserApiProvider::instance()
+        .get_meta_user(&fixture.default_tenant(), UserIdentity::new(&too_long, "%"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNKNOWN_USER);
+
+    let token = key_pair.sign(claims(user_name))?;
     let bearer = headers::Authorization::bearer(&token).unwrap();
     assert_auth_current_user(&ep, user_name, bearer.clone(), "%").await?;
     assert_auth_current_role(&ep, BUILTIN_ROLE_ACCOUNT_ADMIN, bearer.clone()).await?;
