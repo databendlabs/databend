@@ -15,13 +15,18 @@
 use ConversionClass::*;
 use DataType::*;
 use NumberDataType::*;
+use databend_common_expression::Scalar;
 use databend_common_expression::conversion::ConversionClass;
 use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::conversion::common_super_type_with_conversion;
+use databend_common_expression::conversion::convert_constant_exact;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::Decimal;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::VectorDataType;
+use databend_common_expression::types::i256;
 use pretty_assertions::assert_eq;
 
 macro_rules! assert_conversion_matrix {
@@ -33,6 +38,47 @@ macro_rules! assert_conversion_matrix {
             }
         }
     }};
+}
+
+#[test]
+fn test_convert_constant_exact() {
+    let array = DataType::Array(Box::new(nullable(number(UInt8))));
+    let empty = convert_constant_exact(&Scalar::EmptyArray, &array).unwrap();
+    assert_eq!(empty.as_ref().infer_data_type(), array);
+    assert_eq!(
+        convert_constant_exact(&empty, &DataType::EmptyArray),
+        Some(Scalar::EmptyArray)
+    );
+
+    let signed = |n: i64| Scalar::Number(NumberScalar::Int64(n));
+    assert_eq!(
+        convert_constant_exact(&signed(255), &nullable(number(UInt8))),
+        Some(Scalar::Number(NumberScalar::UInt8(255))),
+    );
+    for n in [-1, 256] {
+        assert_eq!(convert_constant_exact(&signed(n), &number(UInt8)), None);
+    }
+
+    let size = |precision, scale| DecimalSize::new(precision, scale).unwrap();
+    let small = i64::upcast_scalar(500, size(15, 2));
+    assert_eq!(
+        convert_constant_exact(&signed(5), &decimal(15, 2)),
+        Some(small.clone())
+    );
+    let wide = i256::upcast_scalar(i256::from(5) * i256::e(70), size(76, 70));
+    let narrowed = convert_constant_exact(&wide, &decimal(15, 2)).unwrap();
+    assert!(narrowed.as_ref().same_stored_value(&small.as_ref()));
+    assert_eq!(
+        convert_constant_exact(&wide, &number(Int64)),
+        Some(signed(5))
+    );
+
+    let fraction = i64::upcast_scalar(-5001, size(15, 3));
+    assert_eq!(convert_constant_exact(&fraction, &decimal(15, 2)), None);
+    assert_eq!(convert_constant_exact(&fraction, &number(Int64)), None);
+    // The coefficient fits the backing integer but not the declared precision.
+    assert_eq!(convert_constant_exact(&small, &decimal(2, 2)), None);
+    assert_eq!(convert_constant_exact(&wide, &decimal(76, 76)), None);
 }
 
 #[test]

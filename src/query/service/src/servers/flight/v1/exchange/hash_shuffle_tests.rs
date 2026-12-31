@@ -508,10 +508,8 @@ async fn test_hash_senders_report_failed_remote_without_rows_for_it() -> Result<
     let schema = Arc::new(ArrowSchema::from(&block.infer_schema()));
     let code = ErrorCode::STORAGE_UNAVAILABLE;
     let message = "remote shuffle test failure";
-    pong_tx
-        .send(Err(ErrorCode::StorageUnavailable(message).into()))
-        .await
-        .unwrap();
+    let status = ErrorCode::StorageUnavailable(message).into_flight_status();
+    pong_tx.send(Err(status)).await.unwrap();
     // Wait for the response callback to record the error before driving either processor.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

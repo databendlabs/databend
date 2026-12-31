@@ -22,6 +22,7 @@ use databend_common_expression::ConstantFolder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Domain;
 use databend_common_expression::Evaluator;
+use databend_common_expression::FoldRules;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
@@ -483,6 +484,26 @@ fn builtin_call(name: &str, args: &[Expr<usize>]) -> Expr<usize> {
         &BUILTIN_FUNCTIONS,
     )
     .unwrap()
+}
+
+#[test]
+fn test_total_domain_checks_every_filter_operand() {
+    let ctx = FunctionContext::default();
+    let columns = [("s", DataType::String)];
+    for (text, total) in [
+        ("and_filters(eq(s, 'a'), eq(lower(s), 'a'))", true),
+        ("or_filters(eq(s, 'a'), eq(lower(s), 'a'))", true),
+        ("and_filters(eq(s, 'a'), gt(cast(s as int), 0))", false),
+        ("or_filters(eq(s, 'a'), gt(cast(s as int), 0))", false),
+    ] {
+        let raw = parse_raw_expr(text, &columns, &BUILTIN_FUNCTIONS);
+        let expr = databend_common_expression::type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
+        assert_eq!(
+            FoldRules::total_domain(&ctx, &BUILTIN_FUNCTIONS, &expr).is_some(),
+            total,
+            "{text}"
+        );
+    }
 }
 
 fn range_comparison(

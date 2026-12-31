@@ -37,6 +37,7 @@ mod statistics_cast;
 mod vector;
 mod vector_bundle;
 mod vector_locality;
+mod vector_regions;
 mod virtual_column;
 
 pub use bloom_index::BloomIndex;
@@ -130,6 +131,8 @@ pub use vector_locality::INVALID_VECTOR_LAYOUT_KEY;
 pub use vector_locality::VectorLayoutModel;
 pub use vector_locality::for_each_vector_row;
 pub use vector_locality::is_layout_point;
+pub use vector_regions::RegionSize;
+pub use vector_regions::VectorRegionModel;
 pub use virtual_column::VIRTUAL_COLUMN_NODES_KEY;
 pub use virtual_column::VIRTUAL_COLUMN_SHARED_COLUMN_IDS_KEY;
 pub use virtual_column::VIRTUAL_COLUMN_STRING_TABLE_JSON_KEY;

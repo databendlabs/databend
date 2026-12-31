@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::database::TableInfoFilter;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
@@ -68,6 +69,8 @@ pub struct DefaultDatabase {
     db_info: DatabaseInfo,
 }
 
+const OFF_IO_TABLE_LOAD_THRESHOLD: usize = 64;
+
 impl DefaultDatabase {
     pub const NAME: &'static str = "DEFAULT";
 
@@ -119,6 +122,41 @@ impl DefaultDatabase {
             .collect()
     }
 
+    async fn load_tables_off_io(
+        &self,
+        table_infos: Vec<Arc<TableInfo>>,
+    ) -> Result<Vec<Arc<dyn Table>>> {
+        if table_infos.len() >= OFF_IO_TABLE_LOAD_THRESHOLD {
+            if let Some(rt) = GlobalQueryRuntime::try_instance() {
+                let db = self.clone();
+                return rt
+                    .runtime()
+                    .spawn(async move { db.load_tables(table_infos) })
+                    .await
+                    .map_err(|err| {
+                        ErrorCode::Internal(format!("Failed to join load_tables task: {err}"))
+                    });
+            }
+        }
+        Ok(self.load_tables(table_infos))
+    }
+
+    fn build_listed_table_infos(
+        &self,
+        metas: Vec<(String, TableId, SeqV<TableMeta>)>,
+        keep: TableInfoFilter,
+    ) -> Vec<Arc<TableInfo>> {
+        let db_name = self.get_db_name();
+        metas
+            .into_iter()
+            // A table dropped since it was listed keeps its metadata until it is vacuumed.
+            .filter(|(_, _, meta)| meta.data.drop_on.is_none())
+            .map(|(name, id, meta)| Self::table_info(db_name, &name, id, meta))
+            .filter(|info| keep.keep(info))
+            .map(Arc::new)
+            .collect()
+    }
+
     async fn list_table_infos(&self) -> Result<Vec<Arc<TableInfo>>> {
         let db_id = self.db_info.database_id;
 
@@ -127,6 +165,26 @@ impl DefaultDatabase {
             .meta
             .list_tables(ListTableReq::new(self.get_tenant(), db_id))
             .await?;
+
+        if name_id_metas.len() >= OFF_IO_TABLE_LOAD_THRESHOLD {
+            if let Some(rt) = GlobalQueryRuntime::try_instance() {
+                let db_name = self.get_db_name().to_string();
+                return rt
+                    .runtime()
+                    .spawn(async move {
+                        name_id_metas
+                            .into_iter()
+                            .map(|(name, id, meta)| {
+                                Arc::new(Self::table_info(&db_name, &name, id, meta))
+                            })
+                            .collect()
+                    })
+                    .await
+                    .map_err(|err| {
+                        ErrorCode::Internal(format!("Failed to join list_table_infos task: {err}"))
+                    });
+            }
+        }
 
         Ok(name_id_metas
             .into_iter()
@@ -194,7 +252,7 @@ impl Database for DefaultDatabase {
     #[async_backtrace::framed]
     async fn list_tables(&self) -> Result<Vec<Arc<dyn Table>>> {
         let table_infos = self.list_table_infos().await?;
-        Ok(self.load_tables(table_infos))
+        self.load_tables_off_io(table_infos).await
     }
 
     #[async_backtrace::framed]
@@ -220,14 +278,24 @@ impl Database for DefaultDatabase {
             .map(|(name, id)| (name, TableId::new(id)))
             .collect();
         let metas = self.ctx.meta.mget_listed_table_metas(listed).await?;
-        let table_infos = metas
-            .into_iter()
-            // A table dropped since it was listed keeps its metadata until it is vacuumed.
-            .filter(|(_, _, meta)| meta.data.drop_on.is_none())
-            .map(|(name, id, meta)| Self::table_info(self.get_db_name(), &name, id, meta))
-            .filter(|info| keep.keep(info))
-            .map(Arc::new)
-            .collect();
+        if metas.len() >= OFF_IO_TABLE_LOAD_THRESHOLD {
+            if let Some(rt) = GlobalQueryRuntime::try_instance() {
+                let db = self.clone();
+                return rt
+                    .runtime()
+                    .spawn(async move {
+                        let table_infos = db.build_listed_table_infos(metas, keep);
+                        db.load_tables(table_infos)
+                    })
+                    .await
+                    .map_err(|err| {
+                        ErrorCode::Internal(format!(
+                            "Failed to join list_tables_by_ids task: {err}"
+                        ))
+                    });
+            }
+        }
+        let table_infos = self.build_listed_table_infos(metas, keep);
         Ok(self.load_tables(table_infos))
     }
 
@@ -285,7 +353,7 @@ impl Database for DefaultDatabase {
 
         table_infos.append(&mut dropped);
 
-        Ok(self.load_tables(table_infos))
+        self.load_tables_off_io(table_infos).await
     }
 
     #[async_backtrace::framed]

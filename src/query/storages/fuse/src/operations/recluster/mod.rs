@@ -57,5 +57,6 @@ pub use vector::VECTOR_LEVEL_NEW;
 pub use vector::VectorFinalPlan;
 pub use vector::VectorReclusterBlock;
 pub use vector::build_vector_task_pipeline;
+pub use vector::fits_vector_global;
 pub use vector::plan_vector_round;
 pub use vector::vector_final_plan;

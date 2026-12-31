@@ -197,9 +197,8 @@ impl CacheManager {
             .collect()
     }
 
-    /// `rows` without the access, hit and miss counts, which live in metric families: reading
-    /// one the first time registers it with the global metrics registry. The metrics collector
-    /// runs under that registry's lock, so it reads this instead.
+    /// `rows` without the access, hit and miss counts, which live in metric families and are
+    /// exported by them. The metrics collector reads this.
     pub(crate) fn composition(&self) -> Vec<CacheRow> {
         let mut rows = Vec::new();
         for kind in CacheKind::all() {

@@ -50,6 +50,34 @@ async fn test_filesystem_catalog_list_and_read_only() {
     assert_eq!(table.engine(), "PAIMON");
     assert_eq!(table.schema().fields().len(), 2);
 
+    let mget_dbs = catalog
+        .mget_databases(&tenant, &[
+            databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent::new(
+                &tenant,
+                "missing_db",
+            ),
+            databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent::new(
+                &tenant, "db",
+            ),
+        ])
+        .await
+        .expect("mget databases skips missing");
+    assert_eq!(mget_dbs.iter().map(|d| d.name()).collect::<Vec<_>>(), vec![
+        "db"
+    ]);
+
+    let mget_tbls = catalog
+        .mget_tables(&tenant, "db", &[
+            "missing_t".to_string(),
+            "append_t".to_string(),
+        ])
+        .await
+        .expect("mget tables skips missing");
+    assert_eq!(
+        mget_tbls.iter().map(|t| t.name()).collect::<Vec<_>>(),
+        vec!["append_t"]
+    );
+
     let err = db
         .rename_table(RenameTableReq {
             if_exists: false,

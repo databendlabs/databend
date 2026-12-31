@@ -868,6 +868,7 @@ impl IPhysicalPlan for Recluster {
                 } else {
                     format!("local (tasks: {})", self.tasks.len())
                 };
+                let is_vector_global = self.tasks.iter().any(|t| t.vector_global);
                 let mut stages = vec!["ParquetRead"];
                 if has_ttl {
                     stages.push("TtlFilter");
@@ -875,6 +876,9 @@ impl IPhysicalPlan for Recluster {
                 if is_hilbert {
                     stages.push("HilbertKeyEncode");
                     stages.push("HilbertSort");
+                } else if is_vector_global {
+                    stages.push("RegionScatter");
+                    stages.push("RegionMerge");
                 } else {
                     stages.push("CentroidAssignSort");
                 }
@@ -891,7 +895,13 @@ impl IPhysicalPlan for Recluster {
                     FormatTreeNode::new(format!("table: {table_name}, cluster_key: {cluster_key}")),
                     FormatTreeNode::new(format!(
                         "mode: {}",
-                        if is_hilbert { "hilbert" } else { "vector" }
+                        if is_hilbert {
+                            "hilbert"
+                        } else if is_vector_global {
+                            "vector_global"
+                        } else {
+                            "vector"
+                        }
                     )),
                     FormatTreeNode::new(format!("execution: {execution}")),
                     FormatTreeNode::new(format!(
@@ -977,6 +987,8 @@ impl IPhysicalPlan for Recluster {
                 self.table_meta_timestamps,
                 max_threads,
                 max_io,
+                Spiller::create(builder.ctx.clone()),
+                MemorySettings::from_sort_settings(&builder.ctx)?,
                 &sorter,
             ),
         }

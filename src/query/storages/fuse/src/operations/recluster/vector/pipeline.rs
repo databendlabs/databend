@@ -34,14 +34,19 @@ use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_row_nums_to_read;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::build_ordered_compact_pipeline;
 use databend_common_pipeline_transforms::columns::TransformAddStreamColumns;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
+use databend_common_spill::Spiller;
 use databend_common_sql::StreamContext;
+use databend_storages_common_index::RegionSize;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
+use super::regions::add_vector_region_stages;
+use super::regions::vector_global_read_parallelism;
 use super::transform::SharedVectorLayout;
 use super::transform::TransformVectorCluster;
 use crate::FUSE_OPT_KEY_VECTOR_BLOCK_SIZE;
@@ -63,6 +68,8 @@ pub fn build_vector_task_pipeline(
     table_meta_timestamps: TableMetaTimestamps,
     max_threads: usize,
     max_io_requests: usize,
+    spiller: Spiller,
+    memory_settings: MemorySettings,
     sorter: &dyn ReclusterSortRunner,
 ) -> Result<()> {
     if task.parts.is_empty() {
@@ -71,7 +78,8 @@ pub fn build_vector_task_pipeline(
         ));
     }
     let settings = ctx.get_settings();
-    if !ctx.get_enable_sort_spill() {
+    // A table-wide task runs without spill only if its rows fit in memory.
+    if !task.vector_global && !ctx.get_enable_sort_spill() {
         let max_memory_usage = settings.get_max_memory_usage()? as usize;
         if max_memory_usage != 0 {
             let global_used = GLOBAL_MEM_STAT.get_memory_usage();
@@ -140,14 +148,19 @@ pub fn build_vector_task_pipeline(
     metrics_inc_recluster_block_bytes_to_read(task.total_bytes as u64);
     metrics_inc_recluster_row_nums_to_read(task.total_rows as u64);
 
+    let (read_threads, read_io) = if task.vector_global {
+        vector_global_read_parallelism(&ctx, task, max_threads, max_io_requests)?
+    } else {
+        (max_threads, max_io_requests)
+    };
     ctx.set_partitions(plan.parts.clone())?;
     table.read_data_with_parallelism(
         ctx.clone(),
         &plan,
         pipeline,
         CachePolicy::READ_ONLY,
-        max_threads,
-        max_io_requests,
+        read_threads,
+        read_io,
     )?;
 
     let num_input_columns = schema.fields().len();
@@ -164,41 +177,56 @@ pub fn build_vector_task_pipeline(
     if let Some(filter) = ttl_filter {
         pipeline.add_transformer(move || filter.clone());
     }
-    if !cluster_stats_gen.eval_operators.is_empty() {
-        let ops = cluster_stats_gen.eval_operators.clone();
-        let fctx = cluster_stats_gen.func_ctx.clone();
-        pipeline.add_transformer(move || {
-            CompoundBlockOperator::new(ops.clone(), fctx.clone(), num_input_columns)
-        });
-    }
+    if task.vector_global {
+        add_vector_region_stages(
+            &ctx,
+            pipeline,
+            table,
+            task,
+            num_input_columns,
+            &cluster_stats_gen,
+            RegionSize::new(output_rows, output_bytes),
+            max_threads,
+            spiller,
+            memory_settings,
+        )?;
+    } else {
+        if !cluster_stats_gen.eval_operators.is_empty() {
+            let ops = cluster_stats_gen.eval_operators.clone();
+            let fctx = cluster_stats_gen.func_ctx.clone();
+            pipeline.add_transformer(move || {
+                CompoundBlockOperator::new(ops.clone(), fctx.clone(), num_input_columns)
+            });
+        }
 
-    if let Some(vector_operator) = cluster_stats_gen.vector_operator() {
-        let vector_column_input_offset = vector_operator.vector_column_input_offset;
-        let dimension = vector_operator.info.dimension;
-        let distance_type = vector_operator.info.distance_type;
-        let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
-        pipeline.try_resize(1)?;
-        pipeline.add_accumulating_transformer(move || {
-            TransformVectorCluster::new(vector_column_input_offset, layout.clone())
-        });
-        pipeline.try_resize(max_threads)?;
-    }
+        if let Some(vector_operator) = cluster_stats_gen.vector_operator() {
+            let vector_column_input_offset = vector_operator.vector_column_input_offset;
+            let dimension = vector_operator.info.dimension;
+            let distance_type = vector_operator.info.distance_type;
+            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
+            pipeline.try_resize(1)?;
+            pipeline.add_accumulating_transformer(move || {
+                TransformVectorCluster::new(vector_column_input_offset, layout.clone())
+            });
+            pipeline.try_resize(max_threads)?;
+        }
 
-    let sort_schema = DataSchemaRefExt::create(cluster_stats_gen.out_fields.clone());
-    let sort_descs: Arc<[_]> = cluster_stats_gen.sort_descs().into();
-    sorter.build_global_sort(
-        pipeline,
-        sort_schema,
-        sort_descs,
-        rows_per_block,
-        max_threads,
-    )?;
-    build_ordered_compact_pipeline(
-        pipeline,
-        compact_thresholds,
-        max_threads,
-        cluster_stats_gen.extra_key_num,
-    )?;
+        let sort_schema = DataSchemaRefExt::create(cluster_stats_gen.out_fields.clone());
+        let sort_descs: Arc<[_]> = cluster_stats_gen.sort_descs().into();
+        sorter.build_global_sort(
+            pipeline,
+            sort_schema,
+            sort_descs,
+            rows_per_block,
+            max_threads,
+        )?;
+        build_ordered_compact_pipeline(
+            pipeline,
+            compact_thresholds,
+            max_threads,
+            cluster_stats_gen.extra_key_num,
+        )?;
+    }
 
     let reaggregated = add_aggregate_state_reaggregate_transform(
         pipeline,

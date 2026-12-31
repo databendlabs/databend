@@ -650,18 +650,18 @@ impl Catalog for IcebergMutableCatalog {
     }
     async fn mget_databases(
         &self,
-        _tenant: &Tenant,
+        tenant: &Tenant,
         db_names: &[DatabaseNameIdent],
     ) -> Result<Vec<Arc<dyn Database>>> {
-        Ok(db_names
-            .iter()
-            .map(|db_name| {
-                Arc::new(IcebergDatabase::create(
-                    self.clone(),
-                    db_name.database_name(),
-                )) as Arc<dyn Database>
-            })
-            .collect())
+        let mut dbs = Vec::with_capacity(db_names.len());
+        for db_name in db_names {
+            match self.get_database(tenant, db_name.database_name()).await {
+                Ok(db) => dbs.push(db),
+                Err(err) if err.code() == ErrorCode::UNKNOWN_DATABASE => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(dbs)
     }
 
     async fn mget_database_names_by_ids(

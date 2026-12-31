@@ -15,6 +15,7 @@
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use tonic::Request;
+use tonic::Status;
 use tonic::metadata::MetadataKey;
 use tonic::metadata::MetadataValue;
 
@@ -51,23 +52,18 @@ impl<T> RequestBuilder<T> {
 }
 
 pub trait RequestGetter {
-    fn get_metadata(&self, key: &str) -> Result<String>;
+    fn get_metadata(&self, key: &str) -> std::result::Result<String, Status>;
 }
 
 impl<T> RequestGetter for Request<T> {
-    fn get_metadata(&self, key: &str) -> Result<String> {
-        match self.metadata().get(key) {
-            None => Err(ErrorCode::BadBytes(format!(
-                "Must be send {} metadata.",
-                key
-            ))),
-            Some(metadata_value) => match metadata_value.to_str() {
-                Ok(value) => Ok(value.to_string()),
-                Err(cause) => Err(ErrorCode::BadBytes(format!(
-                    "Cannot parse metadata value, cause: {:?}",
-                    cause
-                ))),
-            },
-        }
+    fn get_metadata(&self, key: &str) -> std::result::Result<String, Status> {
+        let value = self.metadata().get(key).ok_or_else(|| {
+            ErrorCode::BadBytes(format!("Must be send {} metadata.", key)).into_flight_status()
+        })?;
+
+        value.to_str().map(str::to_owned).map_err(|cause| {
+            ErrorCode::BadBytes(format!("Cannot parse metadata value, cause: {:?}", cause))
+                .into_flight_status()
+        })
     }
 }

@@ -3218,6 +3218,7 @@ dependencies = [
  "geo",
  "geozero",
  "goldenfile",
+ "h2",
  "hex",
  "hyper-util",
  "itertools 0.13.0",
@@ -3241,6 +3242,7 @@ dependencies = [
  "simple_hll",
  "smallvec",
  "terminal_size",
+ "tokio",
  "tonic",
  "typetag",
  "unicode-segmentation",
@@ -4850,6 +4852,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "databend-common-base",
  "databend-common-config",
  "databend-common-storage",
  "databend-common-tracing",
