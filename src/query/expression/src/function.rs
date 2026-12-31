@@ -37,12 +37,9 @@ use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde::Serialize;
-use smallvec::SmallVec;
 
 use self::function_factory::FunctionFactoryHelper;
-use crate::ColumnIndex;
 use crate::ContextDeps;
-use crate::Expr;
 use crate::FunctionDomain;
 use crate::Scalar;
 use crate::cast_plan::RegisteredCast;
@@ -67,6 +64,10 @@ pub mod function_stat;
 pub mod register;
 pub mod register_comparison;
 pub mod register_vectorize;
+pub(crate) mod selection;
+pub use selection::ArgumentShape;
+pub use selection::FunctionFamily;
+pub use selection::ResolvedFunction;
 pub mod stat_distribution;
 
 pub type AutoCastRules<'a> = &'a [(DataType, DataType)];
@@ -430,6 +431,9 @@ pub struct FunctionRegistry {
     /// Aliases map from alias function name to original function name.
     pub aliases: HashMap<String, String>,
 
+    /// Binary families where avoiding a cast on a column can change the operation.
+    preserve_column: HashSet<String>,
+
     /// Default cast rules for all functions.
     default_cast_rules: Vec<(DataType, DataType)>,
     /// Cast rules for specific functions, which will override the default cast rules.
@@ -585,43 +589,6 @@ impl FunctionRegistry {
                 func,
             )
         })
-    }
-
-    pub fn search_candidates<Index: ColumnIndex>(
-        &self,
-        name: &str,
-        params: &[Scalar],
-        args: &[Expr<Index>],
-    ) -> SmallVec<[Cow<'_, (FunctionID, Arc<Function>)>; 1]> {
-        let name = name.to_lowercase();
-
-        let mut candidates: SmallVec<[Cow<'_, (FunctionID, Arc<Function>)>; 1]> = SmallVec::new();
-
-        if let Some(funcs) = self.funcs.get(&name) {
-            candidates.extend(
-                funcs
-                    .iter()
-                    .filter(|(_, func)| {
-                        func.signature.name == name && func.signature.args_type.len() == args.len()
-                    })
-                    .map(Cow::Borrowed),
-            );
-        }
-
-        if let Some(factories) = self.factories.get(&name) {
-            let args_type = args
-                .iter()
-                .map(Expr::data_type)
-                .cloned()
-                .collect::<Vec<_>>();
-            candidates.extend(factories.iter().filter_map(|(factory, id)| {
-                Self::create_by_factory(factory, &name, *id, params, &args_type).map(Cow::Owned)
-            }));
-        }
-
-        candidates.sort_by_key(|candidate| candidate.0.id());
-
-        candidates
     }
 
     /// The cast rules of functions without rules of their own. They also find the common type of
