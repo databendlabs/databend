@@ -40,7 +40,6 @@ use iceberg::TableIdent;
 
 use super::mutable_catalog::IcebergMutableCatalog;
 use crate::IcebergTable;
-use crate::meta::cache::catalog_cache_scope;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::cache::record_cached_table;
@@ -92,10 +91,9 @@ impl Database for IcebergDatabase {
         let catalog = self.ctl.iceberg_catalog()?;
         let info = self.ctl.info();
         if let Some(reader) = try_iceberg_table_cache_reader(catalog.clone(), info.clone()) {
-            let scope = catalog_cache_scope(&info);
-            let cache_key = table_cache_key(&scope, self.name(), table_name);
+            let cache_key = table_cache_key(&info, self.name(), table_name);
             let table = reader.read(&cache_key).await.map(|v| v.table())?;
-            record_cached_table(&scope, self.name(), table_name);
+            record_cached_table(&info, self.name(), table_name);
             return Ok(table);
         }
         let table =
@@ -115,8 +113,7 @@ impl Database for IcebergDatabase {
         let catalog = self.ctl.iceberg_catalog()?;
         let info = self.ctl.info();
         if let Some(reader) = try_iceberg_table_cache_reader(catalog.clone(), info.clone()) {
-            let scope = catalog_cache_scope(&info);
-            let cache_key = table_cache_key(&scope, self.name(), table_name);
+            let cache_key = table_cache_key(&info, self.name(), table_name);
             reader.refresh(&cache_key).await?;
             return Ok(());
         }
@@ -276,11 +273,7 @@ impl Database for IcebergDatabase {
                     req.table_name()
                 ))
             })?;
-        evict_table_cache(
-            &catalog_cache_scope(&self.ctl.info()),
-            self.name(),
-            req.table_name(),
-        );
+        evict_table_cache(&self.ctl.info(), self.name(), req.table_name());
         Ok(CreateTableReply {
             table_id: 0,
             table_id_seq: Some(0),
@@ -296,7 +289,7 @@ impl Database for IcebergDatabase {
         let table_name = TableIdent::new(self.ident.clone(), req.table_name.to_string());
         let catalog = self.ctl.iceberg_catalog()?;
 
-        let catalog_scope = catalog_cache_scope(&self.ctl.info());
+        let info = self.ctl.info();
         if let Err(err) = catalog.drop_table(&table_name).await.map_err(|err| {
             ErrorCode::Internal(format!(
                 "Iceberg drop table {}.{} failed: {err:?}",
@@ -304,13 +297,13 @@ impl Database for IcebergDatabase {
             ))
         }) {
             if req.if_exists {
-                evict_table_cache(&catalog_scope, self.name(), &req.table_name);
+                evict_table_cache(&info, self.name(), &req.table_name);
                 Ok(DropTableReply {})
             } else {
                 Err(err)
             }
         } else {
-            evict_table_cache(&catalog_scope, self.name(), &req.table_name);
+            evict_table_cache(&info, self.name(), &req.table_name);
             Ok(DropTableReply {})
         }
     }

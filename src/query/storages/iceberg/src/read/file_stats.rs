@@ -28,9 +28,12 @@ use iceberg::spec::DataFile;
 
 use crate::meta::statistics::parse_datum;
 
-/// Maximum data files per snapshot for which per-file manifest bounds are cached in memory,
-/// keeping memory per cached snapshot strictly bounded (`<= ~8 MiB`).
+/// Maximum data files and retained heap budget (`8 MiB`) per snapshot for cached per-file manifest
+/// bounds, plus a node-wide `128 MiB` cap across all cached snapshots.
 pub(crate) const MAX_INDEXED_FILES_PER_SNAPSHOT: usize = 32_768;
+pub(crate) const MAX_INDEXED_BYTES_PER_SNAPSHOT: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_GLOBAL_FILE_INDEX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STRING_BOUND_BYTES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct IcebergDataFileMeta {
@@ -45,6 +48,23 @@ impl IcebergDataFileMeta {
             num_rows: self.record_count,
             columns: self.columns.clone(),
         })
+    }
+
+    pub fn approx_mem_bytes(&self, path_len: usize) -> usize {
+        let scalar_extra = |s: &Scalar| match s {
+            Scalar::String(v) => v.capacity(),
+            _ => 0,
+        };
+        let cols_bytes: usize = self
+            .columns
+            .iter()
+            .map(|c| {
+                std::mem::size_of::<ParquetFileColumnBounds>()
+                    + scalar_extra(&c.min)
+                    + scalar_extra(&c.max)
+            })
+            .sum();
+        path_len + std::mem::size_of::<String>() + std::mem::size_of::<Self>() + cols_bytes
     }
 }
 
@@ -173,6 +193,11 @@ pub(crate) fn extract_data_file_meta(
         ) else {
             continue;
         };
+        if matches!(&min, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
+            || matches!(&max, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
+        {
+            continue;
+        }
         columns.push(ParquetFileColumnBounds {
             field_id,
             min,

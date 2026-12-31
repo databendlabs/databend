@@ -44,7 +44,7 @@ use crate::meta::cache::invalidate_table_statistics;
 /// lanes/nodes and commits a single atomic `FastAppend` Iceberg snapshot.
 pub(crate) struct IcebergCommitSink {
     ctx: Arc<dyn TableContext>,
-    catalog_name: String,
+    catalog_info: Arc<databend_common_meta_app::schema::CatalogInfo>,
     iceberg_table: iceberg::table::Table,
     catalog: Arc<dyn iceberg::Catalog>,
     data_files_json: Vec<String>,
@@ -58,11 +58,7 @@ impl IcebergCommitSink {
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncSinker::create(input, Self {
             ctx,
-            catalog_name: table
-                .get_table_info()
-                .catalog_info
-                .catalog_name()
-                .to_string(),
+            catalog_info: table.get_table_info().catalog_info.clone(),
             iceberg_table: table.iceberg_table().clone(),
             catalog: table.catalog().clone(),
             data_files_json: Vec::new(),
@@ -147,7 +143,7 @@ impl AsyncSink for IcebergCommitSink {
         let data_files_json = std::mem::take(&mut self.data_files_json);
         let table = self.iceberg_table.clone();
         let catalog = self.catalog.clone();
-        let catalog_name = self.catalog_name.clone();
+        let catalog_info = self.catalog_info.clone();
         let db_name = table.identifier().namespace().to_url_string();
         let table_name = table.identifier().name().to_string();
 
@@ -156,7 +152,7 @@ impl AsyncSink for IcebergCommitSink {
         let insert_rows = GlobalQueryRuntime::run("IcebergCommitSink", async move {
             let data_files = deserialize_data_files(&table, &data_files_json)?;
             let rows = commit_fast_append(table, catalog, data_files).await?;
-            evict_table_cache(&catalog_name, &db_name, &table_name);
+            evict_table_cache(&catalog_info, &db_name, &table_name);
             Ok::<u64, ErrorCode>(rows)
         })
         .await?;

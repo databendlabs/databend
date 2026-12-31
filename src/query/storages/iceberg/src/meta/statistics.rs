@@ -46,6 +46,7 @@ use super::ndv::derive_column_ndv;
 use super::ndv::extract_puffin_ndvs;
 use super::schema::get_table_schema;
 use crate::read::file_stats::IcebergDataFileMeta;
+use crate::read::file_stats::MAX_INDEXED_BYTES_PER_SNAPSHOT;
 use crate::read::file_stats::MAX_INDEXED_FILES_PER_SNAPSHOT;
 use crate::read::file_stats::collect_prunable_field_types;
 use crate::read::file_stats::extract_data_file_meta;
@@ -171,7 +172,7 @@ impl IcebergStatistics {
         snapshot: &iceberg::spec::Snapshot,
     ) -> Result<(
         IcebergStatistics,
-        Option<HashMap<String, IcebergDataFileMeta>>,
+        Option<(usize, HashMap<String, IcebergDataFileMeta>)>,
     )> {
         const MANIFEST_LOAD_CONCURRENCY: usize = 32;
 
@@ -189,6 +190,7 @@ impl IcebergStatistics {
             let table_schema = get_table_schema(&table)?;
             let prunable_fields = collect_prunable_field_types(&table_schema);
             let mut file_index: Option<HashMap<String, IcebergDataFileMeta>> = Some(HashMap::new());
+            let mut file_index_bytes: usize = 0;
 
             let manifest_list = snapshot
                 .load_manifest_list(table.file_io(), table.metadata())
@@ -236,10 +238,17 @@ impl IcebergStatistics {
 
                     if let Some(index) = file_index.as_mut() {
                         if index.len() < MAX_INDEXED_FILES_PER_SNAPSHOT {
-                            index.insert(
-                                entry.file_path().to_string(),
-                                extract_data_file_meta(data_file, spec_id, &prunable_fields),
-                            );
+                            let path = entry.file_path();
+                            let meta = extract_data_file_meta(data_file, spec_id, &prunable_fields);
+                            let added_bytes = meta.approx_mem_bytes(path.len());
+                            if file_index_bytes.saturating_add(added_bytes)
+                                <= MAX_INDEXED_BYTES_PER_SNAPSHOT
+                            {
+                                file_index_bytes += added_bytes;
+                                index.insert(path.to_string(), meta);
+                            } else {
+                                file_index = None;
+                            }
                         } else {
                             file_index = None;
                         }
@@ -349,7 +358,7 @@ impl IcebergStatistics {
             }
 
             statistics.computed_statistics = computed_statistics;
-            Ok((statistics, file_index))
+            Ok((statistics, file_index.map(|idx| (file_index_bytes, idx))))
         };
 
         GlobalQueryRuntime::run("IcebergStatistics::parse_snapshot", fut).await
