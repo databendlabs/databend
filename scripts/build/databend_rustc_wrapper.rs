@@ -21,8 +21,9 @@
 //!    parallelizing the four giant monomorphized crate families across 8 codegen units.
 //! 2. Native ELF `.rlib` emission (`-C lto=off -C embed-bitcode=no`, 100% `sccache`-cacheable,
 //!    zero link-time LTO overhead) for all other crates: `-C opt-level=3` on storage/codec/kernel
-//!    libraries (`storages-fuse`, Arrow/Parquet/ORC, Tantivy/Roaring, codecs, regex/chrono/geo)
-//!    and `-C opt-level=s -C codegen-units=16` on the ~700+ control-plane, SDK, RPC, and WASM crates.
+//!    libraries (`storages-fuse`, Arrow/Parquet/ORC, Tantivy/Roaring, codecs, regex/chrono/geo) and
+//!    on every Databend crate that is not listed as control plane, and
+//!    `-C opt-level=s -C codegen-units=16` on the ~700+ control-plane, SDK, RPC, and WASM crates.
 //! 3. Parallel, cached `rust-lld` final linking (`--thinlto-jobs`, `--thinlto-cache-dir`) while
 //!    preserving uncompressed `line-tables-only` DWARF on `databend_*` crates for Databend's
 //!    in-process ELF symbolizer (`src/common/exception/src/elf/dwarf.rs`) and `origin/main`
@@ -63,18 +64,64 @@ fn is_core_lto_crate(name: &str) -> bool {
         .any(|prefix| name == *prefix || name.starts_with(prefix))
 }
 
+/// Databend crates that process no rows or only support tests, compiled for size
+/// (`-C opt-level=s`). A Databend crate in no list is compiled at `-C opt-level=3`, so that a new
+/// one is never slow unnoticed. A name ending in `_` is a prefix, and so is `databend_meta`, for the
+/// crates of the `databend-meta` repository.
+fn is_control_plane_crate(name: &str) -> bool {
+    const CONTROL_PLANE: &[&str] = &[
+        "databend_base",
+        "databend_codegen",
+        "databend_common_ast",
+        "databend_common_building",
+        "databend_common_cache",
+        "databend_common_catalog",
+        "databend_common_cloud_control",
+        "databend_common_component",
+        "databend_common_config",
+        "databend_common_exception",
+        "databend_common_grpc",
+        "databend_common_http",
+        "databend_common_license",
+        "databend_common_management",
+        "databend_common_meta_",
+        "databend_common_metrics",
+        "databend_common_proto_conv",
+        "databend_common_protos",
+        "databend_common_script",
+        "databend_common_settings",
+        "databend_common_sql",
+        "databend_common_sql_test_support",
+        "databend_common_storage",
+        "databend_common_storages_basic",
+        "databend_common_storages_factory",
+        "databend_common_storages_iceberg",
+        "databend_common_storages_information_schema",
+        "databend_common_storages_paimon",
+        "databend_common_storages_stream",
+        "databend_common_storages_system",
+        "databend_common_tracing",
+        "databend_common_users",
+        "databend_common_version",
+        "databend_enterprise_",
+        "databend_meta",
+        "databend_sqllogictests",
+        "databend_storages_common_session",
+    ];
+    CONTROL_PLANE.iter().any(|entry| {
+        let is_prefix = entry.ends_with('_') || *entry == "databend_meta";
+        name == *entry || (is_prefix && name.starts_with(entry))
+    })
+}
+
 /// CPU-intensive storage, codec, index, and scalar kernel libraries compiled at `-C opt-level=3`
 /// directly to native ELF `.rlib`s (`embed-bitcode=no`, 100% `sccache`-cacheable).
+/// `scripts/ci/ci-check-build-tiers.py` checks the lists against the dependency graph.
 fn is_hot_native_crate(name: &str) -> bool {
+    if name.starts_with("databend_") {
+        return !is_control_plane_crate(name);
+    }
     const HOT_NATIVE_EXACT_OR_PREFIX: &[&str] = &[
-        "databend_common_storages_fuse",
-        "databend_common_storages_parquet",
-        "databend_common_storages_orc",
-        "databend_common_storages_stage",
-        "databend_storages_common_parquet",
-        "databend_common_compress",
-        "databend_common_statistics",
-        "databend_common_timezone",
         "arrow",
         "parquet",
         "orc_rust",
@@ -123,6 +170,30 @@ fn is_hot_native_crate(name: &str) -> bool {
         "jiff",
         "geo",
         "h3o",
+        "bitvec",
+        "borsh",
+        "dtparse",
+        "encoding_rs",
+        "glob",
+        "half",
+        "hex",
+        "libm",
+        "md5",
+        "ndarray",
+        "num_bigint",
+        "ordered_float",
+        "proj4rs",
+        "rand",
+        "rayon",
+        "sha1",
+        "sha2",
+        "siphasher",
+        "strength_reduce",
+        "stringslice",
+        "unicase",
+        "uuid",
+        "wkt",
+        "zmij",
     ];
     HOT_NATIVE_EXACT_OR_PREFIX
         .iter()
@@ -786,6 +857,34 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn optimizes_unlisted_databend_crates() {
+        for (name, opt_level) in [
+            ("databend_storages_common_stage", "opt-level=3"),
+            ("databend_common_storages_new", "opt-level=3"),
+            ("databend_common_storage", "opt-level=s"),
+            ("databend_common_sql_test_support", "opt-level=s"),
+            ("databend_common_meta_app", "opt-level=s"),
+            ("databend_meta_client", "opt-level=s"),
+            ("some_new_dependency", "opt-level=s"),
+        ] {
+            let lib = to_vec(&[
+                "--crate-name",
+                name,
+                "--crate-type",
+                "lib",
+                "-C",
+                "lto=thin",
+            ]);
+            let PlannedAction::Rewrite { args, .. } =
+                plan_invocation("rustc", &lib, &test_env(), || None)
+            else {
+                panic!("expected Rewrite for {name}");
+            };
+            assert!(args.contains(&opt_level.to_string()), "{name}");
+        }
     }
 
     #[test]
