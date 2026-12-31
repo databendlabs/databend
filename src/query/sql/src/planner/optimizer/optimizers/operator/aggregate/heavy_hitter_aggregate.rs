@@ -12,27 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Heavy hitter aggregation for `GROUP BY key ORDER BY COUNT(*) DESC LIMIT n`.
+//! Heavy hitter aggregation for `GROUP BY k1 [, k2] ORDER BY COUNT(*) DESC [, ...] LIMIT n`.
 //!
-//! A local, single-key, pure `COUNT(*)` aggregation is annotated for the
-//! adaptive executor (`AdaptiveTopKCount`): each worker keeps bounded
-//! residuals and exact counts of never-missed keys. When the K-th exact count
-//! beats every unknown-key upper bound, the executor returns those counts after
-//! one scan. Otherwise it either rescans only the rows of a provably complete
-//! candidate set, through `is_topk_count_candidate`, or runs the unchanged
-//! exact aggregation. See `databend_common_functions::topk_count`.
+//! A local pure `COUNT(*)` aggregation (1–2 group keys) ordered first by
+//! `COUNT(*) DESC` is annotated for the adaptive two-pass hash-bucket executor
+//! (`AdaptiveTopKCount`): Pass 1 hashes grouping keys into 65536 L2-resident
+//! `u16` buckets per worker while caching post-filter blocks up to `1 GiB`
+//! (`min(1 GiB, memory_limit / 8)`); Pass 2 aggregates only the heaviest
+//! buckets (replaying from the in-memory cache when it fits, or rescanning FUSE
+//! otherwise) and certifies exact Top-K counts against the maximum unselected
+//! bucket count (`outside`), falling back transparently to full exact
+//! aggregation whenever buckets are flat or cannot settle.
 //!
 //! The rewrite applies only when a rescan reads the same rows: the input must
 //! be deterministic operators over one scan of a FUSE table. It also applies
-//! only when cost heuristics expect it to be faster, see
-//! `HeavyHitterAggregateOptimizer::worth_rewriting`. Distributed plans and
-//! aggregations with other functions are not rewritten.
+//! only when S3-aware cost heuristics expect it to be faster, see
+//! `HeavyHitterAggregateOptimizer::worth_rewriting`. Distributed plans,
+//! aggregations with additional aggregate functions, and `> 2` grouping keys
+//! are not rewritten.
 
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-use databend_common_functions::topk_count::is_topk_count_key_type;
-use databend_common_functions::topk_count::topk_count_capacity;
+use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberDataType;
+use databend_common_functions::topk_count::buckets::NUM_BUCKETS;
+use databend_common_functions::topk_count::is_topk_bucket_key_type;
 
 use crate::ColumnEntry;
 use crate::Metadata;
@@ -55,14 +60,32 @@ use crate::plans::SortItem;
 
 /// The largest `limit + offset` the rewrite applies to.
 const MAX_LIMIT: usize = 1000;
-/// Below this many groups the aggregation is cheap and the rewrite gains little.
+/// Maximum number of `GROUP BY` keys supported by the hash-bucket path.
+/// Capped at 2 keys: 3+ key aggregations are often nearly unique and rarely
+/// amortize an extra object-store scan.
+const MAX_GROUP_KEYS: usize = 2;
+/// Below this many groups (or rows) the aggregation is cheap and the rewrite gains little.
 const MIN_GROUPS: f64 = 1_000_000.0;
+/// Minimum estimated distinct groups when any grouping key is variable-width
+/// (`String`/`Binary`). Variable-width scans frequently overflow the 1 GiB Pass-1
+/// RAM cache and pay a 2nd object-store scan, so only massive unfiltered string
+/// aggregations (e.g. ClickBench Q17/Q34/Q35) amortize the 2nd scan.
+const MIN_VARIABLE_WIDTH_GROUPS: f64 = 10_000_000.0;
 /// A filter keeping a smaller share of the scanned rows costs more to evaluate
 /// again than the aggregation it saves.
-const MIN_FILTER_SELECTIVITY: f64 = 0.2;
-/// Without top-N stats, a key with more groups per row is assumed to have too
-/// few frequent keys for the summary to prove the candidates.
+const MIN_FILTER_SELECTIVITY: f64 = 0.1;
+/// Without top-N stats, a key with a known point NDV above this fraction of
+/// input rows is almost unique and expected to have no heavy hitters.
 const MAX_GROUPS_PER_ROW: f64 = 0.9;
+/// Maximum estimated raw fixed-width key bytes (`1 GiB`, matching the Pass-1
+/// in-memory chunk cache cap) when all grouping keys are fixed-width without a
+/// selective filter. Allows Q16 (`UserID`, ~763 MiB) and Q36 (`ClientIP`, ~381 MiB)
+/// to replay Pass 2 from RAM at 1.0x S3 I/O while skipping wider unfiltered
+/// fixed-width scans that would overflow and pay 2x S3 I/O.
+const MAX_FIXED_WIDTH_KEY_BYTES: usize = 1024 * 1024 * 1024;
+/// Filter selectivity at or below which a fixed-width-key scan is considered
+/// selective enough to stay inside the Pass-1 post-filter cache.
+const SELECTIVE_FILTER_THRESHOLD: f64 = 0.5;
 
 pub struct HeavyHitterAggregateOptimizer {
     opt_ctx: Arc<OptimizerContext>,
@@ -104,19 +127,24 @@ impl HeavyHitterAggregateOptimizer {
         let RelOperator::Aggregate(aggregate) = agg_expr.plan() else {
             unreachable!()
         };
-        if !(1..=MAX_LIMIT).contains(&limit) || !orders_by_count(order_by, eval_scalar, aggregate) {
+        if !(1..=MAX_LIMIT).contains(&limit) {
             return Ok(None);
         }
-        let [group_item] = aggregate.group_items.as_slice() else {
+        let Some(count_column) = orders_by_count(order_by, eval_scalar, aggregate) else {
             return Ok(None);
         };
-        if aggregate.grouping_sets.is_some()
-            || !is_topk_count_key_type(&group_item.scalar.data_type())
+        if !(1..=MAX_GROUP_KEYS).contains(&aggregate.group_items.len())
+            || aggregate.grouping_sets.is_some()
+            || !aggregate
+                .group_items
+                .iter()
+                .all(|item| is_topk_bucket_key_type(&item.scalar.data_type()))
         {
             return Ok(None);
         }
 
-        // The adaptive executor runs on one node and only produces COUNT(*).
+        // The adaptive executor runs on one node and only rewrites pure COUNT(*):
+        // extra aggregates force Pass 1 to read additional payload columns from S3.
         if self.opt_ctx.get_enable_distributed_optimization()
             || aggregate.aggregate_functions.len() != 1
         {
@@ -124,27 +152,36 @@ impl HeavyHitterAggregateOptimizer {
         }
 
         let input = agg_expr.unary_child();
-        if !input
-            .derive_relational_prop()?
-            .output_columns
-            .contains(&group_item.index)
-        {
+        let input_columns = &input.derive_relational_prop()?.output_columns;
+        let group_keys: Vec<Symbol> = aggregate
+            .group_items
+            .iter()
+            .map(|item| item.index)
+            .collect();
+        if !group_keys.iter().all(|key| input_columns.contains(key)) {
             return Ok(None);
         }
-        let capacity = topk_count_capacity(limit);
-        if !self.force && !self.worth_rewriting(input, group_item.index, limit, capacity)? {
+        let fixed_key_bytes = fixed_width_group_key_bytes(aggregate);
+        if !self.force && !self.worth_rewriting(input, &group_keys, fixed_key_bytes, limit)? {
             return Ok(None);
         }
         if !can_rescan_input(input, &self.opt_ctx.get_metadata().read()) {
             return Ok(None);
         }
 
+        let likely_candidates = if group_keys.len() == 1 {
+            has_frequency_evidence(input, group_keys[0], limit).unwrap_or(false)
+        } else {
+            false
+        };
+
         // Keep the original input and exact aggregation as a lazy fallback.
         let mut adaptive = aggregate.clone();
         adaptive.adaptive_topk_count = Some(AdaptiveTopKCountInfo {
             limit,
-            likely_candidates: has_frequency_evidence(input, group_item.index, limit, capacity)
-                .unwrap_or(false),
+            count_column,
+            has_secondary_sort: order_by.len() > 1,
+            likely_candidates,
         });
         let agg_expr = agg_expr.replace_plan(Arc::new(adaptive.into()));
         let rewritten = match eval_scalar {
@@ -158,33 +195,71 @@ impl HeavyHitterAggregateOptimizer {
 
     /// Whether the rewrite is expected to be faster than aggregating every row.
     ///
-    /// A failed proof costs an extra (partial) scan and only saves hash table
-    /// work, so:
-    /// - the aggregation must hold many groups;
-    /// - a filter must be cheap to evaluate again and keep enough rows;
-    /// - the summary must be likely to prove the result, since otherwise
-    ///   every row is aggregated after the extra scan. Top-N stats of the key,
-    ///   even stale ones, tell whether `limit` keys are frequent enough.
-    ///   Without them, a key that is almost unique is assumed to fail.
+    /// A two-pass bucket scan either replays post-filter chunks from the 1 GiB
+    /// Pass-1 RAM cache (1.0x S3 I/O) or pays a second S3 scan to avoid a huge
+    /// variable-width hash table, so:
+    /// - the input and estimated group count must be large (`>= MIN_GROUPS`);
+    /// - a filter must be cheap to evaluate and keep enough rows (`> 10%`);
+    /// - when all grouping keys are fixed-width (no `String`/`Binary` key), only
+    ///   enable if either a selective filter (`<= 50%`) is present or estimated
+    ///   raw key bytes fit inside the `1 GiB` Pass-1 RAM cache;
+    /// - when any grouping key is variable-width (`String`/`Binary`), require no
+    ///   filter below the aggregation and high estimated cardinality (`>= 10M`)
+    ///   so filtered or medium-cardinality string queries stay on single-pass agg;
+    /// - if any key has a known base-table point NDV indicating almost-unique
+    ///   rows (without top-N stats proving hot keys), skip the rewrite.
     ///
     /// These are estimates; the result is exact whatever they decide.
     fn worth_rewriting(
         &self,
         input: &SExpr,
-        key: Symbol,
+        group_keys: &[Symbol],
+        fixed_key_bytes: Option<usize>,
         limit: usize,
-        capacity: usize,
     ) -> Result<bool> {
         let Some(scan) = find_scan(input) else {
             return Ok(false);
         };
         let stat_info = input.derive_cardinality(self.opt_ctx.get_stat_context())?;
         let rows = stat_info.cardinality;
-        let groups = stat_info.statistics.column_stats.get(&key).map(|stat| {
-            let ndv = stat.ndv();
-            ndv.expected.unwrap_or(ndv.upper).min(rows)
-        });
-        if groups.unwrap_or(rows) < MIN_GROUPS.max(capacity as f64) {
+        if rows < MIN_GROUPS {
+            return Ok(false);
+        }
+
+        let scanned = scan
+            .statistics
+            .table_stats
+            .and_then(|stats| stats.num_rows)
+            .map_or(rows, |num_rows| num_rows as f64);
+
+        let mut est_groups = 1.0_f64;
+        let mut any_known_unique = false;
+        for &key in group_keys {
+            if let Some(stat) = stat_info.statistics.column_stats.get(&key) {
+                let ndv = stat.ndv();
+                let key_groups = ndv.expected.unwrap_or(ndv.upper).min(rows);
+                est_groups = (est_groups * key_groups.max(1.0)).min(rows);
+            } else {
+                est_groups = rows;
+            }
+            // Check uniqueness against base-table statistics when available so a
+            // filter on another column does not make a skewed key (with base NDV
+            // larger than filtered rows) look like a unique primary key.
+            let is_unique = if let Some(Some(base_stat)) = scan.statistics.column_stats.get(&key) {
+                scanned > 0.0
+                    && base_stat.basic.ndv().expected.is_some_and(|expected| {
+                        expected.min(scanned) / scanned > MAX_GROUPS_PER_ROW
+                    })
+            } else if let Some(stat) = stat_info.statistics.column_stats.get(&key) {
+                stat.ndv()
+                    .expected
+                    .is_some_and(|expected| expected.min(rows) / rows > MAX_GROUPS_PER_ROW)
+            } else {
+                false
+            };
+            any_known_unique |= is_unique;
+        }
+        if est_groups < MIN_GROUPS {
             return Ok(false);
         }
 
@@ -197,20 +272,38 @@ impl HeavyHitterAggregateOptimizer {
             {
                 return Ok(false);
             }
-            let scanned = scan
-                .statistics
-                .table_stats
-                .and_then(|stats| stats.num_rows)
-                .map_or(rows, |num_rows| num_rows as f64);
-            if scanned > 0.0 && rows / scanned < MIN_FILTER_SELECTIVITY {
+            if scanned > 0.0 && rows / scanned <= MIN_FILTER_SELECTIVITY {
                 return Ok(false);
             }
         }
 
-        if let Some(likely) = has_frequency_evidence(input, key, limit, capacity) {
+        if let Some(key_bytes) = fixed_key_bytes {
+            // Fixed-width keys aggregate cheaply in a single pass; avoid 2x S3 I/O
+            // unless a selective filter is present or raw keys fit in the 1 GiB cache.
+            let has_selective_filter = !predicates.is_empty()
+                && scanned > 0.0
+                && rows / scanned <= SELECTIVE_FILTER_THRESHOLD;
+            let est_key_bytes = rows * key_bytes as f64;
+            if !has_selective_filter && est_key_bytes > MAX_FIXED_WIDTH_KEY_BYTES as f64 {
+                return Ok(false);
+            }
+        } else {
+            // Variable-width keys (String/Binary) often overflow the 1 GiB Pass-1 RAM
+            // cache and pay a 2nd object-store scan. Require no filter below the
+            // aggregation and >= 10M estimated groups so unfiltered high-cardinality
+            // string queries (Q17/Q34/Q35) win while filtered medium-cardinality
+            // string queries (Q13/Q15) stay on single-pass agg.
+            if !predicates.is_empty() || est_groups < MIN_VARIABLE_WIDTH_GROUPS {
+                return Ok(false);
+            }
+        }
+
+        if group_keys.len() == 1
+            && let Some(likely) = has_frequency_evidence(input, group_keys[0], limit)
+        {
             return Ok(likely);
         }
-        Ok(groups.is_none_or(|groups| groups / rows <= MAX_GROUPS_PER_ROW))
+        Ok(!any_known_unique)
     }
 }
 
@@ -234,20 +327,46 @@ impl Optimizer for HeavyHitterAggregateOptimizer {
     }
 }
 
+/// Sum of raw fixed-width key byte widths if *every* group key is fixed-width,
+/// or `None` if any group key is variable-width (`String`/`Binary`).
+fn fixed_width_group_key_bytes(aggregate: &Aggregate) -> Option<usize> {
+    let mut total = 0usize;
+    for item in &aggregate.group_items {
+        total = total.saturating_add(fixed_key_byte_width(&item.scalar.data_type())?);
+    }
+    Some(total)
+}
+
+fn fixed_key_byte_width(data_type: &DataType) -> Option<usize> {
+    match data_type.remove_nullable() {
+        DataType::Boolean | DataType::Number(NumberDataType::Int8 | NumberDataType::UInt8) => {
+            Some(1)
+        }
+        DataType::Number(NumberDataType::Int16 | NumberDataType::UInt16) => Some(2),
+        DataType::Number(NumberDataType::Int32 | NumberDataType::UInt32) | DataType::Date => {
+            Some(4)
+        }
+        DataType::Number(NumberDataType::Int64 | NumberDataType::UInt64)
+        | DataType::Timestamp
+        | DataType::TimestampNtz => Some(8),
+        DataType::Decimal(size) => Some(match size.precision() {
+            0..=18 => 8,
+            19..=38 => 16,
+            _ => 32,
+        }),
+        _ => None,
+    }
+}
+
 /// Cost evidence only, including stale ANALYZE. Assuming filters retain the
 /// same fraction of each key, scaling frequencies and rows cancels out. None
 /// means the column has no usable frequency hint, not that it has no hot keys.
-fn has_frequency_evidence(
-    input: &SExpr,
-    key: Symbol,
-    limit: usize,
-    capacity: usize,
-) -> Option<bool> {
+fn has_frequency_evidence(input: &SExpr, key: Symbol, limit: usize) -> Option<bool> {
     let (top_n, rows) = find_scan(input)?.statistics.approx_top_n.get(&key)?;
     if *rows == 0 {
         return None;
     }
-    let threshold = 2.0 * *rows as f64 / (capacity as f64 + 1.0);
+    let threshold = 2.0 * *rows as f64 / (NUM_BUCKETS as f64);
     Some(
         top_n
             .values
@@ -258,33 +377,32 @@ fn has_frequency_evidence(
     )
 }
 
-/// Whether the first sort key is `COUNT(*) DESC` of `aggregate`.
+/// Returns the output symbol of the `COUNT(*)` aggregate if `order_by[0]` is
+/// `COUNT(*) DESC` of `aggregate`.
 ///
-/// Later sort keys only break ties: a key outside the candidates occurs
-/// fewer times than each of the first `limit` keys, so it ranks after them
-/// whatever the later sort keys are.
+/// Later sort keys break ties: when present, the executor requires the k-th
+/// exact count to strictly exceed the heaviest unselected bucket count so no
+/// unselected group can tie for a Top-K slot.
 fn orders_by_count(
     order_by: &[SortItem],
     eval_scalar: Option<&EvalScalar>,
     aggregate: &Aggregate,
-) -> bool {
-    let Some(first) = order_by.first() else {
-        return false;
-    };
+) -> Option<Symbol> {
+    let first = order_by.first()?;
     if first.asc {
-        return false;
+        return None;
     }
     let mut index = first.index;
     if let Some(eval_scalar) = eval_scalar
         && let Some(item) = eval_scalar.items.iter().find(|item| item.index == index)
     {
         let ScalarExpr::BoundColumnRef(column) = &item.scalar else {
-            return false;
+            return None;
         };
         index = column.column.index;
     }
-    aggregate.aggregate_functions.iter().any(|item| {
-        item.index == index
+    aggregate.aggregate_functions.iter().find_map(|item| {
+        (item.index == index
             && matches!(
                 &item.scalar,
                 ScalarExpr::AggregateFunction(AggregateFunction {
@@ -295,7 +413,8 @@ fn orders_by_count(
                     sort_descs,
                     ..
                 }) if func_name == "count" && params.is_empty() && args.is_empty() && sort_descs.is_empty()
-            )
+            ))
+        .then_some(item.index)
     })
 }
 
@@ -313,6 +432,7 @@ fn collect_predicates<'a>(s_expr: &'a SExpr, predicates: &mut Vec<&'a ScalarExpr
         RelOperator::Filter(filter) => predicates.extend(&filter.predicates),
         RelOperator::Scan(scan) => {
             predicates.extend(scan.push_down_predicates.iter().flatten());
+            predicates.extend(scan.prewhere.iter().flat_map(|p| &p.predicates));
         }
         _ => {}
     }

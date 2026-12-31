@@ -20,6 +20,7 @@
 //! the scalar function [`IS_TOPK_COUNT_CANDIDATE`], which keeps the rows of
 //! the candidate keys and every NULL row, so the NULL group stays exact.
 
+pub mod buckets;
 pub mod exact;
 
 use std::borrow::Borrow;
@@ -28,6 +29,7 @@ use std::io::Write;
 
 use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
+pub use buckets::is_topk_bucket_key_type;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::simple_type::SimpleType;

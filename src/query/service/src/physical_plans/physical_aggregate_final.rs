@@ -458,6 +458,8 @@ impl PhysicalPlanBuilder {
                     meta: PhysicalPlanMeta::new("AdaptiveTopKCount"),
                     fallback: result,
                     limit: info.limit,
+                    count_column: info.count_column,
+                    has_secondary_sort: info.has_secondary_sort,
                     likely_candidates: info.likely_candidates,
                 },
             ));

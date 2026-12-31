@@ -325,8 +325,8 @@ fn aggregate_to_format_tree<I: IdHumanizer>(
     ];
     if let Some(info) = op.adaptive_topk_count {
         children.push(FormatTreeNode::new(format!(
-            "adaptive Top-K COUNT: {}, candidate hint: {}",
-            info.limit, info.likely_candidates
+            "adaptive Top-K COUNT: {}, strict ties: {}, candidate hint: {}",
+            info.limit, info.has_secondary_sort, info.likely_candidates
         )));
     }
     FormatTreeNode::with_children(label, children)

@@ -100,12 +100,19 @@ impl GroupingSets {
     }
 }
 
-/// Adaptive COUNT execution hints. Neither field is a correctness bound.
+/// Adaptive COUNT execution hints. `limit`, `count_column`, and
+/// `has_secondary_sort` describe the exact outer Top-N contract;
+/// `likely_candidates` is a cost hint only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AdaptiveTopKCountInfo {
     pub limit: usize,
-    /// Frequency statistics suggest that a complete candidate summary may
-    /// succeed even if some workers cannot retain exact counts.
+    /// Output symbol of the `COUNT(*)` aggregate that leads `ORDER BY`.
+    pub count_column: Symbol,
+    /// Whether `ORDER BY` has secondary sort keys after `COUNT(*) DESC`.
+    /// When true, ties at the unselected bucket bound cannot settle.
+    pub has_secondary_sort: bool,
+    /// Frequency statistics suggest that hot keys exist so Pass 1 should
+    /// complete instead of aborting early on a uniform sample.
     pub likely_candidates: bool,
 }
 
@@ -120,8 +127,8 @@ pub struct Aggregate {
     pub rank_limit: Option<(Vec<SortItem>, usize)>,
 
     pub grouping_sets: Option<GroupingSets>,
-    /// Try bounded exact counting before building the full hash aggregation.
-    /// Set only for a local, deterministic, single-key COUNT(*) Top-N.
+    /// Try two-pass exact hash-bucket heavy-hitter counting before building
+    /// the full hash aggregation. Set only for local, deterministic scans.
     pub adaptive_topk_count: Option<AdaptiveTopKCountInfo>,
 }
 

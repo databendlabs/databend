@@ -1,5 +1,5 @@
 === top_count_single_key ===
-description: Local pure COUNT uses bounded exact counting, with the unchanged aggregation retained as a lazy fallback.
+description: Local pure COUNT uses two-pass hash-bucket counting, with the unchanged aggregation retained as a lazy fallback.
 sql: SELECT item, count(*) AS c FROM events GROUP BY item ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
@@ -29,11 +29,11 @@ TopN
 └── Aggregate(Final)
     ├── group items: [events.item (#0) AS (#0)]
     ├── aggregate functions: [count() AS (#4)]
-    ├── adaptive Top-K COUNT: 10, candidate hint: false
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
     └── Aggregate(Partial)
         ├── group items: [events.item (#0) AS (#0)]
         ├── aggregate functions: [count() AS (#4)]
-        ├── adaptive Top-K COUNT: 10, candidate hint: false
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
         └── Scan
             ├── table: default.events (#0)
             ├── filters: []
@@ -42,7 +42,7 @@ TopN
 
 
 === top_count_filter_offset_and_tie_breaker ===
-description: The bounded pass preserves the filter and proves limit + offset counts; the outer TopN resolves ties and offset.
+description: Preserves the filter and proves limit + offset counts with strict tie checking; the outer TopN resolves ties and offset.
 sql: SELECT item, count(*) AS c FROM events WHERE value > 10 GROUP BY item ORDER BY c DESC, item LIMIT 10 OFFSET 5
 raw_plan:
 Limit
@@ -74,11 +74,11 @@ TopN
 └── Aggregate(Final)
     ├── group items: [events.item (#0) AS (#0)]
     ├── aggregate functions: [count() AS (#4)]
-    ├── adaptive Top-K COUNT: 15, candidate hint: false
+    ├── adaptive Top-K COUNT: 15, strict ties: true, candidate hint: false
     └── Aggregate(Partial)
         ├── group items: [events.item (#0) AS (#0)]
         ├── aggregate functions: [count() AS (#4)]
-        ├── adaptive Top-K COUNT: 15, candidate hint: false
+        ├── adaptive Top-K COUNT: 15, strict ties: true, candidate hint: false
         └── EvalScalar
             ├── scalars: [events.item (#0) AS (#0), events.value (#2) AS (#5)]
             └── Scan
@@ -88,23 +88,23 @@ TopN
                 └── limit: NONE
 
 
-=== other_aggregates_are_not_rewritten ===
-description: The adaptive executor only produces COUNT(*); additional aggregates keep the plain aggregation.
-sql: SELECT name, count(*), sum(value) FROM events GROUP BY name ORDER BY count(*) DESC LIMIT 3
+=== top_count_multi_key ===
+description: Two-key GROUP BY (Int, String) is rewritten when no key is known to be unique.
+sql: SELECT item, name, count(*) AS c FROM events GROUP BY item, name ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
-├── limit: [3]
+├── limit: [10]
 ├── offset: [0]
 └── Sort
     ├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
     ├── limit: [NONE]
     └── EvalScalar
-        ├── scalars: [events.name (#1) AS (#1), COUNT(*) (#4) AS (#4), sum(value) (#5) AS (#5)]
+        ├── scalars: [events.item (#0) AS (#0), events.name (#1) AS (#1), COUNT(*) (#4) AS (#4)]
         └── Aggregate(Initial)
-            ├── group items: [events.name (#1) AS (#1)]
-            ├── aggregate functions: [count() AS (#4), sum(events.value (#2)) AS (#5)]
+            ├── group items: [events.item (#0) AS (#0), events.name (#1) AS (#1)]
+            ├── aggregate functions: [count() AS (#4)]
             └── EvalScalar
-                ├── scalars: [events.name (#1) AS (#1), events.value (#2) AS (#2)]
+                ├── scalars: [events.item (#0) AS (#0), events.name (#1) AS (#1)]
                 └── Scan
                     ├── table: default.events (#0)
                     ├── filters: []
@@ -114,14 +114,16 @@ Limit
 optimized_plan:
 TopN
 ├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
-├── limit: [3]
+├── limit: [10]
 ├── offset: [0]
 └── Aggregate(Final)
-    ├── group items: [events.name (#1) AS (#1)]
-    ├── aggregate functions: [count() AS (#4), sum(events.value (#2)) AS (#5)]
+    ├── group items: [events.item (#0) AS (#0), events.name (#1) AS (#1)]
+    ├── aggregate functions: [count() AS (#4)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
     └── Aggregate(Partial)
-        ├── group items: [events.name (#1) AS (#1)]
-        ├── aggregate functions: [count() AS (#4), sum(events.value (#2)) AS (#5)]
+        ├── group items: [events.item (#0) AS (#0), events.name (#1) AS (#1)]
+        ├── aggregate functions: [count() AS (#4)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
         └── Scan
             ├── table: default.events (#0)
             ├── filters: []
@@ -129,8 +131,571 @@ TopN
             └── limit: NONE
 
 
+=== other_aggregates_are_not_rewritten ===
+description: Additional aggregates (such as SUM/AVG) keep the plain aggregation to avoid extra S3 payload reads.
+sql: SELECT item, name, count(*) AS c, sum(value), avg(value) FROM events GROUP BY item, name ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [events.item (#0) AS (#0), events.name (#1) AS (#1), COUNT(*) (#4) AS (#4), sum(value) (#5) AS (#5), divide(sum(value) (#5), if(eq(count(value) (#6), 0), 1, count(value) (#6))) AS (#7)]
+        └── Aggregate(Initial)
+            ├── group items: [events.item (#0) AS (#0), events.name (#1) AS (#1)]
+            ├── aggregate functions: [count() AS (#4), sum(events.value (#2)) AS (#5), count(events.value (#2)) AS (#6)]
+            └── EvalScalar
+                ├── scalars: [events.item (#0) AS (#0), events.name (#1) AS (#1), events.value (#2) AS (#2)]
+                └── Scan
+                    ├── table: default.events (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── EvalScalar
+    ├── scalars: [events.item (#0) AS (#0), events.name (#1) AS (#1), COUNT(*) (#4) AS (#4), sum(value) (#5) AS (#5), COUNT(*) (#4) AS (#6), divide(sum(value) (#5), if(eq(COUNT(*) (#4), 0), 1, COUNT(*) (#4))) AS (#7)]
+    └── Aggregate(Final)
+        ├── group items: [events.item (#0) AS (#0), events.name (#1) AS (#1)]
+        ├── aggregate functions: [count() AS (#4), sum(events.value (#2)) AS (#5)]
+        └── Aggregate(Partial)
+            ├── group items: [events.item (#0) AS (#0), events.name (#1) AS (#1)]
+            ├── aggregate functions: [count() AS (#4), sum(events.value (#2)) AS (#5)]
+            └── Scan
+                ├── table: default.events (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+
+=== three_group_keys_are_not_rewritten ===
+description: More than 2 grouping keys (such as ClickBench Q19) are not rewritten.
+sql: SELECT user_id, client_ip, url, count(*) AS c FROM large_hits GROUP BY user_id, client_ip, url ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.client_ip (#2) AS (#2), large_hits.url (#3) AS (#3), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.client_ip (#2) AS (#2), large_hits.url (#3) AS (#3)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.client_ip (#2) AS (#2), large_hits.url (#3) AS (#3)]
+                └── Scan
+                    ├── table: default.large_hits (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.client_ip (#2) AS (#2), large_hits.url (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#5)]
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.client_ip (#2) AS (#2), large_hits.url (#3) AS (#3)]
+        ├── aggregate functions: [count() AS (#5)]
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== q16_wide_fixed_key_within_1gib_is_rewritten ===
+description: Unfiltered fixed-width keys within 1 GiB raw bytes (e.g. 8B * 100M UserID = 763 MiB, ClickBench Q16) fit inside the 1 GiB Pass-1 RAM cache and are rewritten.
+sql: SELECT user_id, count(*) AS c FROM large_hits GROUP BY user_id ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.user_id (#0) AS (#0), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.user_id (#0) AS (#0)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.user_id (#0) AS (#0)]
+                └── Scan
+                    ├── table: default.large_hits (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.user_id (#0) AS (#0)]
+    ├── aggregate functions: [count() AS (#5)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.user_id (#0) AS (#0)]
+        ├── aggregate functions: [count() AS (#5)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== two_wide_fixed_keys_over_1gib_are_not_rewritten ===
+description: Unfiltered fixed-width keys exceeding 1 GiB raw bytes (16B * 100M = 1.49 GiB) skip two-pass to avoid 2x S3 I/O.
+sql: SELECT user_id, region_id, count(*) AS c FROM large_hits GROUP BY user_id, region_id ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+                └── Scan
+                    ├── table: default.large_hits (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+    ├── aggregate functions: [count() AS (#5)]
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+        ├── aggregate functions: [count() AS (#5)]
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== two_wide_fixed_keys_with_selective_filter_is_rewritten ===
+description: Fixed-width keys with a selective filter keeping <= 50% of rows fit inside the Pass-1 cache and are rewritten.
+sql: SELECT user_id, region_id, count(*) AS c FROM large_hits WHERE val < 30000000 GROUP BY user_id, region_id ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+                └── Filter
+                    ├── filters: [lt(large_hits.val (#4), 30000000)]
+                    └── Scan
+                        ├── table: default.large_hits (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+    ├── aggregate functions: [count() AS (#5)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1)]
+        ├── aggregate functions: [count() AS (#5)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+        └── EvalScalar
+            ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.region_id (#1) AS (#1), large_hits.val (#4) AS (#6)]
+            └── Scan
+                ├── table: default.large_hits (#0)
+                ├── filters: [lt(large_hits.val (#4), 30000000)]
+                ├── order by: []
+                └── limit: NONE
+
+
+=== narrow_fixed_key_large_table_is_rewritten ===
+description: Unfiltered narrow fixed-width keys within 1 GiB (e.g. 4B * 100M ClientIP = 381 MiB, ClickBench Q36) fit inside the Pass-1 cache and are rewritten.
+sql: SELECT client_ip, count(*) AS c FROM large_hits GROUP BY client_ip ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.client_ip (#2) AS (#2), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.client_ip (#2) AS (#2)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.client_ip (#2) AS (#2)]
+                └── Scan
+                    ├── table: default.large_hits (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.client_ip (#2) AS (#2)]
+    ├── aggregate functions: [count() AS (#5)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.client_ip (#2) AS (#2)]
+        ├── aggregate functions: [count() AS (#5)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== variable_width_large_table_is_rewritten ===
+description: Unfiltered high-cardinality (>= 10M NDV) String keys (ClickBench Q34 shape) are rewritten even above 1 GiB.
+sql: SELECT url, count(*) AS c FROM large_hits GROUP BY url ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.url (#3) AS (#3), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.url (#3) AS (#3)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.url (#3) AS (#3)]
+                └── Scan
+                    ├── table: default.large_hits (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.url (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#5)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.url (#3) AS (#3)]
+        ├── aggregate functions: [count() AS (#5)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== two_key_mixed_large_table_is_rewritten ===
+description: Unfiltered high-cardinality two-key (Int64, String) queries (ClickBench Q17 shape) are rewritten even above 1 GiB.
+sql: SELECT user_id, url, count(*) AS c FROM large_hits GROUP BY user_id, url ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+                └── Scan
+                    ├── table: default.large_hits (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#5)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+        ├── aggregate functions: [count() AS (#5)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== filtered_variable_width_single_key_is_not_rewritten ===
+description: Filtered variable-width String queries (ClickBench Q13 shape) stay on single-pass agg to avoid 2x S3 scan after cache overflow.
+sql: SELECT url, count(*) AS c FROM large_hits WHERE url <> '' GROUP BY url ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.url (#3) AS (#3), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.url (#3) AS (#3)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.url (#3) AS (#3)]
+                └── Filter
+                    ├── filters: [noteq(large_hits.url (#3), '')]
+                    └── Scan
+                        ├── table: default.large_hits (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.url (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#5)]
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.url (#3) AS (#3)]
+        ├── aggregate functions: [count() AS (#5)]
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: [noteq(large_hits.url (#3), '')]
+            ├── order by: []
+            └── limit: NONE
+
+
+=== filtered_variable_width_two_key_is_not_rewritten ===
+description: Filtered two-key (Int, String) queries (ClickBench Q15 shape) stay on single-pass agg to avoid 2x S3 scan after cache overflow.
+sql: SELECT user_id, url, count(*) AS c FROM large_hits WHERE val >= 85000000 GROUP BY user_id, url ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+                └── Filter
+                    ├── filters: [gte(large_hits.val (#4), 85000000)]
+                    └── Scan
+                        ├── table: default.large_hits (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+    ├── aggregate functions: [count() AS (#5)]
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3)]
+        ├── aggregate functions: [count() AS (#5)]
+        └── EvalScalar
+            ├── scalars: [large_hits.user_id (#0) AS (#0), large_hits.url (#3) AS (#3), large_hits.val (#4) AS (#6)]
+            └── Scan
+                ├── table: default.large_hits (#0)
+                ├── filters: [gte(large_hits.val (#4), 85000000)]
+                ├── order by: []
+                └── limit: NONE
+
+
+=== medium_cardinality_variable_width_is_not_rewritten ===
+description: Unfiltered variable-width String queries with < 10M estimated groups stay on single-pass agg.
+sql: SELECT name, count(*) AS c FROM events GROUP BY name ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [events.name (#1) AS (#1), COUNT(*) (#4) AS (#4)]
+        └── Aggregate(Initial)
+            ├── group items: [events.name (#1) AS (#1)]
+            ├── aggregate functions: [count() AS (#4)]
+            └── EvalScalar
+                ├── scalars: [events.name (#1) AS (#1)]
+                └── Scan
+                    ├── table: default.events (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [events.name (#1) AS (#1)]
+    ├── aggregate functions: [count() AS (#4)]
+    └── Aggregate(Partial)
+        ├── group items: [events.name (#1) AS (#1)]
+        ├── aggregate functions: [count() AS (#4)]
+        └── Scan
+            ├── table: default.events (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== unanalyzed_table_is_rewritten ===
+description: Upper-bound-only NDVs from unanalyzed FUSE tables (>= 10M rows) do not block the rewrite; Pass 1 aborts early if keys turn out unique.
+sql: SELECT item, name, count(*) AS c FROM unanalyzed GROUP BY item, name ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#2) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [unanalyzed.item (#0) AS (#0), unanalyzed.name (#1) AS (#1), COUNT(*) (#2) AS (#2)]
+        └── Aggregate(Initial)
+            ├── group items: [unanalyzed.item (#0) AS (#0), unanalyzed.name (#1) AS (#1)]
+            ├── aggregate functions: [count() AS (#2)]
+            └── EvalScalar
+                ├── scalars: [unanalyzed.item (#0) AS (#0), unanalyzed.name (#1) AS (#1)]
+                └── Scan
+                    ├── table: default.unanalyzed (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#2) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [unanalyzed.item (#0) AS (#0), unanalyzed.name (#1) AS (#1)]
+    ├── aggregate functions: [count() AS (#2)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+    └── Aggregate(Partial)
+        ├── group items: [unanalyzed.item (#0) AS (#0), unanalyzed.name (#1) AS (#1)]
+        ├── aggregate functions: [count() AS (#2)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+        └── Scan
+            ├── table: default.unanalyzed (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
+=== moderate_selectivity_fixed_key_filter_is_rewritten ===
+description: Cheap filters keeping > 10% of rows on fixed-width keys fit in the Pass-1 RAM cache and are rewritten.
+sql: SELECT item, count(*) AS c FROM events WHERE value >= 8500000 GROUP BY item ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [events.item (#0) AS (#0), COUNT(*) (#4) AS (#4)]
+        └── Aggregate(Initial)
+            ├── group items: [events.item (#0) AS (#0)]
+            ├── aggregate functions: [count() AS (#4)]
+            └── EvalScalar
+                ├── scalars: [events.item (#0) AS (#0)]
+                └── Filter
+                    ├── filters: [gte(events.value (#2), 8500000)]
+                    └── Scan
+                        ├── table: default.events (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#4) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [events.item (#0) AS (#0)]
+    ├── aggregate functions: [count() AS (#4)]
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+    └── Aggregate(Partial)
+        ├── group items: [events.item (#0) AS (#0)]
+        ├── aggregate functions: [count() AS (#4)]
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
+        └── EvalScalar
+            ├── scalars: [events.item (#0) AS (#0), events.value (#2) AS (#5)]
+            └── Scan
+                ├── table: default.events (#0)
+                ├── filters: [gte(events.value (#2), 8500000)]
+                ├── order by: []
+                └── limit: NONE
+
+
 === top_count_computed_key ===
-description: The bounded pass evaluates the computed group key; fallback retains the same EvalScalar.
+description: The two-pass executor evaluates the computed group key; fallback retains the same EvalScalar.
 sql: SELECT item + 1 AS k, count(*) AS c FROM events GROUP BY k ORDER BY c DESC LIMIT 5
 raw_plan:
 Limit
@@ -160,11 +725,11 @@ TopN
 └── Aggregate(Final)
     ├── group items: [plus(events.item (#0), 1) AS (#4)]
     ├── aggregate functions: [count() AS (#5)]
-    ├── adaptive Top-K COUNT: 5, candidate hint: false
+    ├── adaptive Top-K COUNT: 5, strict ties: false, candidate hint: false
     └── Aggregate(Partial)
         ├── group items: [plus(events.item (#0), 1) AS (#4)]
         ├── aggregate functions: [count() AS (#5)]
-        ├── adaptive Top-K COUNT: 5, candidate hint: false
+        ├── adaptive Top-K COUNT: 5, strict ties: false, candidate hint: false
         └── EvalScalar
             ├── scalars: [plus(events.item (#0), 1) AS (#4)]
             └── Scan
@@ -207,11 +772,11 @@ Limit
     └── Aggregate(Final)
         ├── group items: [events.item (#0) AS (#0)]
         ├── aggregate functions: [count() AS (#4)]
-        ├── adaptive Top-K COUNT: 10, candidate hint: false
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
         └── Aggregate(Partial)
             ├── group items: [events.item (#0) AS (#0)]
             ├── aggregate functions: [count() AS (#4)]
-            ├── adaptive Top-K COUNT: 10, candidate hint: false
+            ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
             └── Scan
                 ├── table: default.events (#0)
                 ├── filters: []
@@ -261,7 +826,7 @@ TopN
 
 
 === order_by_sum_is_not_rewritten ===
-description: Only COUNT(*) is bounded by the summary.
+description: Only COUNT(*) is bounded by the bucket counts.
 sql: SELECT item, sum(value) AS s FROM events GROUP BY item ORDER BY s DESC LIMIT 10
 raw_plan:
 Limit
@@ -302,7 +867,7 @@ TopN
 
 
 === count_of_nullable_column_is_not_rewritten ===
-description: COUNT of a nullable column does not count the rows the summary counts.
+description: COUNT of a nullable column does not count the rows the buckets count.
 sql: SELECT item, count(name) AS c FROM events GROUP BY item ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
@@ -387,8 +952,8 @@ TopN
                 └── limit: NONE
 
 
-=== multiple_group_keys_are_not_rewritten ===
-description: The summary supports a single group key.
+=== multi_key_with_known_unique_column_is_not_rewritten ===
+description: A multi-key GROUP BY containing a known-unique column (like WatchID) is rejected by cost heuristics.
 sql: SELECT item, value, count(*) AS c FROM events GROUP BY item, value ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
@@ -429,7 +994,7 @@ TopN
 
 
 === float_key_is_not_rewritten ===
-description: Float keys are not supported because their equality differs from their bytes.
+description: Float keys are not supported.
 sql: SELECT score, count(*) AS c FROM events GROUP BY score ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
@@ -552,7 +1117,7 @@ TopN
 
 
 === small_input_is_not_rewritten ===
-description: An input with at most capacity rows never needs more groups than the summary.
+description: An input with fewer than MIN_GROUPS rows keeps the aggregation cheap.
 sql: SELECT item, count(*) AS c FROM small GROUP BY item ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
@@ -656,7 +1221,7 @@ TopN
 
 
 === unique_key_is_not_rewritten ===
-description: Without top-N stats, an almost unique key is expected to have too few frequent keys to prove the result.
+description: Without top-N stats, an almost unique key is expected to have too few frequent keys.
 sql: SELECT item, count(*) AS c FROM uniq GROUP BY item ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
@@ -727,11 +1292,11 @@ TopN
 └── Aggregate(Final)
     ├── group items: [uniq.item (#0) AS (#0)]
     ├── aggregate functions: [count() AS (#1)]
-    ├── adaptive Top-K COUNT: 10, candidate hint: false
+    ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
     └── Aggregate(Partial)
         ├── group items: [uniq.item (#0) AS (#0)]
         ├── aggregate functions: [count() AS (#1)]
-        ├── adaptive Top-K COUNT: 10, candidate hint: false
+        ├── adaptive Top-K COUNT: 10, strict ties: false, candidate hint: false
         └── Scan
             ├── table: default.uniq (#0)
             ├── filters: []
@@ -740,7 +1305,7 @@ TopN
 
 
 === top_n_stats_with_enough_frequent_keys ===
-description: Top-N stats show 3 keys frequent enough for the summary to prove the first 3, although the key is almost unique.
+description: Top-N stats show 3 keys frequent enough for the bucket pass to prove the first 3, although the key is almost unique.
 sql: SELECT item, count(*) AS c FROM hot GROUP BY item ORDER BY c DESC LIMIT 3
 raw_plan:
 Limit
@@ -770,11 +1335,11 @@ TopN
 └── Aggregate(Final)
     ├── group items: [hot.item (#0) AS (#0)]
     ├── aggregate functions: [count() AS (#1)]
-    ├── adaptive Top-K COUNT: 3, candidate hint: true
+    ├── adaptive Top-K COUNT: 3, strict ties: false, candidate hint: true
     └── Aggregate(Partial)
         ├── group items: [hot.item (#0) AS (#0)]
         ├── aggregate functions: [count() AS (#1)]
-        ├── adaptive Top-K COUNT: 3, candidate hint: true
+        ├── adaptive Top-K COUNT: 3, strict ties: false, candidate hint: true
         └── Scan
             ├── table: default.hot (#0)
             ├── filters: []
@@ -783,7 +1348,7 @@ TopN
 
 
 === top_n_stats_with_too_few_frequent_keys ===
-description: Top-N stats show only 3 frequent keys, so the summary cannot prove the first 10.
+description: Top-N stats show only 3 frequent keys, so the bucket pass cannot prove the first 10.
 sql: SELECT item, count(*) AS c FROM hot GROUP BY item ORDER BY c DESC LIMIT 10
 raw_plan:
 Limit
