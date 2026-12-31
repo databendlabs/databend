@@ -16,7 +16,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
-use databend_common_catalog::table_context::AbortChecker;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableInfo;
@@ -53,12 +52,11 @@ impl VacuumHandler for RealVacuumHandler {
 
     async fn do_vacuum_temporary_files(
         &self,
-        abort_checker: AbortChecker,
         temporary_dir: String,
         options: &VacuumTempOptions,
         vacuum_limit: usize,
     ) -> Result<usize> {
-        do_vacuum_temporary_files(abort_checker, temporary_dir, options, vacuum_limit).await
+        do_vacuum_temporary_files(temporary_dir, options, vacuum_limit).await
     }
 }
 

@@ -14,12 +14,9 @@
 
 mod cstyle_cell;
 mod nullable;
-mod spill_file;
 mod squash_blocks;
 
 pub use cstyle_cell::CStyleCell;
 pub use nullable::wrap_nullable_block;
 pub use nullable::wrap_true_validity;
-pub use spill_file::JoinSpillWriter;
-pub use spill_file::SpillMetadata;
 pub use squash_blocks::SquashBlocks;

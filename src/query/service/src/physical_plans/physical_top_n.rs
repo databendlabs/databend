@@ -35,7 +35,6 @@ use databend_common_pipeline_transforms::sorts::core::select_row_type;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::executor::physical_plans::SortDesc;
 use databend_common_sql::optimizer::ir::PExpr;
-use databend_common_storages_parquet::ReadSettings;
 use itertools::Itertools;
 
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -177,7 +176,6 @@ impl IPhysicalPlan for PartialTopNPlan {
             input_schema,
             self.enable_fixed_rows,
         )?;
-        let spill_schema = key_desc.schema_with_order_col();
         let max_threads = builder.settings.get_max_threads()? as usize;
         if builder.main_pipeline.output_len() == 1 || max_threads == 1 {
             builder.main_pipeline.try_resize(max_threads)?;
@@ -185,10 +183,6 @@ impl IPhysicalPlan for PartialTopNPlan {
 
         let max_block_size = builder.settings.get_max_block_size()? as usize;
         let memory_settings = MemorySettings::from_sort_settings(&builder.ctx)?;
-        let writer_pool_bytes = builder
-            .settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1024 * 1024);
         let filter =
             runtime_top_n_filter.map(|filter| (key_desc.sort_column_desc()[0].offset, filter));
         let params = PartialTopNParams {
@@ -197,9 +191,6 @@ impl IPhysicalPlan for PartialTopNPlan {
             candidate_count: self.candidate_count,
             max_block_size,
             memory_settings,
-            spill_schema,
-            writer_pool_bytes,
-            read_settings: ReadSettings::from_settings(&builder.settings)?,
             enable_fixed_rows: self.enable_fixed_rows,
             runtime_top_n_filter: filter,
             boundary_cache_key,
@@ -361,9 +352,6 @@ struct PartialTopNParams {
     candidate_count: usize,
     max_block_size: usize,
     memory_settings: MemorySettings,
-    spill_schema: DataSchemaRef,
-    writer_pool_bytes: usize,
-    read_settings: ReadSettings,
     enable_fixed_rows: bool,
     runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
     boundary_cache_key: Option<String>,
@@ -402,9 +390,6 @@ impl PartialTopNParams {
                     params.key_desc.sort_row_offset(),
                     params.max_block_size,
                     params.memory_settings.clone(),
-                    params.spill_schema.clone(),
-                    params.writer_pool_bytes,
-                    params.read_settings,
                     params.runtime_top_n_filter.clone(),
                     params.boundary_cache_key.clone(),
                 );

@@ -17,7 +17,7 @@ use std::time::Duration;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 
-use super::SpillTarget;
+use crate::SpillTarget;
 
 fn record_spill_profile(
     locality: SpillTarget,

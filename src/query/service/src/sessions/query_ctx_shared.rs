@@ -203,7 +203,7 @@ pub struct QueryContextShared {
     pub(super) table_meta_timestamps: Arc<Mutex<HashMap<u64, TableMetaTimestamps>>>,
 
     pub(super) cluster_spill_progress: Arc<RwLock<HashMap<String, SpillProgress>>>,
-    pub(super) spilled_files: Arc<RwLock<HashSet<String>>>,
+    pub(super) spilled_objects: Arc<RwLock<HashSet<String>>>,
     pub(super) unload_callbacked: AtomicBool,
     pub(super) mem_stat: Arc<RwLock<Option<Arc<MemStat>>>>,
     pub(super) node_memory_usage: Arc<RwLock<HashMap<String, Arc<MemoryUpdater>>>>,
@@ -338,7 +338,7 @@ impl QueryContextShared {
             query_queued_duration: Arc::new(RwLock::new(Duration::from_secs(0))),
             table_meta_timestamps: Arc::new(Mutex::new(HashMap::new())),
             cluster_spill_progress: Default::default(),
-            spilled_files: Default::default(),
+            spilled_objects: Default::default(),
             unload_callbacked: AtomicBool::new(false),
             warehouse_cache: Arc::new(RwLock::new(None)),
             mem_stat: Arc::new(RwLock::new(None)),

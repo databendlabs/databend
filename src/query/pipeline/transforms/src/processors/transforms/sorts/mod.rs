@@ -20,6 +20,7 @@ use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
+use databend_common_spill::Spiller;
 use enum_as_inner::EnumAsInner;
 pub use merge_sorter::MergeSortStatus;
 pub use merge_sorter::MergeSorter;
@@ -40,6 +41,7 @@ pub use sort_spill::*;
 
 use self::core::Bounds;
 pub use self::core::utils;
+use crate::MemorySettings;
 
 pub mod core;
 mod merge_sorter;
@@ -63,8 +65,9 @@ mod sort_spill_regroup;
 pub type OrderColRebuilder = Arc<dyn Fn(&DataBlock) -> Result<Column> + Send + Sync>;
 
 #[derive(Clone)]
-pub struct Base<S: Send + Clone> {
-    pub spiller: S,
+pub struct Base {
+    pub spiller: Spiller,
+    pub memory_settings: MemorySettings,
     pub sort_row_offset: usize,
     pub limit: Option<usize>,
     /// When set, spilled blocks leave out the order column.

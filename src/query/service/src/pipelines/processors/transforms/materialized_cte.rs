@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use async_channel::Receiver;
 use async_channel::Sender;
-use databend_base::uniq_id::GlobalUniq;
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::profile::Profile;
@@ -27,87 +26,31 @@ use databend_common_catalog::table_context::TableContextProgress;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_settings::Settings;
-use databend_common_storage::DataOperator;
-use databend_common_storages_parquet::ReadSettings;
-use parquet::file::metadata::RowGroupMetaData;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
 
 use crate::sessions::QueryContext;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpillsBufferPool;
 
 const MATERIALIZED_CTE_SPILL_UNIT_SIZE: usize = 8 * 1024 * 1024;
-/// Maximum number of row groups per file.
-const MAX_ROW_GROUPS_PER_FILE: usize = 2 << 15;
+/// Maximum number of blocks per spill.
+const MAX_BLOCKS_PER_SPILL: usize = 2 << 15;
 
 #[derive(Clone)]
 pub enum MaterializedCtePayload {
     InMemory(DataBlock),
-    Spilled(MaterializedCteSpilledPayload),
-}
-
-#[derive(Clone)]
-pub struct MaterializedCteSpilledPayload {
-    path: String,
-    row_groups: Arc<Vec<RowGroupMetaData>>,
-    schema: DataSchemaRef,
-}
-
-impl MaterializedCteSpilledPayload {
-    fn restore(self) -> Result<DataBlock> {
-        if self.row_groups.is_empty() {
-            return Err(ErrorCode::Internal(
-                "Failed to restore materialized cte spilled block: empty row groups",
-            ));
-        }
-
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-        let settings = ReadSettings::default();
-        let mut reader = buffer_pool.reader(
-            operator,
-            self.path,
-            self.schema,
-            (*self.row_groups).clone(),
-            target,
-            settings,
-        )?;
-
-        let mut blocks = Vec::new();
-        loop {
-            check_interrupt()?;
-            let Some(block) = reader.read()? else {
-                break;
-            };
-            blocks.push(block);
-        }
-
-        match blocks.len() {
-            0 => Err(ErrorCode::Internal(
-                "Failed to restore materialized cte spilled block",
-            )),
-            1 => Ok(blocks.pop().unwrap()),
-            _ => DataBlock::concat(&blocks),
-        }
-    }
+    Spilled(SpilledBlock),
 }
 
 pub struct MaterializedCteSink {
-    ctx: Arc<QueryContext>,
+    spiller: Spiller,
     input: Arc<InputPort>,
     senders: Vec<Sender<MaterializedCtePayload>>,
-    prefix: String,
-    writer_pool_bytes: usize,
     memory_settings: MemorySettings,
     input_data: Option<DataBlock>,
     pending_payloads: VecDeque<MaterializedCtePayload>,
@@ -121,19 +64,12 @@ impl MaterializedCteSink {
         ctx: Arc<QueryContext>,
         input: Arc<InputPort>,
         senders: Vec<Sender<MaterializedCtePayload>>,
-        settings: &Settings,
         memory_settings: MemorySettings,
     ) -> Result<ProcessorPtr> {
-        let prefix = ctx.query_id_spill_prefix();
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1024 * 1024);
         Ok(ProcessorPtr::create(Box::new(Self {
-            ctx,
+            spiller: Spiller::create(ctx),
             input,
             senders,
-            prefix,
-            writer_pool_bytes,
             memory_settings,
             input_data: None,
             pending_payloads: VecDeque::new(),
@@ -153,37 +89,10 @@ impl MaterializedCteSink {
         &self,
         data_blocks: Vec<DataBlock>,
     ) -> Result<Vec<MaterializedCtePayload>> {
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-        let path = format!("{}/{}", self.prefix, GlobalUniq::unique());
-        let mut writer =
-            buffer_pool.writer(operator, path.clone(), self.writer_pool_bytes, target)?;
-
-        let schema = Arc::new(data_blocks[0].infer_schema());
-        let mut row_group_ranges = Vec::with_capacity(data_blocks.len());
-        let mut next_row_group = 0;
-        for block in data_blocks {
-            check_interrupt()?;
-            writer.write(block)?;
-            let row_group_count = writer.flush_row_groups()?;
-            row_group_ranges.push(next_row_group..row_group_count);
-            next_row_group = row_group_count;
-        }
-        let (bytes_written, row_groups) = writer.close()?;
-        if bytes_written > 0 {
-            self.ctx.add_spill_file(path.clone(), bytes_written);
-        }
-        Ok(row_group_ranges
+        let blocks = self.spiller.write(data_blocks.into_iter().map(Ok))?;
+        Ok(blocks
             .into_iter()
-            .map(|range| {
-                MaterializedCtePayload::Spilled(MaterializedCteSpilledPayload {
-                    path: path.clone(),
-                    row_groups: Arc::new(row_groups[range].to_vec()),
-                    schema: schema.clone(),
-                })
-            })
+            .map(MaterializedCtePayload::Spilled)
             .collect())
     }
 
@@ -194,7 +103,7 @@ impl MaterializedCteSink {
             self.spilling_blocks.push(data_block);
 
             if self.spilling_bytes >= self.spill_unit_size()
-                || self.spilling_blocks.len() >= MAX_ROW_GROUPS_PER_FILE
+                || self.spilling_blocks.len() >= MAX_BLOCKS_PER_SPILL
             {
                 self.flush_spilling_blocks()?;
             }
@@ -328,6 +237,7 @@ impl Processor for MaterializedCteSink {
 }
 
 pub struct CTESource {
+    spiller: Spiller,
     receiver: Option<Receiver<MaterializedCtePayload>>,
     output: Arc<OutputPort>,
     scan_progress: Arc<Progress>,
@@ -346,6 +256,7 @@ impl CTESource {
             receiver: Some(receiver),
             output: output_port,
             scan_progress: ctx.get_scan_progress(),
+            spiller: Spiller::create(ctx),
             received_payload: None,
             generated_data: None,
             is_finished: false,
@@ -393,7 +304,11 @@ impl Processor for CTESource {
         if let Some(payload) = self.received_payload.take() {
             let data_block = match payload {
                 MaterializedCtePayload::InMemory(data) => data,
-                MaterializedCtePayload::Spilled(spilled) => spilled.restore()?,
+                MaterializedCtePayload::Spilled(block) => {
+                    self.spiller.read(vec![block])?.read()?.ok_or_else(|| {
+                        ErrorCode::Internal("Failed to restore materialized cte spilled block")
+                    })?
+                }
             };
 
             if !data_block.is_empty() {

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_spill::SpillQuery;
+
 use super::*;
 
 impl TableContextCachePolicy for QueryContext {
@@ -263,6 +265,17 @@ impl TableContextResultCache for QueryContext {
             .session
             .session_ctx
             .update_query_ids_results(query_id, Some(result_cache_key))
+    }
+}
+
+impl SpillQuery for QueryContext {
+    fn spill_prefix(&self) -> String {
+        self.query_id_spill_prefix()
+    }
+
+    fn add_spilled_objects(&self, paths: Vec<String>, bytes: usize) {
+        self.incr_spill_progress(paths.len(), bytes);
+        self.shared.spilled_objects.write().extend(paths);
     }
 }
 

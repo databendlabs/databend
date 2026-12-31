@@ -42,7 +42,6 @@ async-stream = { workspace = true }
 async-trait = { workspace = true }
 backon = { workspace = true }
 base64 = { workspace = true }
-buf-list = { workspace = true }
 bumpalo = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
@@ -80,6 +79,7 @@ databend-common-pipeline = { workspace = true }
 databend-common-pipeline-transforms = { workspace = true }
 databend-common-script = { workspace = true }
 databend-common-settings = { workspace = true }
+databend-common-spill = { workspace = true }
 databend-common-sql = { workspace = true }
 databend-common-statistics = { workspace = true }
 databend-common-storage = { workspace = true }

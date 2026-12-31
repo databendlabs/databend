@@ -91,9 +91,12 @@ impl Interpreter for VacuumTemporaryFilesInterpreter {
             // The share of LIMIT the file vacuum used (not only what it knows it removed).
             let used_limit = handler
                 .do_vacuum_temporary_files(
-                    self.ctx.clone().get_abort_checker(),
                     temporary_files_prefix,
-                    &VacuumTempOptions::VacuumCommand(self.plan.retain, report),
+                    &VacuumTempOptions::VacuumCommand(
+                        self.ctx.clone().get_abort_checker(),
+                        self.plan.retain,
+                        report,
+                    ),
                     self.plan.limit.map(|x| x as usize).unwrap_or(usize::MAX),
                 )
                 .await?;

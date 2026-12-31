@@ -136,7 +136,6 @@ impl IPhysicalPlan for MaterializedCTE {
                 builder.ctx.clone(),
                 input,
                 tx.clone(),
-                &builder.settings,
                 memory_settings.clone(),
             )
         })

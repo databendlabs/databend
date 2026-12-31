@@ -24,6 +24,7 @@ mod http_query;
 mod http_query_context;
 mod http_query_manager;
 mod page_manager;
+mod page_spill;
 mod replay_safety;
 mod result_cache_owner;
 pub mod sized_spsc;

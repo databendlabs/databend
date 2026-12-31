@@ -33,17 +33,16 @@ use super::TransformSortMergeLimit;
 use super::core::RowConverter;
 use super::core::Rows;
 use super::core::algorithm::SortAlgorithm;
-use crate::traits::SortSpiller;
 
 #[allow(clippy::large_enum_variant)]
-enum Inner<A: SortAlgorithm, S: SortSpiller> {
+enum Inner<A: SortAlgorithm> {
     Collect(Vec<DataBlock>),
     Limit(TransformSortMergeLimit<A::Rows>),
-    Spill(Vec<DataBlock>, SortSpill<A, S>),
+    Spill(Vec<DataBlock>, SortSpill<A>),
     None,
 }
 
-pub struct TransformSortCollect<A: SortAlgorithm, S: SortSpiller> {
+pub struct TransformSortCollect<A: SortAlgorithm> {
     name: &'static str,
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
@@ -53,22 +52,20 @@ pub struct TransformSortCollect<A: SortAlgorithm, S: SortSpiller> {
     default_num_merge: usize,
     order_col_converter: Option<<A::Rows as Rows>::Converter>,
 
-    base: Base<S>,
-    inner: Inner<A, S>,
+    base: Base,
+    inner: Inner<A>,
 
     enable_restore_prefetch: bool,
     enable_sort_spill_stream_regroup: bool,
 }
 
-impl<A, S> TransformSortCollect<A, S>
-where
-    A: SortAlgorithm,
-    S: SortSpiller,
+impl<A> TransformSortCollect<A>
+where A: SortAlgorithm
 {
     pub fn new(
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
-        base: Base<S>,
+        base: Base,
         max_block_size: usize,
         default_num_merge: usize,
         sort_limit: bool,
@@ -161,7 +158,7 @@ where
         SortSpillParams::determine(
             bytes,
             rows,
-            ByteSize(self.base.spiller.memory_settings().spill_unit_size as _),
+            ByteSize(self.base.memory_settings.spill_unit_size as _),
             self.enable_restore_prefetch,
             self.enable_sort_spill_stream_regroup,
         )
@@ -198,7 +195,7 @@ where
     }
 
     fn check_spill(&self) -> bool {
-        let memory_settings = self.base.spiller.memory_settings();
+        let memory_settings = &self.base.memory_settings;
         match &self.inner {
             Inner::Limit(limit_sort) => {
                 memory_settings.check_spill()
@@ -233,12 +230,11 @@ where
     }
 }
 
-impl<A, S> Processor for TransformSortCollect<A, S>
+impl<A> Processor for TransformSortCollect<A>
 where
     A: SortAlgorithm + 'static,
     A::Rows: 'static,
     <A::Rows as Rows>::Converter: Send + 'static,
-    S: SortSpiller,
 {
     fn name(&self) -> String {
         self.name.to_string()

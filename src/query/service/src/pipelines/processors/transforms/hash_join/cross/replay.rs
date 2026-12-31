@@ -19,23 +19,24 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
+use databend_common_spill::SpilledBlock;
+
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 
 /// Probe data that every round reads again.
 #[derive(Clone)]
 pub(super) enum ProbeSource {
-    File(SpillMetadata),
+    Blocks(Vec<SpilledBlock>),
     /// Rows without columns, which Parquet cannot store.
     Rows(usize),
 }
 
 #[derive(Default)]
 struct Replay {
-    /// Build files no processor has opened yet.
-    build: VecDeque<SpillMetadata>,
-    /// Build row groups no round has loaded yet, those of opened files included.
-    unread_build_row_groups: usize,
+    /// The build blocks of each spill no processor has taken yet.
+    build: VecDeque<Vec<SpilledBlock>>,
+    /// Build blocks no round has loaded yet, those of taken spills included.
+    unread_build_blocks: usize,
     probe: Vec<ProbeSource>,
     /// The next entry of `probe` to read in this round.
     next_probe: usize,
@@ -47,7 +48,7 @@ struct Replay {
 /// The spill state shared by all processors of one cross join.
 ///
 /// Without keys there is nothing to partition by. The join instead runs in rounds: each round
-/// loads some of the build row groups and probes them with the whole probe side.
+/// loads some of the build blocks and probes them with the whole probe side.
 #[derive(Default)]
 pub struct CrossReplayState {
     spilled: AtomicBool,
@@ -67,10 +68,10 @@ impl CrossReplayState {
         self.spilled.store(true, Ordering::Release);
     }
 
-    pub(super) fn add_build_file(&self, file: SpillMetadata) {
+    pub(super) fn add_build_blocks(&self, blocks: Vec<SpilledBlock>) {
         let mut replay = self.replay();
-        replay.unread_build_row_groups += file.row_groups.len();
-        replay.build.push_back(file);
+        replay.unread_build_blocks += blocks.len();
+        replay.build.push_back(blocks);
     }
 
     pub(super) fn add_probe_source(&self, source: ProbeSource) {
@@ -84,18 +85,18 @@ impl CrossReplayState {
         if replay.rounds == round {
             replay.rounds += 1;
             replay.next_probe = 0;
-            replay.finished = replay.unread_build_row_groups == 0 || replay.probe.is_empty();
+            replay.finished = replay.unread_build_blocks == 0 || replay.probe.is_empty();
             basic_state.reset();
         }
         !replay.finished
     }
 
-    pub(super) fn steal_build_file(&self) -> Option<SpillMetadata> {
+    pub(super) fn steal_build_blocks(&self) -> Option<Vec<SpilledBlock>> {
         self.replay().build.pop_front()
     }
 
-    pub(super) fn finish_build_row_group(&self) {
-        self.replay().unread_build_row_groups -= 1;
+    pub(super) fn finish_build_block(&self) {
+        self.replay().unread_build_blocks -= 1;
     }
 
     pub(super) fn steal_probe_source(&self) -> Option<ProbeSource> {

@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::ThreadTracker;
+use databend_common_base::runtime::TrackingPayload;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
@@ -34,6 +36,7 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextCte;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 
@@ -70,10 +73,19 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
         log::info!("Cleaning temporary files from nodes: {:?}", node_files);
 
         let nodes = node_files.keys().cloned().collect::<Vec<usize>>();
-        let _ = GlobalIORuntime::instance().block_on::<(), ErrorCode, _>(async move {
+        // The task keeps the payload it is spawned with: the one of the query would keep its
+        // memory stat and workload group alive.
+        let _detached = ThreadTracker::tracking(TrackingPayload {
+            query_id: Some(query_ctx.get_id()),
+            warehouse_id: ThreadTracker::warehouse_id().cloned(),
+            capture_log_settings: ThreadTracker::capture_log_settings().cloned(),
+            ..Default::default()
+        });
+        // The query does not wait for it. What is left if the node exits first is still listed in
+        // the spill manifests, for `VACUUM TEMPORARY FILES`.
+        GlobalIORuntime::instance().spawn(async move {
             let vacuumed = handler
                 .do_vacuum_temporary_files(
-                    abort_checker,
                     spill_prefix.clone(),
                     &VacuumTempOptions::QueryHook(nodes, query_id),
                     vacuum_limit as usize,
@@ -83,8 +95,6 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
             if let Err(cause) = &vacuumed {
                 log::warn!("Failed to clean temporary files: {:?}", cause);
             }
-
-            Ok(())
         });
     }
 

@@ -135,15 +135,14 @@ impl TransformFinalAggregate {
 
         let flush_state = PayloadFlushState::default();
 
-        let spiller = AggregateSpiller::try_create(
+        let spiller = AggregateSpiller::create(
             ctx.clone(),
             SPILL_BUCKET_NUM,
-            params.states_schema(),
             // Every final processor buffers the blocks it spills on its own: halve the block
             // bytes to bound the buffers of all of them.
             0,
             params.max_block_bytes / 2,
-        )?;
+        );
 
         Ok(Box::new(TransformFinalAggregate {
             input,
@@ -537,7 +536,7 @@ impl TransformFinalAggregate {
             let task_id = self.next_task_id();
             let rows = chunk
                 .iter()
-                .map(|payload| payload.row_group.num_rows() as usize)
+                .map(|payload| payload.block.num_rows())
                 .sum::<usize>();
             log::info!(
                 "Spill finish emitted task: task_id={}, processor={}, spill_depth={}, bucket={}, payloads={}, rows={}",

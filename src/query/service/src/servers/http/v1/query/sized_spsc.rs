@@ -40,8 +40,8 @@ use tokio::sync::Notify;
 
 use super::blocks_serializer::BlocksCollector;
 use super::blocks_serializer::BlocksSerializer;
-use crate::spillers::read_file;
-use crate::spillers::write_file;
+use super::page_spill::read_page;
+use super::page_spill::write_page;
 
 pub fn sized_spsc(max_size: usize, page_size: usize) -> (SizedChannelSender, SizedChannelReceiver) {
     let chan = Arc::new(SizedChannel::new(max_size, page_size));
@@ -303,7 +303,7 @@ struct SizedChannel {
     /// The storage and the directory for the pages that do not fit in the buffer.
     spill_to: Mutex<Option<(Operator, String)>>,
     /// The client may read them after the query ended, so they are deleted on close.
-    spilled_files: Mutex<Vec<String>>,
+    spilled_objects: Mutex<Vec<String>>,
 }
 
 /// Since when the sender has waited for the receiver to free a full buffer, if it waits now.
@@ -335,7 +335,7 @@ impl SizedChannel {
             is_plan_ready: WatchNotify::new(),
             format_settings: Default::default(),
             spill_to: Default::default(),
-            spilled_files: Default::default(),
+            spilled_objects: Default::default(),
         }
     }
 
@@ -362,7 +362,7 @@ impl SizedChannel {
         );
 
         let path = format!("{dir}/{}", GlobalUniq::unique());
-        if let Err(e) = write_file(&operator, &path, page).await {
+        if let Err(e) = write_page(&operator, &path, page).await {
             log::error!(
                 target: "result-set-spill",
                 "[RESULT-SET-SPILL] Spill failed error={:?}",
@@ -370,9 +370,9 @@ impl SizedChannel {
             );
             return Err(e);
         }
-        self.spilled_files.lock().unwrap().push(path.clone());
+        self.spilled_objects.lock().unwrap().push(path.clone());
         if self.spill_to.lock().unwrap().is_none() {
-            // Closed during the write, so `close` may have missed this file.
+            // Closed during the write, so `close` may have missed this page.
             operator.delete(&path).await?;
         }
         let duration_ms = start_time.elapsed().as_millis();
@@ -433,9 +433,9 @@ impl SizedChannelReceiver {
         }
         let spill_to = self.chan.spill_to.lock().unwrap().take();
         self.chan.notify_on_recv.notify_one();
-        let files = mem::take(&mut *self.chan.spilled_files.lock().unwrap());
+        let objects = mem::take(&mut *self.chan.spilled_objects.lock().unwrap());
         if let Some((operator, _)) = spill_to {
-            operator.delete_iter(files).await?;
+            operator.delete_iter(objects).await?;
         }
         Ok(())
     }
@@ -511,7 +511,7 @@ impl SizedChannelReceiver {
                 );
 
                 let (operator, _) = self.chan.spill_to.lock().unwrap().clone().unwrap();
-                let block = read_file(&operator, &location).await?;
+                let block = read_page(&operator, &location).await?;
                 self.chan
                     .buffer
                     .lock()
@@ -951,7 +951,7 @@ mod tests {
                     .is_ok()
             );
         }
-        write_file(&operator, path, vec![block]).await.unwrap();
+        write_page(&operator, path, vec![block]).await.unwrap();
         *receiver.chan.spill_to.lock().unwrap() = Some((stuck(&operator), dir.clone()));
 
         let mut cancelled_restore = Box::pin(receiver.try_take_page_after_timeout());
@@ -992,7 +992,7 @@ mod tests {
             buffer.stop_send();
         }
         *receiver.chan.format_settings.lock().unwrap() = Some(OutputFormatSettings::default());
-        write_file(&operator, path, vec![block]).await.unwrap();
+        write_page(&operator, path, vec![block]).await.unwrap();
         *receiver.chan.spill_to.lock().unwrap() = Some((stuck(&operator), dir.clone()));
 
         let mut cancelled_restore = Box::pin(receiver.next_page(&Wait::Async));

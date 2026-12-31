@@ -137,6 +137,7 @@ impl CaptureLogSettings {
     }
 }
 
+#[derive(Default)]
 pub struct TrackingPayload {
     pub query_id: Option<String>,
     pub warehouse_id: Option<String>,
