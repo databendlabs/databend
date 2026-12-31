@@ -414,6 +414,38 @@ SELECT count(*) FROM consumer_dropped_db.t
 statement ok
 set sandbox_tenant = 'share_provider_e2e'
 
+# A replacement needs its own grant. The old grant must not shadow it or duplicate the listing.
+statement ok
+CREATE OR REPLACE TABLE dropped_database_provider_e2e.t(id INT)
+
+statement ok
+set sandbox_tenant = 'share_consumer_e2e'
+
+statement error (?s).*(not granted by share|Unknown table).*
+SELECT count(*) FROM consumer_dropped_db.t
+
+statement ok
+set sandbox_tenant = 'share_provider_e2e'
+
+statement ok
+GRANT SELECT ON TABLE dropped_database_provider_e2e.t TO SHARE dropped_database_share_e2e
+
+statement ok
+set sandbox_tenant = 'share_consumer_e2e'
+
+query I
+SELECT count(*) FROM consumer_dropped_db.t
+----
+0
+
+query T
+SHOW TABLES FROM consumer_dropped_db
+----
+t
+
+statement ok
+set sandbox_tenant = 'share_provider_e2e'
+
 statement ok
 DROP DATABASE dropped_database_provider_e2e
 
@@ -517,3 +549,6 @@ DROP CONNECTION IF EXISTS share_conn_replacement_e2e
 
 statement ok
 DROP CONNECTION IF EXISTS share_conn_incompatible_e2e
+
+statement ok
+UNSET (sandbox_tenant, enable_experimental_clone_table)

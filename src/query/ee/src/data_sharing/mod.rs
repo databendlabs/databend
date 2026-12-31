@@ -271,10 +271,9 @@ impl DataSharingHandler for RealDataSharingHandler {
 
     async fn get_shared_table_info(
         &self,
-        meta: ShareMetaStore,
         database: &str,
         context: ShareTableContext,
     ) -> Result<TableInfo> {
-        shared_table::get_shared_table_info(meta, database, context).await
+        shared_table::get_shared_table_info(database, context).await
     }
 }

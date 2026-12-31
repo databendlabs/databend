@@ -147,7 +147,7 @@ impl Database for SharedDatabase {
             .await?;
         Ok(contexts
             .into_iter()
-            .map(|context| context.provider_table)
+            .map(|context| context.provider_table.unpack().0.table_name)
             .collect())
     }
 }
