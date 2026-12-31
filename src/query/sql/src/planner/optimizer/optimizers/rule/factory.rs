@@ -87,7 +87,10 @@ impl RuleFactory {
                 metadata,
                 ctx.get_function_context().clone(),
             ))),
-            RuleID::PushDownFilterScan => Ok(Box::new(RulePushDownFilterScan::new(metadata))),
+            RuleID::PushDownFilterScan => Ok(Box::new(RulePushDownFilterScan::new(
+                metadata,
+                ctx.get_function_context().clone(),
+            ))),
             RuleID::PushDownFilterSort => Ok(Box::new(RulePushDownFilterSort::new())),
             RuleID::PushDownFilterProjectSet => Ok(Box::new(RulePushDownFilterProjectSet::new())),
             RuleID::PushDownFilterAsyncFunction => {
