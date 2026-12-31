@@ -85,6 +85,7 @@ use crate::sessions::TableContextAuthorization;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
+use crate::share::ShareDatabaseBinding;
 use crate::share::share_mgr;
 use crate::sql::plans::Plan;
 
@@ -1127,7 +1128,46 @@ impl PrivilegeAccess {
                 .validate_table_ownership(&source, UserPrivilegeType::Select)
                 .await?;
         }
+        let source = StreamTable::try_from_table(stream.as_ref())?;
+        if let Some(db_id) = source.source_shared_database_id()? {
+            checker
+                .validate_shared_stream_source(catalog.as_ref(), source, db_id)
+                .await?;
+        }
         Ok(stream)
+    }
+
+    // Local SELECT grants cannot establish that the provider still shares this table.
+    // Resolve only the grant, not the storage connection or the FUSE table.
+    async fn validate_shared_stream_source(
+        &self,
+        catalog: &dyn Catalog,
+        stream: &StreamTable,
+        db_id: u64,
+    ) -> Result<()> {
+        let tenant = self.ctx.get_tenant();
+        let name = catalog.get_db_name_by_id(db_id).await?;
+        let db = catalog.get_database(&tenant, &name).await?;
+        let info = db.get_db_info();
+        if info.database_id.db_id != db_id {
+            return Err(ErrorCode::IllegalStream("Shared database was replaced"));
+        }
+        let binding = ShareDatabaseBinding::from_engine_options(&info.meta.engine_options)?;
+        let table = stream.source_table_name(catalog).await?;
+        let grant = share_mgr(&self.ctx)?
+            .resolve_shared_table(&tenant, &binding, &table)
+            .await
+            .map_err(|err| match err.code() {
+                // Unknown share or stale binding. Preserve transient Meta errors.
+                ErrorCode::BAD_ARGUMENTS | ErrorCode::INVALID_OPERATION => {
+                    ErrorCode::IllegalStream("Shared stream source is no longer available")
+                }
+                _ => err,
+            })?;
+        if grant.provider_table_id != stream.source_table_id()? {
+            return Err(ErrorCode::IllegalStream("Shared table was replaced"));
+        }
+        Ok(())
     }
 
     /// Reading a stream reads its base table, so it needs SELECT on that table too: the table the

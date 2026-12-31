@@ -57,7 +57,7 @@ pub(super) async fn rows(session: &Arc<Session>, sql: &str) -> Result<usize> {
     Ok(blocks.iter().map(DataBlock::num_rows).sum())
 }
 
-pub(super) async fn setup() -> anyhow::Result<(TestFixture, Arc<Session>, LocalMetaService)> {
+pub(super) async fn shared_fixture() -> anyhow::Result<(TestFixture, LocalMetaService)> {
     // All query services must use the same metastore for cross-service share transactions.
     // The default empty endpoints create a separate embedded store per MetaStoreProvider.
     let meta = LocalMetaService::new_testing::<DatabendRuntime>("shared-stream").await?;
@@ -68,7 +68,11 @@ pub(super) async fn setup() -> anyhow::Result<(TestFixture, Arc<Session>, LocalM
         .query
         .common
         .internal_enable_sandbox_tenant = true;
-    let fixture = TestFixture::setup_with_custom(setup).await?;
+    Ok((TestFixture::setup_with_custom(setup).await?, meta))
+}
+
+pub(super) async fn setup() -> anyhow::Result<(TestFixture, Arc<Session>, LocalMetaService)> {
+    let (fixture, meta) = Box::pin(shared_fixture()).await?;
     let connection_sql = format!(
         "CREATE CONNECTION share_conn {}",
         MockS3::instance().connection_sql()

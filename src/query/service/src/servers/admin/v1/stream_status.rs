@@ -111,7 +111,9 @@ async fn check_stream_status(
                 if [
                     ErrorCode::PERMISSION_DENIED,
                     ErrorCode::UNKNOWN_DATABASE,
+                    ErrorCode::UNKNOWN_DATABASE_ID,
                     ErrorCode::UNKNOWN_TABLE,
+                    ErrorCode::ILLEGAL_STREAM,
                 ]
                 .contains(&e.code()) =>
             {
