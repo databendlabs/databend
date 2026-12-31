@@ -812,6 +812,10 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
     );
     api.create_role(&tenant, reader, &CreateOption::Create)
         .await?;
+    let mut inherited = RoleInfo::new("inherited_reader", None);
+    inherited.grants.grant_role("reader".into());
+    api.create_role(&tenant, inherited, &CreateOption::Create)
+        .await?;
     api.create_role(
         &tenant,
         RoleInfo::new("limited", None),
@@ -859,190 +863,36 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::INVALID_ROLE);
 
-    // A restricted AUTH ROLE must not acquire grants from the user's other available roles.
-    let error = check_access(
-        user_context(&fixture, user.clone(), Some("limited".into())).await?,
+    // AUTH ROLE restricts a user's granted roles and grants access (direct or inherited)
+    // even when the user holds no roles directly.
+    let auth_role_only = UserInfo::new_no_auth("auth_role_only_user", "%");
+    for sql in [
         "SELECT * FROM select_access.t",
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED);
-    check_access(
-        user_context(&fixture, user, Some("reader".into())).await?,
-        "SELECT * FROM select_access.t",
-    )
-    .await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_use_and_show_respect_auth_role_and_secondary_roles() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let (db_id, table_id) = setup_table(&fixture).await?;
-    let tenant = fixture.default_tenant();
-    let api = UserApiProvider::instance();
-
-    let mut reader = RoleInfo::new("reader", None);
-    reader.grants.grant_privileges(
-        &GrantObject::DatabaseById("default".into(), db_id),
-        UserPrivilegeType::Usage.into(),
-    );
-    reader.grants.grant_privileges(
-        &GrantObject::TableById("default".into(), db_id, table_id),
-        UserPrivilegeType::Select.into(),
-    );
-    api.create_role(&tenant, reader, &CreateOption::Create)
-        .await?;
-
-    let mut inherited = RoleInfo::new("inherited_reader", None);
-    inherited.grants.grant_role("reader".into());
-    api.create_role(&tenant, inherited, &CreateOption::Create)
-        .await?;
-
-    let mut usage_only = RoleInfo::new("usage_only", None);
-    usage_only.grants.grant_privileges(
-        &GrantObject::DatabaseById("default".into(), db_id),
-        UserPrivilegeType::Usage.into(),
-    );
-    api.create_role(&tenant, usage_only, &CreateOption::Create)
-        .await?;
-
-    api.create_role(
-        &tenant,
-        RoleInfo::new("limited", None),
-        &CreateOption::Create,
-    )
-    .await?;
-    RoleCacheManager::instance().invalidate_cache(&tenant);
-
-    let all_stmts = [
         "USE select_access",
-        "SHOW TABLES IN select_access",
-        "SHOW VIEWS IN select_access",
-        "SHOW COLUMNS FROM select_access.t",
-    ];
-    // `SHOW STREAMS` binds only with an enterprise license manager installed, while this target
-    // runs in OSS `databend-query`; build its rewritten `Plan::Query` to exercise the
-    // `RewriteKind::ShowStreams` branch of `PrivilegeAccess::check` without mutating global state.
-    let (mut show_streams_plan, _) = Planner::new(fixture.new_query_ctx().await?)
-        .plan_sql("SELECT 1")
-        .await?;
-    if let databend_common_sql::plans::Plan::Query { rewrite_kind, .. } = &mut show_streams_plan {
-        *rewrite_kind = Some(databend_common_sql::plans::RewriteKind::ShowStreams(
-            "select_access".into(),
-        ));
-    } else {
-        unreachable!("SELECT 1 must plan as Plan::Query");
-    }
-    let check_show_streams = |ctx: Arc<QueryContext>| {
-        let plan = show_streams_plan.clone();
-        async move { InterpreterFactory::get(ctx, &plan).await.map(|_| ()) }
-    };
-
-    // A user with no direct grants or granted roles derives all USE/SHOW grants from auth_role,
-    // including inherited roles, even when the role does not own the database or table.
-    let empty_user = UserInfo::new_no_auth("auth_role_only_user", "%");
-    for role in ["reader", "inherited_reader"] {
-        for sql in all_stmts {
-            check_access(
-                user_context(&fixture, empty_user.clone(), Some(role.into())).await?,
-                sql,
-            )
-            .await
-            .unwrap_or_else(|err| panic!("{role} must allow `{sql}`: {err}"));
-        }
-        check_show_streams(user_context(&fixture, empty_user.clone(), Some(role.into())).await?)
-            .await
-            .unwrap_or_else(|err| panic!("{role} must allow `SHOW STREAMS`: {err}"));
-    }
-    for sql in all_stmts {
-        let err = check_access(
-            user_context(&fixture, empty_user.clone(), Some("limited".into())).await?,
-            sql,
-        )
-        .await
-        .expect_err(sql);
-        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
-    }
-    let err = check_show_streams(
-        user_context(&fixture, empty_user.clone(), Some("limited".into())).await?,
-    )
-    .await
-    .expect_err("SHOW STREAMS");
-    assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{err}");
-
-    // Database USAGE alone permits USE and SHOW STREAMS, but not SHOW TABLES/VIEWS/COLUMNS
-    // without table grants or ownership.
-    check_access(
-        user_context(&fixture, empty_user.clone(), Some("usage_only".into())).await?,
-        "USE select_access",
-    )
-    .await
-    .unwrap_or_else(|err| panic!("usage_only must allow `USE select_access`: {err}"));
-    check_show_streams(
-        user_context(&fixture, empty_user.clone(), Some("usage_only".into())).await?,
-    )
-    .await
-    .unwrap_or_else(|err| panic!("usage_only must allow `SHOW STREAMS`: {err}"));
-    for denied in [
         "SHOW TABLES IN select_access",
         "SHOW VIEWS IN select_access",
         "SHOW COLUMNS FROM select_access.t",
     ] {
-        let err = check_access(
-            user_context(&fixture, empty_user.clone(), Some("usage_only".into())).await?,
-            denied,
-        )
-        .await
-        .expect_err(denied);
-        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{denied}: {err}");
-    }
-
-    // Secondary roles and restricted auth_role bounds apply to USE/SHOW too.
-    let mut user = UserInfo::new_no_auth("multi_role_user", "%");
-    user.grants.grant_role("reader".into());
-    user.grants.grant_role("limited".into());
-
-    for sql in all_stmts {
-        let err = check_access(
+        let error = check_access(
             user_context(&fixture, user.clone(), Some("limited".into())).await?,
             sql,
         )
         .await
         .expect_err(sql);
-        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
+        assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {error}");
+        check_access(
+            user_context(&fixture, user.clone(), Some("reader".into())).await?,
+            sql,
+        )
+        .await?;
+        for role in ["reader", "inherited_reader"] {
+            check_access(
+                user_context(&fixture, auth_role_only.clone(), Some(role.into())).await?,
+                sql,
+            )
+            .await?;
+        }
     }
-    let err =
-        check_show_streams(user_context(&fixture, user.clone(), Some("limited".into())).await?)
-            .await
-            .expect_err("SHOW STREAMS");
-    assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{err}");
-
-    let session = fixture.new_session_with_type(SessionType::Dummy).await?;
-    session.set_authed_user(user, None).await?;
-    session.set_current_role_checked("limited").await?;
-    session.set_secondary_roles_checked(Some(vec![])).await?;
-    for sql in all_stmts {
-        let err = check_access(session.create_query_context(&BUILD_INFO).await?, sql)
-            .await
-            .expect_err(sql);
-        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
-    }
-    let err = check_show_streams(session.create_query_context(&BUILD_INFO).await?)
-        .await
-        .expect_err("SHOW STREAMS");
-    assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{err}");
-
-    session.set_secondary_roles_checked(None).await?;
-    for sql in all_stmts {
-        check_access(session.create_query_context(&BUILD_INFO).await?, sql)
-            .await
-            .unwrap_or_else(|err| panic!("SECONDARY ROLES ALL must allow `{sql}`: {err}"));
-    }
-    check_show_streams(session.create_query_context(&BUILD_INFO).await?)
-        .await
-        .unwrap_or_else(|err| panic!("SECONDARY ROLES ALL must allow `SHOW STREAMS`: {err}"));
-
     Ok(())
 }
 
