@@ -50,6 +50,7 @@ mod push_down_filter_row_dependent;
 mod push_down_filter_window;
 mod push_down_rank_limit_aggregate;
 mod push_down_top_n_union_scan;
+mod reorder_semi_anti_join;
 mod runtime_filter;
 mod selectivity;
 mod selectivity_smoke;

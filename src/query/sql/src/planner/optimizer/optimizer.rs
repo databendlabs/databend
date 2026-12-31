@@ -37,6 +37,7 @@ use crate::optimizer::optimizers::operator::DeduplicateJoinConditionOptimizer;
 use crate::optimizer::optimizers::operator::FoldScalarSubqueryOptimizer;
 use crate::optimizer::optimizers::operator::HeavyHitterAggregateOptimizer;
 use crate::optimizer::optimizers::operator::PullUpFilterOptimizer;
+use crate::optimizer::optimizers::operator::ReorderSemiAntiJoinOptimizer;
 use crate::optimizer::optimizers::operator::RuleNormalizeAggregateOptimizer;
 use crate::optimizer::optimizers::operator::RuleStatsAggregateOptimizer;
 use crate::optimizer::optimizers::operator::RuntimeFilterOptimizer;
@@ -379,6 +380,11 @@ pub(super) async fn query_logical_pipeline(
         .add(SingleToInnerOptimizer::new())
         // Deduplicate join conditions.
         .add(DeduplicateJoinConditionOptimizer::new())
+        // Reorder adjacent semi/anti joins before choosing build sides and runtime filters.
+        .add_if(
+            opt_ctx.get_enable_join_reorder(),
+            ReorderSemiAntiJoinOptimizer::new(opt_ctx.clone()),
+        )
         // Apply join commutativity to further optimize join ordering
         .add_if(
             opt_ctx.get_enable_join_reorder(),
