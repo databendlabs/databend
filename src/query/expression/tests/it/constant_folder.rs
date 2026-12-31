@@ -1039,7 +1039,10 @@ fn test_date_timestamp_comparison_narrowing() {
     )
     .unwrap();
     let folded_nullable = fold_tz(&lt_nullable, Tz::UTC);
-    assert_eq!(folded_nullable.data_type(), &DataType::Boolean.wrap_nullable());
+    assert_eq!(
+        folded_nullable.data_type(),
+        &DataType::Boolean.wrap_nullable()
+    );
     assert!(!folded_nullable.to_string().contains("Timestamp"));
 
     let eq_nullable_noon = check_function(

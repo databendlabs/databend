@@ -90,12 +90,12 @@ impl<Index: ColumnIndex> ConstantFolder<'_, Index> {
                 }))
             }
             NarrowedDateCmp::Compare { op, days } => {
-                let const_type = if call.return_type.is_nullable() && !inner.data_type().is_nullable()
-                {
-                    DataType::Date.wrap_nullable()
-                } else {
-                    DataType::Date
-                };
+                let const_type =
+                    if call.return_type.is_nullable() && !inner.data_type().is_nullable() {
+                        DataType::Date.wrap_nullable()
+                    } else {
+                        DataType::Date
+                    };
                 let date_const = Expr::Constant(Constant {
                     span: None,
                     scalar: Scalar::Date(days),
@@ -365,7 +365,10 @@ mod tests {
             let max_ts = date_to_timestamp_in_tz(DATE_MAX, &tz);
             assert!(min_ts.is_some(), "DATE_MIN failed for {tz}");
             assert!(max_ts.is_some(), "DATE_MAX failed for {tz}");
-            assert!(min_ts.unwrap() < max_ts.unwrap(), "non-ordered bounds for {tz}");
+            assert!(
+                min_ts.unwrap() < max_ts.unwrap(),
+                "non-ordered bounds for {tz}"
+            );
         }
     }
 

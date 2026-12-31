@@ -795,9 +795,8 @@ impl ReadState {
         }
 
         let late_all_true = exact || pre_range == RangeResult::KeepAll;
-        let skip_pre_decode = late_all_true
-            && !self.pre_has_output_or_rf_columns
-            && !self.use_single_prewhere_reader;
+        let skip_pre_decode =
+            late_all_true && !self.pre_has_output_or_rf_columns && !self.use_single_prewhere_reader;
 
         let (mut preread_block, mut retained_only, filter_bitmap, runtime_filter_bitmap) =
             if skip_pre_decode {
@@ -875,7 +874,12 @@ impl ReadState {
                         .runtime_filter(&preread_block, num_rows)?
                         .map(Bitmap::from),
                 };
-                (Some(preread_block), None, filter_bitmap, runtime_filter_bitmap)
+                (
+                    Some(preread_block),
+                    None,
+                    filter_bitmap,
+                    runtime_filter_bitmap,
+                )
             };
 
         let mut bitmap_selection = and_selection(filter_bitmap, runtime_filter_bitmap);
@@ -997,7 +1001,9 @@ impl ReadState {
             self.early_stages
                 .iter()
                 .zip(overrides.early.iter())
-                .all(|(stage, ov)| can_batch(&stage.reader, ov.as_ref().unwrap_or(&stage.column_ids)))
+                .all(|(stage, ov)| {
+                    can_batch(&stage.reader, ov.as_ref().unwrap_or(&stage.column_ids))
+                })
                 && can_batch(&self.pre_reader, pre_ids)
         };
         let can_remain = || can_batch(&self.remain_reader, remain_ids);
@@ -1031,11 +1037,7 @@ impl ReadState {
                 .iter()
                 .zip(overrides.early.iter())
                 .map(|(stage, ov)| {
-                    take_chunks(
-                        chunks,
-                        ov.as_ref().unwrap_or(&stage.column_ids),
-                        shared_ids,
-                    )
+                    take_chunks(chunks, ov.as_ref().unwrap_or(&stage.column_ids), shared_ids)
                 })
                 .collect::<Vec<_>>();
             let pre = take_chunks(chunks, pre_ids, shared_ids);
@@ -1297,8 +1299,7 @@ impl ReadState {
             .collect();
         let pre = ext(&self.pre_reader, &self.pre_column_ids);
         let remain = ext(&self.remain_reader, &self.remain_column_ids);
-        let any_override =
-            early.iter().any(Option::is_some) || pre.is_some() || remain.is_some();
+        let any_override = early.iter().any(Option::is_some) || pre.is_some() || remain.is_some();
         let shared = any_override.then(|| {
             shared_column_ids(
                 [
@@ -1409,8 +1410,8 @@ fn run_unfiltered_stage_batches(
     )?;
     let mut bytes = 0;
     let mut bits = MutableBitmap::with_capacity(part.nums_rows);
-    let mut retained = (!stage.retained_eval_indices.is_empty())
-        .then(|| BlockCoalescer::new(coalesce_rows));
+    let mut retained =
+        (!stage.retained_eval_indices.is_empty()).then(|| BlockCoalescer::new(coalesce_rows));
     while let Some(batch) = batches.next_block() {
         let batch = batch?;
         bytes += block_logical_bytes(&batch);
@@ -1631,8 +1632,7 @@ fn run_early_stages_batched(
         if range == RangeResult::KeepAll {
             if stage.retained_new_indices.is_empty() {
                 total_bytes += chunk_bytes.undecoded();
-                prev_retained =
-                    project_retained_queue(prev_retained, &stage.retained_prev_indices);
+                prev_retained = project_retained_queue(prev_retained, &stage.retained_prev_indices);
                 continue;
             }
             let row_selection = selection
@@ -3376,13 +3376,15 @@ mod tests {
         })
     }
 
+    type StagePlanSummary = (Vec<(Vec<String>, Vec<String>, usize)>, Vec<String>);
+
     /// Per-stage decoded columns, retained columns after each stage, and the columns of the
     /// final `late_filter`.
     fn plan(
         filter: Expr<String>,
         output: &[usize],
         runtime_filter_columns: &[&String],
-    ) -> Option<(Vec<(Vec<String>, Vec<String>, usize)>, Vec<String>)> {
+    ) -> Option<StagePlanSummary> {
         let schema = TableSchema::new(vec![
             TableField::new("a", TableDataType::Number(NumberDataType::Int32)),
             TableField::new("b", TableDataType::Number(NumberDataType::Int32)),
@@ -3451,10 +3453,7 @@ mod tests {
         assert_eq!(
             plan(clauses.clone(), &[2], &[]),
             Some((
-                vec![
-                    (only_a.clone(), vec![], 1),
-                    (only_b.clone(), vec![], 1),
-                ],
+                vec![(only_a.clone(), vec![], 1), (only_b.clone(), vec![], 1),],
                 only_s.clone()
             ))
         );
@@ -3462,10 +3461,7 @@ mod tests {
         assert_eq!(
             plan(nested, &[2], &[]),
             Some((
-                vec![
-                    (only_a.clone(), vec![], 1),
-                    (only_b.clone(), vec![], 1),
-                ],
+                vec![(only_a.clone(), vec![], 1), (only_b.clone(), vec![], 1),],
                 only_s.clone()
             ))
         );
@@ -3475,10 +3471,7 @@ mod tests {
         assert_eq!(
             plan(range_clauses, &[2], &[]),
             Some((
-                vec![
-                    (only_a.clone(), vec![], 2),
-                    (only_b.clone(), vec![], 1),
-                ],
+                vec![(only_a.clone(), vec![], 2), (only_b.clone(), vec![], 1),],
                 only_s.clone()
             ))
         );
@@ -3523,10 +3516,7 @@ mod tests {
         // A new runtime filter column `s` justifies pushing both `a` and `b` into early stages.
         assert_eq!(
             plan(filter(&[a_eq.clone(), b_gt]), &[], &[&"s".to_string()]),
-            Some((
-                vec![(only_a, vec![], 1), (only_b, vec![], 1)],
-                vec![]
-            ))
+            Some((vec![(only_a, vec![], 1), (only_b, vec![], 1)], vec![]))
         );
 
         // The first conjunct already reads every prewhere column: do not reorder.
@@ -3549,10 +3539,7 @@ mod tests {
 
         let schema = Arc::new(TableSchema::new(vec![
             TableField::new("d", TableDataType::Date),
-            TableField::new(
-                "dn",
-                TableDataType::Nullable(Box::new(TableDataType::Date)),
-            ),
+            TableField::new("dn", TableDataType::Nullable(Box::new(TableDataType::Date))),
         ]));
         let func_ctx = FunctionContext::default();
         let make_part = |nums_rows: usize,

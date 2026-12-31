@@ -1433,11 +1433,14 @@ fn test_range_index_date_timestamp_interval_pruning_and_all_true() {
             &[("l_shipdate", Scalar::Date(min_d), Scalar::Date(max_d))],
             &schema,
         );
-        index.fold(&stats, Some(100), None, None, |_| false).unwrap()
+        index
+            .fold(&stats, Some(100), None, None, |_| false)
+            .unwrap()
     };
 
     // TPC-H Q6 shape: `l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01 00:00:00'::timestamp`
-    let q6_date = "l_shipdate >= '1994-01-01'::date and l_shipdate < '1995-01-01 00:00:00'::timestamp";
+    let q6_date =
+        "l_shipdate >= '1994-01-01'::date and l_shipdate < '1995-01-01 00:00:00'::timestamp";
     for tz in ["UTC", "Asia/Shanghai", "America/New_York"] {
         // Interior 1994 block: proven all-true (`Some(true)`).
         assert_eq!(fold_block(q6_date, tz, 8766, 9130), Some(true), "{tz}");

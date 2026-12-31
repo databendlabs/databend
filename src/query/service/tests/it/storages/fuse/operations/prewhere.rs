@@ -981,12 +981,9 @@ async fn test_multistage_prewhere_nulls_empty_all_true_and_condition_cache() -> 
     assert_eq!(v_vals, vec![2, 7]);
 
     // Warm condition cache hit should reuse exact whole entry and produce identical rows.
-    let keys = condition_cache::condition_keys(
-        &prewhere_info,
-        &schema,
-        &ctx.get_function_context()?,
-    )
-    .unwrap();
+    let keys =
+        condition_cache::condition_keys(&prewhere_info, &schema, &ctx.get_function_context()?)
+            .unwrap();
     let cached =
         condition_cache::lookup_condition(&keys, &part).expect("condition cache must be populated");
     let out_warm =
@@ -1200,7 +1197,9 @@ async fn test_multistage_prewhere_batched_sql_end_to_end() -> Result<()> {
 
     let fixture = TestFixture::setup().await?;
     let db = fixture.default_db_name();
-    fixture.execute_command(&format!("CREATE DATABASE {db}")).await?;
+    fixture
+        .execute_command(&format!("CREATE DATABASE {db}"))
+        .await?;
     fixture
         .execute_command(&format!(
             "CREATE TABLE {db}.t (
@@ -1270,8 +1269,14 @@ async fn test_multistage_prewhere_batched_sql_end_to_end() -> Result<()> {
     let explain_text: String = explain_blocks
         .iter()
         .flat_map(|b| {
-            (0..b.num_rows())
-                .map(|r| b.get_by_offset(0).index(r).unwrap().as_string().unwrap().to_string())
+            (0..b.num_rows()).map(|r| {
+                b.get_by_offset(0)
+                    .index(r)
+                    .unwrap()
+                    .as_string()
+                    .unwrap()
+                    .to_string()
+            })
         })
         .collect::<Vec<_>>()
         .join("\n");

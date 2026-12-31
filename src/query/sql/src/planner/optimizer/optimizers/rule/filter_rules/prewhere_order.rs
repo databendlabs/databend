@@ -131,7 +131,11 @@ pub(crate) fn order_prewhere_predicates(
     }
 
     let mut ordered = Vec::with_capacity(
-        ranked.iter().map(|(_, g)| g.predicates.len()).sum::<usize>() + deferred.len(),
+        ranked
+            .iter()
+            .map(|(_, g)| g.predicates.len())
+            .sum::<usize>()
+            + deferred.len(),
     );
     for (_, group) in ranked {
         ordered.extend(group.predicates);
@@ -262,9 +266,13 @@ fn const_string_array_len(expr: &ScalarExpr) -> Option<usize> {
 fn is_plain_fixed_width(expr: &ScalarExpr) -> bool {
     match expr {
         ScalarExpr::BoundColumnRef(col) => fixed_width_byte_size(&col.column.data_type).is_some(),
-        ScalarExpr::ConstantExpr(c) => fixed_width_byte_size(&c.value.as_ref().infer_data_type()).is_some(),
+        ScalarExpr::ConstantExpr(c) => {
+            fixed_width_byte_size(&c.value.as_ref().infer_data_type()).is_some()
+        }
         ScalarExpr::TypedConstantExpr(_, dt) => fixed_width_byte_size(dt).is_some(),
-        ScalarExpr::CastExpr(cast) => is_infallible_fixed_width_cast(cast) && is_plain_fixed_width(&cast.argument),
+        ScalarExpr::CastExpr(cast) => {
+            is_infallible_fixed_width_cast(cast) && is_plain_fixed_width(&cast.argument)
+        }
         _ => false,
     }
 }
@@ -290,7 +298,9 @@ fn is_infallible_fixed_width_cast(cast: &crate::plans::CastExpr) -> bool {
 /// (unwrapping any infallible lossless casts).
 fn plain_fixed_width_column(expr: &ScalarExpr) -> Option<Symbol> {
     match expr {
-        ScalarExpr::BoundColumnRef(col) if fixed_width_byte_size(&col.column.data_type).is_some() => {
+        ScalarExpr::BoundColumnRef(col)
+            if fixed_width_byte_size(&col.column.data_type).is_some() =>
+        {
             Some(col.column.index)
         }
         ScalarExpr::CastExpr(cast) if is_infallible_fixed_width_cast(cast) => {
@@ -322,9 +332,7 @@ fn is_non_null_fixed_width_constant(expr: &ScalarExpr) -> bool {
 fn const_fixed_width_array_len(expr: &ScalarExpr) -> Option<usize> {
     match expr {
         ScalarExpr::ConstantExpr(c) => match &c.value {
-            Scalar::Array(col) => {
-                fixed_width_byte_size(&col.data_type()).map(|_| col.len())
-            }
+            Scalar::Array(col) => fixed_width_byte_size(&col.data_type()).map(|_| col.len()),
             _ => None,
         },
         ScalarExpr::TypedConstantExpr(c, dt) => match (&c.value, dt.remove_nullable()) {
@@ -415,9 +423,7 @@ fn extract_single_column_eq(expr: &ScalarExpr) -> Option<(Symbol, PromotableValu
 /// If `expr` is a simple single-column equality-`OR` list (`col = c1 OR col = c2 ...`),
 /// returns `(col, value_kind, branch_count)`. General disjunctions such as `OR`-of-`AND`s,
 /// range `OR`s, or multi-column `OR`s return `None`.
-fn extract_single_column_eq_or(
-    expr: &ScalarExpr,
-) -> Option<(Symbol, PromotableValueKind, usize)> {
+fn extract_single_column_eq_or(expr: &ScalarExpr) -> Option<(Symbol, PromotableValueKind, usize)> {
     let ScalarExpr::FunctionCall(call) = unwrap_bool_wrapper(expr)? else {
         return None;
     };
@@ -458,7 +464,9 @@ fn is_atomic_fixed_width_predicate(expr: &ScalarExpr) -> bool {
             col.column.data_type.remove_nullable() == DataType::Boolean
         }
         ScalarExpr::FunctionCall(call) => match call.func_name.as_str() {
-            "not" => call.arguments.len() == 1 && is_atomic_fixed_width_predicate(&call.arguments[0]),
+            "not" => {
+                call.arguments.len() == 1 && is_atomic_fixed_width_predicate(&call.arguments[0])
+            }
             "is_not_null" | "is_null" => {
                 call.arguments.len() == 1 && is_plain_fixed_width(&call.arguments[0])
             }
@@ -651,12 +659,8 @@ fn estimate_group_selectivity(
     if !has_rich_stats
         && group.range_column.is_some()
         && !is_point_equality_group(group)
-        && let Some(est) = estimate_range_from_min_max(
-            &group.predicates,
-            &scan_col_stat.basic,
-            num_rows,
-            func_ctx,
-        )
+        && let Some(est) =
+            estimate_range_from_min_max(&group.predicates, &scan_col_stat.basic, num_rows, func_ctx)
     {
         return est;
     }
@@ -821,7 +825,9 @@ fn heuristic_expr_selectivity(expr: &ScalarExpr) -> f64 {
             "not" if call.arguments.len() == 1 => {
                 (1.0 - heuristic_expr_selectivity(&call.arguments[0])).clamp(0.0, 1.0)
             }
-            "is_true" if call.arguments.len() == 1 => heuristic_expr_selectivity(&call.arguments[0]),
+            "is_true" if call.arguments.len() == 1 => {
+                heuristic_expr_selectivity(&call.arguments[0])
+            }
             "is_null" => DEFAULT_IS_NULL_SELECTIVITY,
             "is_not_null" => DEFAULT_IS_NOT_NULL_SELECTIVITY,
             "eq" if call.arguments.len() == 2 => {
@@ -937,7 +943,10 @@ mod tests {
             vec![
                 call(
                     "eq",
-                    vec![shipmode.clone(), const_scalar(Scalar::String("MAIL".to_string()))],
+                    vec![
+                        shipmode.clone(),
+                        const_scalar(Scalar::String("MAIL".to_string())),
+                    ],
                     DataType::Boolean,
                 ),
                 call(
@@ -982,16 +991,13 @@ mod tests {
 
         // Receiptdate interval (4B, 2 bounds) first, then col-vs-col date comparisons
         // in written order, then string predicate last.
-        assert_eq!(
-            ordered,
-            vec![
-                p_receipt_ge,
-                p_receipt_lt,
-                p_commit_lt_receipt,
-                p_ship_lt_commit,
-                p_shipmode,
-            ]
-        );
+        assert_eq!(ordered, vec![
+            p_receipt_ge,
+            p_receipt_lt,
+            p_commit_lt_receipt,
+            p_ship_lt_commit,
+            p_shipmode,
+        ]);
     }
 
     #[test]
@@ -1003,17 +1009,26 @@ mod tests {
 
         let p_qty = call(
             "lt",
-            vec![quantity, const_scalar(Scalar::Number(NumberScalar::Int64(24)))],
+            vec![
+                quantity,
+                const_scalar(Scalar::Number(NumberScalar::Int64(24))),
+            ],
             DataType::Boolean,
         );
         let p_disc_ge = call(
             "gte",
-            vec![discount.clone(), const_scalar(Scalar::Number(NumberScalar::Int64(5)))],
+            vec![
+                discount.clone(),
+                const_scalar(Scalar::Number(NumberScalar::Int64(5))),
+            ],
             DataType::Boolean,
         );
         let p_disc_le = call(
             "lte",
-            vec![discount, const_scalar(Scalar::Number(NumberScalar::Int64(7)))],
+            vec![
+                discount,
+                const_scalar(Scalar::Number(NumberScalar::Int64(7))),
+            ],
             DataType::Boolean,
         );
         let p_date_ge = call(
@@ -1039,16 +1054,13 @@ mod tests {
             &empty_scan(),
             &FunctionContext::default(),
         );
-        assert_eq!(
-            ordered_no_stats,
-            vec![
-                p_date_ge.clone(),
-                p_date_lt.clone(),
-                p_disc_ge.clone(),
-                p_disc_le.clone(),
-                p_qty.clone(),
-            ]
-        );
+        assert_eq!(ordered_no_stats, vec![
+            p_date_ge.clone(),
+            p_date_lt.clone(),
+            p_disc_ge.clone(),
+            p_disc_le.clone(),
+            p_qty.clone(),
+        ]);
 
         // With stats where `l_quantity < 24` is far more selective than `l_shipdate`
         // (e.g. narrow date table [1994-01-01, 1995-01-01], wide quantity [1, 1000]):
@@ -1095,12 +1107,17 @@ mod tests {
                 null_count_lower_bound: false,
             }),
         );
-        let mut scan = Scan::default();
-        scan.statistics = Arc::new(stats);
+        let scan = Scan {
+            statistics: Arc::new(stats),
+            ..Default::default()
+        };
 
         let p_k_lt = call(
             "lt",
-            vec![int64_col, const_scalar(Scalar::Number(NumberScalar::Int64(10)))],
+            vec![
+                int64_col,
+                const_scalar(Scalar::Number(NumberScalar::Int64(10))),
+            ],
             DataType::Boolean,
         );
         let ordered_with_stats = order_prewhere_predicates(
@@ -1122,7 +1139,10 @@ mod tests {
         // `b <> 0 AND 10 / b > 1`: guard `b <> 0` MUST stay before `10 / b > 1`.
         let p_guard = call(
             "noteq",
-            vec![b.clone(), const_scalar(Scalar::Number(NumberScalar::Int32(0)))],
+            vec![
+                b.clone(),
+                const_scalar(Scalar::Number(NumberScalar::Int32(0))),
+            ],
             DataType::Boolean,
         );
         let p_div = call(
@@ -1289,14 +1309,11 @@ mod tests {
             &empty_scan(),
             &FunctionContext::default(),
         );
-        assert_eq!(
-            ordered_no_stats,
-            vec![
-                p_shipinstruct_eq.clone(),
-                p_shipmode_or.clone(),
-                p_qty_compound_or.clone(),
-            ]
-        );
+        assert_eq!(ordered_no_stats, vec![
+            p_shipinstruct_eq.clone(),
+            p_shipmode_or.clone(),
+            p_qty_compound_or.clone(),
+        ]);
 
         // With Fuse min/max-only statistics (no ANALYZE histograms/NDV): same optimal order.
         let mut stats = Statistics {
@@ -1357,8 +1374,10 @@ mod tests {
                 null_count_lower_bound: false,
             }),
         );
-        let mut scan = Scan::default();
-        scan.statistics = Arc::new(stats);
+        let scan = Scan {
+            statistics: Arc::new(stats),
+            ..Default::default()
+        };
 
         let ordered_with_minmax = order_prewhere_predicates(
             vec![
@@ -1369,14 +1388,11 @@ mod tests {
             &scan,
             &FunctionContext::default(),
         );
-        assert_eq!(
-            ordered_with_minmax,
-            vec![
-                p_shipinstruct_eq.clone(),
-                p_shipmode_or,
-                p_qty_compound_or.clone(),
-            ]
-        );
+        assert_eq!(ordered_with_minmax, vec![
+            p_shipinstruct_eq.clone(),
+            p_shipmode_or,
+            p_qty_compound_or.clone(),
+        ]);
 
         // `contains(array_distinct(array(...)), l_shipmode)` form of IN also ranks after `=`.
         let p_shipmode_contains = call(
@@ -1407,10 +1423,11 @@ mod tests {
             &scan,
             &FunctionContext::default(),
         );
-        assert_eq!(
-            ordered_contains,
-            vec![p_shipinstruct_eq, p_shipmode_contains, p_qty_compound_or]
-        );
+        assert_eq!(ordered_contains, vec![
+            p_shipinstruct_eq,
+            p_shipmode_contains,
+            p_qty_compound_or
+        ]);
 
         // General ORs (range-OR, multi-column OR) and large string IN (>8 values) must NOT
         // be promoted ahead of earlier deferred predicates; simple fixed-width eq-OR IS promoted.
@@ -1510,16 +1527,13 @@ mod tests {
             &empty_scan(),
             &FunctionContext::default(),
         );
-        assert_eq!(
-            ordered_disjunctions,
-            vec![
-                p_fixed_eq_or,
-                p_like,
-                p_range_or,
-                p_multi_col_or,
-                p_large_str_in,
-            ]
-        );
+        assert_eq!(ordered_disjunctions, vec![
+            p_fixed_eq_or,
+            p_like,
+            p_range_or,
+            p_multi_col_or,
+            p_large_str_in,
+        ]);
     }
 
     #[test]
