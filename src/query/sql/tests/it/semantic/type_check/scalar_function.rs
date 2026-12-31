@@ -1,6 +1,42 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_column_sensitive_return_type_after_refresh() -> Result<()> {
+    init_testing_globals();
+    let mut context = test_bind_context(ExprContext::Unknown);
+    let byte = DataType::Number(NumberDataType::UInt8).wrap_nullable();
+    add_test_column(&mut context, 7, "idx", byte);
+    add_test_column(&mut context, 8, "v", DataType::Variant);
+    add_test_column(
+        &mut context,
+        9,
+        "amount",
+        DataType::Decimal(databend_common_expression::types::DecimalSize::new_unchecked(15, 2)),
+    );
+    for sql in [
+        "subtract(parse_json('7'), idx)",
+        "minus(v, idx)",
+        "minus(parse_json('7'), to_nullable(to_uint8(number)))",
+        "array_get(NULL, idx)",
+        "array_contains([to_uint8(1)], amount)",
+    ] {
+        let adapter = TestTypeCheckAdapter::new(Settings::create(Tenant::new_literal("default")));
+        let (expr, ty) = resolve_type_check_sql(sql, adapter, &mut context)?;
+        assert_eq!(expr.as_expr()?.data_type(), &ty, "{sql}");
+        if sql == "array_get(NULL, idx)" {
+            assert_eq!(ty, DataType::Null);
+            continue;
+        }
+        let ScalarExpr::FunctionCall(mut call) = expr else {
+            panic!("expected a call: {sql}")
+        };
+        call.refresh_return_type()?;
+        assert_eq!(*call.return_type, ty, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_type_check_scalar_function_rules() -> Result<()> {
     let cases = [
         SqlTestCase {

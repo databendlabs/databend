@@ -24,12 +24,14 @@ use databend_common_exception::Result;
 use itertools::Itertools;
 use smallvec::SmallVec;
 
+use crate::ArgumentShape;
 use crate::AutoCastRules;
 use crate::ColumnIndex;
 use crate::DynamicCastRule;
 use crate::ExprVisitor;
 use crate::FoldRules;
 use crate::FunctionContext;
+use crate::FunctionFamily;
 use crate::Scalar;
 use crate::auto_cast_rules::decimal_auto_cast;
 use crate::auto_cast_rules::is_auto_try_cast;
@@ -101,14 +103,9 @@ pub fn check<Index: ColumnIndex>(
             name,
             args,
             params,
-        } => {
-            let mut args_expr: Vec<_> = args
-                .into_iter()
-                .map(|arg| check(arg, fn_registry))
-                .try_collect()?;
-            normalize_literals(&name, &mut args_expr, fn_registry);
-            check_function(span, &name, &params, args_expr, fn_registry)
-        }
+        } => fn_registry
+            .family(&name)
+            .check_raw(span, &params, args, |_, arg| Ok(ArgumentShape::of(arg))),
         RawExpr::LambdaFunctionCall {
             span,
             name,
@@ -132,6 +129,24 @@ pub fn check<Index: ColumnIndex>(
             }
             .into())
         }
+    }
+}
+
+impl FunctionFamily<'_> {
+    /// Check a raw call over real arguments or the binder's one-level placeholders.
+    pub fn check_raw<I: ColumnIndex>(
+        &self,
+        span: Span,
+        params: &[Scalar],
+        args: impl IntoIterator<Item = RawExpr<I>>,
+        shape: impl Fn(usize, &Expr<I>) -> Result<ArgumentShape>,
+    ) -> Result<Expr<I>> {
+        let mut args: Vec<_> = args
+            .into_iter()
+            .map(|arg| check(arg, self.registry))
+            .try_collect()?;
+        normalize_literals(self.name(), &mut args, self.registry);
+        self.check_with_shapes(span, params, args, shape)
     }
 }
 
@@ -184,7 +199,7 @@ pub fn check_cast<Index: ColumnIndex>(
 
 /// The type that `check_cast` casts a value of `src_type` to, or `None` if it keeps the
 /// value. It depends on the types alone.
-fn cast_type(
+pub fn cast_type(
     span: Span,
     is_try: bool,
     src_type: &DataType,
@@ -466,16 +481,19 @@ pub fn infer_function_return_type<T>(
     name: &str,
     params: &[Scalar],
     argument_types: impl Iterator<Item = T>,
+    shape: impl Fn(usize) -> Result<ArgumentShape>,
     fn_registry: &FunctionRegistry,
 ) -> Result<DataType>
 where
     T: Borrow<DataType>,
 {
     let arguments = argument_types.collect::<SmallVec<[_; 4]>>();
-    let resolved =
-        fn_registry
-            .family(name)
-            .resolve(span, params, arguments.iter().map(Borrow::borrow))?;
+    let resolved = fn_registry.family(name).resolve_with_shapes(
+        span,
+        params,
+        arguments.iter().map(Borrow::borrow),
+        shape,
+    )?;
     Ok(resolved.signature.return_type)
 }
 
@@ -1144,6 +1162,7 @@ mod tests {
                 DataType::Number(NumberDataType::Int16).wrap_nullable(),
             ]
             .iter(),
+            |_| unreachable!("eq only needs types"),
             &registry,
         )
         .unwrap();

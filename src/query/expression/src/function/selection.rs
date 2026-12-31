@@ -42,13 +42,33 @@ type Overload = (FunctionID, Arc<Function>);
 
 /// A borrowed view of a registered family, shared by named and cached calls.
 pub struct FunctionFamily<'a> {
-    registry: &'a FunctionRegistry,
+    pub(crate) registry: &'a FunctionRegistry,
     name: &'a str,
     builtins: &'a [Overload],
     factories: &'a [(FunctionFactory, usize)],
     auto_cast: AutoCastRules<'a>,
     dynamic_cast: &'a [DynamicCastRule],
     preserve_column: bool,
+}
+
+/// Shape after lowering, including dummy columns and excluding identity casts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgumentShape {
+    ColumnFree,
+    ColumnDependent,
+    CastOfColumn,
+}
+
+impl ArgumentShape {
+    pub fn of<I: ColumnIndex>(arg: &Expr<I>) -> Self {
+        if !arg.contains_column_ref() {
+            Self::ColumnFree
+        } else if arg.is_cast() {
+            Self::CastOfColumn
+        } else {
+            Self::ColumnDependent
+        }
+    }
 }
 
 pub struct ResolvedFunction {
@@ -64,13 +84,28 @@ impl FunctionRegistry {
         self.preserve_column.insert(name.to_owned());
     }
 
+    /// The spelling used in the plan, preserving aliases such as `substr`.
+    pub fn registered_name(&self, name: &str) -> Option<&str> {
+        let key = normalized_name(name);
+        let key = key.as_ref();
+        self.funcs
+            .get_key_value(key)
+            .map(|(name, _)| name.as_str())
+            .or_else(|| {
+                self.factories
+                    .get_key_value(key)
+                    .map(|(name, _)| name.as_str())
+            })
+            .or_else(|| {
+                self.aliases
+                    .get_key_value(key)
+                    .map(|(name, _)| name.as_str())
+            })
+    }
+
     pub fn family<'a>(&'a self, name: &'a str) -> FunctionFamily<'a> {
-        let lowercase;
-        let mut key = name;
-        if !name.is_ascii() || name.bytes().any(|b| b.is_ascii_uppercase()) {
-            lowercase = name.to_lowercase();
-            key = &lowercase;
-        }
+        let normalized = normalized_name(name);
+        let mut key = normalized.as_ref();
         while let Some(original) = self.aliases.get(key) {
             key = original;
         }
@@ -91,6 +126,14 @@ impl FunctionRegistry {
             dynamic_cast: self.get_dynamic_cast_rules(name),
             preserve_column: self.preserve_column.contains(name),
         }
+    }
+}
+
+fn normalized_name(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_lowercase())
     }
 }
 
@@ -154,7 +197,7 @@ impl<'a> FunctionFamily<'a> {
         params: &[Scalar],
         types: impl ExactSizeIterator<Item = &'t DataType> + Clone,
     ) -> Result<ResolvedFunction> {
-        self.resolve_among(span, params, types, || None)
+        self.resolve_with_shapes(span, params, types, |_| Ok(ArgumentShape::ColumnDependent))
     }
 
     pub fn check<I: ColumnIndex>(
@@ -162,6 +205,16 @@ impl<'a> FunctionFamily<'a> {
         span: Span,
         params: &[Scalar],
         args: Vec<Expr<I>>,
+    ) -> Result<Expr<I>> {
+        self.check_with_shapes(span, params, args, |_, arg| Ok(ArgumentShape::of(arg)))
+    }
+
+    pub(crate) fn check_with_shapes<I: ColumnIndex>(
+        &self,
+        span: Span,
+        params: &[Scalar],
+        args: Vec<Expr<I>>,
+        shape: impl Fn(usize, &Expr<I>) -> Result<ArgumentShape>,
     ) -> Result<Expr<I>> {
         // Only the first registration can bypass resolution without assuming
         // that the registry has been checked for shadowed signatures.
@@ -189,8 +242,8 @@ impl<'a> FunctionFamily<'a> {
             .into());
         }
         let resolved =
-            self.resolve_among(span, params, args.iter().map(Expr::data_type), || {
-                column_to_preserve(&args)
+            self.resolve_with_shapes(span, params, args.iter().map(Expr::data_type), |i| {
+                shape(i, &args[i])
             })?;
         let signature = resolved.signature;
         Ok(FunctionCall {
@@ -204,12 +257,13 @@ impl<'a> FunctionFamily<'a> {
         .into())
     }
 
-    fn resolve_among<'t>(
+    /// Query shape only when a competing overload could avoid casting a column.
+    pub fn resolve_with_shapes<'t>(
         &self,
         span: Span,
         params: &[Scalar],
         types: impl ExactSizeIterator<Item = &'t DataType> + Clone,
-        preserve: impl FnOnce() -> Option<usize>,
+        shape: impl Fn(usize) -> Result<ArgumentShape>,
     ) -> Result<ResolvedFunction> {
         if self.builtins.is_empty() && self.factories.is_empty() {
             return Err(ErrorCode::UnknownFunction(format!(
@@ -269,7 +323,7 @@ impl<'a> FunctionFamily<'a> {
                 .arg_casts
                 .iter()
                 .any(|cast| cast.dest_type.is_some())
-            && let Some(i) = preserve()
+            && let Some(i) = column_to_preserve(shape(0)?, shape(1)?)
             && checked.arg_casts[i].dest_type.is_some()
         {
             for candidate in candidates {
@@ -291,13 +345,13 @@ impl<'a> FunctionFamily<'a> {
     }
 }
 
-fn column_to_preserve<I: ColumnIndex>(args: &[Expr<I>]) -> Option<usize> {
-    let [left, right] = args else { return None };
+fn column_to_preserve(left: ArgumentShape, right: ArgumentShape) -> Option<usize> {
+    use ArgumentShape::*;
     // An existing top-level cast costs the same for every overload, but
     // does not make the operand column-free.
-    match (left.contains_column_ref(), right.contains_column_ref()) {
-        (true, false) if !left.is_cast() => Some(0),
-        (false, true) if !right.is_cast() => Some(1),
+    match (left, right) {
+        (ColumnDependent, ColumnFree) => Some(0),
+        (ColumnFree, ColumnDependent) => Some(1),
         _ => None,
     }
 }

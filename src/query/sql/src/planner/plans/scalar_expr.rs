@@ -1368,6 +1368,7 @@ fn resolve_return_type(
         func_name,
         params,
         arguments.iter().map(ScalarExpr::data_type),
+        |i| arguments[i].argument_shape(None),
         &BUILTIN_FUNCTIONS,
     )
 }
@@ -2157,6 +2158,42 @@ mod tests {
             func_arg: AsyncFunctionArgument::Sleep,
         });
         assert!(!sleep.depends_on_other_rows());
+    }
+
+    #[test]
+    fn test_column_sensitive_call_matches_lowering() -> Result<()> {
+        let byte = DataType::Number(NumberDataType::UInt8).wrap_nullable();
+        let idx = ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                "idx".into(),
+                Symbol::new(0),
+                Box::new(byte.clone()),
+                Visibility::Visible,
+            )
+            .build(),
+        });
+        let variant = ScalarExpr::ConstantExpr(ConstantExpr {
+            span: None,
+            value: Scalar::default_value(&DataType::Variant),
+        });
+        let mut call = FunctionCall::new(None, "subtract", vec![], vec![variant, idx.clone()])?;
+        assert_stored_type_matches_inferred(&ScalarExpr::FunctionCall(call.clone()));
+        assert_eq!(
+            *call.return_type,
+            DataType::Number(NumberDataType::Int16).wrap_nullable()
+        );
+        for arg in [idx, column_expr(1)] {
+            call.arguments[1] = ScalarExpr::CastExpr(CastExpr {
+                span: None,
+                is_try: false,
+                argument: Box::new(arg),
+                target_type: Box::new(byte.clone()),
+            });
+            call.refresh_return_type()?;
+            assert_stored_type_matches_inferred(&ScalarExpr::FunctionCall(call.clone()));
+        }
+        Ok(())
     }
 
     #[test]

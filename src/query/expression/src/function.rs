@@ -65,6 +65,7 @@ pub mod register;
 pub mod register_comparison;
 pub mod register_vectorize;
 pub(crate) mod selection;
+pub use selection::ArgumentShape;
 pub use selection::FunctionFamily;
 pub use selection::ResolvedFunction;
 pub mod stat_distribution;
