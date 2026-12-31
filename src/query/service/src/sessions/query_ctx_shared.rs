@@ -66,7 +66,6 @@ use databend_common_pipeline::core::PlanProfile;
 use databend_common_settings::Settings;
 use databend_common_sql::QueryLineage;
 use databend_common_storage::DataOperator;
-use databend_common_storage::StorageMetrics;
 use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
@@ -208,7 +207,7 @@ pub struct QueryContextShared {
     pub(super) mem_stat: Arc<RwLock<Option<Arc<MemStat>>>>,
     pub(super) node_memory_usage: Arc<RwLock<HashMap<String, Arc<MemoryUpdater>>>>,
 
-    pub(super) pruned_partitions_stats: Arc<RwLock<HashMap<u32, PartStatistics>>>,
+    pruned_partitions_stats: RwLock<QueryPruningStats>,
 
     /// Object storage IO of this query on this node. Shared with the
     /// `TrackingPayload.io_stats` of the threads executing the query, so the
@@ -263,6 +262,26 @@ pub struct QueryContextShared {
     #[cfg(feature = "python-udf")]
     pub(super) python_udf_workers:
         Mutex<Option<Arc<databend_query_script_udf_support::PythonQueryWorkers>>>,
+}
+
+/// Plan IDs restart for each physical plan in a statement. Only EXPLAIN's
+/// per-plan view is reset between plans; query history covers all of them.
+#[derive(Default)]
+struct QueryPruningStats {
+    by_plan: HashMap<u32, PartStatistics>,
+    scanned: u64,
+    total: u64,
+}
+
+impl QueryPruningStats {
+    fn record(&mut self, id: u32, stats: PartStatistics) {
+        self.scanned += stats.partitions_scanned as u64;
+        self.total += stats.partitions_total as u64;
+        self.by_plan
+            .entry(id)
+            .and_modify(|s| s.merge(&stats))
+            .or_insert(stats);
+    }
 }
 
 impl QueryContextShared {
@@ -343,7 +362,7 @@ impl QueryContextShared {
             warehouse_cache: Arc::new(RwLock::new(None)),
             mem_stat: Arc::new(RwLock::new(None)),
             node_memory_usage: Arc::new(RwLock::new(HashMap::new())),
-            pruned_partitions_stats: Arc::new(RwLock::new(HashMap::new())),
+            pruned_partitions_stats: RwLock::default(),
             local_io_stats: ThreadTracker::io_stats().cloned().unwrap_or_default(),
             remote_io_stats: Default::default(),
             perf_query_token: match ThreadTracker::perf_query_token() {
@@ -496,32 +515,9 @@ impl QueryContextShared {
         self.session.get_secondary_roles()
     }
 
-    /// Get all tables that already attached in this query.
-    pub fn get_tables_refs(&self) -> Vec<Arc<dyn Table>> {
-        let tables = self.tables_refs.lock();
-        tables.values().cloned().collect()
-    }
-
-    /// Data metrics of the whole query.
-    ///
-    /// Byte and cost counters come from the per-query `IoStats` (local node plus
-    /// the latest snapshot of every remote node). Partition counters come from
-    /// the tables attached to this query, which is where pruning records them.
-    /// Partition counters of the tables attached to this context.
-    ///
-    /// Only `partitions_scanned` / `partitions_total` are meaningful here; the
-    /// byte and cost fields of the returned value are not populated. Storage IO
-    /// of the query is accounted per query in `IoStats`, see [`Self::get_io_stats`].
-    pub fn get_data_metrics(&self) -> StorageMetrics {
-        let tables = self.get_tables_refs();
-        // A stream and its ordinary source may expose the same metrics instance.
-        let mut seen = HashSet::new();
-        let table_metrics: Vec<Arc<StorageMetrics>> = tables
-            .iter()
-            .filter_map(|table| table.get_data_metrics())
-            .filter(|metrics| seen.insert(Arc::as_ptr(metrics)))
-            .collect();
-        StorageMetrics::merge(&table_metrics)
+    pub fn partition_counts(&self) -> (u64, u64) {
+        let stats = self.pruned_partitions_stats.read();
+        (stats.scanned, stats.total)
     }
 
     /// The IO counter of this query on this node. Threads executing the query
@@ -1138,28 +1134,21 @@ impl QueryContextShared {
     }
 
     pub fn get_pruned_partitions_stats(&self) -> HashMap<u32, PartStatistics> {
-        self.pruned_partitions_stats.read().clone()
+        self.pruned_partitions_stats.read().by_plan.clone()
     }
 
     pub fn set_pruned_partitions_stats(&self, plan_id: u32, stats: PartStatistics) {
-        self.pruned_partitions_stats
-            .write()
-            .entry(plan_id)
-            .and_modify(|s| s.merge(&stats))
-            .or_insert(stats);
+        self.pruned_partitions_stats.write().record(plan_id, stats);
     }
 
     pub fn clear_pruned_partitions_stats(&self) {
-        self.pruned_partitions_stats.write().clear();
+        self.pruned_partitions_stats.write().by_plan.clear();
     }
 
     pub fn merge_pruned_partitions_stats(&self, other: &HashMap<u32, PartStatistics>) {
         let mut guard = self.pruned_partitions_stats.write();
         for (plan_id, stats) in other.iter() {
-            guard
-                .entry(*plan_id)
-                .and_modify(|s| s.merge(stats))
-                .or_insert_with(|| stats.clone());
+            guard.record(*plan_id, stats.clone());
         }
     }
 
@@ -1255,7 +1244,28 @@ mod tests {
     use databend_common_version::BUILD_INFO;
 
     use super::ErrorCode;
+    use super::PartStatistics;
+    use super::QueryPruningStats;
     use crate::test_kits::TestFixture;
+
+    #[test]
+    fn partition_counts_span_workers_and_reused_plan_ids() {
+        let mut stats = QueryPruningStats::default();
+        let counts = |partitions_scanned, partitions_total| PartStatistics {
+            partitions_scanned,
+            partitions_total,
+            ..Default::default()
+        };
+        stats.record(0, counts(0, 12));
+        stats.record(0, counts(2, 0));
+        stats.record(0, counts(4, 0));
+        assert_eq!(stats.by_plan[&0].partitions_scanned, 6);
+        assert_eq!(stats.by_plan[&0].partitions_total, 12);
+        stats.by_plan.clear();
+        stats.record(0, counts(1, 3));
+        assert_eq!(stats.by_plan[&0].partitions_scanned, 1);
+        assert_eq!((stats.scanned, stats.total), (7, 15));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_kill_preserves_first_concrete_cause() -> anyhow::Result<()> {

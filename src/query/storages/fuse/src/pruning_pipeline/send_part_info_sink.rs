@@ -40,7 +40,6 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::AsyncSink;
 use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_storage::ColumnNodes;
-use databend_common_storage::StorageMetrics;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use parking_lot::Mutex;
@@ -66,7 +65,6 @@ pub struct SendPartState {
     /// the deterministic key, since a later query with the same plan may need
     /// the blocks that were skipped.
     incomplete: AtomicBool,
-    data_metrics: Arc<StorageMetrics>,
 }
 
 impl SendPartState {
@@ -74,11 +72,8 @@ impl SendPartState {
         derterministic_cache_key: Option<String>,
         limit: Option<usize>,
         fuse_pruner: Arc<FusePruner>,
-        data_metrics: Arc<StorageMetrics>,
-        partitions_total: usize,
     ) -> Self {
-        let mut statistics = PartStatistics::default_exact();
-        statistics.partitions_total = partitions_total;
+        let statistics = PartStatistics::default_exact();
         SendPartState {
             cache: Mutex::new(SendPartCache {
                 partitions: Partitions::default(),
@@ -88,7 +83,6 @@ impl SendPartState {
             }),
             limit: AtomicUsize::new(limit.unwrap_or(usize::MAX)),
             incomplete: AtomicBool::new(false),
-            data_metrics,
         }
     }
 
@@ -139,10 +133,6 @@ impl SendPartState {
         }
         // the kind is determined by the push_downs, should be same for all partitions
         send_part_cache.partitions.kind = partitions.kind.clone();
-        self.data_metrics
-            .inc_partitions_total(send_part_cache.statistics.partitions_total as u64);
-        self.data_metrics
-            .inc_partitions_scanned(send_part_cache.statistics.partitions_scanned as u64);
     }
 }
 

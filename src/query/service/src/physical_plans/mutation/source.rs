@@ -122,6 +122,12 @@ impl IPhysicalPlan for MutationSource {
         Ok(MutationSourceFormatter::create(self))
     }
 
+    fn set_pruning_stats(&mut self, stats: &mut HashMap<u32, PartStatistics>) {
+        if let Some(stat) = stats.remove(&self.get_id()) {
+            self.statistics = stat;
+        }
+    }
+
     fn try_find_mutation_source(&self) -> Option<MutationSource> {
         Some(self.clone())
     }
@@ -187,12 +193,14 @@ impl IPhysicalPlan for MutationSource {
                     snapshot_loc: None,
                 });
             }
+            let plan_id = self.get_id();
             if builder.ctx.get_settings().get_enable_prune_pipeline()? {
                 // Prune the segments while the query is running and stream the deletion tasks.
                 let (prune_pipeline, partition_receiver) = table.build_mutation_prune_pipeline(
                     builder.ctx.clone(),
                     self.filters.clone(),
                     segment_locations,
+                    plan_id,
                 )?;
                 builder.pipelines.push(prune_pipeline);
                 Some(partition_receiver)
@@ -207,9 +215,10 @@ impl IPhysicalPlan for MutationSource {
                 };
                 Runtime::with_worker_threads(2, Some("do_mutation_block_pruning".to_string()))?
                     .block_on(async move {
-                        let (_, partitions) = table
+                        let (stats, partitions) = table
                             .do_mutation_block_pruning(ctx.clone(), filters, prune_ctx, true)
                             .await?;
+                        ctx.set_pruned_partitions_stats(plan_id, stats);
                         ctx.set_partitions(partitions)
                     })?;
                 None

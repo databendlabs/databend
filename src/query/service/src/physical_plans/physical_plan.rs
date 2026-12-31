@@ -23,6 +23,7 @@ use std::sync::Arc;
 use databend_common_ast::ast::FormatTreeNode;
 use databend_common_base::runtime::profile::ProfileLabel;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -30,15 +31,19 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::PlanProfile;
 use databend_common_pipeline::core::PlanScope;
 use databend_common_sql::Metadata;
+use databend_common_storages_fuse::FuseBlockPartInfo;
 use dyn_clone::DynClone;
 use serde::Deserializer;
 use serde::Serializer;
 
 use crate::physical_plans::MutationSource;
+use crate::physical_plans::UnionAll;
 use crate::physical_plans::format::FormatContext;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::format::SimplePhysicalFormat;
+use crate::physical_plans::physical_adaptive_topk_count::AdaptiveTopKCount;
 use crate::pipelines::PipelineBuilder;
+use crate::sessions::TableContextPartitionStats;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PhysicalPlanMeta {
@@ -313,10 +318,84 @@ impl<'de> serde::Deserialize<'de> for PhysicalPlan {
     }
 }
 
+// Workers supply the surviving blocks for lazy scans; only the snapshot total
+// is known before pruning. Eager scans already have their final statistics.
+fn planned_stats(stats: &PartStatistics, lazy: bool) -> PartStatistics {
+    if lazy {
+        PartStatistics {
+            partitions_total: stats.partitions_total,
+            ..PartStatistics::default_exact()
+        }
+    } else {
+        stats.clone()
+    }
+}
+
+fn publish_scan_stats(ctx: &dyn TableContextPartitionStats, id: u32, source: &DataSourcePlan) {
+    let first = source.parts.partitions.first().map(|p| p.as_any());
+    let lazy = source.parts.partitions_type() == PartInfoType::LazyLevel;
+    if lazy || first.is_some_and(|p| p.is::<FuseBlockPartInfo>())
+        || source.statistics.pruning_stats != Default::default()
+        // A cached, fully pruned scan has neither parts nor pruning costs.
+        || (first.is_none() && source.statistics.partitions_total > 0)
+    {
+        ctx.set_pruned_partitions_stats(id, planned_stats(&source.statistics, lazy));
+    }
+}
+
 impl PhysicalPlan {
     pub fn new<T: IPhysicalPlan + 'static>(inner: T) -> PhysicalPlan {
         PhysicalPlan {
             inner: Box::new(inner),
+        }
+    }
+
+    /// Publish once on the coordinator, not when building speculative plans.
+    pub(crate) fn publish_pruning_stats(&self, ctx: &dyn TableContextPartitionStats) {
+        self.collect_pruning_stats(ctx, None);
+    }
+
+    // Physical EXPLAIN variants inspect dynamic subtrees once. Only plain
+    // EXPLAIN additionally runs pruning pipelines for the returned scans.
+    pub(crate) fn publish_explain_stats(
+        &self,
+        ctx: &dyn TableContextPartitionStats,
+    ) -> Vec<(u32, &DataSourcePlan)> {
+        let mut sources = vec![];
+        self.collect_pruning_stats(ctx, Some(&mut sources));
+        sources
+    }
+
+    #[recursive::recursive]
+    fn collect_pruning_stats<'a>(
+        &'a self,
+        ctx: &dyn TableContextPartitionStats,
+        mut explain_sources: Option<&mut Vec<(u32, &'a DataSourcePlan)>>,
+    ) {
+        // At runtime these operators schedule their own inputs per attempt.
+        if explain_sources.is_none()
+            && (AdaptiveTopKCount::check_physical_plan(self)
+                || UnionAll::from_physical_plan(self).is_some_and(|u| !u.cte_scan_names.is_empty()))
+        {
+            return;
+        }
+        if let Some(source) = MutationSource::from_physical_plan(self) {
+            let lazy = source.partitions.partitions_type() == PartInfoType::LazyLevel;
+            ctx.set_pruned_partitions_stats(self.get_id(), planned_stats(&source.statistics, lazy));
+            return;
+        }
+        // FuseBlockRead and FusePrune describe the same scan. Count only leaves.
+        let mut children = self.children().peekable();
+        if children.peek().is_none()
+            && let Some(source) = self.try_find_single_data_source()
+        {
+            publish_scan_stats(ctx, self.get_id(), source);
+            if let Some(sources) = explain_sources.as_deref_mut() {
+                sources.push((self.get_id(), source));
+            }
+        }
+        for child in children {
+            child.collect_pruning_stats(ctx, explain_sources.as_deref_mut());
         }
     }
 

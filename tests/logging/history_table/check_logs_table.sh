@@ -60,6 +60,12 @@ check_query_log "basic-4" "$QUERY_ID" "SELECT count(*) FROM system_history.query
 
 check_query_log "basic-6" "$SELECT_QUERY_ID" "SELECT count(*) FROM system_history.access_history WHERE" "1"
 
+check_query_log "partitions-eager" "$SELECT_QUERY_ID" "SELECT count(*) FROM system_history.query_history WHERE scan_partitions = 1 AND total_partitions = 1 AND" "1"
+check_query_log "partitions-pruned" null "SELECT count(DISTINCT query_id) FROM system_history.query_history WHERE query_id IN ($PARTITION_QUERY_IDS) AND scan_partitions = 1 AND total_partitions = 4" "8"
+
+check_query_log "partitions-result-cache" "$CACHE_HIT_ID" "SELECT count(*) FROM system_history.query_history WHERE scan_rows = 0 AND scan_partitions = 0 AND total_partitions = 0 AND" "1"
+check_query_log "partitions-fold-fallback" "$FOLD_FALLBACK_ID" "SELECT count(*) FROM system_history.query_history WHERE scan_partitions = 20 AND total_partitions = 20 AND" "1"
+
 # Access history tests
 check_query_log "basic-7" "$CREATE_QUERY_ID" "SELECT object_modified_by_ddl[0]['object_name'] FROM system_history.access_history WHERE" "default.default.t"
 

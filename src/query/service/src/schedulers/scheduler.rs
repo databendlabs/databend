@@ -56,6 +56,23 @@ const MAX_PLANNING_READ_PARTITIONS: usize = 16;
 const MAX_PLANNING_READ_ROWS: usize = 1_000_000;
 const MAX_PLANNING_READ_BYTES: usize = 64 * 1024 * 1024;
 
+tokio::task_local! {
+    // EXPLAIN PIPELINE builds through the normal interpreter but never starts
+    // the deferred inputs. Nested queries use their own QueryContext.
+    pub(crate) static EXPLAIN_PIPELINE_CTX: Arc<QueryContext>;
+}
+
+fn publish_pipeline_stats(ctx: &Arc<QueryContext>, plan: &PhysicalPlan) {
+    if EXPLAIN_PIPELINE_CTX
+        .try_with(|outer| Arc::ptr_eq(outer, ctx))
+        .unwrap_or(false)
+    {
+        plan.publish_explain_stats(ctx.as_ref());
+    } else {
+        plan.publish_pruning_stats(ctx.as_ref());
+    }
+}
+
 /// Build query pipeline from physical plan.
 /// If plan is distributed plan it will build_distributed_pipeline
 /// else build_local_pipeline.
@@ -103,6 +120,7 @@ pub async fn build_local_pipeline(
     ctx: &Arc<QueryContext>,
     plan: &PhysicalPlan,
 ) -> Result<PipelineBuildResult> {
+    publish_pipeline_stats(ctx, plan);
     let pipeline =
         PipelineBuilder::create(ctx.get_function_context()?, ctx.get_settings(), ctx.clone());
     let mut build_res = pipeline.finalize(plan)?;
@@ -119,6 +137,8 @@ pub async fn build_distributed_pipeline(
     ctx: &Arc<QueryContext>,
     plan: &PhysicalPlan,
 ) -> Result<PipelineBuildResult> {
+    // Count once on the coordinator, before splitting the plan across workers.
+    publish_pipeline_stats(ctx, plan);
     let mut fragments_actions = QueryFragmentsActions::create(ctx.clone());
     for plan in build_broadcast_plans(ctx.as_ref())?
         .iter()

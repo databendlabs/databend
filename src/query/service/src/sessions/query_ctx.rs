@@ -132,7 +132,6 @@ use databend_common_storage::DataOperator;
 use databend_common_storage::FileStatus;
 use databend_common_storage::StageFileInfo;
 use databend_common_storage::StageFilesInfo;
-use databend_common_storage::StorageMetrics;
 use databend_common_storages_basic::RecursiveCteMemoryTable;
 use databend_common_storages_basic::ResultScan;
 use databend_common_storages_fuse::FuseTable;
@@ -562,8 +561,8 @@ impl QueryContext {
         self.shared.pop_warnings()
     }
 
-    pub fn get_data_metrics(&self) -> StorageMetrics {
-        self.shared.get_data_metrics()
+    pub fn partition_counts(&self) -> (u64, u64) {
+        self.shared.partition_counts()
     }
 
     pub fn get_local_io_stats(&self) -> Arc<IoStats> {

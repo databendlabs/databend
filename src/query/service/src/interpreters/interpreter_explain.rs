@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::ExplainKind;
@@ -21,7 +22,6 @@ use databend_common_ast::ast::FormatTreeNode;
 use databend_common_base::runtime::profile::ProfileDesc;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_base::runtime::profile::get_statistics_desc;
-use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -64,6 +64,7 @@ use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::executor::PipelinePullingExecutor;
+use crate::schedulers::EXPLAIN_PIPELINE_CTX;
 use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentsActions;
 use crate::schedulers::build_query_pipeline;
@@ -169,6 +170,7 @@ impl Interpreter for ExplainInterpreter {
                         )?
                         .build_physical_plan(true)
                         .await?;
+                        physical_plan.publish_explain_stats(self.ctx.as_ref());
                         self.explain_physical_plan(&physical_plan, &plan.meta_data, &None)
                             .await?
                     }
@@ -191,6 +193,7 @@ impl Interpreter for ExplainInterpreter {
                     }
                     other => match explain_maintenance_plan(&self.ctx, other).await? {
                         Some(MaintenanceExplain::Physical(physical_plan, metadata)) => {
+                            physical_plan.publish_explain_stats(self.ctx.as_ref());
                             self.explain_physical_plan(&physical_plan, &metadata, &None)
                                 .await?
                         }
@@ -211,6 +214,7 @@ impl Interpreter for ExplainInterpreter {
                         let plan = builder
                             .build_query(s_expr.planned()?, bind_context.column_set())
                             .await?;
+                        plan.publish_explain_stats(self.ctx.as_ref());
 
                         let metadata = metadata.read();
                         let mut context = FormatContext {
@@ -276,7 +280,9 @@ impl Interpreter for ExplainInterpreter {
                             let result = async {
                                 let interpreter =
                                     InterpreterFactory::get(self.ctx.clone(), &self.plan).await?;
-                                interpreter.execute2().await
+                                EXPLAIN_PIPELINE_CTX
+                                    .scope(self.ctx.clone(), interpreter.execute2())
+                                    .await
                             }
                             .await;
                             self.ctx.attach_query_lineage(previous_query_lineage);
@@ -501,14 +507,10 @@ impl ExplainInterpreter {
         metadata: MetadataRef,
         required: ColumnSet,
     ) -> Result<Vec<DataBlock>> {
-        let ctx = self.ctx.clone();
         let plan = PhysicalPlanBuilder::new(metadata.clone(), self.ctx.clone(), true)
             .build_query(&query, required)
             .await?;
-
-        let fragments = Fragmenter::try_create(ctx.clone())?.build_fragment(&plan)?;
-
-        self.format_fragments(ctx, fragments, metadata)
+        self.explain_physical_fragments(plan, metadata).await
     }
 
     async fn explain_physical_fragments(
@@ -516,18 +518,9 @@ impl ExplainInterpreter {
         plan: PhysicalPlan,
         metadata: MetadataRef,
     ) -> Result<Vec<DataBlock>> {
+        plan.publish_explain_stats(self.ctx.as_ref());
         let ctx = self.ctx.clone();
         let fragments = Fragmenter::try_create(ctx.clone())?.build_fragment(&plan)?;
-
-        self.format_fragments(ctx, fragments, metadata)
-    }
-
-    fn format_fragments(
-        &self,
-        ctx: Arc<QueryContext>,
-        fragments: Vec<crate::schedulers::PlanFragment>,
-        metadata: MetadataRef,
-    ) -> Result<Vec<DataBlock>> {
         let mut fragments_actions = QueryFragmentsActions::create(ctx.clone());
 
         for fragment in fragments {
@@ -706,21 +699,8 @@ impl ExplainInterpreter {
             mutation.metadata.clone(),
         )?;
         let plan = interpreter.build_physical_plan(&mutation, true).await?;
-        let fragments = Fragmenter::try_create(self.ctx.clone())?.build_fragment(&plan)?;
-
-        let mut fragments_actions = QueryFragmentsActions::create(self.ctx.clone());
-
-        for fragment in fragments {
-            fragment.get_actions(self.ctx.clone(), &mut fragments_actions)?;
-        }
-
-        let display_string = fragments_actions
-            .display_indent(&mutation.metadata)
-            .to_string();
-
-        let line_split_result = display_string.lines().collect::<Vec<_>>();
-        let formatted_plan = StringType::from_data(line_split_result);
-        Ok(vec![DataBlock::new_from_columns(vec![formatted_plan])])
+        self.explain_physical_fragments(plan, mutation.metadata)
+            .await
     }
 
     async fn inject_pruned_partitions_stats(
@@ -728,12 +708,36 @@ impl ExplainInterpreter {
         plan: &mut PhysicalPlan,
         metadata: &MetadataRef,
     ) -> Result<()> {
-        let mut sources = vec![];
-        plan.get_all_data_source(&mut sources);
+        let sources = plan.publish_explain_stats(self.ctx.as_ref());
         let mut pipelines = vec![];
+        let mut pruned = HashSet::new();
         let max_threads = self.ctx.get_settings().get_max_threads()? as usize;
         for (id, source) in sources {
-            if let Some(mut pipeline) = self.build_prune_pipeline(metadata, &source, id)? {
+            if !source
+                .parts
+                .partitions
+                .first()
+                .is_some_and(|p| p.as_any().is::<FuseLazyPartInfo>())
+            {
+                continue;
+            }
+            let meta = metadata.read();
+            let table = meta.table(source.table_index);
+            let table = table.table();
+            let Some(fuse) = table.as_any().downcast_ref::<FuseTable>() else {
+                continue;
+            };
+            let pipeline = fuse.do_build_prune_pipeline(
+                self.ctx.clone(),
+                source,
+                &mut Pipeline::create(),
+                id,
+            )?;
+            // EXPLAIN consumes statistics only. Drop the receiver so senders cannot block.
+            let _ = fuse.pruned_result_receiver.lock().take();
+            // A cache hit publishes completed stats without a pipeline.
+            pruned.insert(id);
+            if let Some(mut pipeline) = pipeline {
                 pipeline.set_max_threads(max_threads);
                 pipelines.push(pipeline);
             }
@@ -745,41 +749,12 @@ impl ExplainInterpreter {
             self.ctx.set_executor(executor.get_inner())?;
             executor.execute().await?;
         }
-        let mut stat = self.ctx.get_pruned_partitions_stats();
-        if stat.is_empty() {
-            return Ok(());
+        // Total-only accounting records must not overwrite unpruned estimates.
+        if !pruned.is_empty() {
+            let mut stats = self.ctx.get_pruned_partitions_stats();
+            stats.retain(|id, _| pruned.contains(id));
+            plan.set_pruning_stats(&mut stats);
         }
-        plan.set_pruning_stats(&mut stat);
         Ok(())
-    }
-
-    fn build_prune_pipeline(
-        &self,
-        metadata: &MetadataRef,
-        source: &DataSourcePlan,
-        plan_id: u32,
-    ) -> Result<Option<Pipeline>> {
-        let partitions = source.parts.partitions.first();
-        if partitions.is_none_or(|part| part.as_any().downcast_ref::<FuseLazyPartInfo>().is_none())
-        {
-            return Ok(None);
-        }
-        let meta = metadata.read();
-        let table_entry = meta.table(source.table_index);
-        if let Some(fuse_table) = table_entry.table().as_any().downcast_ref::<FuseTable>() {
-            let mut dummy_pipeline = Pipeline::create();
-            let prune_pipeline = fuse_table.do_build_prune_pipeline(
-                self.ctx.clone(),
-                source,
-                &mut dummy_pipeline,
-                plan_id,
-            )?;
-            // For `explain` it doesn't need to receive pruned result,
-            // if we drop the receiver, the sender will receive an error instead of
-            // block to wait for capacity.
-            let _ = fuse_table.pruned_result_receiver.lock().take();
-            return Ok(prune_pipeline);
-        }
-        Ok(None)
     }
 }

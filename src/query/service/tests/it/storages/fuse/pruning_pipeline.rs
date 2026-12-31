@@ -100,7 +100,6 @@ async fn apply_snapshot_pruning(
 
     let mut prune_pipeline = Pipeline::create();
     let (res_tx, res_rx) = async_channel::unbounded();
-    let partitions_total = segment_locs.len();
     fuse_table.prune_segments_with_pipeline(
         fuse_pruner.clone(),
         &mut prune_pipeline,
@@ -109,7 +108,6 @@ async fn apply_snapshot_pruning(
         segment_locs,
         res_tx,
         cache_key,
-        partitions_total,
         plan_id,
     )?;
     prune_pipeline.set_max_threads(1);
@@ -607,6 +605,7 @@ async fn test_lazy_prune_cache_with_runtime_limit_filter() -> anyhow::Result<()>
         .cloned()
         .expect("a cache hit publishes the cached statistics");
     assert_eq!(cached_stats.partitions_scanned, 1);
+    assert_eq!(cached_stats.partitions_total, 0);
     assert_eq!(cached_stats.read_rows, row_per_block);
 
     // Case 2: a LIMIT filter that has already fired: pruning stops early, the
