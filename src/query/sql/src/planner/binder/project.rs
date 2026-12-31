@@ -560,8 +560,6 @@ impl Binder {
         let mut column_ids = Vec::new();
         let mut column_names = Vec::new();
 
-        let mut adds = 0;
-
         for column_binding in input_context.all_column_bindings() {
             if column_binding.visibility != Visibility::Visible {
                 continue;
@@ -608,7 +606,6 @@ impl Binder {
                 column_names.push(column_binding.column_name.clone())
             } else {
                 output.push(self.build_star_column(span, input_context, column_binding.clone())?);
-                adds += 1;
             }
         }
 
@@ -688,8 +685,6 @@ impl Binder {
                         }
                     }
 
-                    adds += new_column_idx.len();
-
                     for column_binding in input_context
                         .all_column_bindings()
                         .iter()
@@ -710,10 +705,6 @@ impl Binder {
                     .set_span(span));
                 }
             }
-        }
-
-        if adds == 0 {
-            return Err(ErrorCode::SemanticError("SELECT with no columns"));
         }
 
         Ok(())

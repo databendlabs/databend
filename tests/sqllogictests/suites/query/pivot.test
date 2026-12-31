@@ -559,8 +559,93 @@ ORDER BY id;
 1 10 20
 2 30 40
 
+# Issue #21564: PIVOT without grouping columns (only pivot and aggregate columns in source)
+statement ok
+CREATE OR REPLACE TABLE pv2(k STRING, v INT);
+
+statement ok
+INSERT INTO pv2 VALUES ('a', 1), ('b', 2), ('a', 3);
+
+query II
+SELECT * FROM pv2 PIVOT (sum(v) FOR k IN ('a', 'b'));
+----
+4 2
+
+query II
+SELECT b, a FROM pv2 PIVOT (sum(v) FOR k IN ('a', 'b')) WHERE a = 4;
+----
+2 4
+
+query III
+SELECT * FROM pv2 PIVOT (sum(v) FOR k IN ('a', 'b', 'c'));
+----
+4 2 NULL
+
+query III
+SELECT * FROM pv2 PIVOT (count(v) FOR k IN ('a', 'b', 'c'));
+----
+2 1 0
+
+query II
+SELECT * FROM (SELECT k, v FROM pv2) PIVOT (sum(v) FOR k IN ('a', 'b'));
+----
+4 2
+
+query II
+WITH cte_pv2 AS (SELECT k, v FROM pv2)
+SELECT * FROM cte_pv2 PIVOT (sum(v) FOR k IN ('a', 'b'));
+----
+4 2
+
+query II
+SELECT * FROM pv2 PIVOT (sum(v) FOR k IN (SELECT DISTINCT k FROM pv2));
+----
+4 2
+
+query II
+SELECT * FROM pv2 PIVOT (sum(v) FOR k IN (ANY ORDER BY k));
+----
+4 2
+
+statement error 1065
+SELECT * FROM pv2 PIVOT (sum(v) FOR k IN (SELECT k FROM pv2 WHERE 1 = 0));
+
+statement ok
+CREATE OR REPLACE TABLE pv2_empty(k STRING, v INT);
+
+query II
+SELECT * FROM pv2_empty PIVOT (sum(v) FOR k IN ('a', 'b'));
+----
+NULL NULL
+
+query II
+SELECT * FROM pv2_empty PIVOT (count(v) FOR k IN ('a', 'b'));
+----
+0 0
+
+# Single-column source where the aggregated column is also the pivot column
+statement ok
+CREATE OR REPLACE TABLE pv1(k STRING);
+
+statement ok
+INSERT INTO pv1 VALUES ('a'), ('b'), ('a');
+
+query II
+SELECT * FROM pv1 PIVOT (count(k) FOR k IN ('a', 'b'));
+----
+2 1
+
 statement ok
 drop table monthly_sales;
+
+statement ok
+drop table pv2;
+
+statement ok
+drop table pv2_empty;
+
+statement ok
+drop table pv1;
 
 statement ok
 drop table test_table;

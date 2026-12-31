@@ -86,6 +86,18 @@ statement error 1065
 select db.t.* exclude (id, c1) from db.t
 
 
+query I
+select * exclude (id, c1), 1 from db.t
+----
+1
+
+
+query I
+select db.t.* exclude (id, c1), 1 from db.t
+----
+1
+
+
 query ?
 select c.* exclude (id) from db.t as c
 ----

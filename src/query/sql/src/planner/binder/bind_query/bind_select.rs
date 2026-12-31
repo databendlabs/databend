@@ -382,12 +382,11 @@ impl Binder {
         // whether allow rewrite virtual column and pushdown
         bind_context.allow_virtual_column = self.is_virtual_column_rewrite_enabled();
 
-        let mut rewriter =
-            SelectRewriter::new(self.name_resolution_ctx.unquoted_ident_case_sensitive)
-                .with_subquery_executor(
-                    self.subquery_executor.clone(),
-                    self.definition_scope.clone(),
-                );
+        let mut rewriter = SelectRewriter::new(self.name_resolution_ctx.clone())
+            .with_subquery_executor(
+                self.subquery_executor.clone(),
+                self.definition_scope.clone(),
+            );
         let new_stmt = rewriter.rewrite(stmt)?;
         let stmt = new_stmt.as_ref().unwrap_or(stmt);
 
@@ -494,6 +493,7 @@ struct SelectRewriter {
     /// Where the rewritten statement was written. Subqueries run by the
     /// rewriter are separate statements and must bind in this scope.
     definition_scope: DefinitionScope,
+    name_resolution_ctx: NameResolutionContext,
 }
 
 // helper functions to SelectRewriter
@@ -562,11 +562,12 @@ impl SelectRewriter {
 }
 
 impl SelectRewriter {
-    fn new(_is_unquoted_ident_case_sensitive: bool) -> Self {
+    fn new(name_resolution_ctx: NameResolutionContext) -> Self {
         SelectRewriter {
             new_stmt: None,
             subquery_executor: None,
             definition_scope: DefinitionScope::session(),
+            name_resolution_ctx,
         }
     }
 
@@ -620,6 +621,10 @@ impl SelectRewriter {
             })
             .collect::<Result<Vec<_>>>()?;
         exclude_columns.push(pivot.value_column.clone());
+        let mut seen_excludes = HashSet::new();
+        exclude_columns.retain(|ident| {
+            seen_excludes.insert(self.name_resolution_ctx.normalize_identifier(ident).name)
+        });
         let mut star_target = SelectTarget::StarColumns {
             qualified: vec![Indirection::Star(None)],
             column_filter: None,
