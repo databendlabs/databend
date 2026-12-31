@@ -22,9 +22,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
+use databend_common_expression::ICEBERG_ROW_ID_COLUMN_ID;
 use databend_common_expression::RemoteExpr;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::binder::MutationStrategy;
@@ -33,6 +35,7 @@ use databend_common_sql::plans::SourceLazyTable;
 use databend_common_storages_iceberg::IcebergRowDeltaSink;
 use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_iceberg::TransformIcebergRowIdPack;
+use databend_common_storages_iceberg::append_iceberg_row_id_write_field;
 use databend_common_storages_parquet::extract_row_id_file_paths;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
@@ -62,6 +65,8 @@ pub struct IcebergMutation {
     pub target_table_index: usize,
     pub need_match: bool,
     pub table_meta_timestamps: TableMetaTimestamps,
+    #[serde(default)]
+    pub preserve_iceberg_row_id: bool,
 }
 
 #[typetag::serde]
@@ -107,6 +112,7 @@ impl IPhysicalPlan for IcebergMutation {
             target_table_index: self.target_table_index,
             need_match: self.need_match,
             table_meta_timestamps: self.table_meta_timestamps,
+            preserve_iceberg_row_id: self.preserve_iceberg_row_id,
         })
     }
 
@@ -120,11 +126,12 @@ impl IPhysicalPlan for IcebergMutation {
         let data_start = usize::from(self.need_match);
         let output_len = builder.main_pipeline.output_len();
         if data_start < output_len {
-            builder.build_mutation_append(
+            builder.build_iceberg_mutation_append(
                 &tbl,
                 data_start..output_len,
                 &self.unmatched,
                 self.table_meta_timestamps,
+                self.preserve_iceberg_row_id,
             )?;
         }
         if !self.need_match {
@@ -285,24 +292,55 @@ impl PhysicalPlanBuilder {
             MutationStrategy::Direct => {}
         }
 
+        let has_matched_update = !matches!(mutation.strategy, MutationStrategy::NotMatchedOnly)
+            && mutation
+                .matched_evaluators
+                .iter()
+                .any(|ev| ev.update.is_some());
+        let preserve_iceberg_row_id =
+            has_matched_update && iceberg_table.preserves_iceberg_row_id_on_update();
+
+        let base_schema = iceberg_table.schema_with_stream();
+        let write_schema = if preserve_iceberg_row_id {
+            Arc::new(append_iceberg_row_id_write_field(base_schema.as_ref()))
+        } else {
+            base_schema.clone()
+        };
+
         let mut field_index_of_input_schema = HashMap::<FieldIndex, usize>::new();
-        if mutation
-            .matched_evaluators
-            .iter()
-            .any(|ev| ev.update.is_some())
-        {
+        if has_matched_update {
             for (&field_index, &symbol) in &mutation.target_field_symbols {
                 if let Ok(offset) = matched_schema.index_of(&symbol.to_string()) {
                     field_index_of_input_schema.insert(field_index, offset);
                 }
             }
+            if preserve_iceberg_row_id {
+                let row_id_sym = mutation
+                    .metadata
+                    .read()
+                    .internal_column_index(mutation.target_table_index, ICEBERG_ROW_ID_COLUMN_ID)
+                    .ok_or_else(|| {
+                        ErrorCode::Internal(
+                            "Missing bound `_iceberg_row_id` column for Iceberg v3 UPDATE/MERGE"
+                                .to_string(),
+                        )
+                    })?;
+                let row_id_col_offset =
+                    matched_schema
+                        .index_of(&row_id_sym.to_string())
+                        .map_err(|_| {
+                            ErrorCode::Internal(format!(
+                                "Missing `_iceberg_row_id` symbol {row_id_sym} in matched schema"
+                            ))
+                        })?;
+                field_index_of_input_schema.insert(base_schema.fields().len(), row_id_col_offset);
+            }
         }
 
-        let schema_with_stream = iceberg_table.schema_with_stream();
         let unmatched =
             self.compile_unmatched_exprs(&mutation.unmatched_evaluators, &unmatched_schema)?;
         let matched = self.compile_matched_exprs(
-            schema_with_stream.as_ref(),
+            write_schema.as_ref(),
             &mutation.matched_evaluators,
             &field_index_of_input_schema,
             &matched_schema,
@@ -323,6 +361,7 @@ impl PhysicalPlanBuilder {
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: mutation.target_table_index,
             direct_update_without_predicate,
+            preserve_iceberg_row_id,
         });
 
         plan = PhysicalPlan::new(MutationOrganize {
@@ -341,6 +380,7 @@ impl PhysicalPlanBuilder {
             need_match,
             meta: PhysicalPlanMeta::new("IcebergMutation"),
             table_meta_timestamps: mutation_build_info.table_meta_timestamps,
+            preserve_iceberg_row_id,
         });
 
         if mutation.distributed {

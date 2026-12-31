@@ -35,6 +35,8 @@ use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
+use databend_common_storages_iceberg::IcebergTable;
+use databend_common_storages_iceberg::append_iceberg_row_id_write_field;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::pipelines::PipelineBuilder;
@@ -66,12 +68,12 @@ impl PipelineBuilder {
         let ctx = self.ctx.clone();
         let Ok(table) = FuseTable::try_from_table(tbl.as_ref()) else {
             return self.main_pipeline.build_on_outputs(outputs, |pipeline| {
-                fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched)?;
+                fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched, false)?;
                 tbl.append_data(ctx.clone(), pipeline, table_meta_timestamps)
             });
         };
         self.main_pipeline.build_on_outputs(outputs, |pipeline| {
-            fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched)?;
+            fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched, false)?;
 
             let stored_schema: DataSchemaRef = Arc::new(DataSchema::from(
                 &table.schema_with_stream().remove_virtual_computed_fields(),
@@ -119,6 +121,32 @@ impl PipelineBuilder {
             })
         })
     }
+
+    pub(crate) fn build_iceberg_mutation_append(
+        &mut self,
+        tbl: &Arc<dyn Table>,
+        outputs: Range<usize>,
+        unmatched: &UnMatchedExprs,
+        table_meta_timestamps: TableMetaTimestamps,
+        preserve_iceberg_row_id: bool,
+    ) -> Result<()> {
+        let ctx = self.ctx.clone();
+        let iceberg_table = IcebergTable::try_from_table(tbl.as_ref())?;
+        self.main_pipeline.build_on_outputs(outputs, |pipeline| {
+            fill_mutation_append_columns(
+                ctx.clone(),
+                pipeline,
+                tbl,
+                unmatched,
+                preserve_iceberg_row_id,
+            )?;
+            if preserve_iceberg_row_id {
+                iceberg_table.append_data_with_row_lineage(ctx.clone(), pipeline, true)
+            } else {
+                tbl.append_data(ctx.clone(), pipeline, table_meta_timestamps)
+            }
+        })
+    }
 }
 
 /// Fills the default and stored computed columns of the rows of `pipeline`, see
@@ -128,8 +156,14 @@ fn fill_mutation_append_columns(
     pipeline: &mut Pipeline,
     tbl: &Arc<dyn Table>,
     unmatched: &UnMatchedExprs,
+    preserve_iceberg_row_id: bool,
 ) -> Result<()> {
-    let schema_with_stream = tbl.schema_with_stream();
+    let base_schema = tbl.schema_with_stream();
+    let schema_with_stream = if preserve_iceberg_row_id {
+        Arc::new(append_iceberg_row_id_write_field(base_schema.as_ref()))
+    } else {
+        base_schema
+    };
     let default_schema: DataSchemaRef =
         Arc::new((&schema_with_stream.remove_computed_fields()).into());
 

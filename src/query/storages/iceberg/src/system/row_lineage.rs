@@ -23,6 +23,7 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use chrono::DateTime;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfo;
@@ -265,95 +266,100 @@ impl AsyncSource for IcebergRowLineageSource {
         }
         self.is_finished = true;
 
-        let tbl = self
-            .ctx
-            .get_table(&self.catalog, &self.database, &self.table)
-            .await?;
-        let ice_tbl = IcebergTable::try_from_table(tbl.as_ref())?;
-        let meta = ice_tbl.table.metadata();
-        let format_ver = format_version_number(meta.format_version());
-        let next_row_id = i64::try_from(meta.next_row_id()).unwrap_or(i64::MAX);
+        let ctx = self.ctx.clone();
+        let catalog = self.catalog.clone();
+        let database = self.database.clone();
+        let table = self.table.clone();
 
-        let Some(snapshot) = meta.current_snapshot() else {
-            return Ok(None);
-        };
-        let manifest_list = snapshot
-            .load_manifest_list(ice_tbl.table.file_io(), meta)
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?;
+        GlobalQueryRuntime::run("IcebergRowLineageSource::generate", async move {
+            let tbl = ctx.get_table(&catalog, &database, &table).await?;
+            let ice_tbl = IcebergTable::try_from_table(tbl.as_ref())?;
+            let meta = ice_tbl.table.metadata();
+            let format_ver = format_version_number(meta.format_version());
+            let next_row_id = i64::try_from(meta.next_row_id()).unwrap_or(i64::MAX);
 
-        let mut delete_index = SnapshotDeleteIndex::default();
-        let mut data_entries: Vec<(String, i64, Option<i64>, i64)> = Vec::new();
-
-        for mf in manifest_list.entries() {
-            let manifest = mf
-                .load_manifest(ice_tbl.table.file_io())
+            let Some(snapshot) = meta.current_snapshot() else {
+                return Ok(None);
+            };
+            let manifest_list = snapshot
+                .load_manifest_list(ice_tbl.table.file_io(), meta)
                 .await
-                .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
-            let lineage = resolve_manifest_entries_lineage(mf, manifest.entries());
-            for (entry, resolved) in manifest.entries().iter().zip(lineage) {
-                let Some((first_row_id, data_seq)) = resolved else {
-                    continue;
-                };
-                if mf.content == ManifestContentType::Deletes
-                    || entry.content_type() != DataContentType::Data
-                {
-                    delete_index.insert_delete_file(
-                        meta,
-                        mf.partition_spec_id,
-                        data_seq,
-                        entry.data_file(),
-                    )?;
-                } else {
-                    data_entries.push((
-                        entry.file_path().to_string(),
-                        entry.record_count() as i64,
-                        first_row_id,
-                        data_seq,
-                    ));
+                .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?;
+
+            let mut delete_index = SnapshotDeleteIndex::default();
+            let mut data_entries: Vec<(String, i64, Option<i64>, i64)> = Vec::new();
+
+            for mf in manifest_list.entries() {
+                let manifest = mf
+                    .load_manifest(ice_tbl.table.file_io())
+                    .await
+                    .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
+                let lineage = resolve_manifest_entries_lineage(mf, manifest.entries());
+                for (entry, resolved) in manifest.entries().iter().zip(lineage) {
+                    let Some((first_row_id, data_seq)) = resolved else {
+                        continue;
+                    };
+                    if mf.content == ManifestContentType::Deletes
+                        || entry.content_type() != DataContentType::Data
+                    {
+                        delete_index.insert_delete_file(
+                            meta,
+                            mf.partition_spec_id,
+                            data_seq,
+                            entry.data_file(),
+                        )?;
+                    } else {
+                        data_entries.push((
+                            entry.file_path().to_string(),
+                            entry.record_count() as i64,
+                            first_row_id,
+                            data_seq,
+                        ));
+                    }
                 }
             }
-        }
 
-        if data_entries.is_empty() {
-            return Ok(None);
-        }
+            if data_entries.is_empty() {
+                return Ok(None);
+            }
 
-        let mut rows: Vec<LineageRow> = data_entries
-            .into_iter()
-            .map(|(file_path, record_count, first_row_id, data_seq)| {
-                let dv = delete_index.active_deletion_vector_for_file(&file_path, data_seq);
-                LineageRow {
-                    file_path,
-                    record_count,
-                    first_row_id,
-                    data_sequence_number: Some(data_seq),
-                    dv_path: dv.as_ref().map(|d| d.puffin_path.clone()),
-                    dv_offset: dv.as_ref().map(|d| d.content_offset as i64),
-                    dv_size: dv.as_ref().map(|d| d.content_size_in_bytes as i64),
-                    deleted_rows: dv.as_ref().map_or(0, |d| d.deleted_rows as i64),
-                }
-            })
-            .collect();
-        rows.sort_unstable_by(|a, b| a.file_path.cmp(&b.file_path));
+            let mut rows: Vec<LineageRow> = data_entries
+                .into_iter()
+                .map(|(file_path, record_count, first_row_id, data_seq)| {
+                    let dv = delete_index.active_deletion_vector_for_file(&file_path, data_seq);
+                    LineageRow {
+                        file_path,
+                        record_count,
+                        first_row_id,
+                        data_sequence_number: Some(data_seq),
+                        dv_path: dv.as_ref().map(|d| d.puffin_path.clone()),
+                        dv_offset: dv.as_ref().map(|d| d.content_offset as i64),
+                        dv_size: dv.as_ref().map(|d| d.content_size_in_bytes as i64),
+                        deleted_rows: dv.as_ref().map_or(0, |d| d.deleted_rows as i64),
+                    }
+                })
+                .collect();
+            rows.sort_unstable_by(|a, b| a.file_path.cmp(&b.file_path));
 
-        let n = rows.len();
-        let block = DataBlock::new_from_columns(vec![
-            Int32Type::from_data(vec![format_ver; n]),
-            Int64Type::from_data(vec![next_row_id; n]),
-            StringType::from_data(
-                rows.iter()
-                    .map(|r| r.file_path.as_str())
-                    .collect::<Vec<_>>(),
-            ),
-            Int64Type::from_data(rows.iter().map(|r| r.record_count).collect::<Vec<_>>()),
-            Int64Type::from_opt_data(rows.iter().map(|r| r.first_row_id)),
-            Int64Type::from_opt_data(rows.iter().map(|r| r.data_sequence_number)),
-            StringType::from_opt_data(rows.iter().map(|r| r.dv_path.as_deref())),
-            Int64Type::from_opt_data(rows.iter().map(|r| r.dv_offset)),
-            Int64Type::from_opt_data(rows.iter().map(|r| r.dv_size)),
-            Int64Type::from_data(rows.iter().map(|r| r.deleted_rows).collect::<Vec<_>>()),
-        ]);
-        Ok(Some(block))
+            let n = rows.len();
+            let block = DataBlock::new_from_columns(vec![
+                Int32Type::from_data(vec![format_ver; n]),
+                Int64Type::from_data(vec![next_row_id; n]),
+                StringType::from_data(
+                    rows.iter()
+                        .map(|r| r.file_path.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                Int64Type::from_data(rows.iter().map(|r| r.record_count).collect::<Vec<_>>()),
+                Int64Type::from_opt_data(rows.iter().map(|r| r.first_row_id)),
+                Int64Type::from_opt_data(rows.iter().map(|r| r.data_sequence_number)),
+                StringType::from_opt_data(rows.iter().map(|r| r.dv_path.as_deref())),
+                Int64Type::from_opt_data(rows.iter().map(|r| r.dv_offset)),
+                Int64Type::from_opt_data(rows.iter().map(|r| r.dv_size)),
+                Int64Type::from_data(rows.iter().map(|r| r.deleted_rows).collect::<Vec<_>>()),
+            ]);
+            Ok(Some(block))
+        })
+        .await
     }
 }

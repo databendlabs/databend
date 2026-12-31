@@ -43,6 +43,7 @@ use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::TimeUnit;
 use databend_common_ast::ast::Expr as AstExpr;
 use databend_common_ast::ast::Literal as AstLiteral;
+use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
@@ -53,6 +54,7 @@ use databend_common_expression::Constant;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::ICEBERG_ROW_ID_COL_NAME;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -68,6 +70,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::i256;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_storages_parquet::ICEBERG_PHYSICAL_ROW_ID_FIELD_ID;
 use databend_common_storages_parquet::parquet_variant_struct_field;
 use iceberg::spec::FormatVersion;
 use iceberg::spec::ListType;
@@ -204,10 +207,17 @@ pub fn iceberg_schema_to_databend_fields(schema: &IcebergSchema) -> Result<Vec<T
             ))
         })?;
         let mut tf = TableField::new_from_column_id(&field.name, dt, col_id);
-        if let Some(write_default) = &field.write_default
-            && let Some(sql_expr) =
-                iceberg_literal_to_sql_default_expr(write_default, field.field_type.as_ref())
-        {
+        if let Some(write_default) = &field.write_default {
+            let sql_expr = iceberg_literal_to_sql_default_expr(
+                write_default,
+                field.field_type.as_ref(),
+            )
+            .ok_or_else(|| {
+                ErrorCode::TableEngineNotSupported(format!(
+                    "Unsupported Iceberg v3 write-default literal {:?} on column '{}' of type {}",
+                    write_default, field.name, field.field_type
+                ))
+            })?;
             tf.default_expr = Some(sql_expr);
         }
         out.push(tf);
@@ -507,16 +517,52 @@ fn databend_type_to_iceberg(ty: &TableDataType, next_field_id: &mut i32) -> Resu
     }
 }
 
+/// Appends a trailing nullable `Int64` `_iceberg_row_id` slot to `schema` for Iceberg v3
+/// `UPDATE` / `MERGE` writes so updated rows carry their existing row IDs into physical Parquet
+/// field `2147483540` while newly inserted (`WHEN NOT MATCHED`) rows default to `NULL`.
+pub fn append_iceberg_row_id_write_field(schema: &TableSchema) -> TableSchema {
+    let mut fields = schema.fields().clone();
+    fields.push(TableField::new_from_column_id(
+        ICEBERG_ROW_ID_COL_NAME,
+        TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int64))),
+        schema.next_column_id,
+    ));
+    TableSchema {
+        fields,
+        metadata: schema.metadata.clone(),
+        next_column_id: schema.next_column_id.saturating_add(1),
+    }
+}
+
 /// Converts an Iceberg `Schema` into the physical Parquet Arrow `Schema` used by Databend's
 /// Parquet reader and writer, mapping `PrimitiveType::Variant` to `parquet_variant_struct_field`
 /// (`Struct(metadata: Binary non-null, value: Binary non-null)` + `VariantType` extension).
 pub fn iceberg_schema_to_parquet_arrow_schema(schema: &IcebergSchema) -> Result<ArrowSchema> {
-    let fields = schema
+    iceberg_schema_to_parquet_arrow_schema_with_lineage(schema, false)
+}
+
+/// Same as [`iceberg_schema_to_parquet_arrow_schema`], optionally appending the physical Iceberg
+/// v3 `_row_id` override column (`PARQUET:field_id = "2147483540"`) for `UPDATE` / `MERGE` writes.
+pub fn iceberg_schema_to_parquet_arrow_schema_with_lineage(
+    schema: &IcebergSchema,
+    preserve_row_id: bool,
+) -> Result<ArrowSchema> {
+    let mut fields = schema
         .as_struct()
         .fields()
         .iter()
         .map(|f| iceberg_field_to_parquet_arrow_field(f))
         .collect::<Result<Vec<_>>>()?;
+    if preserve_row_id {
+        fields.push(
+            ArrowField::new("_row_id", ArrowDataType::Int64, true).with_metadata(HashMap::from([
+                (
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    ICEBERG_PHYSICAL_ROW_ID_FIELD_ID.to_string(),
+                ),
+            ])),
+        );
+    }
     Ok(ArrowSchema::new(fields))
 }
 
@@ -909,22 +955,27 @@ pub fn iceberg_literal_to_sql_default_expr(lit: &Literal, ty: &IcebergType) -> O
             let dt = chrono::NaiveDate::from_num_days_from_ce_opt(days.checked_add(719_163)?)?;
             Some(format!("CAST('{}' AS DATE)", dt.format("%Y-%m-%d")))
         }
-        (PrimitiveType::Timestamp, PrimitiveLiteral::Long(us)) => {
+        (PrimitiveType::Time, PrimitiveLiteral::Long(us)) => Some(us.to_string()),
+        (PrimitiveType::Timestamp | PrimitiveType::Timestamptz, PrimitiveLiteral::Long(us)) => {
             let dt = chrono::DateTime::from_timestamp_micros(*us)?;
             Some(format!(
                 "CAST('{}' AS TIMESTAMP)",
                 dt.format("%Y-%m-%d %H:%M:%S%.6f")
             ))
         }
-        (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(ns)) => {
-            let dt = chrono::DateTime::from_timestamp_nanos(*ns);
+        (PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(ns)) => {
+            let dt = chrono::DateTime::from_timestamp_micros(ns.div_euclid(1_000))?;
             Some(format!(
                 "CAST('{}' AS TIMESTAMP)",
                 dt.format("%Y-%m-%d %H:%M:%S%.6f")
             ))
         }
         (PrimitiveType::String, PrimitiveLiteral::String(s)) => {
-            Some(format!("'{}'", s.replace('\'', "''")))
+            Some(QuotedString(s.as_str(), '\'').to_string())
+        }
+        (PrimitiveType::Uuid, PrimitiveLiteral::UInt128(u)) => {
+            let hex_str = Uuid::from_u128(*u).simple().to_string();
+            Some(format!("to_binary('{hex_str}', 'HEX')"))
         }
         (PrimitiveType::Binary | PrimitiveType::Fixed(_), PrimitiveLiteral::Binary(bytes)) => {
             let hex_str: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -1370,5 +1421,97 @@ mod tests {
             None,
             Some((Some(1100), 5)),
         ]);
+    }
+
+    #[test]
+    fn test_v3_write_defaults_escape_backslashes_and_cover_timestamptz_time_uuid() {
+        let tricky = "C:\\new\\tab\\07\\x41\\u0041'quote\"\nline2\t\0end";
+        let str_sql = iceberg_literal_to_sql_default_expr(
+            &Literal::string(tricky),
+            &IcebergType::Primitive(PrimitiveType::String),
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_constant_default_sql(&str_sql, &TableDataType::String).unwrap(),
+            Scalar::String(tricky.to_string())
+        );
+
+        let uuid_val = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let mut f_tstz = NestedField::required(
+            1,
+            "ts_tz",
+            IcebergType::Primitive(PrimitiveType::Timestamptz),
+        );
+        f_tstz.write_default = Some(Literal::timestamptz(1_700_000_000_123_456));
+        let mut f_tstz_ns = NestedField::required(
+            2,
+            "ts_tz_ns",
+            IcebergType::Primitive(PrimitiveType::TimestamptzNs),
+        );
+        f_tstz_ns.write_default = Some(Literal::Primitive(PrimitiveLiteral::Long(
+            1_700_000_000_123_456_789,
+        )));
+        let mut f_time =
+            NestedField::required(3, "tm", IcebergType::Primitive(PrimitiveType::Time));
+        f_time.write_default = Some(Literal::Primitive(PrimitiveLiteral::Long(3_600_000_000)));
+        let mut f_uuid =
+            NestedField::required(4, "uid", IcebergType::Primitive(PrimitiveType::Uuid));
+        f_uuid.write_default = Some(Literal::Primitive(PrimitiveLiteral::UInt128(
+            uuid_val.as_u128(),
+        )));
+
+        let ice_schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(f_tstz),
+                Arc::new(f_tstz_ns),
+                Arc::new(f_time),
+                Arc::new(f_uuid),
+            ])
+            .build()
+            .unwrap();
+
+        let fields = iceberg_schema_to_databend_fields(&ice_schema).unwrap();
+        assert_eq!(
+            evaluate_constant_default_sql(
+                fields[0].default_expr().unwrap(),
+                &TableDataType::Timestamp
+            )
+            .unwrap(),
+            Scalar::Timestamp(1_700_000_000_123_456)
+        );
+        assert_eq!(
+            evaluate_constant_default_sql(
+                fields[1].default_expr().unwrap(),
+                &TableDataType::Timestamp
+            )
+            .unwrap(),
+            Scalar::Timestamp(1_700_000_000_123_456)
+        );
+        assert_eq!(
+            evaluate_constant_default_sql(
+                fields[2].default_expr().unwrap(),
+                &TableDataType::Number(NumberDataType::Int64)
+            )
+            .unwrap(),
+            Scalar::Number(NumberScalar::Int64(3_600_000_000))
+        );
+        assert_eq!(
+            evaluate_constant_default_sql(
+                fields[3].default_expr().unwrap(),
+                &TableDataType::Binary
+            )
+            .unwrap(),
+            Scalar::Binary(uuid_val.as_bytes().to_vec())
+        );
+
+        let arrow_with_lineage =
+            iceberg_schema_to_parquet_arrow_schema_with_lineage(&ice_schema, true).unwrap();
+        let last = arrow_with_lineage.fields().last().unwrap();
+        assert_eq!(last.name(), "_row_id");
+        assert_eq!(
+            last.metadata().get(PARQUET_FIELD_ID_META_KEY),
+            Some(&ICEBERG_PHYSICAL_ROW_ID_FIELD_ID.to_string())
+        );
     }
 }

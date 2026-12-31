@@ -33,8 +33,8 @@ use iceberg::spec::Schema;
 use iceberg::spec::Transform;
 use iceberg::spec::Type;
 
-use crate::meta::statistics::parse_datum;
-use crate::meta::statistics::parse_primitive_literal;
+use crate::meta::statistics::parse_datum_bound;
+use crate::meta::statistics::parse_primitive_literal_bound;
 
 /// Maximum data files and retained heap budget (`8 MiB`) per snapshot for cached per-file manifest
 /// bounds, plus a node-wide `128 MiB` cap across all cached snapshots.
@@ -211,8 +211,8 @@ pub(crate) fn extract_data_file_meta(
             continue;
         }
         let (Some(min), Some(max)) = (
-            parse_datum(low_datum).and_then(|s| coerce_manifest_bound(s, expected_ty)),
-            parse_datum(high_datum).and_then(|s| coerce_manifest_bound(s, expected_ty)),
+            parse_datum_bound(low_datum, false).and_then(|s| coerce_manifest_bound(s, expected_ty)),
+            parse_datum_bound(high_datum, true).and_then(|s| coerce_manifest_bound(s, expected_ty)),
         ) else {
             continue;
         };
@@ -251,18 +251,23 @@ pub(crate) fn extract_data_file_meta(
                 let Type::Primitive(prim_ty) = source_field.field_type.as_ref() else {
                     continue;
                 };
-                let Some(val) = parse_primitive_literal(prim_ty, prim_lit)
-                    .and_then(|s| coerce_manifest_bound(s, expected_ty))
-                else {
+                let (Some(min_val), Some(max_val)) = (
+                    parse_primitive_literal_bound(prim_ty, prim_lit, false)
+                        .and_then(|s| coerce_manifest_bound(s, expected_ty)),
+                    parse_primitive_literal_bound(prim_ty, prim_lit, true)
+                        .and_then(|s| coerce_manifest_bound(s, expected_ty)),
+                ) else {
                     continue;
                 };
-                if matches!(&val, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES) {
+                if matches!(&min_val, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
+                    || matches!(&max_val, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
+                {
                     continue;
                 }
                 columns.push(ParquetFileColumnBounds {
                     field_id: part_field.source_id,
-                    min: val.clone(),
-                    max: val,
+                    min: min_val,
+                    max: max_val,
                     null_count: 0,
                 });
             }
@@ -330,23 +335,37 @@ mod tests {
         assert_eq!(prunable.len(), 3);
         assert!(!prunable.contains_key(&4));
 
-        // Exercise real `parse_datum` outputs (`PrimitiveLiteral::Int` -> `NumberScalar::Int32`
-        // for `Int` and `Date`; `PrimitiveLiteral::Long` -> `NumberScalar::Int64` for `Timestamp`).
-        let parsed_int = parse_datum(&Datum::int(42)).expect("int datum");
+        // Exercise real `parse_datum_bound` outputs (`PrimitiveLiteral::Int` -> `NumberScalar::Int32`
+        // for `Int`; `Date` -> `Scalar::Date`; `Timestamp` / `TimestampNs` -> microsecond `Scalar::Timestamp`).
+        let parsed_int = parse_datum_bound(&Datum::int(42), false).expect("int datum");
         assert_eq!(
             coerce_manifest_bound(parsed_int, prunable.get(&1).unwrap()),
             Some(Scalar::Number(NumberScalar::Int32(42)))
         );
-        let parsed_date = parse_datum(&Datum::date(19_500)).expect("date datum");
+        let parsed_date = parse_datum_bound(&Datum::date(19_500), false).expect("date datum");
         assert_eq!(
             coerce_manifest_bound(parsed_date, prunable.get(&2).unwrap()),
             Some(Scalar::Date(19_500))
         );
-        let parsed_ts =
-            parse_datum(&Datum::timestamp_micros(1_700_000_000_000_000)).expect("ts datum");
+        let parsed_ts = parse_datum_bound(&Datum::timestamp_micros(1_700_000_000_000_000), false)
+            .expect("ts datum");
         assert_eq!(
             coerce_manifest_bound(parsed_ts, prunable.get(&3).unwrap()),
             Some(Scalar::Timestamp(1_700_000_000_000_000))
+        );
+        let parsed_ts_ns_low =
+            parse_datum_bound(&Datum::timestamp_nanos(1_700_000_000_000_000_500), false)
+                .expect("ts_ns low");
+        let parsed_ts_ns_high =
+            parse_datum_bound(&Datum::timestamp_nanos(1_700_000_000_000_000_500), true)
+                .expect("ts_ns high");
+        assert_eq!(
+            coerce_manifest_bound(parsed_ts_ns_low, prunable.get(&3).unwrap()),
+            Some(Scalar::Timestamp(1_700_000_000_000_000))
+        );
+        assert_eq!(
+            coerce_manifest_bound(parsed_ts_ns_high, prunable.get(&3).unwrap()),
+            Some(Scalar::Timestamp(1_700_000_000_000_001))
         );
 
         // Identity-partitioned DataFile omitting `lower_bounds` / `upper_bounds` must synthesize

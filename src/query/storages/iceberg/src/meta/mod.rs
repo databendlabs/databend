@@ -19,3 +19,5 @@ pub(crate) mod schema;
 pub(crate) mod statistics;
 pub(crate) mod v3;
 pub(crate) mod wire;
+
+pub use v3::append_iceberg_row_id_write_field;

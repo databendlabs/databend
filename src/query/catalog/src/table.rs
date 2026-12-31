@@ -203,6 +203,13 @@ pub trait Table: Sync + Send {
         false
     }
 
+    /// Whether `UPDATE` and `MERGE WHEN MATCHED THEN UPDATE` must carry the target row's existing
+    /// `_iceberg_row_id` into physical Parquet column `2147483540` (`_row_id`) per Iceberg v3
+    /// Row Lineage specification.
+    fn preserves_iceberg_row_id_on_update(&self) -> bool {
+        false
+    }
+
     /// Gather partitions to be scanned according to the push_downs
     #[async_backtrace::framed]
     async fn read_partitions(

@@ -488,11 +488,11 @@ fn get_column_stats(
         field.column_id,
         lower
             .get(&iceberg_col_id)
-            .and_then(parse_datum)
+            .and_then(|d| parse_datum_bound(d, false))
             .and_then(Scalar::to_datum),
         upper
             .get(&iceberg_col_id)
-            .and_then(parse_datum)
+            .and_then(|d| parse_datum_bound(d, true))
             .and_then(Scalar::to_datum),
         null_counts
             .get(&iceberg_col_id)
@@ -559,44 +559,56 @@ fn column_statistics_with_ndv(
         .ok()
 }
 
-/// Try to parse iceberg [`Datum`] to databend [`Scalar`].
-pub fn parse_datum(data: &Datum) -> Option<Scalar> {
-    parse_primitive_literal(data.data_type(), data.literal())
+/// Parses an Iceberg manifest lower/upper bound [`Datum`] to a conservative Databend [`Scalar`].
+/// For v3 nanosecond timestamps (`TimestampNs` / `TimestamptzNs`), lower bounds floor to
+/// microseconds while upper bounds ceil to microseconds so sub-microsecond timestamps are never
+/// false-pruned.
+pub(crate) fn parse_datum_bound(data: &Datum, is_upper_bound: bool) -> Option<Scalar> {
+    parse_primitive_literal_bound(data.data_type(), data.literal(), is_upper_bound)
 }
 
-pub(crate) fn parse_primitive_literal(
+pub(crate) fn parse_primitive_literal_bound(
     prim_type: &PrimitiveType,
     literal: &PrimitiveLiteral,
+    is_upper_bound: bool,
 ) -> Option<Scalar> {
-    match literal {
-        PrimitiveLiteral::Boolean(v) => Some(Scalar::Boolean(*v)),
-        PrimitiveLiteral::Int(v) => Some(Scalar::Number(i32::upcast_scalar(*v))),
-        PrimitiveLiteral::Long(v) => Some(Int64Type::upcast_scalar(*v)),
-        PrimitiveLiteral::Float(v) => {
+    match (prim_type, literal) {
+        (PrimitiveType::Date, PrimitiveLiteral::Int(days)) => Some(Scalar::Date(*days)),
+        (PrimitiveType::Timestamp | PrimitiveType::Timestamptz, PrimitiveLiteral::Long(us)) => {
+            Some(Scalar::Timestamp(*us))
+        }
+        (PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(ns)) => {
+            let q = ns.div_euclid(1_000);
+            let us = if is_upper_bound && ns.rem_euclid(1_000) != 0 {
+                q.saturating_add(1)
+            } else {
+                q
+            };
+            Some(Scalar::Timestamp(us))
+        }
+        (_, PrimitiveLiteral::Boolean(v)) => Some(Scalar::Boolean(*v)),
+        (_, PrimitiveLiteral::Int(v)) => Some(Scalar::Number(i32::upcast_scalar(*v))),
+        (_, PrimitiveLiteral::Long(v)) => Some(Int64Type::upcast_scalar(*v)),
+        (_, PrimitiveLiteral::Float(v)) => {
             Some(Scalar::Number(F32::upcast_scalar(OrderedFloat::from(v.0))))
         }
-        PrimitiveLiteral::Double(v) => {
+        (_, PrimitiveLiteral::Double(v)) => {
             Some(Scalar::Number(F64::upcast_scalar(OrderedFloat::from(v.0))))
         }
-        PrimitiveLiteral::String(v) => Some(Scalar::String(v.clone())),
-        PrimitiveLiteral::Binary(v) => Some(Scalar::Binary(v.clone())),
+        (_, PrimitiveLiteral::String(v)) => Some(Scalar::String(v.clone())),
+        (_, PrimitiveLiteral::Binary(v)) => Some(Scalar::Binary(v.clone())),
         // Iceberg use i128 to represent decimal
-        PrimitiveLiteral::Int128(v) => {
-            if let PrimitiveType::Decimal { precision, scale } = prim_type {
-                Some(Scalar::Decimal(v.to_scalar(DecimalSize::new_unchecked(
-                    *precision as u8,
-                    *scale as u8,
-                ))))
-            } else {
-                None
-            }
-        }
+        (PrimitiveType::Decimal { precision, scale }, PrimitiveLiteral::Int128(v)) => Some(
+            Scalar::Decimal(
+                v.to_scalar(DecimalSize::new_unchecked(*precision as u8, *scale as u8)),
+            ),
+        ),
+        (_, PrimitiveLiteral::Int128(_)) => None,
         // Iceberg use u128 to represent uuid
-        PrimitiveLiteral::UInt128(v) => {
+        (_, PrimitiveLiteral::UInt128(v)) => {
             Some(Scalar::String(Uuid::from_u128(*v).as_simple().to_string()))
         }
-        PrimitiveLiteral::AboveMax => None,
-        PrimitiveLiteral::BelowMin => None,
+        (_, PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin) => None,
     }
 }
 
@@ -728,5 +740,41 @@ mod tests {
         assert_eq!(column.ndv(), NdvEstimate::upper_bound(80.0));
         // Invalid statistics drop the column.
         assert!(column_statistics(7, None, None, 101, 0, 100).is_none());
+    }
+
+    #[test]
+    fn test_parse_datum_bound_scales_v3_nanosecond_timestamps_conservatively() {
+        // Exact microsecond in nanoseconds: lower == upper == 1_700_000_000_123_456 us.
+        let exact_ns = Datum::timestamp_nanos(1_700_000_000_123_456_000);
+        assert_eq!(
+            parse_datum_bound(&exact_ns, false),
+            Some(Scalar::Timestamp(1_700_000_000_123_456))
+        );
+        assert_eq!(
+            parse_datum_bound(&exact_ns, true),
+            Some(Scalar::Timestamp(1_700_000_000_123_456))
+        );
+
+        // Positive sub-microsecond: floors lower bound, ceils upper bound.
+        let sub_pos = Datum::timestamptz_nanos(1_700_000_000_123_456_789);
+        assert_eq!(
+            parse_datum_bound(&sub_pos, false),
+            Some(Scalar::Timestamp(1_700_000_000_123_456))
+        );
+        assert_eq!(
+            parse_datum_bound(&sub_pos, true),
+            Some(Scalar::Timestamp(1_700_000_000_123_457))
+        );
+
+        // Negative pre-1970 sub-microsecond (-1500 ns == -1.5 us -> [-2 us, -1 us]).
+        let sub_neg = Datum::timestamp_nanos(-1_500);
+        assert_eq!(
+            parse_datum_bound(&sub_neg, false),
+            Some(Scalar::Timestamp(-2))
+        );
+        assert_eq!(
+            parse_datum_bound(&sub_neg, true),
+            Some(Scalar::Timestamp(-1))
+        );
     }
 }

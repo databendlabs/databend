@@ -50,6 +50,7 @@ use databend_common_pipeline::core::Pipeline;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::ChangeType;
+use iceberg::spec::FormatVersion;
 use iceberg::spec::Operation;
 use iceberg::spec::Transform;
 
@@ -229,6 +230,34 @@ impl IcebergTable {
             None => self.table.metadata().current_snapshot().map(Arc::as_ref),
         }
     }
+
+    pub fn append_data_with_row_lineage(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        pipeline: &mut Pipeline,
+        preserve_row_id: bool,
+    ) -> Result<()> {
+        if self.is_partitioned() {
+            let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
+            let lanes = pipeline.output_len().max(1).min(max_threads);
+            if lanes > 1 {
+                pipeline.exchange(
+                    lanes,
+                    Arc::new(IcebergPartitionExchange::try_create(&self.table)?),
+                )?;
+            }
+        }
+        let table = self.clone();
+        pipeline.add_transform(|input, output| {
+            IcebergDataFileWriter::try_create_with_lineage(
+                ctx.clone(),
+                &table,
+                input,
+                output,
+                preserve_row_id,
+            )
+        })
+    }
 }
 
 #[async_trait]
@@ -246,6 +275,11 @@ impl Table for IcebergTable {
             column_id,
             ROW_ID_COLUMN_ID | ICEBERG_ROW_ID_COLUMN_ID | LAST_UPDATED_SEQ_NUM_COLUMN_ID
         ) && !crate::read::pipeline::is_orc_table(&self.table)
+    }
+
+    fn preserves_iceberg_row_id_on_update(&self) -> bool {
+        self.table.metadata().format_version() >= FormatVersion::V3
+            && !crate::read::pipeline::is_orc_table(&self.table)
     }
 
     fn support_prewhere(&self) -> bool {
@@ -328,20 +362,7 @@ impl Table for IcebergTable {
         pipeline: &mut Pipeline,
         _table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
-        if self.is_partitioned() {
-            let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
-            let lanes = pipeline.output_len().max(1).min(max_threads);
-            if lanes > 1 {
-                pipeline.exchange(
-                    lanes,
-                    Arc::new(IcebergPartitionExchange::try_create(&self.table)?),
-                )?;
-            }
-        }
-        let table = self.clone();
-        pipeline.add_transform(|input, output| {
-            IcebergDataFileWriter::try_create(ctx.clone(), &table, input, output)
-        })
+        self.append_data_with_row_lineage(ctx, pipeline, false)
     }
 
     fn commit_insertion(

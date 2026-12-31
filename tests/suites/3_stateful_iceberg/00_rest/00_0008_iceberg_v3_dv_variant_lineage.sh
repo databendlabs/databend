@@ -60,12 +60,17 @@ USE CATALOG iceberg_glue_v3;
 CREATE TABLE ${db}.t_v3_auto (
     k INT,
     v VARIANT,
+    tags ARRAY(VARIANT),
     tag VARCHAR DEFAULT 'auto_tag'
 );
-INSERT INTO ${db}.t_v3_auto (k, v) VALUES (1, parse_json('{"auto":true,"n":7}'));
+INSERT INTO ${db}.t_v3_auto (k, v, tags) VALUES (
+    1,
+    parse_json('{"auto":true,"n":7}'),
+    [parse_json('{"item":10}'), parse_json('"v3_nested"')]
+);
 EOF
 run "SELECT format_version, table_next_row_id, record_count, first_row_id, data_sequence_number, deleted_rows FROM iceberg_row_lineage('${db}', 't_v3_auto');"
-run "SELECT k, v['auto'], v['n'], tag, _iceberg_row_id, _last_updated_sequence_number FROM ${db}.t_v3_auto;"
+run "SELECT k, v['auto'], v['n'], tags[1]['item'], tags[2], tag, _iceberg_row_id, _last_updated_sequence_number FROM ${db}.t_v3_auto;"
 
 echo "=== 2. Partitioned v3 Table with VARIANT, write-default, and Row Lineage ==="
 cat <<EOF | bendsql_connect_root
@@ -109,6 +114,13 @@ run "SELECT id, priority, status FROM ${db}.t_v3_events WHERE status = 'open' AN
 run "SELECT id, priority, status FROM ${db}.t_v3_events WHERE priority = 99 ORDER BY id;"
 
 echo "=== 4. v3 Puffin Binary Deletion Vectors (DELETE, UPDATE, MERGE INTO, 1-DV-per-file invariant, Time Travel) ==="
+# Capture pre-mutation row IDs and sequence numbers for id=1 (UPDATE) and id=5 (MERGE UPDATE)
+orig_rid_1=$(printf "USE CATALOG iceberg_glue_v3;\nSELECT _iceberg_row_id FROM %s.t_v3_events WHERE id = 1;\n" "$db" | bendsql_connect_root)
+orig_seq_1=$(printf "USE CATALOG iceberg_glue_v3;\nSELECT _last_updated_sequence_number FROM %s.t_v3_events WHERE id = 1;\n" "$db" | bendsql_connect_root)
+orig_rid_5=$(printf "USE CATALOG iceberg_glue_v3;\nSELECT _iceberg_row_id FROM %s.t_v3_events WHERE id = 5;\n" "$db" | bendsql_connect_root)
+orig_seq_5=$(printf "USE CATALOG iceberg_glue_v3;\nSELECT _last_updated_sequence_number FROM %s.t_v3_events WHERE id = 5;\n" "$db" | bendsql_connect_root)
+orig_max_rid=$(printf "USE CATALOG iceberg_glue_v3;\nSELECT max(_iceberg_row_id) FROM %s.t_v3_events;\n" "$db" | bendsql_connect_root)
+
 # First DELETE on the US data file (1, 2, 4): deletes id=2 -> creates 1st Puffin DV
 run "DELETE FROM ${db}.t_v3_events WHERE id = 2;"
 snap_after_del1=$(printf "USE CATALOG iceberg_glue_v3;\nSELECT snapshot_id FROM iceberg_snapshot('%s', 't_v3_events') ORDER BY committed_at DESC, snapshot_id DESC LIMIT 1;\n" "$db" | bendsql_connect_root)
@@ -117,9 +129,10 @@ snap_after_del1=$(printf "USE CATALOG iceberg_glue_v3;\nSELECT snapshot_id FROM 
 run "DELETE FROM ${db}.t_v3_events WHERE id = 4;"
 run "SELECT count(*), count(deletion_vector_path), sum(if(deletion_vector_path LIKE '%.puffin' AND deletion_vector_offset >= 4 AND deletion_vector_size > 0, 1, 0)), sum(deleted_rows) FROM iceberg_row_lineage('${db}', 't_v3_events');"
 
-# UPDATE id=1 on that SAME US data file -> unions id=1 into the single DV (deleted_rows=3) and writes new row
+# UPDATE id=1 on that SAME US data file -> unions id=1 into the single DV (deleted_rows=3) and preserves _iceberg_row_id!
 run "UPDATE ${db}.t_v3_events SET event_doc = parse_json('{\"user\":\"alice_v2\",\"updated\":true}'), priority = 50 WHERE id = 1;"
 run "SELECT count(deletion_vector_path), max(deleted_rows), sum(deleted_rows) FROM iceberg_row_lineage('${db}', 't_v3_events');"
+run "SELECT _iceberg_row_id = ${orig_rid_1}, _last_updated_sequence_number > ${orig_seq_1} FROM ${db}.t_v3_events WHERE id = 1;"
 
 # Cross-catalog FUSE -> Iceberg v3 MERGE INTO (DELETE + UPDATE Variant + INSERT Variant)
 cat <<EOF | bendsql_connect_root
@@ -145,6 +158,15 @@ WHEN MATCHED THEN UPDATE SET event_doc = s.doc, priority = s.prio, status = 'mer
 WHEN NOT MATCHED THEN INSERT (id, region, event_doc, priority, status) VALUES (s.id, s.region, s.doc, s.prio, 'inserted');"
 
 run "SELECT id, region, event_doc['user'], event_doc['updated'], event_doc['merged'], priority, status FROM ${db}.t_v3_events ORDER BY id;"
+# Verify MERGE WHEN MATCHED THEN UPDATE preserved id=5's _iceberg_row_id while advancing sequence number,
+# MERGE WHEN NOT MATCHED THEN INSERT allocated a fresh _iceberg_row_id for id=8, and all surviving row IDs are unique!
+run "SELECT
+    max(if(id = 1, _iceberg_row_id = ${orig_rid_1}, false)),
+    max(if(id = 5, _iceberg_row_id = ${orig_rid_5}, false)),
+    max(if(id = 5, _last_updated_sequence_number > ${orig_seq_5}, false)),
+    max(if(id = 8, _iceberg_row_id > ${orig_max_rid}, false)),
+    count(*) = count(DISTINCT _iceberg_row_id)
+FROM ${db}.t_v3_events;"
 run "SELECT sum(if(deletion_vector_path IS NOT NULL AND deletion_vector_path NOT LIKE '%.puffin', 1, 0)), sum(deleted_rows) FROM iceberg_row_lineage('${db}', 't_v3_events');"
 
 # Time travel reads historical pre-mutation and intermediate-DV snapshots accurately

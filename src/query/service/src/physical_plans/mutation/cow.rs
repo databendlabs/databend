@@ -546,6 +546,7 @@ impl PhysicalPlanBuilder {
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: mutation.target_table_index,
             direct_update_without_predicate,
+            preserve_iceberg_row_id: false,
         });
 
         plan = PhysicalPlan::new(MutationOrganize {

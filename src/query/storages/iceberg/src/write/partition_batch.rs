@@ -15,6 +15,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::Array;
+use arrow_array::ArrayRef;
+use arrow_array::LargeListArray;
+use arrow_array::ListArray;
+use arrow_array::MapArray;
+use arrow_array::StructArray;
+use arrow_array::new_null_array;
+use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -271,36 +280,188 @@ fn block_to_record_batch(
     let mut arrays = Vec::with_capacity(block.columns().len());
     for (entry, field) in block.columns().iter().zip(arrow_schema.fields()) {
         let array = entry.to_column().maybe_gc().into_arrow_rs();
-
-        let array = if is_parquet_variant_struct_field(field.as_ref()) {
-            jsonb_array_to_parquet_variant(&array)?
-        } else if array.data_type() == field.data_type() {
-            array
-        } else {
-            let casted = arrow_cast::cast_with_options(
-                &array,
-                field.data_type(),
-                &arrow_cast::CastOptions {
-                    safe: false,
-                    ..Default::default()
-                },
-            )
-            .map_err(|err| {
-                ErrorCode::TableSchemaMismatch(format!(
-                    "Cannot cast column '{}' from {:?} to {:?} for the iceberg table: {err}",
-                    field.name(),
-                    array.data_type(),
-                    field.data_type(),
-                ))
-            })?;
-            debug_assert_eq!(casted.data_type(), field.data_type());
-            casted
-        };
-
+        let array = convert_arrow_array_to_iceberg_field(&array, field.as_ref())?;
         arrays.push(array);
     }
 
     Ok(RecordBatch::try_new(arrow_schema, arrays)?)
+}
+
+fn field_contains_parquet_variant(field: &ArrowField) -> bool {
+    if is_parquet_variant_struct_field(field) {
+        return true;
+    }
+    match field.data_type() {
+        ArrowDataType::Struct(children) => children
+            .iter()
+            .any(|c| field_contains_parquet_variant(c.as_ref())),
+        ArrowDataType::List(elem) | ArrowDataType::LargeList(elem) => {
+            field_contains_parquet_variant(elem.as_ref())
+        }
+        ArrowDataType::Map(entries, _) => field_contains_parquet_variant(entries.as_ref()),
+        _ => false,
+    }
+}
+
+fn convert_arrow_array_to_iceberg_field(
+    array: &ArrayRef,
+    target_field: &ArrowField,
+) -> Result<ArrayRef> {
+    if array.data_type() == &ArrowDataType::Null && target_field.is_nullable() {
+        return Ok(new_null_array(target_field.data_type(), array.len()));
+    }
+    if is_parquet_variant_struct_field(target_field) {
+        return jsonb_array_to_parquet_variant(array.as_ref());
+    }
+    if !field_contains_parquet_variant(target_field) {
+        if array.data_type() == target_field.data_type() {
+            return Ok(array.clone());
+        }
+        return arrow_cast::cast_with_options(
+            array,
+            target_field.data_type(),
+            &arrow_cast::CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| {
+            ErrorCode::TableSchemaMismatch(format!(
+                "Cannot cast column '{}' from {:?} to {:?} for the iceberg table: {err}",
+                target_field.name(),
+                array.data_type(),
+                target_field.data_type(),
+            ))
+        });
+    }
+
+    match target_field.data_type() {
+        ArrowDataType::Struct(target_children) => {
+            let sa = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| {
+                    ErrorCode::TableSchemaMismatch(format!(
+                        "Expected StructArray for column '{}', got {:?}",
+                        target_field.name(),
+                        array.data_type()
+                    ))
+                })?;
+            if sa.num_columns() != target_children.len() {
+                return Err(ErrorCode::TableSchemaMismatch(format!(
+                    "Struct column '{}' has {} fields, expected {}",
+                    target_field.name(),
+                    sa.num_columns(),
+                    target_children.len()
+                )));
+            }
+            let mut cols = Vec::with_capacity(target_children.len());
+            for (col, child_field) in sa.columns().iter().zip(target_children.iter()) {
+                cols.push(convert_arrow_array_to_iceberg_field(
+                    col,
+                    child_field.as_ref(),
+                )?);
+            }
+            let out = StructArray::try_new(target_children.clone(), cols, sa.nulls().cloned())?;
+            Ok(Arc::new(out))
+        }
+        ArrowDataType::List(target_elem) => {
+            if let Some(la) = array.as_any().downcast_ref::<ListArray>() {
+                let values = convert_arrow_array_to_iceberg_field(la.values(), target_elem)?;
+                let out = ListArray::try_new(
+                    target_elem.clone(),
+                    la.offsets().clone(),
+                    values,
+                    la.nulls().cloned(),
+                )?;
+                Ok(Arc::new(out))
+            } else if let Some(lla) = array.as_any().downcast_ref::<LargeListArray>() {
+                let values = convert_arrow_array_to_iceberg_field(lla.values(), target_elem)?;
+                let tmp = LargeListArray::try_new(
+                    target_elem.clone(),
+                    lla.offsets().clone(),
+                    values,
+                    lla.nulls().cloned(),
+                )?;
+                arrow_cast::cast(&tmp, &ArrowDataType::List(target_elem.clone())).map_err(|err| {
+                    ErrorCode::BadDataValueType(format!(
+                        "Cannot narrow LargeList column '{}' to 32-bit Iceberg List: {err}",
+                        target_field.name()
+                    ))
+                })
+            } else {
+                Err(ErrorCode::TableSchemaMismatch(format!(
+                    "Expected ListArray or LargeListArray for column '{}', got {:?}",
+                    target_field.name(),
+                    array.data_type()
+                )))
+            }
+        }
+        ArrowDataType::LargeList(target_elem) => {
+            if let Some(lla) = array.as_any().downcast_ref::<LargeListArray>() {
+                let values = convert_arrow_array_to_iceberg_field(lla.values(), target_elem)?;
+                let out = LargeListArray::try_new(
+                    target_elem.clone(),
+                    lla.offsets().clone(),
+                    values,
+                    lla.nulls().cloned(),
+                )?;
+                Ok(Arc::new(out))
+            } else if let Some(la) = array.as_any().downcast_ref::<ListArray>() {
+                let values = convert_arrow_array_to_iceberg_field(la.values(), target_elem)?;
+                let tmp = ListArray::try_new(
+                    target_elem.clone(),
+                    la.offsets().clone(),
+                    values,
+                    la.nulls().cloned(),
+                )?;
+                arrow_cast::cast(&tmp, &ArrowDataType::LargeList(target_elem.clone())).map_err(
+                    |err| {
+                        ErrorCode::TableSchemaMismatch(format!(
+                            "Cannot widen List column '{}' to LargeList: {err}",
+                            target_field.name()
+                        ))
+                    },
+                )
+            } else {
+                Err(ErrorCode::TableSchemaMismatch(format!(
+                    "Expected LargeListArray or ListArray for column '{}', got {:?}",
+                    target_field.name(),
+                    array.data_type()
+                )))
+            }
+        }
+        ArrowDataType::Map(target_entries_field, ordered) => {
+            let ma = array.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
+                ErrorCode::TableSchemaMismatch(format!(
+                    "Expected MapArray for column '{}', got {:?}",
+                    target_field.name(),
+                    array.data_type()
+                ))
+            })?;
+            let entries_ref: ArrayRef = Arc::new(ma.entries().clone());
+            let converted_entries =
+                convert_arrow_array_to_iceberg_field(&entries_ref, target_entries_field.as_ref())?;
+            let entries_struct = converted_entries
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .expect("converted Map entries must be StructArray")
+                .clone();
+            let out = MapArray::try_new(
+                target_entries_field.clone(),
+                ma.offsets().clone(),
+                entries_struct,
+                ma.nulls().cloned(),
+                *ordered,
+            )?;
+            Ok(Arc::new(out))
+        }
+        other => Err(ErrorCode::TableSchemaMismatch(format!(
+            "Unsupported nested Variant container {:?} on column '{}'",
+            other,
+            target_field.name()
+        ))),
+    }
 }
 
 /// Serialize a primitive value with iceberg's binary single-value serialization, the format
@@ -599,5 +760,91 @@ mod tests {
             extract_partition_value(&DataBlock::empty(), 0, &sources).unwrap(),
             IcebergStruct::from_iter([None])
         );
+    }
+
+    #[test]
+    fn test_nested_variant_containers_convert_to_parquet_variant_record_batch() {
+        use databend_common_expression::Column;
+        use databend_common_expression::ColumnBuilder;
+        use databend_common_expression::Scalar;
+        use databend_common_expression::TableDataType;
+        use databend_common_expression::TableField;
+        use databend_common_expression::TableSchema;
+        use databend_common_expression::types::DataType;
+        use databend_common_expression::types::StringType;
+        use databend_common_expression::types::VariantType;
+        use databend_common_expression::utils::FromData;
+        use databend_common_storages_parquet::parquet_variant_array_to_jsonb;
+
+        use crate::meta::v3::databend_schema_to_iceberg_schema;
+        use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
+
+        let db_schema = TableSchema::new(vec![
+            TableField::new(
+                "arr_v",
+                TableDataType::Array(Box::new(TableDataType::Variant)),
+            ),
+            TableField::new("tup_v", TableDataType::Tuple {
+                fields_name: vec!["k".to_string(), "v".to_string()],
+                fields_type: vec![TableDataType::String, TableDataType::Variant],
+            }),
+            TableField::new(
+                "map_v",
+                TableDataType::Map(Box::new(TableDataType::Tuple {
+                    fields_name: vec!["key".to_string(), "value".to_string()],
+                    fields_type: vec![TableDataType::String, TableDataType::Variant],
+                })),
+            ),
+        ]);
+        let ice_schema = databend_schema_to_iceberg_schema(&db_schema).unwrap();
+        let arrow_schema = Arc::new(iceberg_schema_to_parquet_arrow_schema(&ice_schema).unwrap());
+
+        let jb1 = jsonb::parse_owned_jsonb(br#"{"x":1}"#).unwrap().to_vec();
+        let jb2 = jsonb::parse_owned_jsonb(br#"{"y":2}"#).unwrap().to_vec();
+
+        let arr_col = ColumnBuilder::repeat(
+            &Scalar::Array(VariantType::from_data(vec![jb1.clone(), jb2.clone()])).as_ref(),
+            1,
+            &DataType::from(&db_schema.fields()[0].data_type),
+        )
+        .build();
+        let tup_col = ColumnBuilder::repeat(
+            &Scalar::Tuple(vec![
+                Scalar::String("t1".to_string()),
+                Scalar::Variant(jb1.clone()),
+            ])
+            .as_ref(),
+            1,
+            &DataType::from(&db_schema.fields()[1].data_type),
+        )
+        .build();
+        let map_col = ColumnBuilder::repeat(
+            &Scalar::Map(Column::Tuple(vec![
+                StringType::from_data(vec!["mk"]),
+                VariantType::from_data(vec![jb2]),
+            ]))
+            .as_ref(),
+            1,
+            &DataType::from(&db_schema.fields()[2].data_type),
+        )
+        .build();
+
+        let block = DataBlock::new_from_columns(vec![arr_col, tup_col, map_col]);
+        let rb = block_to_record_batch(block, arrow_schema.clone()).unwrap();
+        assert_eq!(rb.num_rows(), 1);
+        assert_eq!(rb.schema(), arrow_schema);
+
+        let list_out = rb.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+        let decoded_list_vals = parquet_variant_array_to_jsonb(list_out.values().as_ref()).unwrap();
+        assert_eq!(decoded_list_vals.len(), 2);
+
+        let tup_out = rb.column(1).as_any().downcast_ref::<StructArray>().unwrap();
+        let decoded_tup_v = parquet_variant_array_to_jsonb(tup_out.column(1).as_ref()).unwrap();
+        assert_eq!(decoded_tup_v.len(), 1);
+
+        let map_out = rb.column(2).as_any().downcast_ref::<MapArray>().unwrap();
+        let decoded_map_v =
+            parquet_variant_array_to_jsonb(map_out.entries().column(1).as_ref()).unwrap();
+        assert_eq!(decoded_map_v.len(), 1);
     }
 }

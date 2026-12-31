@@ -62,7 +62,7 @@ use super::parquet_file_writer::IcebergParquetWriterBuilder;
 use super::partition_batch::PreparedPartitionBatch;
 use super::partition_batch::prepare_partition_batches;
 use crate::IcebergTable;
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
+use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_lineage;
 
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_CODEC: &str = "write.parquet.compression-codec";
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_LEVEL: &str = "write.parquet.compression-level";
@@ -164,6 +164,7 @@ struct PartitionWriterPool {
     table: iceberg::table::Table,
     writer_props: WriterProperties,
     target_file_size: usize,
+    preserve_row_id: bool,
     unpartitioned_writer: Option<ActiveDataWriter>,
     partition_writers: LruCache<IcebergStruct, ActiveDataWriter>,
     closed_files_json: Vec<String>,
@@ -173,6 +174,7 @@ async fn open_data_writer(
     table: iceberg::table::Table,
     writer_props: WriterProperties,
     target_file_size: usize,
+    preserve_row_id: bool,
     partition_key: Option<PartitionKey>,
 ) -> Result<ActiveDataWriter> {
     let metadata = table.metadata().clone();
@@ -183,9 +185,10 @@ async fn open_data_writer(
         Some(uuid::Uuid::new_v4().to_string()),
         DataFileFormat::Parquet,
     );
-    let parquet_writer_builder = IcebergParquetWriterBuilder::try_new(
+    let parquet_writer_builder = IcebergParquetWriterBuilder::try_new_with_lineage(
         writer_props,
         table.metadata().current_schema().clone(),
+        preserve_row_id,
     )?;
     let rolling_writer_builder = RollingFileWriterBuilder::new(
         parquet_writer_builder,
@@ -205,11 +208,13 @@ impl PartitionWriterPool {
         table: iceberg::table::Table,
         writer_props: WriterProperties,
         target_file_size: usize,
+        preserve_row_id: bool,
     ) -> Self {
         Self {
             table,
             writer_props,
             target_file_size,
+            preserve_row_id,
             unpartitioned_writer: None,
             partition_writers: LruCache::new(
                 NonZeroUsize::new(MAX_CONCURRENT_PARTITION_WRITERS).expect("non-zero capacity"),
@@ -253,6 +258,7 @@ impl PartitionWriterPool {
                             self.table.clone(),
                             self.writer_props.clone(),
                             self.target_file_size,
+                            self.preserve_row_id,
                             None,
                         )
                         .await?;
@@ -293,6 +299,7 @@ impl PartitionWriterPool {
                         self.table.clone(),
                         self.writer_props.clone(),
                         self.target_file_size,
+                        self.preserve_row_id,
                         Some(pk),
                     )
                     .await?;
@@ -362,23 +369,26 @@ pub(crate) struct IcebergDataFileWriter {
 }
 
 impl IcebergDataFileWriter {
-    pub fn try_create(
+    pub fn try_create_with_lineage(
         ctx: Arc<dyn TableContext>,
         table: &IcebergTable,
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
+        preserve_row_id: bool,
     ) -> Result<ProcessorPtr> {
         let iceberg_table = table.iceberg_table().clone();
         let props = iceberg_table.metadata().properties();
         let writer_props = build_parquet_writer_properties(props)?;
         let target_file_size = parse_target_file_size_bytes(props);
-        let arrow_schema = iceberg_schema_to_parquet_arrow_schema(
+        let arrow_schema = iceberg_schema_to_parquet_arrow_schema_with_lineage(
             iceberg_table.metadata().current_schema().as_ref(),
+            preserve_row_id,
         )?;
         let pool = Arc::new(Mutex::new(PartitionWriterPool::new(
             iceberg_table.clone(),
             writer_props,
             target_file_size,
+            preserve_row_id,
         )));
 
         Ok(ProcessorPtr::create(Box::new(Self {

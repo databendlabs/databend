@@ -22,6 +22,7 @@
 //! Parquet `LogicalType::Variant` groups while preserving all Iceberg manifest metrics.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -62,7 +63,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
+use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_lineage;
 use crate::read::predicate::decimal_datum;
 
 /// Builder for [`IcebergParquetWriter`], implementing `iceberg::writer::file_writer::FileWriterBuilder`.
@@ -74,11 +75,23 @@ pub(crate) struct IcebergParquetWriterBuilder {
 }
 
 impl IcebergParquetWriterBuilder {
+    #[cfg(test)]
     pub fn try_new(
         props: WriterProperties,
         schema: IcebergSchemaRef,
     ) -> databend_common_exception::Result<Self> {
-        let arrow_schema = Arc::new(iceberg_schema_to_parquet_arrow_schema(schema.as_ref())?);
+        Self::try_new_with_lineage(props, schema, false)
+    }
+
+    pub fn try_new_with_lineage(
+        props: WriterProperties,
+        schema: IcebergSchemaRef,
+        preserve_row_id: bool,
+    ) -> databend_common_exception::Result<Self> {
+        let arrow_schema = Arc::new(iceberg_schema_to_parquet_arrow_schema_with_lineage(
+            schema.as_ref(),
+            preserve_row_id,
+        )?);
         Ok(Self {
             props,
             schema,
@@ -353,6 +366,9 @@ fn build_data_file_from_parquet_metadata(
     let mut null_value_counts: HashMap<i32, u64> = HashMap::new();
     let mut lower_bounds: HashMap<i32, Datum> = HashMap::new();
     let mut upper_bounds: HashMap<i32, Datum> = HashMap::new();
+    let mut invalid_null_counts: HashSet<i32> = HashSet::new();
+    let mut invalid_lower_bounds: HashSet<i32> = HashSet::new();
+    let mut invalid_upper_bounds: HashSet<i32> = HashSet::new();
 
     for rg in metadata.row_groups() {
         for col_chunk in rg.columns() {
@@ -368,23 +384,36 @@ fn build_data_file_from_parquet_metadata(
                 continue;
             }
 
-            *value_counts.entry(field_id).or_default() += col_chunk.num_values() as u64;
-            let Some(stats) = col_chunk.statistics() else {
-                continue;
-            };
-            if let Some(nulls) = stats.null_count_opt() {
+            let chunk_num_values = col_chunk.num_values().max(0) as u64;
+            *value_counts.entry(field_id).or_default() += chunk_num_values;
+
+            let stats = col_chunk.statistics();
+            if let Some(nulls) = stats.and_then(|s| s.null_count_opt()) {
                 *null_value_counts.entry(field_id).or_default() += nulls;
-            } else if col_chunk.column_descr().max_def_level() == 0 {
+            } else if col_chunk.column_descr().max_def_level() == 0 || chunk_num_values == 0 {
                 null_value_counts.entry(field_id).or_default();
+            } else {
+                invalid_null_counts.insert(field_id);
+            }
+
+            // An empty or proven all-null chunk contributes no non-null min/max values.
+            let has_no_non_null_values = chunk_num_values == 0
+                || stats.and_then(|s| s.null_count_opt()) == Some(chunk_num_values);
+            if has_no_non_null_values {
+                continue;
             }
 
             let Some(IcebergType::Primitive(prim_ty)) =
                 schema.field_by_id(field_id).map(|f| f.field_type.as_ref())
             else {
+                invalid_lower_bounds.insert(field_id);
+                invalid_upper_bounds.insert(field_id);
                 continue;
             };
-            if stats.min_is_exact()
-                && let Some(min_datum) = parquet_stat_bound_as_datum(prim_ty, stats, true)
+
+            if let Some(st) = stats
+                && st.min_is_exact()
+                && let Some(min_datum) = parquet_stat_bound_as_datum(prim_ty, st, true)
             {
                 lower_bounds
                     .entry(field_id)
@@ -394,9 +423,13 @@ fn build_data_file_from_parquet_metadata(
                         }
                     })
                     .or_insert(min_datum);
+            } else {
+                invalid_lower_bounds.insert(field_id);
             }
-            if stats.max_is_exact()
-                && let Some(max_datum) = parquet_stat_bound_as_datum(prim_ty, stats, false)
+
+            if let Some(st) = stats
+                && st.max_is_exact()
+                && let Some(max_datum) = parquet_stat_bound_as_datum(prim_ty, st, false)
             {
                 upper_bounds
                     .entry(field_id)
@@ -406,8 +439,20 @@ fn build_data_file_from_parquet_metadata(
                         }
                     })
                     .or_insert(max_datum);
+            } else {
+                invalid_upper_bounds.insert(field_id);
             }
         }
+    }
+
+    for field_id in invalid_null_counts {
+        null_value_counts.remove(&field_id);
+    }
+    for field_id in invalid_lower_bounds {
+        lower_bounds.remove(&field_id);
+    }
+    for field_id in invalid_upper_bounds {
+        upper_bounds.remove(&field_id);
     }
 
     let mut builder = DataFileBuilder::default();
@@ -695,5 +740,54 @@ mod tests {
             r#"{"amount":120,"event":"purchase"}"#
         );
         assert!(large.is_null(1));
+    }
+
+    #[tokio::test]
+    async fn test_multi_row_group_mixed_exact_and_truncated_stats_suppress_partial_bounds() {
+        use arrow_array::StringArray;
+
+        let ice_schema = Arc::new(
+            IcebergSchema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::required(1, "id", IcebergType::Primitive(PrimitiveType::Long))
+                        .into(),
+                    NestedField::optional(2, "name", IcebergType::Primitive(PrimitiveType::String))
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:///wh/db/t/data/v3-truncated-stats.parquet";
+        let output = file_io.new_output(path).unwrap();
+        // Row group size 1 + statistics truncate length 4:
+        // RG0 ("zzz") has exact stats, while RG1 ("aaaa_long_value") has truncated non-exact stats.
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .set_statistics_truncate_length(Some(4))
+            .build();
+        let builder = IcebergParquetWriterBuilder::try_new(props, ice_schema).unwrap();
+        let mut writer = builder.build(output).await.unwrap();
+
+        let batch = RecordBatch::try_new(builder.arrow_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec![
+                Some("zzz"),
+                Some("aaaa_long_value"),
+            ])),
+        ])
+        .unwrap();
+        writer.write(&batch).await.unwrap();
+        let mut df_builders = writer.close().await.unwrap();
+        let df = df_builders.pop().unwrap().build().unwrap();
+
+        // Exact integer column keeps full [10, 20] bounds, while string column with one truncated
+        // row group must suppress file-level bounds rather than publishing partial ["zzz", "zzz"].
+        assert_eq!(df.lower_bounds().get(&1), Some(&Datum::long(10)));
+        assert_eq!(df.upper_bounds().get(&1), Some(&Datum::long(20)));
+        assert!(!df.lower_bounds().contains_key(&2));
+        assert!(!df.upper_bounds().contains_key(&2));
     }
 }
