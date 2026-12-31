@@ -22,6 +22,8 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::NumberScalar;
+use databend_common_storages_parquet::is_parquet_variant_struct_field;
+use databend_common_storages_parquet::jsonb_array_to_parquet_variant;
 use iceberg::spec::Datum;
 use iceberg::spec::Literal;
 use iceberg::spec::PartitionKey;
@@ -270,7 +272,9 @@ fn block_to_record_batch(
     for (entry, field) in block.columns().iter().zip(arrow_schema.fields()) {
         let array = entry.to_column().maybe_gc().into_arrow_rs();
 
-        let array = if array.data_type() == field.data_type() {
+        let array = if is_parquet_variant_struct_field(field.as_ref()) {
+            jsonb_array_to_parquet_variant(&array)?
+        } else if array.data_type() == field.data_type() {
             array
         } else {
             let casted = arrow_cast::cast_with_options(

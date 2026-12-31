@@ -111,7 +111,10 @@ pub(super) fn with_s3_file_io_aliases(
 /// The file IO options iceberg-rust's Glue catalog uses: AWS keys and region
 /// fill in for missing S3 ones, and the catalog address is the default S3
 /// endpoint.
-fn glue_file_io_props(address: &str, props: &HashMap<String, String>) -> HashMap<String, String> {
+pub(super) fn glue_file_io_props(
+    address: &str,
+    props: &HashMap<String, String>,
+) -> HashMap<String, String> {
     let mut out = props.clone();
     let has_s3_credentials = [S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN]
         .iter()

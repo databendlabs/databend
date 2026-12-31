@@ -22,10 +22,14 @@ use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
 use iceberg::TableRequirement;
 use iceberg::TableUpdate;
+use iceberg::spec::DataContentType;
+use iceberg::spec::DataFile;
 use iceberg::spec::DataFileFormat;
+use iceberg::spec::FormatVersion;
 use iceberg::spec::NestedField;
 use iceberg::spec::NestedFieldRef;
 use iceberg::spec::Schema as IcebergSchema;
@@ -37,7 +41,8 @@ use super::commit_client::IcebergCommitBackend;
 use crate::IcebergTable;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
-use crate::meta::schema::build_added_iceberg_field;
+use crate::meta::v3::build_added_v3_iceberg_field;
+use crate::meta::v3::evaluate_constant_default_sql;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IcebergAddColumnPosition {
@@ -59,6 +64,12 @@ pub(crate) fn ensure_parquet_schema_evolution_supported(metadata: &TableMetadata
     Ok(())
 }
 
+fn is_supported_schema_evolution_file(df: &DataFile) -> bool {
+    df.file_format() == DataFileFormat::Parquet
+        || (df.content_type() == DataContentType::PositionDeletes
+            && df.file_format() == DataFileFormat::Puffin)
+}
+
 async fn ensure_live_snapshot_files_are_parquet(table: &iceberg::table::Table) -> Result<()> {
     let meta = table.metadata();
     let Some(snap) = meta.current_snapshot() else {
@@ -74,7 +85,7 @@ async fn ensure_live_snapshot_files_are_parquet(table: &iceberg::table::Table) -
             .await
             .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
         for entry in manifest.entries() {
-            if entry.is_alive() && entry.data_file().file_format() != DataFileFormat::Parquet {
+            if entry.is_alive() && !is_supported_schema_evolution_file(entry.data_file()) {
                 return Err(ErrorCode::TableEngineNotSupported(format!(
                     "Iceberg schema evolution is only supported when all live table files are Parquet (found {:?})",
                     entry.data_file().file_format()
@@ -88,15 +99,33 @@ async fn ensure_live_snapshot_files_are_parquet(table: &iceberg::table::Table) -
 pub(crate) fn evolve_schema_add_column(
     metadata: &TableMetadata,
     field: &TableField,
+    default_scalar: Option<&Scalar>,
     pos: &IcebergAddColumnPosition,
     if_not_exists: bool,
 ) -> Result<Option<IcebergSchema>> {
-    if field.computed_expr().is_some() || field.default_expr().is_some() {
+    if field.computed_expr().is_some() || field.auto_increment_expr().is_some() {
         return Err(ErrorCode::TableEngineNotSupported(
             "Iceberg ADD COLUMN does not support DEFAULT or computed columns".to_string(),
         ));
     }
-    if !field.is_nullable() && !field.data_type().is_nullable() {
+    if (default_scalar.is_some() || field.default_expr().is_some())
+        && metadata.format_version() < FormatVersion::V3
+    {
+        return Err(ErrorCode::TableEngineNotSupported(
+            "Iceberg ADD COLUMN does not support DEFAULT or computed columns".to_string(),
+        ));
+    }
+
+    let resolved_default = match (default_scalar, field.default_expr()) {
+        (Some(scalar), _) => Some(scalar.clone()),
+        (None, Some(sql)) => Some(evaluate_constant_default_sql(sql, field.data_type())?),
+        (None, None) => None,
+    };
+
+    let has_non_null_initial_default = resolved_default
+        .as_ref()
+        .is_some_and(|s| !matches!(s, Scalar::Null));
+    if !field.is_nullable() && !field.data_type().is_nullable() && !has_non_null_initial_default {
         return Err(ErrorCode::AlterTableError(format!(
             "Iceberg ADD COLUMN `{}` requires the new column to be nullable",
             field.name()
@@ -132,7 +161,7 @@ pub(crate) fn evolve_schema_add_column(
     let start_field_id = metadata.last_column_id().checked_add(1).ok_or_else(|| {
         ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
     })?;
-    let added = build_added_iceberg_field(field.name(), field.data_type(), start_field_id)?;
+    let added = build_added_v3_iceberg_field(field, start_field_id, resolved_default.as_ref())?;
 
     let mut fields: Vec<NestedFieldRef> = Vec::with_capacity(existing.len() + 1);
     fields.extend_from_slice(&existing[..insert_at]);
@@ -263,13 +292,15 @@ impl IcebergTable {
     pub async fn add_column(
         &self,
         field: &TableField,
+        default_scalar: Option<&Scalar>,
         pos: IcebergAddColumnPosition,
         if_not_exists: bool,
     ) -> Result<()> {
         self.check_not_time_travel("ALTER TABLE ADD COLUMN")?;
         let field = field.clone();
+        let default_scalar = default_scalar.cloned();
         self.commit_schema_evolution(true, move |meta| {
-            evolve_schema_add_column(meta, &field, &pos, if_not_exists)
+            evolve_schema_add_column(meta, &field, default_scalar.as_ref(), &pos, if_not_exists)
         })
         .await
     }
@@ -418,6 +449,7 @@ mod tests {
             evolve_schema_add_column(
                 &meta,
                 &non_null_field,
+                None,
                 &IcebergAddColumnPosition::End,
                 false
             )
@@ -434,6 +466,7 @@ mod tests {
         let added_schema = evolve_schema_add_column(
             &meta,
             &array_field,
+            None,
             &IcebergAddColumnPosition::After("id".to_string()),
             false,
         )
@@ -462,9 +495,15 @@ mod tests {
 
         // IF NOT EXISTS on duplicate returns None cleanly.
         assert!(
-            evolve_schema_add_column(&meta_v1, &array_field, &IcebergAddColumnPosition::End, true)
-                .unwrap()
-                .is_none()
+            evolve_schema_add_column(
+                &meta_v1,
+                &array_field,
+                None,
+                &IcebergAddColumnPosition::End,
+                true
+            )
+            .unwrap()
+            .is_none()
         );
 
         // Rename preserves original field ID.
@@ -499,6 +538,7 @@ mod tests {
         // Tables configured with non-Parquet `write.format.default` (e.g. ORC) must fail closed.
         assert!(ensure_parquet_schema_evolution_supported(&meta_v2).is_ok());
         let orc_meta = meta_v2
+            .clone()
             .into_builder(None)
             .set_properties(HashMap::from([(
                 "write.format.default".to_string(),
@@ -510,5 +550,69 @@ mod tests {
             .metadata;
         let orc_err = ensure_parquet_schema_evolution_supported(&orc_meta).unwrap_err();
         assert_eq!(orc_err.code(), ErrorCode::TABLE_ENGINE_NOT_SUPPORTED);
+
+        // FormatVersion::V2 rejects ADD COLUMN DEFAULT with [1302], whereas upgraded V3 populates
+        // both `initial-default` and `write-default` (even on required NOT NULL columns).
+        let mut def_field = TableField::new("tier", TableDataType::Number(NumberDataType::Int32));
+        def_field.default_expr = Some("7".to_string());
+        let v2_def_err = evolve_schema_add_column(
+            &meta_v2,
+            &def_field,
+            None,
+            &IcebergAddColumnPosition::End,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(v2_def_err.code(), ErrorCode::TABLE_ENGINE_NOT_SUPPORTED);
+
+        let meta_v3 = meta_v2
+            .into_builder(None)
+            .upgrade_format_version(FormatVersion::V3)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let v3_added = evolve_schema_add_column(
+            &meta_v3,
+            &def_field,
+            None,
+            &IcebergAddColumnPosition::End,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let tier = v3_added.field_by_name("tier").unwrap();
+        assert!(tier.required);
+        assert_eq!(tier.initial_default, Some(iceberg::spec::Literal::int(7)));
+        assert_eq!(tier.write_default, Some(iceberg::spec::Literal::int(7)));
+
+        // Live v3 Puffin Deletion Vectors (`PositionDeletes` + `Puffin`) must not block schema evolution,
+        // while non-Parquet data files (`Orc` / `Avro`) remain blocked.
+        let puffin_dv = iceberg::spec::DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path("s3://b/wh/t/data/dv.puffin".to_string())
+            .file_format(DataFileFormat::Puffin)
+            .partition_spec_id(0)
+            .partition(iceberg::spec::Struct::empty())
+            .record_count(1)
+            .file_size_in_bytes(64)
+            .referenced_data_file(Some("s3://b/wh/t/data/f1.parquet".to_string()))
+            .content_offset(Some(4))
+            .content_size_in_bytes(Some(24))
+            .build()
+            .unwrap();
+        assert!(is_supported_schema_evolution_file(&puffin_dv));
+
+        let orc_data = iceberg::spec::DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("s3://b/wh/t/data/f1.orc".to_string())
+            .file_format(DataFileFormat::Orc)
+            .partition_spec_id(0)
+            .partition(iceberg::spec::Struct::empty())
+            .record_count(10)
+            .file_size_in_bytes(512)
+            .build()
+            .unwrap();
+        assert!(!is_supported_schema_evolution_file(&orc_data));
     }
 }

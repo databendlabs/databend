@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Atomic Iceberg snapshot commits for distributed and standalone `INSERT INTO` / `CTAS`
-//! via `FastAppendAction` with `check_duplicate = false` (avoiding serial downloads of all
-//! historical manifests on every commit since each writer generates fresh UUID v4 file names).
+//! Atomic Iceberg snapshot commits for distributed and standalone `INSERT INTO`, `INSERT OVERWRITE`,
+//! and `CTAS` via the unified snapshot commit engine (`commit_row_delta` / `commit_replace_all`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -33,15 +33,14 @@ use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_storage::MutationStatus;
 use iceberg::spec::DataFile;
 use iceberg::spec::Operation;
-use iceberg::transaction::ApplyTransactionAction;
-use iceberg::transaction::Transaction;
 
 use super::rolling_writer::IcebergDataFileMeta;
 use super::snapshot_commit::commit_replace_all;
+use super::snapshot_commit::commit_row_delta;
 use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
+use crate::catalog::commit_client::IcebergCommitBackend;
 use crate::meta::cache::evict_table_cache;
-use crate::meta::cache::invalidate_table_statistics;
 
 /// Coordinator commit sink that gathers serialized [`DataFile`] descriptors from all writer
 /// lanes/nodes and commits a single atomic `FastAppend` Iceberg snapshot.
@@ -134,29 +133,24 @@ pub(crate) fn verify_compatible_write_metadata(
 
 pub(crate) async fn commit_fast_append(
     table: iceberg::table::Table,
-    catalog: Arc<dyn iceberg::Catalog>,
+    committer: &dyn IcebergCommitBackend,
     data_files: Vec<DataFile>,
 ) -> Result<(u64, iceberg::table::Table)> {
     if data_files.is_empty() {
         return Ok((0, table));
     }
     let insert_rows: u64 = data_files.iter().map(DataFile::record_count).sum();
-    let table_uuid = table.metadata().uuid();
-
-    let tx = Transaction::new(&table);
-    let action = tx
-        .fast_append()
-        .with_check_duplicate(false)
-        .add_data_files(data_files);
-
-    let committed = action
-        .apply(tx)
-        .map_err(|e| ErrorCode::Internal(format!("Failed to apply transaction: {e:?}")))?
-        .commit(catalog.as_ref())
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("Failed to commit transaction: {e:?}")))?;
-
-    invalidate_table_statistics(table_uuid);
+    let expected_snapshot_id = table.metadata().current_snapshot_id();
+    let committed = commit_row_delta(
+        table,
+        committer,
+        expected_snapshot_id,
+        None,
+        data_files,
+        Vec::new(),
+        HashSet::new(),
+    )
+    .await?;
     Ok((insert_rows, committed))
 }
 
@@ -201,12 +195,12 @@ impl AsyncSink for IcebergCommitSink {
                 IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
             verify_compatible_write_metadata(&table, &latest_table)?;
             let data_files = deserialize_data_files(&table, &data_files_json)?;
+            let committer = CatalogInfoCommitBackend(catalog_info.clone());
             let (rows, _) = if overwrite {
-                let committer = CatalogInfoCommitBackend(catalog_info.clone());
                 commit_replace_all(latest_table, &committer, data_files, Operation::Overwrite)
                     .await?
             } else {
-                commit_fast_append(latest_table, catalog.clone(), data_files).await?
+                commit_fast_append(latest_table, &committer, data_files).await?
             };
             // Evict the cached table rather than installing `update_table`'s return value directly:
             // `RestCatalog::update_table` builds `FileIO` without `LoadTableResult.config` vended
@@ -232,10 +226,6 @@ impl AsyncSink for IcebergCommitSink {
 mod tests {
     use std::collections::HashMap;
 
-    use iceberg::Catalog;
-    use iceberg::Namespace;
-    use iceberg::NamespaceIdent;
-    use iceberg::TableCreation;
     use iceberg::TableIdent;
     use iceberg::TableRequirement;
     use iceberg::TableUpdate;
@@ -251,91 +241,17 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug)]
-    struct UnreachableCatalog;
+    struct UnreachableCommitBackend;
 
     #[async_trait]
-    impl Catalog for UnreachableCatalog {
-        async fn list_namespaces(
+    impl IcebergCommitBackend for UnreachableCommitBackend {
+        async fn commit_updates(
             &self,
-            _parent: Option<&NamespaceIdent>,
-        ) -> iceberg::Result<Vec<NamespaceIdent>> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn create_namespace(
-            &self,
-            _namespace: &NamespaceIdent,
-            _properties: HashMap<String, String>,
-        ) -> iceberg::Result<Namespace> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn get_namespace(&self, _namespace: &NamespaceIdent) -> iceberg::Result<Namespace> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn namespace_exists(&self, _namespace: &NamespaceIdent) -> iceberg::Result<bool> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn update_namespace(
-            &self,
-            _namespace: &NamespaceIdent,
-            _properties: HashMap<String, String>,
-        ) -> iceberg::Result<()> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn drop_namespace(&self, _namespace: &NamespaceIdent) -> iceberg::Result<()> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn list_tables(
-            &self,
-            _namespace: &NamespaceIdent,
-        ) -> iceberg::Result<Vec<TableIdent>> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn create_table(
-            &self,
-            _namespace: &NamespaceIdent,
-            _creation: TableCreation,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn load_table(&self, _table: &TableIdent) -> iceberg::Result<iceberg::table::Table> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn drop_table(&self, _table: &TableIdent) -> iceberg::Result<()> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn table_exists(&self, _table: &TableIdent) -> iceberg::Result<bool> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn rename_table(&self, _src: &TableIdent, _dest: &TableIdent) -> iceberg::Result<()> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn register_table(
-            &self,
-            _table: &TableIdent,
-            _metadata_location: String,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            unreachable!("catalog RPC must not be called")
-        }
-
-        async fn update_table(
-            &self,
-            _commit: iceberg::TableCommit,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            let _ = (TableRequirement::NotExist, Vec::<TableUpdate>::new());
-            unreachable!("catalog RPC must not be called on empty append")
+            _table: &iceberg::table::Table,
+            _requirements: Vec<TableRequirement>,
+            _updates: Vec<TableUpdate>,
+        ) -> Result<iceberg::table::Table> {
+            unreachable!("catalog commit RPC must not be called on empty append")
         }
     }
 
@@ -370,10 +286,10 @@ mod tests {
     #[tokio::test]
     async fn test_empty_fast_append_skips_catalog_and_corrupted_datafile_json_fails() {
         let table = isolated_table();
-        let catalog: Arc<dyn Catalog> = Arc::new(UnreachableCatalog);
+        let backend = UnreachableCommitBackend;
 
         assert_eq!(
-            commit_fast_append(table.clone(), catalog, Vec::new())
+            commit_fast_append(table.clone(), &backend, Vec::new())
                 .await
                 .unwrap()
                 .0,

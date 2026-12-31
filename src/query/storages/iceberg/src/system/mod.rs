@@ -13,5 +13,7 @@
 // limitations under the License.
 
 mod inspect;
+mod row_lineage;
 
 pub use inspect::IcebergInspectTable;
+pub use row_lineage::IcebergRowLineageTable;

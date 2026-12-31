@@ -29,6 +29,7 @@ pub use catalog::IcebergAddColumnPosition;
 pub use catalog::IcebergMutableCatalog;
 pub use catalog::IcebergMutableCreator;
 pub use system::IcebergInspectTable;
+pub use system::IcebergRowLineageTable;
 pub use table::ICEBERG_ENGINE;
 pub use table::IcebergTable;
 pub use write::IcebergRowDeleteMeta;

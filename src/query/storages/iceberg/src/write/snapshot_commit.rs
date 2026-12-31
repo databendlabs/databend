@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use chrono::Utc;
 use databend_common_exception::ErrorCode;
@@ -44,6 +45,7 @@ use iceberg::spec::TableMetadata;
 use iceberg::spec::UNASSIGNED_SEQUENCE_NUMBER;
 use uuid::Uuid;
 
+use super::deletion_vector_writer::SupersededDvKey;
 use crate::catalog::commit_client::IcebergCommitBackend;
 use crate::meta::cache::invalidate_table_statistics;
 
@@ -87,7 +89,7 @@ pub(crate) fn schema_for_partition_spec(
         .unwrap_or_else(|| current.clone())
 }
 
-fn generate_unique_snapshot_id(metadata: &TableMetadata) -> i64 {
+pub(crate) fn allocate_next_snapshot_id(metadata: &TableMetadata) -> i64 {
     loop {
         let (lhs, rhs) = Uuid::new_v4().as_u64_pair();
         let candidate = ((lhs ^ rhs) & (i64::MAX as u64)) as i64;
@@ -315,7 +317,7 @@ pub(crate) async fn commit_replace_all(
         return Ok((0, table));
     }
 
-    let snapshot_id = generate_unique_snapshot_id(&metadata);
+    let snapshot_id = allocate_next_snapshot_id(&metadata);
     let commit_uuid = Uuid::new_v4();
     let format_version = metadata.format_version();
     let current_schema = metadata.current_schema().clone();
@@ -415,14 +417,17 @@ pub(crate) async fn commit_replace_all(
     Ok((insert_rows, committed))
 }
 
-/// Atomically commits an Iceberg v2 Merge-on-Read `RowDelta` snapshot carrying forward existing
-/// manifests and appending new `Data` files and per-partition-spec `PositionDeletes` files.
+/// Atomically commits an Iceberg v2/v3 Merge-on-Read `RowDelta` snapshot carrying forward existing
+/// manifests, rewriting any delete manifests containing superseded v3 Puffin Deletion Vectors so
+/// at most 1 active DV exists per data file, and appending new `Data` and `PositionDeletes` files.
 pub(crate) async fn commit_row_delta(
     table: iceberg::table::Table,
     committer: &dyn IcebergCommitBackend,
     expected_snapshot_id: Option<i64>,
+    preallocated_snapshot_id: Option<i64>,
     added_data_files: Vec<DataFile>,
     added_delete_files: Vec<(i32, DataFile)>,
+    superseded_dvs: HashSet<SupersededDvKey>,
 ) -> Result<iceberg::table::Table> {
     if added_data_files.is_empty() && added_delete_files.is_empty() {
         return Ok(table);
@@ -447,7 +452,7 @@ pub(crate) async fn commit_row_delta(
     };
 
     let current_snapshot = metadata.current_snapshot().cloned();
-    let mut manifests: Vec<ManifestFile> = if let Some(snap) = &current_snapshot {
+    let existing_manifests: Vec<ManifestFile> = if let Some(snap) = &current_snapshot {
         snap.load_manifest_list(table.file_io(), &metadata)
             .await
             .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?
@@ -458,12 +463,102 @@ pub(crate) async fn commit_row_delta(
         Vec::new()
     };
 
-    let snapshot_id = generate_unique_snapshot_id(&metadata);
+    let snapshot_id =
+        preallocated_snapshot_id.unwrap_or_else(|| allocate_next_snapshot_id(&metadata));
     let commit_uuid = Uuid::new_v4();
     let current_schema = metadata.current_schema().clone();
     let default_spec = metadata.default_partition_spec().clone();
     let mut summary_collector = SnapshotSummaryCollector::default();
     let mut manifest_idx = 0u64;
+    let mut manifests: Vec<ManifestFile> = Vec::with_capacity(existing_manifests.len() + 2);
+
+    if superseded_dvs.is_empty() {
+        manifests.extend(existing_manifests);
+    } else {
+        for mf in existing_manifests {
+            if mf.content != ManifestContentType::Deletes {
+                manifests.push(mf);
+                continue;
+            }
+            let decoded = mf.load_manifest(table.file_io()).await.map_err(|e| {
+                ErrorCode::Internal(format!("Failed to load delete manifest: {e:?}"))
+            })?;
+            let touches_superseded = decoded.entries().iter().any(|entry| {
+                entry.is_alive()
+                    && superseded_dvs.contains(&(
+                        entry.file_path().to_string(),
+                        entry.data_file().content_offset(),
+                    ))
+            });
+            if !touches_superseded {
+                manifests.push(mf);
+                continue;
+            }
+
+            let spec = metadata
+                .partition_spec_by_id(mf.partition_spec_id)
+                .cloned()
+                .unwrap_or_else(|| default_spec.clone());
+            let schema_for_spec = schema_for_partition_spec(&metadata, &spec);
+            let mut writer = build_manifest_writer(
+                &table,
+                snapshot_id,
+                commit_uuid,
+                manifest_idx,
+                effective_format,
+                schema_for_spec.clone(),
+                spec.as_ref().clone(),
+                ManifestContentType::Deletes,
+            )?;
+            manifest_idx += 1;
+
+            for entry in decoded.entries() {
+                if !entry.is_alive() {
+                    continue;
+                }
+                let entry_snap_id = entry.snapshot_id().unwrap_or(mf.added_snapshot_id);
+                let seq = entry.sequence_number().unwrap_or(mf.sequence_number);
+                let file_seq = entry.file_sequence_number.unwrap_or(mf.sequence_number);
+                let key = (
+                    entry.file_path().to_string(),
+                    entry.data_file().content_offset(),
+                );
+                if superseded_dvs.contains(&key) {
+                    summary_collector.remove_file(
+                        entry.data_file(),
+                        schema_for_spec.clone(),
+                        spec.clone(),
+                    );
+                    writer
+                        .add_delete_file(entry.data_file().clone(), seq, Some(file_seq))
+                        .map_err(|e| {
+                            ErrorCode::Internal(format!(
+                                "Failed to mark superseded Puffin DV as deleted: {e:?}"
+                            ))
+                        })?;
+                } else {
+                    writer
+                        .add_existing_file(
+                            entry.data_file().clone(),
+                            entry_snap_id,
+                            seq,
+                            Some(file_seq),
+                        )
+                        .map_err(|e| {
+                            ErrorCode::Internal(format!(
+                                "Failed to preserve live sibling delete entry: {e:?}"
+                            ))
+                        })?;
+                }
+            }
+            let rewritten_mf = writer.write_manifest_file().await.map_err(|e| {
+                ErrorCode::Internal(format!(
+                    "Failed to write replacement delete manifest: {e:?}"
+                ))
+            })?;
+            manifests.push(rewritten_mf);
+        }
+    }
 
     let operation = match (added_data_files.is_empty(), added_delete_files.is_empty()) {
         (false, true) => Operation::Append,
@@ -760,12 +855,14 @@ mod tests {
             table,
             &backend,
             Some(42),
+            None,
             vec![dummy_file(
                 "memory:///wh/db/t/data/f1.parquet",
                 DataContentType::Data,
                 10,
             )],
             vec![],
+            HashSet::new(),
         )
         .await
         .unwrap_err();

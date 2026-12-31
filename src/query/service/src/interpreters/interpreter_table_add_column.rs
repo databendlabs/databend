@@ -95,9 +95,13 @@ impl Interpreter for AddTableColumnInterpreter {
             // fails if another statement changed the table meanwhile, and is not tried again.
             let tbl = self.ctx.get_table(catalog_name, db_name, tbl_name).await?;
             let existing_rows = self.existing_rows(&mut binder, tbl.as_ref())?;
-            // Only writing the existing rows needs the table lock: it keeps compactions and
-            // other mutations from rewriting the same blocks meanwhile.
-            let lock = if existing_rows.writes_rows() {
+            // Only writing the existing rows on FUSE needs the table lock: it keeps compactions and
+            // other mutations from rewriting the same blocks meanwhile. Iceberg ADD COLUMN (including
+            // v3 `initial-default` / `write-default`) commits atomically via catalog metadata without
+            // rewriting existing Parquet files.
+            let lock = if existing_rows.writes_rows()
+                && IcebergTable::try_from_table(tbl.as_ref()).is_err()
+            {
                 self.ctx
                     .clone()
                     .acquire_table_lock(
@@ -185,16 +189,19 @@ impl AddTableColumnInterpreter {
         tbl.check_mutable()?;
 
         if let Ok(iceberg_table) = IcebergTable::try_from_table(tbl.as_ref()) {
-            if !matches!(existing_rows, ExistingRows::ReadDefault)
-                || self.plan.field.computed_expr().is_some()
+            if self.plan.field.computed_expr().is_some()
                 || self.plan.is_autoincrement
                 || self.plan.is_nextval
+                || matches!(existing_rows, ExistingRows::PerRow)
             {
                 return Err(ErrorCode::TableEngineNotSupported(
-                    "Iceberg ADD COLUMN does not support DEFAULT, AUTOINCREMENT, or computed columns"
-                        .to_string(),
+                    "Iceberg ADD COLUMN does not support DEFAULT or computed columns".to_string(),
                 ));
             }
+            let default_scalar = match &self.plan.bound_default {
+                Some(expr) => binder.statement_constant_value(expr, &self.plan.field)?,
+                None => None,
+            };
             is_valid_column(self.plan.field.name())?;
             let pos = match &self.plan.option {
                 AddColumnOption::First => IcebergAddColumnPosition::First,
@@ -202,7 +209,12 @@ impl AddTableColumnInterpreter {
                 AddColumnOption::End => IcebergAddColumnPosition::End,
             };
             iceberg_table
-                .add_column(&self.plan.field, pos, self.plan.if_not_exists)
+                .add_column(
+                    &self.plan.field,
+                    default_scalar.as_ref(),
+                    pos,
+                    self.plan.if_not_exists,
+                )
                 .await?;
             return Ok(PipelineBuildResult::create());
         }

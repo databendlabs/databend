@@ -73,6 +73,10 @@ use crate::row_group_queue::OpenGuard;
 use crate::row_group_queue::RowGroupPrefetcher;
 use crate::row_group_queue::RowGroupQueue;
 use crate::row_group_queue::RowGroupTask;
+use crate::row_lineage::FileRowLineageDescriptor;
+use crate::row_lineage::LineageBatchValues;
+use crate::row_lineage::RowGroupLineageCursor;
+use crate::row_lineage::RowLineageRequest;
 
 enum State {
     Init,
@@ -103,9 +107,18 @@ enum State {
     FinishFile,
     ReadFiles {
         // Compressed files are fetched concurrently, then decoded one at a time.
-        buffers: VecDeque<(Bytes, String, ParquetFileMeta, Option<u32>)>,
+        buffers: VecDeque<SmallFileBuffer>,
         reader: Option<SmallFileReader>,
     },
+}
+
+struct SmallFileBuffer {
+    bytes: Bytes,
+    path: String,
+    meta: ParquetFileMeta,
+    row_id_file_index: Option<u32>,
+    first_row_id: Option<i64>,
+    data_sequence_number: Option<i64>,
 }
 
 struct OpenedFile {
@@ -113,6 +126,7 @@ struct OpenedFile {
     file_meta: ParquetFileMeta,
     bucket_option: Option<(usize, usize)>,
     row_id_file_index: Option<u32>,
+    row_lineage: Option<Arc<FileRowLineageDescriptor>>,
     parquet_meta: Arc<ParquetMetaData>,
     inline_bytes: Option<Bytes>,
     /// The schema of the file with the field IDs of the table.
@@ -127,6 +141,7 @@ struct SmallFileReader {
     path: String,
     meta: ParquetFileMeta,
     row_id_file_index: Option<u32>,
+    lineage_cursor: Option<RowGroupLineageCursor>,
     rows_start: u64,
     row_id_rows_start: u64,
     copy_status_registered: bool,
@@ -134,25 +149,39 @@ struct SmallFileReader {
 
 const MAX_ROW_ID_OFFSET: u64 = (1u64 << (64 - NUM_ROW_ID_PREFIX_BITS)) - 1;
 
+fn attach_internal_column_meta(
+    block: DataBlock,
+    file_id: Option<u32>,
+    offsets: RoaringTreemap,
+    lineage: LineageBatchValues,
+) -> Result<DataBlock> {
+    let mut meta = InternalColumnMeta {
+        iceberg_row_ids: lineage.0,
+        last_updated_sequence_numbers: lineage.1,
+        ..Default::default()
+    };
+    if let Some(file_id) = file_id {
+        if let Some(max_pos) = offsets.max()
+            && max_pos > MAX_ROW_ID_OFFSET
+        {
+            return Err(ErrorCode::Internal(format!(
+                "Parquet file physical row position {max_pos} exceeds _row_id 31-bit offset limit ({MAX_ROW_ID_OFFSET})"
+            )));
+        }
+        meta.segment_idx = (file_id as usize) >> NUM_BLOCK_ID_BITS;
+        meta.block_id = (file_id as usize) & ((1 << NUM_BLOCK_ID_BITS) - 1);
+        meta.offsets = Some(offsets);
+    }
+    block.add_meta(Some(Box::new(meta)))
+}
+
+#[cfg(test)]
 fn attach_row_id_meta(
     block: DataBlock,
     file_id: u32,
     offsets: RoaringTreemap,
 ) -> Result<DataBlock> {
-    if let Some(max_pos) = offsets.max()
-        && max_pos > MAX_ROW_ID_OFFSET
-    {
-        return Err(ErrorCode::Internal(format!(
-            "Parquet file physical row position {max_pos} exceeds _row_id 31-bit offset limit ({MAX_ROW_ID_OFFSET})"
-        )));
-    }
-    let meta = InternalColumnMeta {
-        segment_idx: (file_id as usize) >> NUM_BLOCK_ID_BITS,
-        block_id: (file_id as usize) & ((1 << NUM_BLOCK_ID_BITS) - 1),
-        offsets: Some(offsets),
-        ..Default::default()
-    };
-    block.add_meta(Some(Box::new(meta)))
+    attach_internal_column_meta(block, Some(file_id), offsets, (None, None))
 }
 
 impl SmallFileReader {
@@ -181,14 +210,18 @@ impl SmallFileReader {
             self.meta.content_key.as_deref(),
             self.meta.last_modified,
         );
-        if let Some(file_id) = self.row_id_file_index {
+        if self.row_id_file_index.is_some() || self.lineage_cursor.is_some() {
             let mut offsets = RoaringTreemap::new();
             let end = self.row_id_rows_start + block.num_rows() as u64;
             if block.num_rows() > 0 {
                 offsets.insert_range(self.row_id_rows_start..end);
             }
             self.row_id_rows_start = end;
-            block = attach_row_id_meta(block, file_id, offsets)?;
+            let lineage = match self.lineage_cursor.as_mut() {
+                Some(cursor) => cursor.next_batch(&offsets)?,
+                None => (None, None),
+            };
+            block = attach_internal_column_meta(block, self.row_id_file_index, offsets, lineage)?;
         }
 
         if is_copy {
@@ -243,6 +276,7 @@ pub struct ParquetSource {
 
     stage_internal_columns: Vec<InternalColumnType>,
     has_row_id: bool,
+    lineage_request: RowLineageRequest,
     table_schema: TableSchemaRef,
 
     push_downs: Option<PushDownInfo>,
@@ -314,9 +348,17 @@ impl ParquetSource {
         );
 
         let has_row_id = internal_columns.contains(&InternalColumnType::RowId);
+        let lineage_request = RowLineageRequest::from_internal_columns(&internal_columns);
         let stage_internal_columns = internal_columns
             .into_iter()
-            .filter(|c| *c != InternalColumnType::RowId)
+            .filter(|c| {
+                !matches!(
+                    c,
+                    InternalColumnType::RowId
+                        | InternalColumnType::IcebergRowId
+                        | InternalColumnType::LastUpdatedSequenceNumber
+                )
+            })
             .collect();
 
         Ok(ProcessorPtr::create(Box::new(Self {
@@ -337,6 +379,7 @@ impl ParquetSource {
             prefetcher,
             stage_internal_columns,
             has_row_id,
+            lineage_request,
             table_schema,
             push_downs,
             topk,
@@ -441,12 +484,18 @@ impl Processor for ParquetSource {
                         row_group.file_meta.content_key.as_deref(),
                         row_group.file_meta.last_modified,
                     );
-                    if let (Some(file_id), Some(cursor)) = (
-                        row_group.row_id_file_index,
-                        row_group.row_pos_cursor.as_mut(),
-                    ) {
+                    if let Some(cursor) = row_group.row_pos_cursor.as_mut() {
                         let offsets = cursor.next_batch(block.num_rows());
-                        block = attach_row_id_meta(block, file_id, offsets)?;
+                        let lineage = match row_group.lineage_cursor.as_mut() {
+                            Some(lc) => lc.next_batch(&offsets)?,
+                            None => (None, None),
+                        };
+                        block = attach_internal_column_meta(
+                            block,
+                            row_group.row_id_file_index,
+                            offsets,
+                            lineage,
+                        )?;
                     }
 
                     if self.is_copy {
@@ -485,19 +534,27 @@ impl Processor for ParquetSource {
                         reader = None;
                     }
 
-                    let Some((buffer, path, meta, row_id_file_index)) = buffers.pop_front() else {
+                    let Some(buf) = buffers.pop_front() else {
                         break;
                     };
                     let blocks = self
                         .whole_file_reader
                         .as_ref()
                         .unwrap()
-                        .read_blocks_from_binary(buffer, &path)?;
+                        .read_blocks_from_binary(buf.bytes, &buf.path)?;
+                    let lineage_cursor = self.lineage_request.is_enabled().then(|| {
+                        RowGroupLineageCursor::new_unindexed(
+                            self.lineage_request,
+                            buf.first_row_id,
+                            buf.data_sequence_number,
+                        )
+                    });
                     reader = Some(SmallFileReader {
                         blocks,
-                        path,
-                        meta,
-                        row_id_file_index,
+                        path: buf.path,
+                        meta: buf.meta,
+                        row_id_file_index: buf.row_id_file_index,
+                        lineage_cursor,
                         rows_start: 0,
                         row_id_rows_start: 0,
                         copy_status_registered: false,
@@ -556,6 +613,7 @@ impl Processor for ParquetSource {
                     file_meta: ParquetFileMeta::default(),
                     inline_bytes: None,
                     row_id_file_index: None,
+                    row_lineage: None,
                 }]),
                 ParquetPart::SmallFiles(parts) => {
                     // read the small file on parallel
@@ -566,12 +624,21 @@ impl Processor for ParquetSource {
                         let meta = part.meta.clone();
                         let row_id_file_index =
                             has_row_id.then_some(part.row_id_file_index).flatten();
+                        let first_row_id = part.first_row_id;
+                        let data_sequence_number = part.data_sequence_number;
 
                         handlers.push(async move {
-                            let bs =
+                            let bytes =
                                 cached_range_full_read(&op, path, part.compressed_size as _, false)
                                     .await?;
-                            Ok::<_, ErrorCode>((bs, path.to_owned(), meta, row_id_file_index))
+                            Ok::<_, ErrorCode>(SmallFileBuffer {
+                                bytes,
+                                path: path.to_owned(),
+                                meta,
+                                row_id_file_index,
+                                first_row_id,
+                                data_sequence_number,
+                            })
                         });
                     }
                     let results = futures::future::try_join_all(handlers).await?;
@@ -689,7 +756,8 @@ impl ParquetSource {
             let need_row_number = self
                 .stage_internal_columns
                 .contains(&InternalColumnType::FileRowNumber);
-            let disable_topk = need_row_number || self.has_row_id;
+            let disable_topk =
+                need_row_number || self.has_row_id || self.lineage_request.is_enabled();
             // ArrowSchemaConverter chooses the writer's physical types (e.g. INT64 for
             // decimal(15,2)), which may differ from this file's physical types.
             // Keep the actual file descriptor when rebuilding the reader.
@@ -742,11 +810,20 @@ impl ParquetSource {
             },
         };
 
+        let row_lineage = FileRowLineageDescriptor::try_create(
+            self.lineage_request,
+            file_schema,
+            part.first_row_id,
+            part.data_sequence_number,
+        )?
+        .map(Arc::new);
+
         Ok(OpenedFile {
             location: part.file.clone(),
             file_meta: part.meta.clone(),
             bucket_option: part.bucket_option,
             row_id_file_index: self.has_row_id.then_some(part.row_id_file_index).flatten(),
+            row_lineage,
             parquet_meta: meta,
             inline_bytes,
             schema_desc,
@@ -762,6 +839,7 @@ impl ParquetSource {
             file_meta,
             bucket_option,
             row_id_file_index,
+            row_lineage,
             parquet_meta,
             inline_bytes,
             schema_desc,
@@ -811,6 +889,7 @@ impl ParquetSource {
                 file_meta: file_meta.clone(),
                 inline_bytes: inline_bytes.clone(),
                 row_id_file_index,
+                row_lineage: row_lineage.clone(),
             });
         }
         tasks

@@ -33,6 +33,8 @@ use crate::parquet_reader::reader::RowGroupRead;
 use crate::parquet_reader::row_pos::RowPositionCursor;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_settings::ReadSettings;
+use crate::row_lineage::FileRowLineageDescriptor;
+use crate::row_lineage::RowGroupLineageCursor;
 
 /// The compressed bytes a source fetches ahead of the row group it decodes. The next row group
 /// is always fetched ahead, whatever its size.
@@ -46,6 +48,7 @@ pub(crate) struct RowGroupTask {
     pub file_meta: ParquetFileMeta,
     pub inline_bytes: Option<Bytes>,
     pub row_id_file_index: Option<u32>,
+    pub row_lineage: Option<Arc<FileRowLineageDescriptor>>,
 }
 
 /// The row groups of the files opened by the sources of a scan. Any source reads them, so the
@@ -127,6 +130,7 @@ pub(crate) struct FetchedRowGroup {
     pub file_meta: ParquetFileMeta,
     pub row_id_file_index: Option<u32>,
     pub row_pos_cursor: Option<RowPositionCursor>,
+    pub lineage_cursor: Option<RowGroupLineageCursor>,
 }
 
 /// Fetches the row groups a source takes from the queue ahead of decoding them. Tasks spawned on
@@ -152,6 +156,7 @@ struct PrefetchRead {
     start_row: u64,
     file_meta: ParquetFileMeta,
     row_id_file_index: Option<u32>,
+    has_row_lineage: bool,
 }
 
 /// Aborts the fetch when it is dropped, as a dropped [`JoinHandle`] would detach it.
@@ -224,7 +229,8 @@ impl RowGroupPrefetcher {
         let Some((index, read)) = self.fetched.take() else {
             return Ok(None);
         };
-        let keep_selection = self.reads[index].row_id_file_index.is_some();
+        let keep_selection =
+            self.reads[index].row_id_file_index.is_some() || self.reads[index].has_row_lineage;
         let output = match read.advance(&mut self.topk_sorter, keep_selection)? {
             ReadTurn::Fetch(read) => {
                 let slot = &mut self.reads[index];
@@ -232,7 +238,9 @@ impl RowGroupPrefetcher {
                 slot.fetch = FetchTask::spawn(read);
                 return Ok(None);
             }
-            ReadTurn::Output(policy, selection) => Some((policy, selection)),
+            ReadTurn::Output(policy, selection, lineage_cursor) => {
+                Some((policy, selection, lineage_cursor))
+            }
             ReadTurn::Skip => None,
         };
         let Some(read) = self.reads.remove(index) else {
@@ -241,10 +249,10 @@ impl RowGroupPrefetcher {
         self.prefetch_bytes -= read.bytes;
         // Keep fetching while the caller decodes.
         self.fill()?;
-        Ok(output.map(|(policy, selection)| {
-            let row_pos_cursor = read
-                .row_id_file_index
-                .map(|_| RowPositionCursor::new(read.start_row, selection));
+        Ok(output.map(|(policy, selection, lineage_cursor)| {
+            let need_pos_cursor = read.row_id_file_index.is_some() || lineage_cursor.is_some();
+            let row_pos_cursor =
+                need_pos_cursor.then(|| RowPositionCursor::new(read.start_row, selection));
             FetchedRowGroup {
                 policy,
                 location: read.location,
@@ -252,6 +260,7 @@ impl RowGroupPrefetcher {
                 file_meta: read.file_meta,
                 row_id_file_index: read.row_id_file_index,
                 row_pos_cursor,
+                lineage_cursor,
             }
         }))
     }
@@ -278,7 +287,9 @@ impl RowGroupPrefetcher {
                 file_meta,
                 inline_bytes,
                 row_id_file_index,
+                row_lineage,
             } = task;
+            let has_row_lineage = row_lineage.is_some();
             let (location, start_row) = (part.location.clone(), part.start_row);
             let Some(read) = reader.start_read(
                 &self.read_settings,
@@ -286,6 +297,7 @@ impl RowGroupPrefetcher {
                 &self.topk_sorter,
                 deletes,
                 inline_bytes,
+                row_lineage,
             )?
             else {
                 continue;
@@ -299,6 +311,7 @@ impl RowGroupPrefetcher {
                 start_row,
                 file_meta,
                 row_id_file_index,
+                has_row_lineage,
             });
         }
         Ok(())

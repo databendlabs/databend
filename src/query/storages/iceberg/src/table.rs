@@ -36,6 +36,8 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ICEBERG_ROW_ID_COLUMN_ID;
+use databend_common_expression::LAST_UPDATED_SEQ_NUM_COLUMN_ID;
 use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::CatalogInfo;
@@ -240,7 +242,10 @@ impl Table for IcebergTable {
     }
 
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
-        column_id == ROW_ID_COLUMN_ID && !crate::read::pipeline::is_orc_table(&self.table)
+        matches!(
+            column_id,
+            ROW_ID_COLUMN_ID | ICEBERG_ROW_ID_COLUMN_ID | LAST_UPDATED_SEQ_NUM_COLUMN_ID
+        ) && !crate::read::pipeline::is_orc_table(&self.table)
     }
 
     fn support_prewhere(&self) -> bool {

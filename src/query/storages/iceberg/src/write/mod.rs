@@ -13,6 +13,8 @@
 // limitations under the License.
 
 pub(crate) mod commit;
+pub(crate) mod deletion_vector_writer;
+pub(crate) mod parquet_file_writer;
 pub(crate) mod partition_batch;
 pub(crate) mod position_delete;
 pub(crate) mod rolling_writer;

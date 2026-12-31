@@ -74,12 +74,23 @@ impl PredicateBuilder {
                 let id = current.field_id_by_name(&col.reference)?;
                 let current_field = current.field_by_id(id)?;
                 let snapshot_field = snapshot.field_by_id(id)?;
-                if current_field.field_type != snapshot_field.field_type {
+                if current_field.field_type != snapshot_field.field_type
+                    || current_field.initial_default.is_some()
+                    || snapshot_field.initial_default.is_some()
+                {
                     return None;
                 }
                 let IcebergType::Primitive(prim_ty) = snapshot_field.field_type.as_ref() else {
                     return None;
                 };
+                if matches!(
+                    prim_ty,
+                    PrimitiveType::Variant
+                        | PrimitiveType::TimestampNs
+                        | PrimitiveType::TimestamptzNs
+                ) {
+                    return None;
+                }
                 col.reference = snapshot.name_by_field_id(id)?.to_owned();
                 col.snapshot_type = Some(prim_ty.clone());
                 Some(col)
@@ -318,6 +329,9 @@ fn collect_references(
 ) {
     if let TableDataType::Nullable(inner) = data_type {
         return collect_references(inner, flat_name, reference, references);
+    }
+    if matches!(data_type, TableDataType::Variant) {
+        return;
     }
     references
         .entry(flat_name.to_owned())

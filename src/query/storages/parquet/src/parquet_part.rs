@@ -50,6 +50,12 @@ pub type CollectFile = (String, u64, String, ParquetFileMeta);
 pub enum DeleteType {
     Position,
     Equality,
+    /// Apache Iceberg v3 Puffin `deletion-vector-v1` blob byte range
+    /// `[content_offset .. content_offset + content_size_in_bytes)`.
+    DeletionVector {
+        content_offset: u64,
+        content_size_in_bytes: u64,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug, Clone)]
@@ -137,6 +143,14 @@ pub struct ParquetFilePart {
     // (`(file_id << 32) | row_pos_in_file`). Multiple bucket splits of the same file share one ID.
     #[serde(default)]
     pub row_id_file_index: Option<u32>,
+
+    // Apache Iceberg v3 first row ID assigned to this data file (after manifest inheritance).
+    #[serde(default)]
+    pub first_row_id: Option<i64>,
+
+    // Apache Iceberg data sequence number of this data file (after manifest inheritance).
+    #[serde(default)]
+    pub data_sequence_number: Option<i64>,
 }
 
 impl ParquetFilePart {
@@ -338,6 +352,8 @@ fn collect_small_file_parts(
                     non_null_fill_ids: Vec::new(),
                     file_stats: None,
                     row_id_file_index: None,
+                    first_row_id: None,
+                    data_sequence_number: None,
                 })
                 .collect::<Vec<_>>();
 
@@ -382,6 +398,8 @@ fn collect_file_parts(
                     non_null_fill_ids: Vec::new(),
                     file_stats: None,
                     row_id_file_index: None,
+                    first_row_id: None,
+                    data_sequence_number: None,
                 })) as Box<dyn PartInfo>));
 
             stats.partitions_scanned += 1;
@@ -427,6 +445,8 @@ fn collect_whole_file_parts(
                 non_null_fill_ids: Vec::new(),
                 file_stats: None,
                 row_id_file_index: None,
+                first_row_id: None,
+                data_sequence_number: None,
             })) as Box<dyn PartInfo>));
     }
     stats.is_exact = false;
@@ -510,6 +530,8 @@ mod tests {
             non_null_fill_ids: Vec::new(),
             file_stats: None,
             row_id_file_index: None,
+            first_row_id: None,
+            data_sequence_number: None,
         }
     }
 

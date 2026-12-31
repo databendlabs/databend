@@ -17,4 +17,5 @@ pub(crate) mod manifest_index;
 pub(crate) mod ndv;
 pub(crate) mod schema;
 pub(crate) mod statistics;
+pub(crate) mod v3;
 pub(crate) mod wire;

@@ -19,6 +19,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_sql::plans::UnsetOptionsPlan;
+use databend_common_storages_iceberg::IcebergTable;
 use databend_meta_client::types::MatchSeq;
 
 use crate::interpreters::Interpreter;
@@ -59,6 +60,12 @@ impl Interpreter for UnsetOptionsInterpreter {
                 .get_table(&self.ctx.get_tenant(), database, table_name)
                 .await?;
             check_table_options_target(table.as_ref(), &self.plan.target, &self.plan.options)?;
+            if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
+                iceberg_table
+                    .unset_table_properties(&self.plan.options)
+                    .await?;
+                return Ok(PipelineBuildResult::create());
+            }
 
             let table_version = table.get_table_info().ident.seq;
 

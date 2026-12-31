@@ -66,9 +66,12 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::statistics::Statistics as ParquetColumnStats;
 use parquet::schema::types::SchemaDescriptor;
+use roaring::RoaringTreemap;
 use tokio::sync::OnceCell;
 
 use super::RowGroupReader;
+use super::deletion_vector::estimate_dv_treemap_bytes;
+use super::deletion_vector::read_deletion_vector_blob;
 use crate::DeleteType;
 use crate::ParquetFileReader;
 use crate::meta::read_metadata_async_cached;
@@ -97,15 +100,18 @@ struct EqualityDeleteClause {
 type PositionDeleteRgMap = Arc<HashMap<String, Vec<i64>>>;
 type PositionDeleteRgKey = (String, usize);
 type EqualityDeleteKey = (String, Vec<i32>);
+type DeletionVectorKey = (String, u64, u64);
 type PosFooterCell = Arc<OnceCell<ArrowReaderMetadata>>;
 type PosRgCell = Arc<OnceCell<PositionDeleteRgMap>>;
 type EqClauseCell = Arc<OnceCell<Option<EqualityDeleteClause>>>;
+type DvBlobCell = Arc<OnceCell<Arc<RoaringTreemap>>>;
 
 const MAX_CACHED_DELETE_FOOTERS: usize = 256;
 const MAX_CACHED_DELETE_ENTRIES: usize = 2048;
 const MAX_CONCURRENT_POS_DELETE_RGS: usize = 4;
 const MAX_DECODED_POS_DELETE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODED_EQ_DELETE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECODED_DV_BYTES: usize = 32 * 1024 * 1024;
 
 struct SizedCell<V> {
     cell: Arc<OnceCell<V>>,
@@ -198,6 +204,7 @@ pub(crate) struct DeleteCache {
     pos_footers: Mutex<LruCache<String, PosFooterCell>>,
     pos_row_groups: Mutex<ByteBoundedCellCache<PositionDeleteRgKey, PositionDeleteRgMap>>,
     eq_clauses: Mutex<ByteBoundedCellCache<EqualityDeleteKey, Option<EqualityDeleteClause>>>,
+    dv_blobs: Mutex<ByteBoundedCellCache<DeletionVectorKey, Arc<RoaringTreemap>>>,
 }
 
 impl Default for DeleteCache {
@@ -224,6 +231,7 @@ impl DeleteCache {
             )),
             pos_row_groups: Mutex::new(ByteBoundedCellCache::new(max_entries, max_pos_bytes)),
             eq_clauses: Mutex::new(ByteBoundedCellCache::new(max_entries, max_eq_bytes)),
+            dv_blobs: Mutex::new(ByteBoundedCellCache::new(max_entries, MAX_DECODED_DV_BYTES)),
         }
     }
 
@@ -267,10 +275,24 @@ impl DeleteCache {
             .lock()
             .record_size(&(key.to_owned(), equality_ids.to_vec()), bytes);
     }
+
+    fn dv_cell(&self, key: &str, offset: u64, size: u64) -> DvBlobCell {
+        self.dv_blobs
+            .lock()
+            .cell_for((key.to_owned(), offset, size))
+    }
+
+    fn record_dv(&self, key: &str, offset: u64, size: u64, bitmap: &RoaringTreemap) {
+        let bytes = estimate_dv_treemap_bytes(bitmap);
+        self.dv_blobs
+            .lock()
+            .record_size(&(key.to_owned(), offset, size), bytes);
+    }
 }
 
 enum DeleteResult {
     Positions(Vec<i64>),
+    DeletionVector(Arc<RoaringTreemap>),
     Equality(Option<EqualityDeleteClause>),
 }
 
@@ -359,17 +381,36 @@ impl RowGroupReader {
                             .await?;
                             Result::Ok(DeleteResult::Equality(eq))
                         }
+                        DeleteType::DeletionVector {
+                            content_offset,
+                            content_size_in_bytes,
+                        } => {
+                            let dv = load_deletion_vector_cached(
+                                &reader.delete_cache,
+                                &delete.path,
+                                op,
+                                path,
+                                content_offset,
+                                content_size_in_bytes,
+                            )
+                            .await?;
+                            Result::Ok(DeleteResult::DeletionVector(dv))
+                        }
                     }
                 }
             });
 
             let mut positional_deletes = Vec::new();
+            let mut deletion_vectors: Vec<Arc<RoaringTreemap>> = Vec::new();
             let mut equality_clauses = Vec::new();
 
             for result in try_join_all(futures).await? {
                 match result {
                     DeleteResult::Positions(positions) => {
                         positional_deletes.extend_from_slice(&positions);
+                    }
+                    DeleteResult::DeletionVector(dv) => {
+                        deletion_vectors.push(dv);
                     }
                     DeleteResult::Equality(Some(clause)) => {
                         equality_clauses.push(clause);
@@ -378,7 +419,24 @@ impl RowGroupReader {
                 }
             }
 
-            let row_selection = build_deletes_row_selection(num_rows, positional_deletes);
+            let row_selection = match (deletion_vectors.as_slice(), positional_deletes.is_empty()) {
+                ([], _) => build_deletes_row_selection(num_rows, positional_deletes),
+                ([single_dv], true) => {
+                    build_deletes_row_selection_from_treemap(num_rows, single_dv.as_ref())
+                }
+                _ => {
+                    let mut merged = deletion_vectors[0].as_ref().clone();
+                    for extra_dv in &deletion_vectors[1..] {
+                        merged |= extra_dv.as_ref();
+                    }
+                    for pos in positional_deletes {
+                        if let Ok(pos_u64) = u64::try_from(pos) {
+                            merged.insert(pos_u64);
+                        }
+                    }
+                    build_deletes_row_selection_from_treemap(num_rows, &merged)
+                }
+            };
             let (equality_predicates, equality_fields) =
                 unify_equality_delete_clauses(equality_clauses)?;
             let Some(equality_expr) = balanced_bool_tree(equality_predicates, local_fn!("and"))?
@@ -635,6 +693,25 @@ async fn load_equality_deletes_cached(
     Ok(clause)
 }
 
+async fn load_deletion_vector_cached(
+    cache: &DeleteCache,
+    cache_key: &str,
+    op: Operator,
+    path: &str,
+    content_offset: u64,
+    content_size_in_bytes: u64,
+) -> Result<Arc<RoaringTreemap>> {
+    let cell = cache.dv_cell(cache_key, content_offset, content_size_in_bytes);
+    let bitmap = cell
+        .get_or_try_init(|| {
+            read_deletion_vector_blob(op, path, content_offset, content_size_in_bytes)
+        })
+        .await?
+        .clone();
+    cache.record_dv(cache_key, content_offset, content_size_in_bytes, &bitmap);
+    Ok(bitmap)
+}
+
 async fn load_equality_deletes(
     table_schema: &TableSchema,
     equality_ids: &[i32],
@@ -687,6 +764,30 @@ pub(super) fn build_deletes_row_selection(
     // The selection covers the whole file, and is split by row group when
     // reading each of them.
     RowSelection::from(deletes_row_selectors(num_rows, positional_deletes))
+}
+
+pub(super) fn build_deletes_row_selection_from_treemap(
+    num_rows: u64,
+    deleted: &RoaringTreemap,
+) -> RowSelection {
+    let mut results: Vec<RowSelector> = Vec::new();
+    let mut current_idx: u64 = 0;
+    for deleted_idx in deleted.iter().take_while(|pos| *pos < num_rows) {
+        if current_idx < deleted_idx {
+            results.push(RowSelector::select((deleted_idx - current_idx) as usize));
+            results.push(RowSelector::skip(1));
+        } else {
+            match results.last_mut() {
+                Some(last) if last.skip => last.row_count += 1,
+                _ => results.push(RowSelector::skip(1)),
+            }
+        }
+        current_idx = deleted_idx + 1;
+    }
+    if current_idx < num_rows {
+        results.push(RowSelector::select((num_rows - current_idx) as usize));
+    }
+    RowSelection::from(results)
 }
 
 fn deletes_row_selectors(num_rows: u64, mut positional_deletes: Vec<i64>) -> Vec<RowSelector> {

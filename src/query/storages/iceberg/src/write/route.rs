@@ -28,14 +28,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::BinaryType;
 use databend_common_pipeline::basic::Exchange;
 use databend_common_pipeline_transforms::processors::Transform;
-use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::Struct as IcebergStruct;
 use parking_lot::RwLock;
 
@@ -44,6 +42,7 @@ use super::partition_batch::bind_partition_fields;
 use super::partition_batch::extract_partition_value;
 use super::partition_batch::instantiate_partition_sources;
 use super::rolling_writer::parse_target_file_size_bytes;
+use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
 
 const MAX_TRACKED_PARTITIONS: usize = 4096;
 const MIN_SALT_STRIPE_BYTES: u64 = 16 << 20;
@@ -52,11 +51,7 @@ fn bind_table_partition_fields(table: &iceberg::table::Table) -> Result<Vec<Boun
     let metadata = table.metadata();
     let iceberg_schema = metadata.current_schema();
     let partition_spec = metadata.default_partition_spec();
-    let arrow_schema = schema_to_arrow_schema(iceberg_schema.as_ref()).map_err(|err| {
-        ErrorCode::Internal(format!(
-            "Failed to convert iceberg schema to arrow: {err:?}"
-        ))
-    })?;
+    let arrow_schema = iceberg_schema_to_parquet_arrow_schema(iceberg_schema.as_ref())?;
     bind_partition_fields(
         partition_spec.as_ref(),
         iceberg_schema.as_ref(),

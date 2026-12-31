@@ -38,9 +38,11 @@ use databend_common_catalog::plan::PushDownInfo;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_storages_parquet::DeleteTask;
 use databend_common_storages_parquet::assign_row_id_file_indices;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangePrunerCreator;
@@ -57,11 +59,26 @@ pub(crate) struct SnapshotManifestEntry {
     pub path: String,
     pub file_size_in_bytes: u64,
     pub meta: IcebergDataFileMeta,
+    pub deletes: Vec<DeleteTask>,
+    pub first_row_id: Option<i64>,
+    pub data_sequence_number: Option<i64>,
 }
 
 impl SnapshotManifestEntry {
     pub fn approx_mem_bytes(&self) -> usize {
-        self.meta.approx_mem_bytes(self.path.len()) + std::mem::size_of::<u64>()
+        let deletes_bytes: usize = self
+            .deletes
+            .iter()
+            .map(|d| {
+                std::mem::size_of::<DeleteTask>()
+                    + d.path.capacity()
+                    + d.equality_ids.capacity() * std::mem::size_of::<i32>()
+            })
+            .sum();
+        self.meta.approx_mem_bytes(self.path.len())
+            + std::mem::size_of::<u64>()
+            + std::mem::size_of::<Option<i64>>() * 2
+            + deletes_bytes
     }
 }
 
@@ -109,14 +126,35 @@ impl SnapshotManifestIndex {
         push_downs: Option<&PushDownInfo>,
         rowgroup_hint_bytes: u64,
     ) -> Result<(PartStatistics, Partitions)> {
-        let schema_ref = Arc::new(table_schema.clone());
         let range_pruner = if let Some(filter) =
             push_downs.and_then(|p| p.effective_filters(&BUILTIN_FUNCTIONS))
         {
+            // Strip column `default_expr` (`write-default`) while preserving exact 1-based Iceberg
+            // `column_id`s verbatim (never pass `next_column_id = 0` to `new_from_column_ids`,
+            // which reassigns 0-based column IDs).
+            let pruner_fields: Vec<TableField> = table_schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    TableField::new_from_column_id(f.name(), f.data_type().clone(), f.column_id)
+                })
+                .collect();
+            let next_column_id = pruner_fields
+                .iter()
+                .map(|f| f.column_id)
+                .max()
+                .unwrap_or(0)
+                .max(table_schema.next_column_id)
+                .saturating_add(1);
+            let pruner_schema = Arc::new(TableSchema {
+                fields: pruner_fields,
+                metadata: Default::default(),
+                next_column_id,
+            });
             let filter_expr = filter.filter.as_expr(&BUILTIN_FUNCTIONS);
             Some(RangePrunerCreator::try_create(
                 func_ctx,
-                &schema_ref,
+                &pruner_schema,
                 Some(&filter_expr),
             )?)
         } else {
@@ -171,7 +209,9 @@ impl SnapshotManifestIndex {
                 rowgroup_hint_bytes,
                 non_null_fill_ids,
                 entry.meta.to_parquet_file_stats(),
-                Vec::new(),
+                entry.deletes.clone(),
+                entry.first_row_id,
+                entry.data_sequence_number,
                 &mut parts,
             );
         }
@@ -296,6 +336,9 @@ mod tests {
                         null_count: 0,
                     }],
                 },
+                deletes: Vec::new(),
+                first_row_id: Some(100),
+                data_sequence_number: Some(2),
             },
             SnapshotManifestEntry {
                 path: "s3://bucket/wh/db/t/data/f1.parquet".to_string(),
@@ -310,6 +353,9 @@ mod tests {
                         null_count: 0,
                     }],
                 },
+                deletes: Vec::new(),
+                first_row_id: Some(0),
+                data_sequence_number: Some(1),
             },
             // File without bounds for `k` must conservatively survive pruning.
             SnapshotManifestEntry {
@@ -320,6 +366,9 @@ mod tests {
                     record_count: 50,
                     columns: vec![],
                 },
+                deletes: Vec::new(),
+                first_row_id: Some(200),
+                data_sequence_number: Some(3),
             },
         ];
 
@@ -370,6 +419,23 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(stats.read_rows, 150);
         assert_eq!(stats.partitions_total, 2);
+
+        // Regression check: even if a `TableSchema` has `next_column_id == 0`, 1-based Iceberg
+        // field IDs must be preserved so `RangePruner` matches `field_id = 1`.
+        let zero_next_schema = TableSchema {
+            fields: table_schema.fields().clone(),
+            metadata: Default::default(),
+            next_column_id: 0,
+        };
+        let (stats_z, parts_z) = index.plan_partitions(
+            &metadata,
+            &zero_next_schema,
+            FunctionContext::default(),
+            Some(&push_downs),
+            64 * 1024 * 1024,
+        )?;
+        assert_eq!(parts_z.len(), 2);
+        assert_eq!(stats_z.read_rows, 150);
         Ok(())
     }
 }

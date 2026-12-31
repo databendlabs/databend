@@ -38,7 +38,6 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::core::check_interrupt;
-use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::DataFile;
 use iceberg::spec::DataFileFormat;
 use iceberg::spec::PartitionKey;
@@ -48,7 +47,6 @@ use iceberg::writer::IcebergWriter;
 use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriter;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
-use iceberg::writer::file_writer::ParquetWriterBuilder;
 use iceberg::writer::file_writer::location_generator::DefaultFileNameGenerator;
 use iceberg::writer::file_writer::location_generator::DefaultLocationGenerator;
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
@@ -60,9 +58,11 @@ use parquet::basic::ZstdLevel;
 use parquet::file::properties::WriterProperties;
 use tokio::sync::Mutex;
 
+use super::parquet_file_writer::IcebergParquetWriterBuilder;
 use super::partition_batch::PreparedPartitionBatch;
 use super::partition_batch::prepare_partition_batches;
 use crate::IcebergTable;
+use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
 
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_CODEC: &str = "write.parquet.compression-codec";
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_LEVEL: &str = "write.parquet.compression-level";
@@ -158,7 +158,7 @@ pub(crate) fn build_parquet_writer_properties(
 }
 
 type ActiveDataWriter =
-    DataFileWriter<ParquetWriterBuilder, DefaultLocationGenerator, DefaultFileNameGenerator>;
+    DataFileWriter<IcebergParquetWriterBuilder, DefaultLocationGenerator, DefaultFileNameGenerator>;
 
 struct PartitionWriterPool {
     table: iceberg::table::Table,
@@ -183,8 +183,10 @@ async fn open_data_writer(
         Some(uuid::Uuid::new_v4().to_string()),
         DataFileFormat::Parquet,
     );
-    let parquet_writer_builder =
-        ParquetWriterBuilder::new(writer_props, table.metadata().current_schema().clone());
+    let parquet_writer_builder = IcebergParquetWriterBuilder::try_new(
+        writer_props,
+        table.metadata().current_schema().clone(),
+    )?;
     let rolling_writer_builder = RollingFileWriterBuilder::new(
         parquet_writer_builder,
         target_file_size,
@@ -370,12 +372,9 @@ impl IcebergDataFileWriter {
         let props = iceberg_table.metadata().properties();
         let writer_props = build_parquet_writer_properties(props)?;
         let target_file_size = parse_target_file_size_bytes(props);
-        let arrow_schema = schema_to_arrow_schema(
+        let arrow_schema = iceberg_schema_to_parquet_arrow_schema(
             iceberg_table.metadata().current_schema().as_ref(),
-        )
-        .map_err(|e| {
-            ErrorCode::Internal(format!("Failed to convert iceberg schema to arrow: {e:?}"))
-        })?;
+        )?;
         let pool = Arc::new(Mutex::new(PartitionWriterPool::new(
             iceberg_table.clone(),
             writer_props,

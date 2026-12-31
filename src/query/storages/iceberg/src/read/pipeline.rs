@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::Schema;
@@ -20,7 +19,6 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::InternalColumnType;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TableSchemaRef;
@@ -34,12 +32,13 @@ use databend_common_storages_parquet::ParquetSource;
 use databend_common_storages_parquet::ParquetSourceType;
 use databend_common_storages_parquet::RowGroupPruner;
 use databend_common_storages_parquet::RowGroupQueue;
-use iceberg::arrow::schema_to_arrow_schema;
 
 use super::schema_resolver::IcebergParquetSchemaResolver;
 use super::schema_resolver::NAME_MAPPING_PROPERTY;
 use crate::catalog::credential::build_iceberg_file_io;
 use crate::io::IcebergFileIO;
+use crate::meta::v3::collect_initial_default_arrays;
+use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
 
 const ICEBERG_TABLE_FORMAT_OPT: &str = "write.format.default";
 const ICEBERG_TABLE_FORMAT_OPT_ORC: &str = "orc";
@@ -50,36 +49,6 @@ pub(crate) fn is_orc_table(table: &iceberg::table::Table) -> bool {
         .properties()
         .get(ICEBERG_TABLE_FORMAT_OPT)
         .is_some_and(|format| format.eq_ignore_ascii_case(ICEBERG_TABLE_FORMAT_OPT_ORC))
-}
-
-/// Collects table-wide Iceberg field IDs carrying `initial-default`, which must never be
-/// silently NULL-filled when physically absent from an older Parquet file. Per-file identity
-/// partition source IDs are attached per `ParquetFilePart` from each data file's partition spec.
-fn collect_initial_default_field_ids(metadata: &iceberg::spec::TableMetadata) -> HashSet<i32> {
-    fn visit_fields(fields: &[iceberg::spec::NestedFieldRef], out: &mut HashSet<i32>) {
-        for field in fields {
-            if field.initial_default.is_some() {
-                out.insert(field.id);
-            }
-            match field.field_type.as_ref() {
-                iceberg::spec::Type::Struct(st) => visit_fields(st.fields(), out),
-                iceberg::spec::Type::List(list) => {
-                    visit_fields(std::slice::from_ref(&list.element_field), out);
-                }
-                iceberg::spec::Type::Map(map) => {
-                    visit_fields(std::slice::from_ref(&map.key_field), out);
-                    visit_fields(std::slice::from_ref(&map.value_field), out);
-                }
-                iceberg::spec::Type::Primitive(_) => {}
-            }
-        }
-    }
-
-    let mut ids = HashSet::new();
-    for schema in metadata.schemas_iter() {
-        visit_fields(schema.as_struct().fields(), &mut ids);
-    }
-    ids
 }
 
 pub(crate) fn build_read_pipeline(
@@ -133,24 +102,35 @@ pub(crate) fn build_read_pipeline(
         });
     } else {
         // TableSchema's Arrow conversion does not retain Iceberg field IDs,
-        // especially nested IDs. The initial reader needs the catalog schema
-        // just like the per-file readers rebuilt after resolving name mapping.
-        let arrow_schema = schema_to_arrow_schema(table.metadata().current_schema().as_ref())
-            .map_err(|e| {
-                ErrorCode::ReadTableDataError(format!("Cannot convert Iceberg schema: {e}"))
-            })?;
-        let schema_resolver: Arc<dyn ParquetSchemaResolver> =
-            Arc::new(IcebergParquetSchemaResolver::with_non_null_fill_ids(
+        // especially nested IDs. Build the physical Parquet Arrow schema (including
+        // Iceberg v3 `LogicalType::Variant` groups) directly from the catalog schema
+        // and attach any Iceberg v3 `initial-default` values by field ID.
+        let arrow_schema =
+            iceberg_schema_to_parquet_arrow_schema(table.metadata().current_schema().as_ref())?;
+        let (default_values, unmaterializable_default_ids) =
+            collect_initial_default_arrays(table.metadata());
+        let schema_resolver: Arc<dyn ParquetSchemaResolver> = Arc::new(
+            IcebergParquetSchemaResolver::with_defaults_and_non_null_fill_ids(
                 arrow_schema.clone(),
                 table
                     .metadata()
                     .properties()
                     .get(NAME_MAPPING_PROPERTY)
                     .map(String::as_str),
-                collect_initial_default_field_ids(table.metadata()),
-            )?);
+                default_values,
+                unmaterializable_default_ids,
+            )?,
+        );
         let need_row_number = internal_columns.contains(&InternalColumnType::FileRowNumber);
-        let disable_topk = need_row_number || internal_columns.contains(&InternalColumnType::RowId);
+        let disable_topk = need_row_number
+            || internal_columns.iter().any(|c| {
+                matches!(
+                    c,
+                    InternalColumnType::RowId
+                        | InternalColumnType::IcebergRowId
+                        | InternalColumnType::LastUpdatedSequenceNumber
+                )
+            });
         let topk = (!disable_topk)
             .then(|| {
                 plan.push_downs

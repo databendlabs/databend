@@ -23,13 +23,16 @@ use arrow_array::MapArray;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchOptions;
 use arrow_array::StructArray;
+use arrow_array::UInt32Array;
 use arrow_array::new_null_array;
 use arrow_cast::cast;
 use arrow_schema::DataType;
+use arrow_schema::Field;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
+use arrow_select::take::take;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -37,6 +40,9 @@ use databend_common_expression::arrow::nested_struct_field;
 
 use crate::parquet_reader::utils::parquet_field_name_matches_path_name;
 use crate::read_schema::parquet_field_id;
+use crate::variant_codec::is_databend_variant_field;
+use crate::variant_codec::is_parquet_variant_struct_field;
+use crate::variant_codec::parquet_variant_array_to_jsonb;
 
 /// The caller selects identity semantics explicitly. Missing IDs are valid in
 /// path matching; ID matching never falls back to names or table/file positions.
@@ -50,12 +56,13 @@ pub enum FieldMatching {
 struct ColumnSource {
     source_index: usize,
     nested_indices: Vec<usize>,
-    target_type: Option<DataType>,
+    target_field: Option<FieldRef>,
 }
 
 #[derive(Debug, Clone)]
 enum ColumnOperation {
     Source(ColumnSource),
+    Default(ArrayRef),
     Null(DataType),
 }
 
@@ -68,14 +75,26 @@ pub struct RecordBatchTransformer {
     target_schema: SchemaRef,
     operations: Vec<ColumnOperation>,
     matching: FieldMatching,
+    default_values: Arc<HashMap<i32, ArrayRef>>,
 }
 
 impl RecordBatchTransformer {
+    #[cfg(test)]
     pub fn try_create(
         source: SchemaRef,
         target: SchemaRef,
         matching: FieldMatching,
     ) -> Result<Self> {
+        Self::try_create_with_defaults(source, target, matching, None)
+    }
+
+    pub fn try_create_with_defaults(
+        source: SchemaRef,
+        target: SchemaRef,
+        matching: FieldMatching,
+        default_values: Option<&HashMap<i32, ArrayRef>>,
+    ) -> Result<Self> {
+        let defaults = Arc::new(default_values.cloned().unwrap_or_default());
         let id_map = match matching {
             FieldMatching::FieldId => {
                 let map = Self::build_field_id_map(&source)?;
@@ -101,13 +120,28 @@ impl RecordBatchTransformer {
                     if let Some((source_field, source_index, nested_indices)) =
                         id_map.get(&id).cloned()
                     {
-                        let target_type = (source_field.data_type() != field.data_type())
-                            .then(|| field.data_type().clone());
+                        let needs_align = source_field.data_type() != field.data_type()
+                            || is_parquet_variant_struct_field(source_field.as_ref())
+                            || is_databend_variant_field(field.as_ref());
                         operations.push(ColumnOperation::Source(ColumnSource {
                             source_index,
                             nested_indices,
-                            target_type,
+                            target_field: needs_align.then(|| field.clone()),
                         }));
+                    } else if let Some(default_one_row) = defaults.get(&id) {
+                        if default_one_row.len() != 1 {
+                            return Err(ErrorCode::Internal(format!(
+                                "Initial default array for field ID {id} must contain 1 row, got {}",
+                                default_one_row.len()
+                            )));
+                        }
+                        let aligned = align_field(
+                            default_one_row.clone(),
+                            field.as_ref(),
+                            matching,
+                            &defaults,
+                        )?;
+                        operations.push(ColumnOperation::Default(aligned));
                     } else if field.is_nullable() {
                         operations.push(ColumnOperation::Null(field.data_type().clone()));
                     } else {
@@ -126,12 +160,13 @@ impl RecordBatchTransformer {
                             field.name()
                         )));
                     };
-                    let target_type = (source_field.data_type() != field.data_type())
-                        .then(|| field.data_type().clone());
+                    let needs_align = source_field.data_type() != field.data_type()
+                        || is_parquet_variant_struct_field(source_field.as_ref())
+                        || is_databend_variant_field(field.as_ref());
                     operations.push(ColumnOperation::Source(ColumnSource {
                         source_index,
                         nested_indices,
-                        target_type,
+                        target_field: needs_align.then(|| field.clone()),
                     }));
                 }
             }
@@ -140,6 +175,7 @@ impl RecordBatchTransformer {
             target_schema: target,
             operations,
             matching,
+            default_values: defaults,
         })
     }
 
@@ -157,11 +193,14 @@ impl RecordBatchTransformer {
                             (*index < parent.num_columns()).then(|| parent.column(*index).clone())
                         },
                     )?;
-                    match &operation.target_type {
-                        Some(target) => align_array(array, target, self.matching),
+                    match &operation.target_field {
+                        Some(target) => {
+                            align_field(array, target.as_ref(), self.matching, &self.default_values)
+                        }
                         None => Ok(array),
                     }
                 }
+                ColumnOperation::Default(one_row) => repeat_single_row_array(one_row, num_rows),
                 ColumnOperation::Null(data_type) => Ok(new_null_array(data_type, num_rows)),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -227,6 +266,9 @@ impl RecordBatchTransformer {
                 )));
             }
         }
+        if is_parquet_variant_struct_field(field.as_ref()) {
+            return Ok(());
+        }
         if let DataType::Struct(fields) = field.data_type() {
             for (child, field) in fields.iter().enumerate() {
                 path.push(child);
@@ -255,9 +297,39 @@ fn matching_field_index(fields: &Fields, name: &str) -> Option<usize> {
         })
 }
 
+fn repeat_single_row_array(one_row: &ArrayRef, num_rows: usize) -> Result<ArrayRef> {
+    let indices = UInt32Array::from_value(0, num_rows);
+    Ok(take(one_row.as_ref(), &indices, None)?)
+}
+
+#[cfg(test)]
+fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> Result<ArrayRef> {
+    align_field(
+        array,
+        &Field::new("", target.clone(), true),
+        matching,
+        &HashMap::new(),
+    )
+}
+
 /// Align named nested types without Arrow's positional fallback for an absent
 /// struct child. The engine has already resolved names when matching by ID.
-fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> Result<ArrayRef> {
+fn align_field(
+    array: ArrayRef,
+    target_field: &Field,
+    matching: FieldMatching,
+    default_values: &HashMap<i32, ArrayRef>,
+) -> Result<ArrayRef> {
+    let target = target_field.data_type();
+    if matches!(array.data_type(), DataType::Struct(_))
+        && (is_databend_variant_field(target_field) || target == &DataType::LargeBinary)
+    {
+        let jsonb = parquet_variant_array_to_jsonb(array.as_ref())?;
+        if jsonb.data_type() == target {
+            return Ok(jsonb);
+        }
+        return Ok(cast(jsonb.as_ref(), target)?);
+    }
     if array.data_type() == target {
         return Ok(array);
     }
@@ -270,6 +342,7 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
             let columns = fields
                 .iter()
                 .map(|field| {
+                    let mut child_id = None;
                     let column = match matching {
                         FieldMatching::FieldId => {
                             let id = parquet_field_id(field)?.ok_or_else(|| {
@@ -278,6 +351,7 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                                     field.name()
                                 ))
                             })?;
+                            child_id = Some(id);
                             let mut column = None;
                             for (index, child) in source.fields().iter().enumerate() {
                                 if parquet_field_id(child)? == Some(id) {
@@ -295,7 +369,17 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                             .map(|index| source.column(index)),
                     };
                     if let Some(column) = column {
-                        align_array(column.clone(), field.data_type(), matching)
+                        align_field(column.clone(), field.as_ref(), matching, default_values)
+                    } else if let Some(default_one_row) =
+                        child_id.and_then(|id| default_values.get(&id))
+                    {
+                        let aligned = align_field(
+                            default_one_row.clone(),
+                            field.as_ref(),
+                            matching,
+                            default_values,
+                        )?;
+                        repeat_single_row_array(&aligned, array.len())
                     } else if field.is_nullable() {
                         Ok(new_null_array(field.data_type(), array.len()))
                     } else {
@@ -321,7 +405,12 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
             };
             let array = cast(array.as_ref(), &source_type)?;
             let source = array.as_any().downcast_ref::<LargeListArray>().unwrap();
-            let values = align_array(source.values().clone(), element.data_type(), matching)?;
+            let values = align_field(
+                source.values().clone(),
+                element.as_ref(),
+                matching,
+                default_values,
+            )?;
             Ok(Arc::new(LargeListArray::try_new(
                 element.clone(),
                 source.offsets().clone(),
@@ -352,10 +441,11 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                         .iter()
                         .enumerate()
                         .map(|(index, field)| {
-                            align_array(
+                            align_field(
                                 source.entries().column(index).clone(),
-                                field.data_type(),
+                                field.as_ref(),
                                 matching,
+                                default_values,
                             )
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -366,10 +456,11 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                     )?
                 }
                 FieldMatching::FieldId => {
-                    let values = align_array(
+                    let values = align_field(
                         Arc::new(source.entries().clone()),
-                        entries.data_type(),
+                        entries.as_ref(),
                         matching,
+                        default_values,
                     )?;
                     values
                         .as_any()
@@ -1145,5 +1236,78 @@ mod tests {
             RecordBatchTransformer::try_create(batch.schema(), req_target, FieldMatching::FieldId)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn field_id_matching_materializes_initial_defaults_and_converts_parquet_variant_to_jsonb() {
+        use arrow_array::LargeBinaryArray;
+        use arrow_array::StringArray;
+        use arrow_array::builder::LargeBinaryBuilder;
+
+        use crate::variant_codec::jsonb_array_to_parquet_variant;
+        use crate::variant_codec::parquet_variant_struct_field;
+
+        let mut jb_builder = LargeBinaryBuilder::new();
+        jb_builder.append_value(
+            jsonb::parse_owned_jsonb(br#"{"k":"v3","n":7}"#)
+                .unwrap()
+                .as_raw()
+                .as_ref(),
+        );
+        jb_builder.append_null();
+        let jsonb_in: ArrayRef = Arc::new(jb_builder.finish());
+        let variant_struct = jsonb_array_to_parquet_variant(jsonb_in.as_ref()).unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, 1).with_nullable(false),
+            parquet_variant_struct_field("payload", true, Some(2)),
+        ]));
+        let batch = RecordBatch::try_new(source_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![10, 20])),
+            variant_struct,
+        ])
+        .unwrap();
+
+        let target_variant_field =
+            field("payload", DataType::LargeBinary, 2).with_metadata(HashMap::from([
+                (PARQUET_FIELD_ID_META_KEY.to_string(), "2".to_string()),
+                ("ARROW:extension:name".to_string(), "Variant".to_string()),
+            ]));
+        let target_schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, 1).with_nullable(false),
+            target_variant_field,
+            field("status", DataType::Utf8, 3).with_nullable(false),
+        ]));
+        let defaults = HashMap::from([(3, Arc::new(StringArray::from(vec!["ready"])) as ArrayRef)]);
+
+        let plan = RecordBatchTransformer::try_create_with_defaults(
+            source_schema,
+            target_schema,
+            FieldMatching::FieldId,
+            Some(&defaults),
+        )
+        .unwrap();
+        let output = plan.transform_record_batch(&batch).unwrap();
+        assert_eq!(int64(&output, 0, 0), 10);
+        assert_eq!(int64(&output, 0, 1), 20);
+
+        let out_variant = output
+            .column(1)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+        assert_eq!(
+            jsonb::from_slice(out_variant.value(0)).unwrap().to_string(),
+            r#"{"k":"v3","n":7}"#
+        );
+        assert!(out_variant.is_null(1));
+
+        let out_status = output
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(out_status.value(0), "ready");
+        assert_eq!(out_status.value(1), "ready");
     }
 }

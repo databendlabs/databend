@@ -22,6 +22,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -46,12 +47,16 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_storage::MutationStatus;
 use databend_storages_common_table_meta::meta::NUM_BLOCK_ID_BITS;
+use iceberg::spec::FormatVersion;
 use roaring::RoaringTreemap;
 
 use super::commit::deserialize_data_files;
 use super::commit::verify_compatible_write_metadata;
+use super::deletion_vector_writer::PreparedDeletionVectors;
+use super::deletion_vector_writer::write_deletion_vector_files;
 use super::position_delete::write_position_delete_files;
 use super::rolling_writer::IcebergDataFileMeta;
+use super::snapshot_commit::allocate_next_snapshot_id;
 use super::snapshot_commit::commit_row_delta;
 use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
@@ -435,24 +440,42 @@ impl Processor for IcebergRowDeltaSink {
                 )));
             }
             let added_data_files = deserialize_data_files(&bound_table, &data_files_json)?;
-            let added_delete_files = if has_deletes {
-                write_position_delete_files(
+            let next_snapshot_id = allocate_next_snapshot_id(latest_table.metadata());
+            let (added_delete_files, superseded_dvs) = if !has_deletes {
+                (Vec::new(), HashSet::new())
+            } else if latest_table.metadata().format_version() >= FormatVersion::V3 {
+                let PreparedDeletionVectors {
+                    added_delete_files,
+                    superseded_dvs,
+                } = write_deletion_vector_files(
+                    &latest_table,
+                    base_snapshot_id,
+                    next_snapshot_id,
+                    latest_table.metadata().next_sequence_number(),
+                    target_files.as_slice(),
+                    &all_deletes,
+                )
+                .await?;
+                (added_delete_files, superseded_dvs)
+            } else {
+                let files = write_position_delete_files(
                     &latest_table,
                     base_snapshot_id,
                     target_files.as_slice(),
                     &all_deletes,
                 )
-                .await?
-            } else {
-                Vec::new()
+                .await?;
+                (files, HashSet::new())
             };
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
             commit_row_delta(
                 latest_table,
                 &committer,
                 base_snapshot_id,
+                Some(next_snapshot_id),
                 added_data_files,
                 added_delete_files,
+                superseded_dvs,
             )
             .await?;
             evict_table_cache(&catalog_info, &db_name, &table_name);

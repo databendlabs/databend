@@ -38,6 +38,7 @@ use databend_storages_common_stage::SingleFilePartition;
 use futures::TryStreamExt;
 use iceberg::spec::DataContentType;
 use iceberg::spec::DataFileFormat;
+use iceberg::spec::FormatVersion;
 use iceberg::spec::Literal;
 use iceberg::spec::ManifestContentType;
 use iceberg::spec::PartitionSpec;
@@ -46,11 +47,13 @@ use iceberg::spec::TableMetadata;
 use iceberg::spec::Transform;
 use iceberg::spec::Type;
 
+use super::delete_index::SnapshotDeleteIndex;
 use super::file_stats::IcebergDataFileMeta;
 use super::predicate::PredicateBuilder;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::peek_snapshot_manifest_index;
 use crate::meta::manifest_index::SnapshotManifestIndex;
+use crate::meta::v3::resolve_manifest_entries_lineage;
 
 #[fastrace::trace]
 #[async_backtrace::framed]
@@ -168,6 +171,12 @@ pub(crate) async fn plan_read_partitions(
         let mut read_bytes = 0usize;
         let total_files = tasks.len();
         let manifest_index = peek_snapshot_manifest_index(&table, snapshot_id);
+        let fallback_v3_ctx =
+            if total_files > 0 && table.metadata().format_version() >= FormatVersion::V3 {
+                Some(load_fallback_v3_file_context(&table, snapshot_id).await?)
+            } else {
+                None
+            };
         let per_task_identity_ids = resolve_tasks_identity_source_ids(
             &table,
             snapshot_id,
@@ -183,11 +192,30 @@ pub(crate) async fn plan_read_partitions(
                 .as_ref()
                 .and_then(|idx| idx.get_meta(&task.data_file_path))
                 .and_then(IcebergDataFileMeta::to_parquet_file_stats);
-            convert_file_scan_task(
+            let (resolved_v3_deletes, first_row_id, data_sequence_number) = match &fallback_v3_ctx {
+                Some((file_map, del_idx)) => {
+                    if let Some(ctx) = file_map.get(&task.data_file_path) {
+                        let dvs = del_idx.resolve_for_data_file(
+                            &task.data_file_path,
+                            ctx.partition_spec_id,
+                            &ctx.partition,
+                            ctx.data_sequence_number,
+                        );
+                        (Some(dvs), ctx.first_row_id, Some(ctx.data_sequence_number))
+                    } else {
+                        (None, None, None)
+                    }
+                }
+                None => (None, None, None),
+            };
+            convert_file_scan_task_with_v3(
                 task,
                 rowgroup_hint_bytes,
                 non_null_fill_ids,
                 file_stats,
+                resolved_v3_deletes,
+                first_row_id,
+                data_sequence_number,
                 &mut parts,
             );
         }
@@ -370,6 +398,64 @@ async fn resolve_tasks_identity_source_ids(
         .collect())
 }
 
+struct FallbackV3FileMeta {
+    partition_spec_id: i32,
+    partition: Struct,
+    first_row_id: Option<i64>,
+    data_sequence_number: i64,
+}
+
+async fn load_fallback_v3_file_context(
+    table: &iceberg::table::Table,
+    snapshot_id: Option<i64>,
+) -> Result<(HashMap<String, FallbackV3FileMeta>, SnapshotDeleteIndex)> {
+    let metadata = table.metadata();
+    let snapshot = match snapshot_id {
+        Some(id) => metadata.snapshot_by_id(id),
+        None => metadata.current_snapshot(),
+    };
+    let Some(snapshot) = snapshot else {
+        return Ok((HashMap::new(), SnapshotDeleteIndex::default()));
+    };
+    let manifest_list = snapshot
+        .load_manifest_list(table.file_io(), metadata)
+        .await
+        .map_err(|err| ErrorCode::Internal(format!("iceberg load manifest list: {err:?}")))?;
+    let mut file_map = HashMap::new();
+    let mut delete_index = SnapshotDeleteIndex::default();
+    for mf in manifest_list.entries() {
+        let manifest = mf
+            .load_manifest(table.file_io())
+            .await
+            .map_err(|err| ErrorCode::Internal(format!("iceberg load manifest: {err:?}")))?;
+        let lineage = resolve_manifest_entries_lineage(mf, manifest.entries());
+        for (entry, resolved) in manifest.entries().iter().zip(lineage) {
+            let Some((first_row_id, data_seq)) = resolved else {
+                continue;
+            };
+            if mf.content == ManifestContentType::Deletes
+                || entry.content_type() != DataContentType::Data
+            {
+                delete_index.insert_delete_file(
+                    metadata,
+                    mf.partition_spec_id,
+                    data_seq,
+                    entry.data_file(),
+                )?;
+            } else {
+                file_map.insert(entry.file_path().to_string(), FallbackV3FileMeta {
+                    partition_spec_id: mf.partition_spec_id,
+                    partition: entry.data_file().partition().clone(),
+                    first_row_id,
+                    data_sequence_number: data_seq,
+                });
+            }
+        }
+    }
+    Ok((file_map, delete_index))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_parquet_file_parts(
     path: &str,
     length: u64,
@@ -377,6 +463,8 @@ pub(crate) fn append_parquet_file_parts(
     non_null_fill_ids: Vec<i32>,
     file_stats: Option<ParquetFileStats>,
     deletes: Vec<DeleteTask>,
+    first_row_id: Option<i64>,
+    data_sequence_number: Option<i64>,
     out: &mut Vec<PartInfoPtr>,
 ) {
     let bucket_num = if length > rowgroup_hint_bytes {
@@ -398,6 +486,8 @@ pub(crate) fn append_parquet_file_parts(
             non_null_fill_ids: non_null_fill_ids.clone(),
             file_stats: file_stats.clone(),
             row_id_file_index: None,
+            first_row_id,
+            data_sequence_number,
         };
         let part: Box<dyn PartInfo> = if deletes.is_empty() {
             Box::new(ParquetPart::File(file_part))
@@ -411,11 +501,35 @@ pub(crate) fn append_parquet_file_parts(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn convert_file_scan_task(
     task: iceberg::scan::FileScanTask,
     rowgroup_hint_bytes: u64,
     non_null_fill_ids: Vec<i32>,
     file_stats: Option<ParquetFileStats>,
+    out: &mut Vec<PartInfoPtr>,
+) {
+    convert_file_scan_task_with_v3(
+        task,
+        rowgroup_hint_bytes,
+        non_null_fill_ids,
+        file_stats,
+        None,
+        None,
+        None,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_file_scan_task_with_v3(
+    task: iceberg::scan::FileScanTask,
+    rowgroup_hint_bytes: u64,
+    non_null_fill_ids: Vec<i32>,
+    file_stats: Option<ParquetFileStats>,
+    resolved_v3_deletes: Option<Vec<DeleteTask>>,
+    first_row_id: Option<i64>,
+    data_sequence_number: Option<i64>,
     out: &mut Vec<PartInfoPtr>,
 ) {
     match task.data_file_path.as_str() {
@@ -429,22 +543,30 @@ pub(crate) fn convert_file_scan_task(
             out.push(Arc::new(Box::new(part) as Box<dyn PartInfo>));
         }
         _ if task.data_file_format == DataFileFormat::Parquet => {
-            let deletes: Vec<DeleteTask> = task
-                .deletes
-                .iter()
-                .filter_map(|file| {
-                    let ty = match file.file_type {
-                        DataContentType::Data => return None,
-                        DataContentType::PositionDeletes => DeleteType::Position,
-                        DataContentType::EqualityDeletes => DeleteType::Equality,
-                    };
-                    Some(DeleteTask {
-                        path: file.file_path.clone(),
-                        ty,
-                        equality_ids: file.equality_ids.clone().unwrap_or_default(),
+            let deletes: Vec<DeleteTask> = match resolved_v3_deletes {
+                Some(authoritative_deletes) => authoritative_deletes,
+                None => task
+                    .deletes
+                    .iter()
+                    .filter_map(|file| {
+                        let ty = match file.file_type {
+                            DataContentType::Data => return None,
+                            DataContentType::PositionDeletes => {
+                                if file.file_path.ends_with(".puffin") {
+                                    return None;
+                                }
+                                DeleteType::Position
+                            }
+                            DataContentType::EqualityDeletes => DeleteType::Equality,
+                        };
+                        Some(DeleteTask {
+                            path: file.file_path.clone(),
+                            ty,
+                            equality_ids: file.equality_ids.clone().unwrap_or_default(),
+                        })
                     })
-                })
-                .collect();
+                    .collect(),
+            };
             append_parquet_file_parts(
                 &task.data_file_path,
                 task.length,
@@ -452,6 +574,8 @@ pub(crate) fn convert_file_scan_task(
                 non_null_fill_ids,
                 file_stats,
                 deletes,
+                first_row_id,
+                data_sequence_number,
                 out,
             );
         }
@@ -639,5 +763,53 @@ mod tests {
             infer_task_identity_source_ids(&metadata, &spec_ids_map, &new_null_part_task),
             Some(vec![2])
         );
+    }
+
+    #[test]
+    fn test_convert_file_scan_task_with_v3_replaces_puffin_placeholder_with_authoritative_dv() {
+        let mut task = parquet_task(1024, true);
+        task.deletes.push(FileScanTaskDeleteFile {
+            file_path: "s3://bucket/dv-1.puffin".to_string(),
+            file_type: DataContentType::PositionDeletes,
+            partition_spec_id: 0,
+            equality_ids: None,
+        });
+
+        let authoritative = vec![
+            DeleteTask {
+                path: "s3://bucket/pos-del.parquet".to_string(),
+                ty: DeleteType::Position,
+                equality_ids: vec![],
+            },
+            DeleteTask {
+                path: "s3://bucket/dv-1.puffin".to_string(),
+                ty: DeleteType::DeletionVector {
+                    content_offset: 4,
+                    content_size_in_bytes: 36,
+                },
+                equality_ids: vec![],
+            },
+        ];
+
+        let mut parts = Vec::new();
+        convert_file_scan_task_with_v3(
+            task,
+            128 << 20,
+            vec![],
+            None,
+            Some(authoritative.clone()),
+            Some(100),
+            Some(3),
+            &mut parts,
+        );
+        assert_eq!(parts.len(), 1);
+        match ParquetPart::from_part(&parts[0]).unwrap() {
+            ParquetPart::FileWithDeletes { inner, deletes } => {
+                assert_eq!(inner.first_row_id, Some(100));
+                assert_eq!(inner.data_sequence_number, Some(3));
+                assert_eq!(deletes, &authoritative);
+            }
+            other => panic!("expected FileWithDeletes, got {other:?}"),
+        }
     }
 }

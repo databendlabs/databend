@@ -21,6 +21,7 @@ use databend_common_catalog::database::Database;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::CatalogOption;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
@@ -29,6 +30,7 @@ use databend_common_meta_app::schema::DatabaseInfo;
 use databend_common_meta_app::schema::DatabaseMeta;
 use databend_common_meta_app::schema::DropTableByIdReq;
 use databend_common_meta_app::schema::DropTableReply;
+use databend_common_meta_app::schema::IcebergCatalogOption;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::types::SeqV;
@@ -37,7 +39,13 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
 use iceberg::TableIdent;
+use iceberg::TableRequirement;
+use iceberg::TableUpdate;
 
+use super::commit_client::CatalogInfoCommitBackend;
+use super::commit_client::IcebergCommitBackend;
+use super::commit_client::create_glue_table;
+use super::credential::with_refreshing_credentials;
 use super::mutable_catalog::IcebergMutableCatalog;
 use crate::IcebergTable;
 use crate::meta::cache::current_cache_mutation_epoch;
@@ -47,6 +55,8 @@ use crate::meta::cache::table_cache_key;
 use crate::meta::cache::try_iceberg_table_cache_reader;
 use crate::meta::schema::build_table_creation_option;
 use crate::meta::schema::convert_table_schema;
+use crate::meta::v3::resolve_create_format_version;
+use crate::write::rolling_writer::build_parquet_writer_properties;
 
 const TABLE_LOAD_CONCURRENCY: usize = 16;
 
@@ -256,27 +266,70 @@ impl Database for IcebergDatabase {
             req.table_name(),
         )?;
 
-        let properties: HashMap<String, String> = req
+        let mut properties: HashMap<String, String> = req
             .table_properties
             .as_ref()
-            .map(|p| p.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .map(|p| {
+                p.iter()
+                    .map(|(k, v)| (k.trim().trim_matches(['"', '`']).to_string(), v.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
 
-        let table_create_option = build_table_creation_option(&req, properties, schema)?;
+        let catalog_info = self.ctl.info();
+        let is_rest_catalog = matches!(
+            &catalog_info.meta.catalog_option,
+            CatalogOption::Iceberg(IcebergCatalogOption::Rest(_))
+        );
+        let format_version =
+            resolve_create_format_version(&mut properties, &schema, is_rest_catalog)?;
+        let _ = build_parquet_writer_properties(&properties)?;
+        let table_create_option =
+            build_table_creation_option(&req, properties, schema, format_version)?;
 
-        let _ = self
-            .ctl
-            .iceberg_catalog()?
-            .create_table(&self.ident, table_create_option)
+        let catalog = self.ctl.iceberg_catalog()?;
+        let created = match &catalog_info.meta.catalog_option {
+            CatalogOption::Iceberg(IcebergCatalogOption::Glue(glue)) => create_glue_table(
+                catalog.as_ref(),
+                &catalog_info,
+                glue,
+                &self.ident,
+                table_create_option,
+            )
             .await
             .map_err(|err| {
                 ErrorCode::Internal(format!(
-                    "Iceberg create table {}.{} failed: {err:?}",
+                    "Iceberg create table {}.{} failed: {}",
                     req.db_name(),
-                    req.table_name()
+                    req.table_name(),
+                    err.message()
                 ))
-            })?;
-        evict_table_cache(&self.ctl.info(), self.name(), req.table_name());
+            })?,
+            _ => catalog
+                .create_table(&self.ident, table_create_option)
+                .await
+                .map_err(|err| {
+                    ErrorCode::Internal(format!(
+                        "Iceberg create table {}.{} failed: {err:?}",
+                        req.db_name(),
+                        req.table_name()
+                    ))
+                })?,
+        };
+        if created.metadata().format_version() < format_version {
+            let refreshed = with_refreshing_credentials(catalog, created)?;
+            let committer = CatalogInfoCommitBackend(catalog_info.clone());
+            committer
+                .commit_updates(
+                    &refreshed,
+                    vec![TableRequirement::UuidMatch {
+                        uuid: refreshed.metadata().uuid(),
+                    }],
+                    vec![TableUpdate::UpgradeFormatVersion { format_version }],
+                )
+                .await?;
+        }
+        evict_table_cache(&catalog_info, self.name(), req.table_name());
         Ok(CreateTableReply {
             table_id: 0,
             table_id_seq: Some(0),

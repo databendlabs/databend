@@ -27,6 +27,8 @@ pub use reader::ParquetFileReader;
 pub use reader::ParquetReaderBuilder;
 pub use reader::ParquetWholeFileReader;
 pub use reader::RowGroupReader;
+pub use reader::decode_deletion_vector_v1_blob;
+pub use reader::encode_deletion_vector_v1_blob;
 pub use row_group::InMemoryRowGroup;
 pub use row_group::RowGroupCore;
 pub use row_group::cached_range_full_read;

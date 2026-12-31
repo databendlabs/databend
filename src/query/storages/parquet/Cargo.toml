@@ -11,11 +11,13 @@ arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
 async-backtrace = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+crc32fast = { workspace = true }
 
 databend-common-ast = { workspace = true }
 databend-common-base = { workspace = true }
@@ -35,11 +37,14 @@ databend-storages-common-pruner = { workspace = true }
 databend-storages-common-stage = { workspace = true }
 databend-storages-common-table-meta = { workspace = true }
 futures = { workspace = true }
+jsonb = { workspace = true }
 log = { workspace = true }
 lru = { workspace = true }
 opendal = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true }
+parquet-variant-compute = { workspace = true }
+parquet-variant-json = { workspace = true }
 roaring = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }

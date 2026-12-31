@@ -28,6 +28,8 @@ use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::read_policy::evaluate_predicate;
 use crate::parquet_reader::read_policy::narrow_selection;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
+use crate::row_lineage::FileRowLineageDescriptor;
+use crate::row_lineage::RowGroupLineageCursor;
 
 /// A row group being read, in turns of fetching the columns of a stage and decoding them.
 /// [`Self::fetch`] only does IO, and [`Self::advance`] only uses CPU.
@@ -37,6 +39,7 @@ pub(crate) struct RowGroupRead {
     pub(super) row_group: InMemoryRowGroup,
     pub(super) selection: Option<RowSelection>,
     pub(super) stage: ReadStage,
+    pub(super) row_lineage: Option<Arc<FileRowLineageDescriptor>>,
 }
 
 pub(super) enum ReadStage {
@@ -51,8 +54,12 @@ pub(super) enum ReadStage {
 pub(crate) enum ReadTurn {
     /// Fetch the columns of the next stage.
     Fetch(RowGroupRead),
-    /// Decode the rows to output, optionally carrying the final row selection for `_row_id`.
-    Output(ReadPolicyImpl, Option<RowSelection>),
+    /// Decode the rows to output, optionally carrying the final row selection and v3 lineage cursor.
+    Output(
+        ReadPolicyImpl,
+        Option<RowSelection>,
+        Option<RowGroupLineageCursor>,
+    ),
     /// No row is left.
     Skip,
 }
@@ -79,14 +86,22 @@ impl RowGroupRead {
             }
             ReadStage::Output(_) => Some(builder.output_projection()),
         };
-        match projection {
-            Some(projection) => {
-                self.row_group
-                    .fetch(projection, self.selection.as_ref())
-                    .await
-            }
-            None => Ok(()),
+        if let Some(projection) = projection {
+            self.row_group
+                .fetch(projection, self.selection.as_ref())
+                .await?;
         }
+        if matches!(self.stage, ReadStage::Output(_))
+            && let Some(lineage_proj) = self
+                .row_lineage
+                .as_ref()
+                .and_then(|desc| desc.physical_projection())
+        {
+            self.row_group
+                .fetch(lineage_proj, self.selection.as_ref())
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn advance(
@@ -121,13 +136,20 @@ impl RowGroupRead {
             }
             ReadStage::Output(prefetched) => {
                 let cursor_selection = keep_selection.then(|| self.selection.clone()).flatten();
+                let lineage_cursor = self
+                    .row_lineage
+                    .as_ref()
+                    .map(|desc| {
+                        desc.build_row_group_cursor(&self.row_group, self.selection.clone())
+                    })
+                    .transpose()?;
                 let policy = builder.build(
                     &self.row_group,
                     self.selection,
                     prefetched,
                     self.reader.batch_size,
                 )?;
-                return Ok(ReadTurn::Output(policy, cursor_selection));
+                return Ok(ReadTurn::Output(policy, cursor_selection, lineage_cursor));
             }
         };
         Ok(ReadTurn::Fetch(self))

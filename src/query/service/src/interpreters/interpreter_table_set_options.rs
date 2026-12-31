@@ -43,6 +43,7 @@ use databend_common_storages_fuse::io::read::RowOrientedSegmentReader;
 use databend_common_storages_fuse::operations::AnalyzeOptions;
 use databend_common_storages_fuse::operations::count_unmaterialized_blocks;
 use databend_common_storages_fuse::segment_format_from_location;
+use databend_common_storages_iceberg::IcebergTable;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -125,6 +126,26 @@ impl Interpreter for SetOptionsInterpreter {
     #[async_backtrace::framed]
     fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
         Box::pin(async move {
+            let catalog = self.ctx.get_catalog(self.plan.catalog.as_str()).await?;
+            let database = self.plan.database.as_str();
+            let table_name = self.plan.table.as_str();
+            if catalog.is_external() {
+                let table = catalog
+                    .get_table(&self.ctx.get_tenant(), database, table_name)
+                    .await?;
+                check_table_options_target(
+                    table.as_ref(),
+                    &self.plan.target,
+                    self.plan.set_options.keys(),
+                )?;
+                if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
+                    iceberg_table
+                        .set_table_properties(&self.plan.set_options)
+                        .await?;
+                    return Ok(PipelineBuildResult::create());
+                }
+            }
+
             // valid_options_check and do request to meta_srv
             let mut options_map = HashMap::new();
             // check block_per_segment
@@ -215,9 +236,6 @@ impl Interpreter for SetOptionsInterpreter {
                 FUSE_OPT_KEY_AUTO_COMPACTION_IMPERFECT_BLOCKS_THRESHOLD,
             )?;
 
-            let catalog = self.ctx.get_catalog(self.plan.catalog.as_str()).await?;
-            let database = self.plan.database.as_str();
-            let table_name = self.plan.table.as_str();
             let table = catalog
                 .get_table(&self.ctx.get_tenant(), database, table_name)
                 .await?;

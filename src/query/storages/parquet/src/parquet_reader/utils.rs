@@ -114,7 +114,12 @@ pub fn compute_output_read_plan(
     };
     Ok(Some(BatchReadPlan {
         data_schema: DataSchema::from(expected_schema),
-        transformer: RecordBatchTransformer::try_create(source, target, matching)?,
+        transformer: RecordBatchTransformer::try_create_with_defaults(
+            source,
+            target,
+            matching,
+            read_schema.map(ParquetReadSchema::default_values),
+        )?,
     }))
 }
 

@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use arrow_array::ArrayRef;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema;
@@ -53,12 +54,13 @@ pub struct IcebergParquetSchemaResolver {
 impl IcebergParquetSchemaResolver {
     #[cfg(test)]
     pub(crate) fn new(schema: Schema, mapping: Option<&str>) -> Result<Self> {
-        Self::with_non_null_fill_ids(schema, mapping, HashSet::new())
+        Self::with_defaults_and_non_null_fill_ids(schema, mapping, HashMap::new(), HashSet::new())
     }
 
-    pub(crate) fn with_non_null_fill_ids(
+    pub(crate) fn with_defaults_and_non_null_fill_ids(
         schema: Schema,
         mapping: Option<&str>,
+        default_values: HashMap<i32, ArrayRef>,
         non_null_fill_ids: HashSet<i32>,
     ) -> Result<Self> {
         let mut names = HashMap::new();
@@ -70,7 +72,9 @@ impl IcebergParquetSchemaResolver {
             mapping: OnceLock::new(),
             names,
             read_schema: Arc::new(
-                ParquetReadSchema::new(schema).with_non_null_fill_ids(non_null_fill_ids),
+                ParquetReadSchema::new(schema)
+                    .with_default_values(default_values)
+                    .with_non_null_fill_ids(non_null_fill_ids),
             ),
         })
     }
@@ -165,9 +169,20 @@ fn is_list_wrapper(list: &Type, element: &Type) -> bool {
         || (element.name() != "array" && element.name() != format!("{}_tuple", list.name()))
 }
 
+fn is_parquet_variant_group(field: &Type) -> bool {
+    matches!(field, Type::GroupType { .. })
+        && matches!(
+            field.get_basic_info().logical_type_ref(),
+            Some(parquet::basic::LogicalType::Variant { .. })
+        )
+}
+
 fn needs_name_mapping(field: &TypePtr) -> bool {
     if !field.get_basic_info().has_id() {
         return true;
+    }
+    if is_parquet_variant_group(field.as_ref()) {
+        return false;
     }
     let Type::GroupType { fields, .. } = field.as_ref() else {
         return false;
@@ -272,7 +287,9 @@ fn resolve_field(
             .with_id(id)
             .build()?,
         Type::GroupType { fields, .. } => {
-            let fields = if info.converted_type() == parquet::basic::ConvertedType::LIST {
+            let fields = if is_parquet_variant_group(field) {
+                fields.clone()
+            } else if info.converted_type() == parquet::basic::ConvertedType::LIST {
                 fields
                     .iter()
                     .map(|element| {
@@ -697,5 +714,56 @@ mod tests {
                 .1,
             vec![1]
         );
+    }
+
+    #[test]
+    fn variant_group_preserves_inner_subcolumns_across_rename() {
+        use databend_common_storages_parquet::parquet_variant_struct_field;
+
+        let target = Schema::new(vec![
+            field("id", DataType::Int64, 1),
+            parquet_variant_struct_field("renamed_payload", true, Some(2)),
+        ]);
+        let resolver = IcebergParquetSchemaResolver::new(target, Some("not valid json")).unwrap();
+        let variant_group = Type::group_type_builder("old_payload")
+            .with_repetition(parquet::basic::Repetition::OPTIONAL)
+            .with_logical_type(Some(parquet::basic::LogicalType::Variant {
+                specification_version: Some(1),
+            }))
+            .with_id(Some(2))
+            .with_fields(vec![
+                Arc::new(
+                    Type::primitive_type_builder("metadata", parquet::basic::Type::BYTE_ARRAY)
+                        .with_repetition(parquet::basic::Repetition::REQUIRED)
+                        .build()
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Type::primitive_type_builder("value", parquet::basic::Type::BYTE_ARRAY)
+                        .with_repetition(parquet::basic::Repetition::REQUIRED)
+                        .build()
+                        .unwrap(),
+                ),
+            ])
+            .build()
+            .unwrap();
+        let id_col = Type::primitive_type_builder("id", parquet::basic::Type::INT64)
+            .with_repetition(parquet::basic::Repetition::REQUIRED)
+            .with_id(Some(1))
+            .build()
+            .unwrap();
+        let root = Type::group_type_builder("arrow_schema")
+            .with_fields(vec![Arc::new(id_col), Arc::new(variant_group)])
+            .build()
+            .unwrap();
+        let desc = SchemaDescriptor::new(Arc::new(root));
+
+        let resolved = resolver.resolve(&desc).unwrap();
+        assert!(resolver.mapping.get().is_none());
+        let resolved_variant = &resolved.root_schema().get_fields()[1];
+        assert_eq!(resolved_variant.name(), "renamed_payload");
+        assert_eq!(resolved_variant.get_basic_info().id(), 2);
+        assert_eq!(resolved_variant.get_fields()[0].name(), "metadata");
+        assert_eq!(resolved_variant.get_fields()[1].name(), "value");
     }
 }

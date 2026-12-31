@@ -18,6 +18,7 @@ pub(crate) mod credential;
 mod database;
 mod mutable_catalog;
 mod policy;
+mod properties;
 mod schema_evolution;
 
 pub use mutable_catalog::ICEBERG_CATALOG;

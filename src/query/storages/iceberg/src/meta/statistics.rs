@@ -37,9 +37,10 @@ use futures::stream;
 use iceberg::spec::DataContentType;
 use iceberg::spec::DataFileFormat;
 use iceberg::spec::Datum;
-use iceberg::spec::ManifestStatus;
+use iceberg::spec::ManifestContentType;
 use iceberg::spec::PrimitiveLiteral;
 use iceberg::spec::PrimitiveType;
+use iceberg::spec::Struct;
 use log::warn;
 use uuid::Uuid;
 
@@ -48,6 +49,8 @@ use super::manifest_index::SnapshotManifestIndex;
 use super::ndv::derive_column_ndv;
 use super::ndv::extract_puffin_ndvs;
 use super::schema::get_table_schema;
+use super::v3::resolve_manifest_entries_lineage;
+use crate::read::delete_index::SnapshotDeleteIndex;
 use crate::read::file_stats::MAX_INDEXED_BYTES_PER_SNAPSHOT;
 use crate::read::file_stats::MAX_INDEXED_FILES_PER_SNAPSHOT;
 use crate::read::file_stats::collect_prunable_field_types;
@@ -188,7 +191,8 @@ impl IcebergStatistics {
             let mut statistics = IcebergStatistics::default();
             let table_schema = get_table_schema(&table)?;
             let prunable_fields = collect_prunable_field_types(&table_schema);
-            let mut index_entries: Option<Vec<SnapshotManifestEntry>> = Some(Vec::new());
+            let mut staged_entries: Option<Vec<(SnapshotManifestEntry, Struct)>> = Some(Vec::new());
+            let mut delete_index = SnapshotDeleteIndex::default();
             let mut file_index_bytes: usize = 0;
             let mut all_parquet_files = true;
             let mut all_files_filter_direct_safe = true;
@@ -210,26 +214,37 @@ impl IcebergStatistics {
             let mut manifest_stream = stream::iter(manifest_entries)
                 .map(|manifest_file| {
                     let file_io = file_io.clone();
-                    let spec_id = manifest_file.partition_spec_id;
                     async move {
                         let manifest =
                             manifest_file.load_manifest(&file_io).await.map_err(|err| {
                                 ErrorCode::Internal(format!("load manifest file error: {err:?}"))
                             })?;
-                        Ok::<_, ErrorCode>((spec_id, manifest))
+                        Ok::<_, ErrorCode>((manifest_file, manifest))
                     }
                 })
                 .buffer_unordered(concurrency);
 
-            // Aggregate each manifest as it arrives instead of retaining all decoded manifests.
-            while let Some((spec_id, manifest)) = manifest_stream.try_next().await? {
-                for entry in manifest.entries() {
-                    if entry.status() == ManifestStatus::Deleted {
+            // Aggregate each manifest as it arrives while indexing all live v2/v3 delete entries
+            // and v3 row-lineage ranges (`first_row_id`, `data_sequence_number`).
+            while let Some((manifest_file, manifest)) = manifest_stream.try_next().await? {
+                let spec_id = manifest_file.partition_spec_id;
+                let entry_lineage =
+                    resolve_manifest_entries_lineage(&manifest_file, manifest.entries());
+                for (entry, lineage) in manifest.entries().iter().zip(entry_lineage) {
+                    let Some((first_row_id, data_seq)) = lineage else {
                         continue;
-                    }
+                    };
                     let data_file = entry.data_file();
-                    if data_file.content_type() != DataContentType::Data {
+                    if manifest_file.content == ManifestContentType::Deletes
+                        || data_file.content_type() != DataContentType::Data
+                    {
                         statistics.has_delete_files = true;
+                        delete_index.insert_delete_file(
+                            table.metadata(),
+                            spec_id,
+                            data_seq,
+                            data_file,
+                        )?;
                         continue;
                     }
 
@@ -240,7 +255,7 @@ impl IcebergStatistics {
                         all_parquet_files = false;
                     }
 
-                    if let Some(entries) = index_entries.as_mut() {
+                    if let Some(entries) = staged_entries.as_mut() {
                         if entries.len() < MAX_INDEXED_FILES_PER_SNAPSHOT {
                             let spec_opt = table
                                 .metadata()
@@ -258,18 +273,21 @@ impl IcebergStatistics {
                                 path: entry.file_path().to_string(),
                                 file_size_in_bytes: data_file.file_size_in_bytes(),
                                 meta,
+                                deletes: Vec::new(),
+                                first_row_id,
+                                data_sequence_number: Some(data_seq),
                             };
                             let added_bytes = manifest_entry.approx_mem_bytes();
                             if file_index_bytes.saturating_add(added_bytes)
                                 <= MAX_INDEXED_BYTES_PER_SNAPSHOT
                             {
                                 file_index_bytes += added_bytes;
-                                entries.push(manifest_entry);
+                                entries.push((manifest_entry, data_file.partition().clone()));
                             } else {
-                                index_entries = None;
+                                staged_entries = None;
                             }
                         } else {
-                            index_entries = None;
+                            staged_entries = None;
                         }
                     }
 
@@ -331,17 +349,29 @@ impl IcebergStatistics {
                 }
             }
 
+            let mut initial_default_ids = std::collections::HashSet::new();
+            for schema in table.metadata().schemas_iter() {
+                for f in schema.as_struct().fields() {
+                    if f.initial_default.is_some() {
+                        initial_default_ids.insert(f.id);
+                    }
+                }
+            }
+
             let mut computed_statistics = HashMap::new();
             for field in table_schema.fields() {
                 // Iceberg manifests only record column statistics for primitive fields, and
                 // `Metadata::add_table` derives `field.column_id .. field.column_id + span` for
-                // `Tuple` children; skip non-primitive containers and any colliding IDs.
+                // `Tuple` children; skip non-primitive containers, `Variant`, and columns with
+                // Iceberg v3 `initial-default` (whose historical files omit manifest bounds).
                 if tuple_leaf_ids.contains(&field.column_id)
+                    || initial_default_ids.contains(&(field.column_id as i32))
                     || matches!(
                         field.data_type().remove_nullable(),
                         databend_common_expression::TableDataType::Tuple { .. }
                             | databend_common_expression::TableDataType::Array(_)
                             | databend_common_expression::TableDataType::Map(_)
+                            | databend_common_expression::TableDataType::Variant
                     )
                 {
                     continue;
@@ -376,7 +406,29 @@ impl IcebergStatistics {
                 }
             }
 
-            let can_direct_plan_unfiltered = !statistics.has_delete_files && all_parquet_files;
+            let index_entries = staged_entries.and_then(|staged| {
+                let mut out = Vec::with_capacity(staged.len());
+                for (mut entry, partition) in staged {
+                    if !delete_index.is_empty() {
+                        let base_bytes = entry.approx_mem_bytes();
+                        entry.deletes = delete_index.resolve_for_data_file(
+                            &entry.path,
+                            entry.meta.partition_spec_id,
+                            &partition,
+                            entry.data_sequence_number.unwrap_or(0),
+                        );
+                        let delta_bytes = entry.approx_mem_bytes().saturating_sub(base_bytes);
+                        file_index_bytes = file_index_bytes.saturating_add(delta_bytes);
+                        if file_index_bytes > MAX_INDEXED_BYTES_PER_SNAPSHOT {
+                            return None;
+                        }
+                    }
+                    out.push(entry);
+                }
+                Some(out)
+            });
+
+            let can_direct_plan_unfiltered = all_parquet_files;
             let can_direct_plan_filtered =
                 can_direct_plan_unfiltered && all_files_filter_direct_safe;
             let manifest_index = index_entries.map(|entries| {

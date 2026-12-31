@@ -27,6 +27,7 @@ use aws_config::Region;
 use aws_config::SdkConfig;
 use aws_sdk_glue::config::Credentials;
 use aws_sdk_glue::config::SharedHttpClient;
+use aws_sdk_glue::types::Column as GlueColumn;
 use aws_sdk_glue::types::StorageDescriptor;
 use aws_sdk_glue::types::TableInput;
 use aws_smithy_http_client::Builder as SmithyClientBuilder;
@@ -40,10 +41,20 @@ use databend_common_exception::Result;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::CatalogOption;
 use databend_common_meta_app::schema::IcebergCatalogOption;
+use databend_common_meta_app::schema::IcebergGlueCatalogOption;
 use databend_common_storage::StorageSecurityRegistry;
 use iceberg::MetadataLocation;
+use iceberg::NamespaceIdent;
+use iceberg::TableCreation;
+use iceberg::TableIdent;
 use iceberg::TableRequirement;
 use iceberg::TableUpdate;
+use iceberg::io::FileIO;
+use iceberg::spec::FormatVersion;
+use iceberg::spec::PrimitiveType;
+use iceberg::spec::TableMetadata;
+use iceberg::spec::TableMetadataBuilder;
+use iceberg::spec::Type as IcebergType;
 use iceberg_catalog_rest::CommitTableRequest;
 use iceberg_catalog_rest::CommitTableResponse;
 use reqwest::StatusCode;
@@ -56,6 +67,7 @@ use serde::Deserialize;
 
 use super::builder::catalog_props;
 use super::builder::ensure_secure_catalog_option;
+use super::builder::glue_file_io_props;
 
 #[async_trait]
 pub(crate) trait IcebergCommitBackend: Send + Sync {
@@ -117,6 +129,69 @@ impl IcebergCommitBackend for CatalogInfoCommitBackend {
     }
 }
 
+fn normalize_v3_metadata_json(meta_json: &mut serde_json::Value) {
+    let Some(obj) = meta_json.as_object_mut() else {
+        return;
+    };
+    if obj
+        .get("format-version")
+        .and_then(serde_json::Value::as_i64)
+        != Some(3)
+    {
+        return;
+    }
+    obj.entry("next-row-id")
+        .or_insert_with(|| serde_json::json!(0));
+    if let Some(snaps) = obj
+        .get_mut("snapshots")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for snap in snaps {
+            if let Some(snap_obj) = snap.as_object_mut() {
+                snap_obj
+                    .entry("first-row-id")
+                    .or_insert_with(|| serde_json::json!(0));
+                snap_obj
+                    .entry("added-rows")
+                    .or_insert_with(|| serde_json::json!(0));
+            }
+        }
+    }
+}
+
+/// Normalizes pre-v3 (`FormatVersion::V1` / `V2`) [`TableMetadata`] containing historical snapshots
+/// without `row_range` (`first-row-id` / `added-rows`) so `iceberg-rust` 0.8's `TableMetadataV3`
+/// serializer/deserializer accepts historical snapshots (`0, 0`) while keeping `next-row-id = 0`
+/// for `ManifestListWriter::v3` to assign row IDs to surviving pre-v3 data manifests on the first
+/// post-upgrade v3 commit.
+fn prepare_metadata_for_v3_upgrade(metadata: &TableMetadata) -> Result<TableMetadata> {
+    let v2_metadata = if metadata.format_version() == FormatVersion::V1 {
+        metadata
+            .clone()
+            .into_builder(None)
+            .upgrade_format_version(FormatVersion::V2)
+            .map_err(|e| ErrorCode::Internal(format!("Failed to stage v1->v2 metadata: {e:?}")))?
+            .build()
+            .map_err(|e| ErrorCode::Internal(format!("Failed to build staged v2 metadata: {e:?}")))?
+            .metadata
+    } else {
+        metadata.clone()
+    };
+
+    let mut json = serde_json::to_value(&v2_metadata).map_err(|e| {
+        ErrorCode::Internal(format!("Failed to serialize pre-v3 Iceberg metadata: {e}"))
+    })?;
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("format-version".to_string(), serde_json::json!(3));
+    }
+    normalize_v3_metadata_json(&mut json);
+    serde_json::from_value(json).map_err(|e| {
+        ErrorCode::Internal(format!(
+            "Failed to deserialize upgraded Iceberg v3 metadata: {e}"
+        ))
+    })
+}
+
 pub(crate) fn apply_table_updates(
     table: &iceberg::table::Table,
     requirements: &[TableRequirement],
@@ -128,8 +203,20 @@ pub(crate) fn apply_table_updates(
         })?;
     }
 
+    let upgrades_to_v3 = table.metadata().format_version() < FormatVersion::V3
+        && updates.iter().any(|u| {
+            matches!(u, TableUpdate::UpgradeFormatVersion {
+                format_version: FormatVersion::V3
+            })
+        });
+    let base_metadata = if upgrades_to_v3 {
+        prepare_metadata_for_v3_upgrade(table.metadata())?
+    } else {
+        table.metadata().clone()
+    };
+
     let current_loc = table.metadata_location().map(str::to_string);
-    let mut builder = table.metadata().clone().into_builder(current_loc.clone());
+    let mut builder = base_metadata.into_builder(current_loc.clone());
     for update in updates {
         builder = update
             .apply(builder)
@@ -349,9 +436,14 @@ async fn commit_rest_table(
             ))),
         };
     }
-    let committed: CommitTableResponse = resp
+    let mut body_json: serde_json::Value = resp
         .json()
         .await
+        .map_err(|e| ErrorCode::Internal(format!("Iceberg REST commit parse failed: {e}")))?;
+    if let Some(meta_json) = body_json.get_mut("metadata") {
+        normalize_v3_metadata_json(meta_json);
+    }
+    let committed: CommitTableResponse = serde_json::from_value(body_json)
         .map_err(|e| ErrorCode::Internal(format!("Iceberg REST commit parse failed: {e}")))?;
     iceberg::table::Table::builder()
         .identifier(table.identifier().clone())
@@ -534,4 +626,274 @@ async fn commit_s3tables_table(
         .await
         .map_err(|e| ErrorCode::Internal(format!("S3Tables commit failed: {e:?}")))?;
     Ok(staged)
+}
+
+fn iceberg_type_to_glue_hive_type(ty: &IcebergType) -> String {
+    match ty {
+        IcebergType::Primitive(prim) => match prim {
+            PrimitiveType::Boolean => "boolean".to_string(),
+            PrimitiveType::Int => "int".to_string(),
+            PrimitiveType::Long => "bigint".to_string(),
+            PrimitiveType::Float => "float".to_string(),
+            PrimitiveType::Double => "double".to_string(),
+            PrimitiveType::Date => "date".to_string(),
+            PrimitiveType::Timestamp
+            | PrimitiveType::Timestamptz
+            | PrimitiveType::TimestamptzNs => "timestamp".to_string(),
+            PrimitiveType::TimestampNs => "timestamp_ns".to_string(),
+            PrimitiveType::Time
+            | PrimitiveType::String
+            | PrimitiveType::Uuid
+            | PrimitiveType::Variant => "string".to_string(),
+            PrimitiveType::Binary | PrimitiveType::Fixed(_) => "binary".to_string(),
+            PrimitiveType::Decimal { precision, scale } => {
+                format!("decimal({precision},{scale})")
+            }
+        },
+        IcebergType::Struct(st) => {
+            let inner: Vec<String> = st
+                .fields()
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}:{}",
+                        f.name,
+                        iceberg_type_to_glue_hive_type(&f.field_type)
+                    )
+                })
+                .collect();
+            format!("struct<{}>", inner.join(", "))
+        }
+        IcebergType::List(list) => {
+            format!(
+                "array<{}>",
+                iceberg_type_to_glue_hive_type(&list.element_field.field_type)
+            )
+        }
+        IcebergType::Map(map) => {
+            format!(
+                "map<{},{}>",
+                iceberg_type_to_glue_hive_type(&map.key_field.field_type),
+                iceberg_type_to_glue_hive_type(&map.value_field.field_type)
+            )
+        }
+    }
+}
+
+/// Creates an Iceberg v2/v3 table in AWS Glue Catalog (supporting `PrimitiveType::Variant` and
+/// `Timestamptz` / `TimestamptzNs`, which `iceberg-catalog-glue` 0.8 rejects during Hive
+/// `StorageDescriptor` column synthesis).
+pub(super) async fn create_glue_table(
+    catalog: &dyn iceberg::Catalog,
+    info: &CatalogInfo,
+    glue: &IcebergGlueCatalogOption,
+    namespace: &NamespaceIdent,
+    mut creation: TableCreation,
+) -> Result<iceberg::table::Table> {
+    let opt = IcebergCatalogOption::Glue(glue.clone());
+    let allow_insecure = StorageSecurityRegistry::allow_insecure();
+    ensure_secure_catalog_option(&opt, allow_insecure).map_err(|err| {
+        ErrorCode::StorageInsecure(format!(
+            "iceberg catalog `{}`: {}",
+            info.name_ident.catalog_name,
+            err.message()
+        ))
+    })?;
+    let props = catalog_props(&opt, allow_insecure)?;
+
+    let db_name = namespace.to_url_string();
+    let table_name = creation.name.clone();
+    let location = match &creation.location {
+        Some(loc) => loc.clone(),
+        None => {
+            let ns = catalog.get_namespace(namespace).await.map_err(|e| {
+                ErrorCode::UnknownDatabase(format!("Glue database '{db_name}' not found: {e:?}"))
+            })?;
+            let loc = match ns.properties().get("location") {
+                Some(ns_loc) => format!("{}/{table_name}", ns_loc.trim_end_matches('/')),
+                None => format!(
+                    "{}/{db_name}.db/{table_name}",
+                    glue.warehouse.trim_end_matches('/')
+                ),
+            };
+            creation.location = Some(loc.clone());
+            loc
+        }
+    };
+
+    let metadata = TableMetadataBuilder::from_table_creation(creation)
+        .map_err(|e| ErrorCode::Internal(format!("Invalid Iceberg table metadata: {e:?}")))?
+        .build()
+        .map_err(|e| ErrorCode::Internal(format!("Failed to build Iceberg metadata: {e:?}")))?
+        .metadata;
+    let metadata_location = MetadataLocation::new_with_table_location(location).to_string();
+
+    let file_io = FileIO::from_path(&glue.warehouse)
+        .map_err(|e| ErrorCode::BadArguments(format!("Invalid Glue warehouse URI: {e:?}")))?
+        .with_props(glue_file_io_props(&glue.address, &props))
+        .build()
+        .map_err(|e| ErrorCode::Internal(format!("Failed to build Glue FileIO: {e:?}")))?;
+    metadata
+        .write_to(&file_io, &metadata_location)
+        .await
+        .map_err(|e| ErrorCode::Internal(format!("Failed to write Glue metadata JSON: {e:?}")))?;
+
+    let mut glue_cols = Vec::with_capacity(metadata.current_schema().as_struct().fields().len());
+    for field in metadata.current_schema().as_struct().fields() {
+        let col_params = HashMap::from([
+            ("iceberg.field.id".to_string(), field.id.to_string()),
+            (
+                "iceberg.field.optional".to_string(),
+                (!field.required).to_string(),
+            ),
+            ("iceberg.field.current".to_string(), "true".to_string()),
+        ]);
+        let mut col_builder = GlueColumn::builder()
+            .name(&field.name)
+            .r#type(iceberg_type_to_glue_hive_type(&field.field_type))
+            .set_parameters(Some(col_params));
+        if let Some(doc) = &field.doc {
+            col_builder = col_builder.comment(doc);
+        }
+        glue_cols.push(
+            col_builder
+                .build()
+                .map_err(|e| ErrorCode::Internal(format!("Invalid Glue column: {e:?}")))?,
+        );
+    }
+
+    let mut params = metadata.properties().clone();
+    let description = params.remove("comment");
+    params.insert("table_type".to_string(), "ICEBERG".to_string());
+    params.insert("metadata_location".to_string(), metadata_location);
+
+    let sd = StorageDescriptor::builder()
+        .location(metadata.location().to_string())
+        .set_columns(Some(glue_cols))
+        .build();
+    let mut table_input_builder = TableInput::builder()
+        .name(&table_name)
+        .table_type("EXTERNAL_TABLE")
+        .storage_descriptor(sd)
+        .set_parameters(Some(params));
+    if let Some(desc) = description {
+        table_input_builder = table_input_builder.description(desc);
+    }
+    let table_input = table_input_builder
+        .build()
+        .map_err(|e| ErrorCode::Internal(format!("Failed to build Glue TableInput: {e:?}")))?;
+
+    let sdk_cfg = create_aws_sdk_config(&props, &glue.address).await;
+    let client = aws_sdk_glue::Client::new(&sdk_cfg);
+    let mut create_req = client
+        .create_table()
+        .database_name(&db_name)
+        .table_input(table_input);
+    if let Some(cid) = props.get("catalog_id") {
+        create_req = create_req.catalog_id(cid);
+    }
+    create_req
+        .send()
+        .await
+        .map_err(|e| ErrorCode::Internal(format!("Glue create_table failed: {e:?}")))?;
+
+    let ident = TableIdent::new(NamespaceIdent::new(db_name), table_name);
+    catalog
+        .load_table(&ident)
+        .await
+        .map_err(|e| ErrorCode::Internal(format!("Failed to load created Glue table: {e:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use iceberg::io::FileIOBuilder;
+    use iceberg::spec::MAIN_BRANCH;
+    use iceberg::spec::NestedField;
+    use iceberg::spec::Operation;
+    use iceberg::spec::PartitionSpec;
+    use iceberg::spec::Schema;
+    use iceberg::spec::Snapshot;
+    use iceberg::spec::SortOrder;
+    use iceberg::spec::Summary;
+
+    use super::*;
+
+    #[test]
+    fn test_apply_table_updates_upgrades_v2_with_historical_snapshots_to_v3_and_roundtrips_json() {
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "id", IcebergType::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let v2_snap = Snapshot::builder()
+            .with_snapshot_id(101)
+            .with_sequence_number(1)
+            .with_timestamp_ms(1_700_000_000_000)
+            .with_manifest_list("memory:///wh/db/t/metadata/snap-101.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::from([(
+                    "total-records".to_string(),
+                    "5".to_string(),
+                )]),
+            })
+            .with_schema_id(0)
+            .build();
+        let v2_meta = TableMetadataBuilder::new(
+            schema,
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            "memory:///wh/db/t".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .set_branch_snapshot(v2_snap, MAIN_BRANCH)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        let table = iceberg::table::Table::builder()
+            .identifier(TableIdent::new(NamespaceIdent::new("db".to_string()), "t".to_string()))
+            .metadata(Arc::new(v2_meta))
+            .metadata_location("memory:///wh/db/t/metadata/00001-00000000-0000-0000-0000-000000000001.metadata.json")
+            .file_io(FileIOBuilder::new("memory").build().unwrap())
+            .build()
+            .unwrap();
+
+        let staged = apply_table_updates(
+            &table,
+            &[TableRequirement::UuidMatch {
+                uuid: table.metadata().uuid(),
+            }],
+            vec![
+                TableUpdate::UpgradeFormatVersion {
+                    format_version: FormatVersion::V3,
+                },
+                TableUpdate::SetProperties {
+                    updates: HashMap::from([(
+                        "write.parquet.compression-codec".to_string(),
+                        "snappy".to_string(),
+                    )]),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(staged.metadata().format_version(), FormatVersion::V3);
+        assert_eq!(staged.metadata().next_row_id(), 0);
+        assert_eq!(staged.metadata().current_snapshot_id(), Some(101));
+
+        let json_str = serde_json::to_string(staged.metadata()).unwrap();
+        let parsed: TableMetadata = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed.format_version(), FormatVersion::V3);
+        assert_eq!(parsed.next_row_id(), 0);
+        assert_eq!(
+            parsed.snapshot_by_id(101).unwrap().row_range(),
+            Some((0, 0))
+        );
+    }
 }

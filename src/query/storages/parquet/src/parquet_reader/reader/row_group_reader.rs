@@ -43,6 +43,7 @@ use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_schema::ParquetSchemaResolver;
 use crate::read_settings::ReadSettings;
+use crate::row_lineage::FileRowLineageDescriptor;
 
 /// The reader to read a row group.
 pub struct RowGroupReader {
@@ -139,6 +140,7 @@ impl RowGroupReader {
         topk_sorter: &Option<TopKSorter>,
         deletes: Option<DeleteFilter>,
         inline_bytes: Option<Bytes>,
+        row_lineage: Option<Arc<FileRowLineageDescriptor>>,
     ) -> Result<Option<RowGroupRead>> {
         if let Some((sorter, min_max)) = topk_sorter.as_ref().zip(part.sort_min_max.as_ref()) {
             if sorter.never_match(min_max) {
@@ -191,6 +193,7 @@ impl RowGroupReader {
             row_group,
             selection,
             stage,
+            row_lineage,
         }))
     }
 }
