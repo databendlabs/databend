@@ -43,8 +43,13 @@ use databend_common_meta_app::schema::CatalogOption;
 use databend_common_meta_app::schema::IcebergCatalogOption;
 use databend_common_meta_app::schema::IcebergGlueCatalogOption;
 use databend_common_storage::StorageSecurityRegistry;
+use iceberg::Catalog;
+use iceberg::Error as IcebergError;
+use iceberg::ErrorKind as IcebergErrorKind;
 use iceberg::MetadataLocation;
+use iceberg::Namespace;
 use iceberg::NamespaceIdent;
+use iceberg::TableCommit;
 use iceberg::TableCreation;
 use iceberg::TableIdent;
 use iceberg::TableRequirement;
@@ -57,6 +62,7 @@ use iceberg::spec::TableMetadataBuilder;
 use iceberg::spec::Type as IcebergType;
 use iceberg_catalog_rest::CommitTableRequest;
 use iceberg_catalog_rest::CommitTableResponse;
+use iceberg_catalog_rest::RestCatalog;
 use reqwest::StatusCode;
 use reqwest::header::AUTHORIZATION;
 use reqwest::header::CONTENT_TYPE;
@@ -192,6 +198,17 @@ fn prepare_metadata_for_v3_upgrade(metadata: &TableMetadata) -> Result<TableMeta
     })
 }
 
+pub(crate) const COMMIT_CONFLICT_MARKER: &str = "Iceberg commit conflict";
+
+pub(crate) fn is_retryable_commit_conflict(err: &ErrorCode) -> bool {
+    let msg = err.message();
+    msg.contains(COMMIT_CONFLICT_MARKER)
+        || msg.contains("ConcurrentModificationException")
+        || msg.contains("ConflictException")
+        || msg.contains("changed concurrently")
+        || msg.contains("CommitFailed")
+}
+
 pub(crate) fn apply_table_updates(
     table: &iceberg::table::Table,
     requirements: &[TableRequirement],
@@ -199,7 +216,9 @@ pub(crate) fn apply_table_updates(
 ) -> Result<iceberg::table::Table> {
     for req in requirements {
         req.check(Some(table.metadata())).map_err(|e| {
-            ErrorCode::Internal(format!("Iceberg commit requirement check failed: {e:?}"))
+            ErrorCode::Internal(format!(
+                "{COMMIT_CONFLICT_MARKER}: requirement check failed: {e:?}"
+            ))
         })?;
     }
 
@@ -343,12 +362,36 @@ async fn resolve_rest_bearer_token(
     Ok(Some(parsed.access_token))
 }
 
-async fn commit_rest_table(
-    table: &iceberg::table::Table,
-    initial_props: &HashMap<String, String>,
-    requirements: Vec<TableRequirement>,
-    updates: Vec<TableUpdate>,
-) -> Result<iceberg::table::Table> {
+struct RestSession {
+    client: reqwest::Client,
+    uri: String,
+    merged_props: HashMap<String, String>,
+    headers: HeaderMap,
+    token: Option<String>,
+}
+
+impl RestSession {
+    fn table_url(&self, ident: &TableIdent) -> String {
+        let ns_encoded = ident.namespace().to_url_string();
+        let tbl_name = ident.name();
+        match self
+            .merged_props
+            .get("prefix")
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty())
+        {
+            Some(prefix) => {
+                format!(
+                    "{}/v1/{prefix}/namespaces/{ns_encoded}/tables/{tbl_name}",
+                    self.uri
+                )
+            }
+            None => format!("{}/v1/namespaces/{ns_encoded}/tables/{tbl_name}", self.uri),
+        }
+    }
+}
+
+async fn resolve_rest_session(initial_props: &HashMap<String, String>) -> Result<RestSession> {
     let client = HttpClient::default().inner();
     let mut uri = initial_props
         .get("uri")
@@ -394,24 +437,235 @@ async fn commit_rest_table(
     }
 
     let headers = build_rest_headers(&merged_props)?;
-    let ns_encoded = table.identifier().namespace().to_url_string();
-    let tbl_name = table.identifier().name();
-    let commit_url = match merged_props
-        .get("prefix")
-        .map(|p| p.trim_matches('/'))
-        .filter(|p| !p.is_empty())
-    {
-        Some(prefix) => format!("{uri}/v1/{prefix}/namespaces/{ns_encoded}/tables/{tbl_name}"),
-        None => format!("{uri}/v1/namespaces/{ns_encoded}/tables/{tbl_name}"),
-    };
+    Ok(RestSession {
+        client,
+        uri,
+        merged_props,
+        headers,
+        token,
+    })
+}
+
+#[derive(Deserialize)]
+struct NormalizedLoadTableResult {
+    #[serde(rename = "metadata-location")]
+    metadata_location: Option<String>,
+    metadata: TableMetadata,
+    #[serde(default)]
+    config: Option<HashMap<String, String>>,
+}
+
+fn parse_normalized_rest_load_table_response(
+    mut body_json: serde_json::Value,
+) -> Result<NormalizedLoadTableResult> {
+    if let Some(meta_json) = body_json.get_mut("metadata") {
+        normalize_v3_metadata_json(meta_json);
+    }
+    serde_json::from_value(body_json)
+        .map_err(|e| ErrorCode::Internal(format!("Iceberg REST load_table parse failed: {e}")))
+}
+
+async fn load_rest_table_normalized(
+    ident: &TableIdent,
+    initial_props: &HashMap<String, String>,
+) -> iceberg::Result<iceberg::table::Table> {
+    let to_ice_err = |kind: IcebergErrorKind, msg: String| IcebergError::new(kind, msg);
+    let session = resolve_rest_session(initial_props)
+        .await
+        .map_err(|e| to_ice_err(IcebergErrorKind::Unexpected, e.message()))?;
+    let table_url = session.table_url(ident);
+    let mut req = session.client.get(&table_url).headers(session.headers);
+    if let Some(tok) = &session.token {
+        req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let resp = req.send().await.map_err(|e| {
+        to_ice_err(
+            IcebergErrorKind::Unexpected,
+            format!("Iceberg REST load_table GET failed: {e}"),
+        )
+    })?;
+    let status = resp.status();
+    if status != StatusCode::OK {
+        let body = resp.text().await.unwrap_or_default();
+        let kind = if status == StatusCode::NOT_FOUND {
+            IcebergErrorKind::TableNotFound
+        } else {
+            IcebergErrorKind::Unexpected
+        };
+        return Err(to_ice_err(
+            kind,
+            format!("Iceberg REST load_table failed ({status}): {body}"),
+        ));
+    }
+    let body_json: serde_json::Value = resp.json().await.map_err(|e| {
+        to_ice_err(
+            IcebergErrorKind::DataInvalid,
+            format!("Iceberg REST load_table invalid JSON: {e}"),
+        )
+    })?;
+    let loaded = parse_normalized_rest_load_table_response(body_json)
+        .map_err(|e| to_ice_err(IcebergErrorKind::DataInvalid, e.message()))?;
+
+    let mut io_props = session.merged_props;
+    if let Some(vended) = loaded.config {
+        io_props.extend(vended);
+    }
+    let storage_path = loaded
+        .metadata_location
+        .as_deref()
+        .unwrap_or_else(|| loaded.metadata.location());
+    let file_io = FileIO::from_path(storage_path)?
+        .with_props(io_props)
+        .build()?;
+    let mut builder = iceberg::table::Table::builder()
+        .identifier(ident.clone())
+        .metadata(Arc::new(loaded.metadata))
+        .file_io(file_io);
+    if let Some(loc) = loaded.metadata_location {
+        builder = builder.metadata_location(loc);
+    }
+    builder.build()
+}
+
+fn is_unnormalized_v3_rest_metadata_err(err: &IcebergError) -> bool {
+    let detail = format!("{err:?}");
+    detail.contains("TableMetadataEnum")
+        || detail.contains("first-row-id")
+        || detail.contains("added-rows")
+}
+
+/// Wrapper around [`RestCatalog`] that transparently normalizes Iceberg Format Version 3
+/// `LoadTableResult` payloads containing pre-v3 historical snapshots without `first-row-id` /
+/// `added-rows` (as returned by REST catalog servers after a v2->v3 upgrade).
+#[derive(Debug)]
+pub(crate) struct NormalizingRestCatalog {
+    inner: RestCatalog,
+    props: HashMap<String, String>,
+}
+
+impl NormalizingRestCatalog {
+    pub fn new(inner: RestCatalog, props: HashMap<String, String>) -> Self {
+        Self { inner, props }
+    }
+}
+
+#[async_trait]
+impl Catalog for NormalizingRestCatalog {
+    async fn list_namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+    ) -> iceberg::Result<Vec<NamespaceIdent>> {
+        self.inner.list_namespaces(parent).await
+    }
+
+    async fn create_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<Namespace> {
+        self.inner.create_namespace(namespace, properties).await
+    }
+
+    async fn get_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<Namespace> {
+        self.inner.get_namespace(namespace).await
+    }
+
+    async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
+        self.inner.namespace_exists(namespace).await
+    }
+
+    async fn update_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.inner.update_namespace(namespace, properties).await
+    }
+
+    async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
+        self.inner.drop_namespace(namespace).await
+    }
+
+    async fn list_tables(&self, namespace: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        self.inner.list_tables(namespace).await
+    }
+
+    async fn create_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        self.inner.create_table(namespace, creation).await
+    }
+
+    async fn load_table(&self, table: &TableIdent) -> iceberg::Result<iceberg::table::Table> {
+        match self.inner.load_table(table).await {
+            Ok(tbl) => Ok(tbl),
+            Err(err) if is_unnormalized_v3_rest_metadata_err(&err) => {
+                load_rest_table_normalized(table, &self.props).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.drop_table(table).await
+    }
+
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(table).await
+    }
+
+    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+        self.inner.rename_table(src, dest).await
+    }
+
+    async fn register_table(
+        &self,
+        table: &TableIdent,
+        metadata_location: String,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        match self.inner.register_table(table, metadata_location).await {
+            Ok(tbl) => Ok(tbl),
+            Err(err) if is_unnormalized_v3_rest_metadata_err(&err) => {
+                load_rest_table_normalized(table, &self.props).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn update_table(&self, commit: TableCommit) -> iceberg::Result<iceberg::table::Table> {
+        let ident = commit.identifier().clone();
+        match self.inner.update_table(commit).await {
+            Ok(tbl) => Ok(tbl),
+            Err(err) if is_unnormalized_v3_rest_metadata_err(&err) => {
+                load_rest_table_normalized(&ident, &self.props).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+async fn commit_rest_table(
+    table: &iceberg::table::Table,
+    initial_props: &HashMap<String, String>,
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+) -> Result<iceberg::table::Table> {
+    let session = resolve_rest_session(initial_props).await?;
+    let commit_url = session.table_url(table.identifier());
 
     let payload = CommitTableRequest {
         identifier: Some(table.identifier().clone()),
         requirements,
         updates,
     };
-    let mut post_req = client.post(&commit_url).headers(headers).json(&payload);
-    if let Some(tok) = &token {
+    let mut post_req = session
+        .client
+        .post(&commit_url)
+        .headers(session.headers)
+        .json(&payload);
+    if let Some(tok) = &session.token {
         post_req = post_req.header(AUTHORIZATION, format!("Bearer {tok}"));
     }
     let resp = post_req
@@ -894,6 +1148,38 @@ mod tests {
         assert_eq!(
             parsed.snapshot_by_id(101).unwrap().row_range(),
             Some((0, 0))
+        );
+
+        // Simulate a REST catalog server's `LoadTableResult` JSON after upgrading a v2 table to v3
+        // where historical snapshots lack `first-row-id` and `added-rows`:
+        let mut raw_meta_json = serde_json::to_value(table.metadata()).unwrap();
+        raw_meta_json["format-version"] = serde_json::json!(3);
+        raw_meta_json["next-row-id"] = serde_json::json!(0);
+        let raw_err = serde_json::from_value::<TableMetadata>(raw_meta_json.clone()).unwrap_err();
+        let ice_err = IcebergError::new(
+            IcebergErrorKind::Unexpected,
+            "Failed to parse response from rest catalog server",
+        )
+        .with_source(raw_err);
+        assert!(
+            is_unnormalized_v3_rest_metadata_err(&ice_err),
+            "actual serde error must trigger REST v3 metadata normalization: {ice_err:?}"
+        );
+
+        let load_resp = serde_json::json!({
+            "metadata-location": "memory:///wh/db/t/metadata/00002.metadata.json",
+            "metadata": raw_meta_json,
+            "config": { "s3.region": "us-east-2" }
+        });
+        let loaded = parse_normalized_rest_load_table_response(load_resp).unwrap();
+        assert_eq!(loaded.metadata.format_version(), FormatVersion::V3);
+        assert_eq!(
+            loaded.metadata.snapshot_by_id(101).unwrap().row_range(),
+            Some((0, 0))
+        );
+        assert_eq!(
+            loaded.config.unwrap().get("s3.region").map(String::as_str),
+            Some("us-east-2")
         );
     }
 }

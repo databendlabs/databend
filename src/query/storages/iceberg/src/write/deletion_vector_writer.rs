@@ -32,6 +32,11 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use arrow_array::Array;
+use arrow_array::Int64Array;
+use arrow_array::LargeStringArray;
+use arrow_array::StringArray;
+use arrow_array::StringViewArray;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_parquet::decode_deletion_vector_v1_blob;
@@ -50,8 +55,14 @@ use iceberg::spec::DataFile;
 use iceberg::spec::DataFileBuilder;
 use iceberg::spec::DataFileFormat;
 use iceberg::spec::Struct;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use roaring::RoaringTreemap;
 use uuid::Uuid;
+
+use super::position_delete::POS_DELETE_FILE_PATH_FIELD_ID;
+use super::position_delete::POS_DELETE_POS_FIELD_ID;
+use crate::meta::v3::resolve_manifest_entries_lineage;
 
 const MANIFEST_SCAN_CONCURRENCY: usize = 16;
 const PUFFIN_HEADER_MAGIC_LEN: u64 = 4;
@@ -74,6 +85,15 @@ struct ExistingPuffinDv {
     puffin_path: String,
     content_offset: u64,
     content_size_in_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ExistingParquetPosDelete {
+    path: String,
+    spec_id: i32,
+    partition: Struct,
+    seq: i64,
+    referenced_data_file: Option<String>,
 }
 
 /// One mutated data file's partition tuple and merged 64-bit `RoaringTreemap` of deleted row positions.
@@ -113,18 +133,22 @@ pub(crate) async fn write_deletion_vector_files(
     }
 
     let needed_paths: HashSet<&str> = active_files.iter().map(|(p, _)| *p).collect();
-    let (partition_map, existing_dvs_by_data_file) =
+    let (data_file_map, existing_dvs_by_data_file, mut legacy_pos_by_data_file, retired_pos_dels) =
         scan_partitions_and_existing_dvs(table, base_snapshot_id, &needed_paths).await?;
 
-    let mut superseded_dvs: HashSet<SupersededDvKey> = HashSet::new();
+    let mut superseded_dvs: HashSet<SupersededDvKey> = retired_pos_dels;
     let mut specs_by_id: BTreeMap<i32, Vec<DeletionVectorEntrySpec>> = BTreeMap::new();
 
     for (data_path, mut new_bitmap) in active_files {
-        let (spec_id, partition) = partition_map.get(data_path).cloned().ok_or_else(|| {
+        let (spec_id, partition, _) = data_file_map.get(data_path).cloned().ok_or_else(|| {
             ErrorCode::Internal(format!(
                 "Mutated Iceberg data file '{data_path}' not found in base snapshot {base_snapshot_id:?}"
             ))
         })?;
+
+        if let Some(legacy_bm) = legacy_pos_by_data_file.remove(data_path) {
+            new_bitmap |= legacy_bm;
+        }
 
         if let Some(prev_dvs) = existing_dvs_by_data_file.get(data_path) {
             for prev in prev_dvs {
@@ -321,9 +345,129 @@ async fn read_existing_dv_bitmap(
 }
 
 type ScannedBaseDvState = (
-    HashMap<String, (i32, Struct)>,
+    HashMap<String, (i32, Struct, i64)>,
     HashMap<String, Vec<ExistingPuffinDv>>,
+    HashMap<String, RoaringTreemap>,
+    HashSet<SupersededDvKey>,
 );
+
+/// Reads an Iceberg v2 Parquet position-delete file (`(file_path, pos)`), merging any deleted row
+/// positions belonging to `data_file_map` (with `del_seq >= data_seq`) into `out_bitmaps` and
+/// returning `true` iff EVERY row in the Parquet delete file is now superseded by those new DVs.
+async fn read_parquet_position_delete_file(
+    file_io: &FileIO,
+    delete_path: &str,
+    data_file_map: &HashMap<String, (i32, Struct, i64)>,
+    del_seq: i64,
+    out_bitmaps: &mut HashMap<String, RoaringTreemap>,
+) -> Result<bool> {
+    let bytes = file_io
+        .new_input(delete_path)
+        .map_err(|e| {
+            ErrorCode::StorageOther(format!(
+                "Failed to open v2 position-delete file '{delete_path}': {e:?}"
+            ))
+        })?
+        .read()
+        .await
+        .map_err(|e| {
+            ErrorCode::StorageOther(format!(
+                "Failed to read v2 position-delete file '{delete_path}': {e:?}"
+            ))
+        })?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(|e| {
+        ErrorCode::ParquetFileInvalid(format!(
+            "Invalid v2 position-delete Parquet file '{delete_path}': {e}"
+        ))
+    })?;
+    let arrow_schema = builder.schema();
+    let find_col = |target_id: i32, fallback_name: &str| -> Option<usize> {
+        arrow_schema
+            .fields()
+            .iter()
+            .position(|f| {
+                f.metadata()
+                    .get(PARQUET_FIELD_ID_META_KEY)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    == Some(target_id)
+            })
+            .or_else(|| {
+                arrow_schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.name().eq_ignore_ascii_case(fallback_name))
+            })
+    };
+    let path_idx = find_col(POS_DELETE_FILE_PATH_FIELD_ID, "file_path").ok_or_else(|| {
+        ErrorCode::ParquetFileInvalid(format!(
+            "Missing `file_path` column in v2 position-delete file '{delete_path}'"
+        ))
+    })?;
+    let pos_idx = find_col(POS_DELETE_POS_FIELD_ID, "pos").ok_or_else(|| {
+        ErrorCode::ParquetFileInvalid(format!(
+            "Missing `pos` column in v2 position-delete file '{delete_path}'"
+        ))
+    })?;
+
+    let reader = builder.build().map_err(|e| {
+        ErrorCode::ParquetFileInvalid(format!(
+            "Failed to build reader for v2 position-delete file '{delete_path}': {e}"
+        ))
+    })?;
+
+    let mut all_rows_covered = true;
+    for batch_res in reader {
+        let batch = batch_res.map_err(|e| {
+            ErrorCode::ParquetFileInvalid(format!(
+                "Failed to decode v2 position-delete batch '{delete_path}': {e}"
+            ))
+        })?;
+        let path_col = batch.column(path_idx);
+        let pos_col = batch
+            .column(pos_idx)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                ErrorCode::ParquetFileInvalid(format!(
+                    "Expected Int64 `pos` column in v2 position-delete file '{delete_path}'"
+                ))
+            })?;
+
+        for row in 0..batch.num_rows() {
+            if path_col.is_null(row) || pos_col.is_null(row) {
+                continue;
+            }
+            let fp = if let Some(sa) = path_col.as_any().downcast_ref::<StringArray>() {
+                sa.value(row)
+            } else if let Some(lsa) = path_col.as_any().downcast_ref::<LargeStringArray>() {
+                lsa.value(row)
+            } else if let Some(sva) = path_col.as_any().downcast_ref::<StringViewArray>() {
+                sva.value(row)
+            } else {
+                return Err(ErrorCode::ParquetFileInvalid(format!(
+                    "Unsupported `file_path` column type {:?} in '{delete_path}'",
+                    path_col.data_type()
+                )));
+            };
+            let pos = pos_col.value(row);
+            if pos < 0 {
+                continue;
+            }
+            if let Some((_, _, data_seq)) = data_file_map.get(fp) {
+                if del_seq >= *data_seq {
+                    out_bitmaps
+                        .entry(fp.to_string())
+                        .or_default()
+                        .insert(pos as u64);
+                }
+            } else {
+                all_rows_covered = false;
+            }
+        }
+    }
+
+    Ok(all_rows_covered)
+}
 
 async fn scan_partitions_and_existing_dvs(
     table: &iceberg::table::Table,
@@ -331,7 +475,12 @@ async fn scan_partitions_and_existing_dvs(
     needed_paths: &HashSet<&str>,
 ) -> Result<ScannedBaseDvState> {
     let Some(snap_id) = base_snapshot_id else {
-        return Ok((HashMap::new(), HashMap::new()));
+        return Ok((
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+        ));
     };
     let metadata = table.metadata();
     let snapshot = metadata.snapshot_by_id(snap_id).ok_or_else(|| {
@@ -352,33 +501,35 @@ async fn scan_partitions_and_existing_dvs(
     let mut manifest_stream = stream::iter(entries)
         .map(|mf| {
             let file_io = file_io.clone();
-            let spec_id = mf.partition_spec_id;
             async move {
                 let manifest = mf
                     .load_manifest(&file_io)
                     .await
                     .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
-                Ok::<_, ErrorCode>((spec_id, manifest))
+                Ok::<_, ErrorCode>((mf, manifest))
             }
         })
         .buffer_unordered(concurrency);
 
-    let mut partition_map: HashMap<String, (i32, Struct)> =
+    let mut data_file_map: HashMap<String, (i32, Struct, i64)> =
         HashMap::with_capacity(needed_paths.len());
     let mut existing_dvs: HashMap<String, Vec<ExistingPuffinDv>> = HashMap::new();
+    let mut candidate_parquet_pos_dels: Vec<ExistingParquetPosDelete> = Vec::new();
 
-    while let Some((spec_id, manifest)) = manifest_stream.try_next().await? {
-        for entry in manifest.entries() {
-            if !entry.is_alive() {
+    while let Some((mf, manifest)) = manifest_stream.try_next().await? {
+        let spec_id = mf.partition_spec_id;
+        let lineage = resolve_manifest_entries_lineage(&mf, manifest.entries());
+        for (entry, resolved) in manifest.entries().iter().zip(lineage) {
+            let Some((_, entry_seq)) = resolved else {
                 continue;
-            }
+            };
             let df = entry.data_file();
             match df.content_type() {
                 DataContentType::Data => {
                     if needed_paths.contains(entry.file_path()) {
-                        partition_map.insert(
+                        data_file_map.insert(
                             entry.file_path().to_string(),
-                            (spec_id, df.partition().clone()),
+                            (spec_id, df.partition().clone(), entry_seq),
                         );
                     }
                 }
@@ -402,12 +553,54 @@ async fn scan_partitions_and_existing_dvs(
                             });
                     }
                 }
+                DataContentType::PositionDeletes if df.file_format() == DataFileFormat::Parquet => {
+                    candidate_parquet_pos_dels.push(ExistingParquetPosDelete {
+                        path: df.file_path().to_string(),
+                        spec_id,
+                        partition: df.partition().clone(),
+                        seq: entry_seq,
+                        referenced_data_file: df.referenced_data_file(),
+                    });
+                }
                 _ => {}
             }
         }
     }
 
-    Ok((partition_map, existing_dvs))
+    let mut legacy_pos_by_data_file: HashMap<String, RoaringTreemap> = HashMap::new();
+    let mut retired_pos_dels: HashSet<SupersededDvKey> = HashSet::new();
+
+    for pos_del in candidate_parquet_pos_dels {
+        let applies_to_needed = match pos_del.referenced_data_file.as_deref() {
+            Some(ref_path) => data_file_map
+                .get(ref_path)
+                .is_some_and(|(_, _, dseq)| pos_del.seq >= *dseq),
+            None => data_file_map.values().any(|(sid, part, dseq)| {
+                *sid == pos_del.spec_id && *part == pos_del.partition && pos_del.seq >= *dseq
+            }),
+        };
+        if !applies_to_needed {
+            continue;
+        }
+        let all_rows_covered = read_parquet_position_delete_file(
+            table.file_io(),
+            &pos_del.path,
+            &data_file_map,
+            pos_del.seq,
+            &mut legacy_pos_by_data_file,
+        )
+        .await?;
+        if pos_del.referenced_data_file.is_some() || all_rows_covered {
+            retired_pos_dels.insert((pos_del.path, None));
+        }
+    }
+
+    Ok((
+        data_file_map,
+        existing_dvs,
+        legacy_pos_by_data_file,
+        retired_pos_dels,
+    ))
 }
 
 #[cfg(test)]
@@ -503,5 +696,82 @@ mod tests {
                 .map(String::as_str),
             Some("3")
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_parquet_position_delete_file_merges_v2_positions_and_detects_full_coverage()
+    {
+        use std::sync::Arc;
+
+        use arrow_array::RecordBatch;
+        use arrow_schema::DataType as ArrowDataType;
+        use arrow_schema::Field as ArrowField;
+        use arrow_schema::Schema as ArrowSchema;
+        use parquet::arrow::ArrowWriter;
+
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let pos_del_path = "memory:///wh/db/t/data/legacy-v2-pos-del.parquet";
+        let f1 = "memory:///wh/db/t/data/f1.parquet";
+        let f2 = "memory:///wh/db/t/data/f2.parquet";
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("file_path", ArrowDataType::Utf8, false).with_metadata(HashMap::from(
+                [(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    POS_DELETE_FILE_PATH_FIELD_ID.to_string(),
+                )],
+            )),
+            ArrowField::new("pos", ArrowDataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                POS_DELETE_POS_FIELD_ID.to_string(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from(vec![f1, f1, f2])),
+            Arc::new(Int64Array::from(vec![1, 4, 2])),
+        ])
+        .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        file_io
+            .new_output(pos_del_path)
+            .unwrap()
+            .write(buf.into())
+            .await
+            .unwrap();
+
+        // Only `f1` is being mutated: `f1` gets {1, 4}, and `all_rows_covered` is false because `f2` remains.
+        let partial_map = HashMap::from([(f1.to_string(), (0, Struct::empty(), 1_i64))]);
+        let mut partial_out = HashMap::new();
+        let partial_covered = read_parquet_position_delete_file(
+            &file_io,
+            pos_del_path,
+            &partial_map,
+            2,
+            &mut partial_out,
+        )
+        .await
+        .unwrap();
+        assert!(!partial_covered);
+        assert_eq!(partial_out[f1].iter().collect::<Vec<u64>>(), vec![
+            1_u64, 4_u64
+        ]);
+
+        // Both `f1` and `f2` are being mutated: `all_rows_covered` is true so the legacy file is retired.
+        let full_map = HashMap::from([
+            (f1.to_string(), (0, Struct::empty(), 1_i64)),
+            (f2.to_string(), (0, Struct::empty(), 1_i64)),
+        ]);
+        let mut full_out = HashMap::new();
+        let full_covered =
+            read_parquet_position_delete_file(&file_io, pos_del_path, &full_map, 2, &mut full_out)
+                .await
+                .unwrap();
+        assert!(full_covered);
+        assert_eq!(full_out[f2].iter().collect::<Vec<u64>>(), vec![2_u64]);
     }
 }

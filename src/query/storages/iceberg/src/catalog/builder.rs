@@ -40,6 +40,7 @@ use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 use lru::LruCache;
 use parking_lot::Mutex;
 
+use super::commit_client::NormalizingRestCatalog;
 use super::policy::azure_endpoint;
 use super::policy::ensure_secure_file_io;
 use super::policy::file_io_overrides;
@@ -318,6 +319,7 @@ pub(super) fn build_iceberg_catalog(
         }
         IcebergCatalogOption::Rest(_) => {
             let client = HttpClient::default();
+            let rest_props = props.clone();
             let ctl = databend_common_base::runtime::block_on(
                 RestCatalogBuilder::default()
                     .with_client(client.inner())
@@ -326,7 +328,7 @@ pub(super) fn build_iceberg_catalog(
             .map_err(|err| {
                 ErrorCode::BadArguments(format!("Iceberg build rest catalog failed: {err:?}"))
             })?;
-            Arc::new(ctl)
+            Arc::new(NormalizingRestCatalog::new(ctl, rest_props))
         }
         IcebergCatalogOption::Glue(_) => {
             let ctl = databend_common_base::runtime::block_on(

@@ -16,7 +16,9 @@
 //! and `CTAS` via the unified snapshot commit engine (`commit_row_delta` / `commit_replace_all`).
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use databend_common_base::runtime::GlobalQueryRuntime;
@@ -40,7 +42,12 @@ use super::snapshot_commit::commit_row_delta;
 use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::catalog::commit_client::IcebergCommitBackend;
+use crate::catalog::commit_client::is_retryable_commit_conflict;
 use crate::meta::cache::evict_table_cache;
+
+const MAX_APPEND_COMMIT_ATTEMPTS: usize = 8;
+const INITIAL_APPEND_BACKOFF_MS: u64 = 20;
+const MAX_APPEND_BACKOFF_MS: u64 = 500;
 
 /// Coordinator commit sink that gathers serialized [`DataFile`] descriptors from all writer
 /// lanes/nodes and commits a single atomic `FastAppend` Iceberg snapshot.
@@ -154,6 +161,35 @@ pub(crate) async fn commit_fast_append(
     Ok((insert_rows, committed))
 }
 
+pub(crate) async fn commit_fast_append_with_retry<L, Fut>(
+    bound_table: &iceberg::table::Table,
+    committer: &dyn IcebergCommitBackend,
+    data_files: Vec<DataFile>,
+    mut reload_latest: L,
+) -> Result<(u64, iceberg::table::Table)>
+where
+    L: FnMut() -> Fut,
+    Fut: Future<Output = Result<iceberg::table::Table>>,
+{
+    let mut backoff_ms = INITIAL_APPEND_BACKOFF_MS;
+    for attempt in 0..MAX_APPEND_COMMIT_ATTEMPTS {
+        let latest_table = reload_latest().await?;
+        verify_compatible_write_metadata(bound_table, &latest_table)?;
+        match commit_fast_append(latest_table, committer, data_files.clone()).await {
+            Ok(res) => return Ok(res),
+            Err(err)
+                if attempt + 1 < MAX_APPEND_COMMIT_ATTEMPTS
+                    && is_retryable_commit_conflict(&err) =>
+            {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_APPEND_BACKOFF_MS);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("bounded loop always returns on final attempt")
+}
+
 #[async_trait]
 impl AsyncSink for IcebergCommitSink {
     const NAME: &'static str = "IcebergCommitSink";
@@ -188,19 +224,26 @@ impl AsyncSink for IcebergCommitSink {
         // `GlobalQueryRuntime::run` aborts the spawned commit task if the awaiting future is
         // dropped (e.g. on query cancellation), preventing detached post-cancel snapshot commits.
         let insert_rows = GlobalQueryRuntime::run("IcebergCommitSink", async move {
-            // Reload the latest authoritative snapshot from the catalog right before building
-            // the transaction so sequential or concurrent INSERT statements never commit against
-            // a stale bind-time cached snapshot.
-            let latest_table =
-                IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
-            verify_compatible_write_metadata(&table, &latest_table)?;
             let data_files = deserialize_data_files(&table, &data_files_json)?;
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
             let (rows, _) = if overwrite {
+                let latest_table =
+                    IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name)
+                        .await?;
+                verify_compatible_write_metadata(&table, &latest_table)?;
                 commit_replace_all(latest_table, &committer, data_files, Operation::Overwrite)
                     .await?
             } else {
-                commit_fast_append(latest_table, &committer, data_files).await?
+                // Appends do not depend on the base snapshot as long as schema, default partition
+                // spec, and table UUID remain unchanged; reload and retry on CAS conflicts so
+                // concurrent `INSERT INTO` statements serialize cleanly.
+                commit_fast_append_with_retry(&table, &committer, data_files, || {
+                    let ctl = catalog.clone();
+                    let db = db_name.clone();
+                    let tbl = table_name.clone();
+                    async move { IcebergTable::load_iceberg_table(ctl, &db, &tbl).await }
+                })
+                .await?
             };
             // Evict the cached table rather than installing `update_table`'s return value directly:
             // `RestCatalog::update_table` builds `FileIO` without `LoadTableResult.config` vended
@@ -338,5 +381,65 @@ mod tests {
                 .contains("default partition spec changed concurrently"),
             "unexpected error: {spec_err}"
         );
+    }
+
+    struct FlakyConflictCommitBackend {
+        failures_remaining: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl IcebergCommitBackend for FlakyConflictCommitBackend {
+        async fn commit_updates(
+            &self,
+            table: &iceberg::table::Table,
+            requirements: Vec<TableRequirement>,
+            updates: Vec<TableUpdate>,
+        ) -> Result<iceberg::table::Table> {
+            let prev = self
+                .failures_remaining
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if prev > 0 {
+                return Err(ErrorCode::Internal(
+                    "Iceberg commit conflict on 'db.t': 409 Conflict".to_string(),
+                ));
+            }
+            crate::catalog::commit_client::apply_table_updates(table, &requirements, updates)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_commit_fast_append_with_retry_recovers_from_conflicts() {
+        use iceberg::spec::DataContentType;
+        use iceberg::spec::DataFileBuilder;
+        use iceberg::spec::DataFileFormat;
+        use iceberg::spec::Struct;
+
+        let table = isolated_table();
+        let df = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("memory:///wh/db/t/data/append-1.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(512)
+            .record_count(7)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .build()
+            .unwrap();
+
+        let backend = FlakyConflictCommitBackend {
+            failures_remaining: std::sync::atomic::AtomicUsize::new(2),
+        };
+        let reloads = std::sync::atomic::AtomicUsize::new(0);
+        let (rows, committed) = commit_fast_append_with_retry(&table, &backend, vec![df], || {
+            reloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let t = table.clone();
+            async move { Ok(t) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(rows, 7);
+        assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(committed.metadata().current_snapshot_id().is_some());
     }
 }

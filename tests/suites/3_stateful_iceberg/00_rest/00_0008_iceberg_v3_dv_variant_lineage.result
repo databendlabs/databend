@@ -66,7 +66,8 @@ Error: QueryFailed: [1301]Iceberg `format-version` cannot be unset
 <<<<
 1
 1
-1	one	v3_up	NULL
-3	three_v3	v3_up	3
-5	five	v3_up	NULL
-3	1	2
+1	true	one	v3_up	NULL
+3	true	three_v3	v3_up	3
+5	true	five	v3_up	NULL
+3	1	3
+1

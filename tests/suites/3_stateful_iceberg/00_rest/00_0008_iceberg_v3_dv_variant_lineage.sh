@@ -206,5 +206,6 @@ ALTER TABLE ${db}.t_upgrade RENAME COLUMN tag TO v3_tag;
 UPDATE ${db}.t_upgrade SET val = 'three_v3', meta = parse_json('{"up":3}') WHERE id = 3;
 EOF
 
-run "SELECT id, val, v3_tag, meta['up'] FROM ${db}.t_upgrade ORDER BY id;"
+run "SELECT id, _iceberg_row_id IS NOT NULL, val, v3_tag, meta['up'] FROM ${db}.t_upgrade ORDER BY id;"
 run "SELECT min(format_version), sum(if(deletion_vector_path LIKE '%.puffin', 1, 0)), sum(deleted_rows) FROM iceberg_row_lineage('${db}', 't_upgrade');"
+run "SELECT summary['total-delete-files'] FROM iceberg_snapshot('${db}', 't_upgrade') ORDER BY committed_at DESC, snapshot_id DESC LIMIT 1;"

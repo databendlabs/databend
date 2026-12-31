@@ -324,8 +324,12 @@ fn build_delete_read_schema(
         .map(|schema| schema.non_null_fill_ids().clone())
         .unwrap_or_default();
     non_null_fill_ids.extend(file_non_null_fill_ids.iter().copied());
+    let default_values = table_read_schema
+        .map(|schema| schema.default_values().clone())
+        .unwrap_or_default();
     ParquetReadSchema::new(arrow_schema::Schema::new(arrow_fields))
         .with_non_null_fill_ids(non_null_fill_ids)
+        .with_default_values(default_values)
 }
 
 impl RowGroupReader {
@@ -1771,5 +1775,46 @@ mod tests {
         assert_eq!(eval_filter(&unified_fields, &combined, &block), vec![
             false, false, false, true
         ]);
+    }
+
+    #[test]
+    fn test_build_delete_read_schema_propagates_v3_initial_defaults_and_non_null_fill_ids() {
+        use std::collections::HashMap;
+        use std::collections::HashSet;
+
+        use arrow_array::Int32Array;
+        use arrow_schema::DataType as ArrowDataType;
+        use arrow_schema::Field as ArrowField;
+        use arrow_schema::Schema as ArrowSchema;
+        use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
+        let mk_field = |name: &str, id: i32| {
+            ArrowField::new(name, ArrowDataType::Int32, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let default_arr: arrow_array::ArrayRef = Arc::new(Int32Array::from(vec![42]));
+        let table_read = ParquetReadSchema::new(ArrowSchema::new(vec![
+            mk_field("id", 1),
+            mk_field("v3_default_col", 2),
+        ]))
+        .with_non_null_fill_ids(HashSet::from([9]))
+        .with_default_values(HashMap::from([(2, default_arr)]));
+
+        let delete_read =
+            build_delete_read_schema(vec![mk_field("v3_default_col", 2)], Some(&table_read), &[
+                11,
+            ]);
+        assert!(delete_read.non_null_fill_ids().contains(&9));
+        assert!(delete_read.non_null_fill_ids().contains(&11));
+        let propagated = delete_read
+            .default_values()
+            .get(&2)
+            .expect("initial-default array must propagate to equality-delete projection")
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(propagated.value(0), 42);
     }
 }

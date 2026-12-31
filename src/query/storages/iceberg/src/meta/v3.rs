@@ -1141,10 +1141,12 @@ pub fn collect_initial_default_arrays(
 /// following the Apache Iceberg Format Version 3 manifest inheritance specification:
 /// - `data_sequence_number`: `entry.sequence_number().unwrap_or(manifest_file.sequence_number)`.
 /// - `first_row_id`:
-///   - `ManifestStatus::Added` with `data_file.first_row_id() == None` inherits the running
-///     `manifest_file.first_row_id` and advances it by `data_file.record_count()`.
-///   - `ManifestStatus::Added` or `ManifestStatus::Existing` with explicit `data_file.first_row_id()`
-///     uses that explicit value without consuming from the running counter.
+///   - Any non-deleted entry (`ManifestStatus::Added` or `ManifestStatus::Existing`) with
+///     `data_file.first_row_id() == None` inherits the running `manifest_file.first_row_id` and
+///     advances it by `data_file.record_count()` (including pre-v3 `Existing` entries in manifests
+///     assigned a `first_row_id` upon upgrading to v3).
+///   - Any non-deleted entry with explicit `data_file.first_row_id()` uses that explicit value
+///     without consuming from the running counter.
 ///   - `ManifestStatus::Deleted` entries return `None`.
 pub fn resolve_manifest_entries_lineage(
     manifest_file: &ManifestFile,
@@ -1165,7 +1167,7 @@ pub fn resolve_manifest_entries_lineage(
             .unwrap_or(manifest_file.sequence_number);
         let first_row_id = match entry.data_file().first_row_id() {
             Some(explicit) => Some(explicit),
-            None if entry.status() == ManifestStatus::Added => {
+            None => {
                 if let Some(cur) = running_first_row_id {
                     let count = i64::try_from(entry.data_file().record_count()).unwrap_or(0);
                     running_first_row_id = cur.checked_add(count);
@@ -1174,7 +1176,6 @@ pub fn resolve_manifest_entries_lineage(
                     None
                 }
             }
-            None => None,
         };
         out.push(Some((first_row_id, data_seq)));
     }
@@ -1380,14 +1381,23 @@ mod tests {
         };
 
         let entries: Vec<ManifestEntryRef> = vec![
-            // Added entry without explicit first_row_id -> inherits 1000, advances counter to 1100.
+            // Pre-v3 Existing entry without explicit first_row_id -> inherits 1000, advances counter to 1010.
+            Arc::new(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Existing)
+                    .sequence_number(1)
+                    .file_sequence_number(1)
+                    .data_file(mk_file("s3://b/f_legacy_existing.parquet", 10, None))
+                    .build(),
+            ),
+            // Added entry without explicit first_row_id -> inherits 1010, advances counter to 1110.
             Arc::new(
                 ManifestEntry::builder()
                     .status(ManifestStatus::Added)
                     .data_file(mk_file("s3://b/f1.parquet", 100, None))
                     .build(),
             ),
-            // Existing entry with explicit first_row_id=50 & seq=2 -> keeps (50, 2), counter stays 1100.
+            // Existing entry with explicit first_row_id=50 & seq=2 -> keeps (50, 2), counter stays 1110.
             Arc::new(
                 ManifestEntry::builder()
                     .status(ManifestStatus::Existing)
@@ -1396,7 +1406,7 @@ mod tests {
                     .data_file(mk_file("s3://b/f_old.parquet", 20, Some(50)))
                     .build(),
             ),
-            // Deleted entry -> None, counter stays 1100.
+            // Deleted entry -> None, counter stays 1110.
             Arc::new(
                 ManifestEntry::builder()
                     .status(ManifestStatus::Deleted)
@@ -1405,7 +1415,7 @@ mod tests {
                     .data_file(mk_file("s3://b/f_del.parquet", 10, Some(10)))
                     .build(),
             ),
-            // Second Added entry without explicit first_row_id -> inherits 1100, seq=5.
+            // Second Added entry without explicit first_row_id -> inherits 1110, seq=5.
             Arc::new(
                 ManifestEntry::builder()
                     .status(ManifestStatus::Added)
@@ -1416,10 +1426,11 @@ mod tests {
 
         let resolved = resolve_manifest_entries_lineage(&mf, &entries);
         assert_eq!(resolved, vec![
-            Some((Some(1000), 5)),
+            Some((Some(1000), 1)),
+            Some((Some(1010), 5)),
             Some((Some(50), 2)),
             None,
-            Some((Some(1100), 5)),
+            Some((Some(1110), 5)),
         ]);
     }
 
