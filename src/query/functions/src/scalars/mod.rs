@@ -18,6 +18,7 @@ pub mod math_func {
     pub use databend_functions_scalar_math::*;
 }
 mod array;
+mod array_contains;
 mod binary;
 mod bitmap;
 mod boolean;
@@ -70,6 +71,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     arithmetic::register_binary_arithmetic(registry);
     arithmetic::register_unary_arithmetic(registry);
     array::register(registry);
+    array_contains::register(registry);
     boolean::register(registry);
     control::register(registry);
     comparison::register(registry);
