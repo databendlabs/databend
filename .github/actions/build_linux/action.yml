@@ -85,8 +85,12 @@ runs:
           echo "no ThinLTO cache restored"
           find target/thinlto-cache -type f -delete
         fi
-        # Saving picks the objects accessed after this. The compiler wrapper sets the access time of
-        # the objects that a link reads, as the file system may not record it.
+        # Saving picks the objects that this build reads, by access time. The compiler wrapper sets
+        # that time for the objects that a link opens, as the file system may not record reads.
+        # Where it does, with `relatime`, a read updates that time only if it is over a day old.
+        # After each link, lld deletes objects not read for a week, so an older time would drop
+        # what the links still to come need.
+        find target/thinlto-cache -type f -exec touch -a -d '2 days ago' {} +
         touch target/thinlto-cache.stamp
 
     - name: Build Release
