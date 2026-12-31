@@ -582,7 +582,7 @@ fn check_binary_overload_conflicts() {
         .collect_vec();
     assert_eq!(
         families,
-        ["contains", "get", "minus"],
+        ["get", "minus"],
         "{}",
         conflicts.iter().map(|(_, detail)| detail).join("\n")
     );

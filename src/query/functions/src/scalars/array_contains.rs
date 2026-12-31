@@ -35,7 +35,6 @@ use databend_common_expression::Value;
 use databend_common_expression::auto_cast_rules::is_variant_auto_cast_target;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
-use databend_common_expression::type_check::can_auto_cast_to;
 use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::boolean::BooleanDomain;
 use databend_common_expression::types::nullable::NullableDomain;
@@ -110,25 +109,60 @@ fn create_array_contains(
             let (target_base, right_requires_nullable) = if *right_ty == DataType::Null {
                 ((*elem_ty).clone(), true)
             } else {
-                resolve_common_base_type(&elem_ty, &right_ty.remove_nullable(), auto_cast_rules)?
+                resolve_common_base_type(&elem_ty, right_ty, auto_cast_rules)?
             };
-            let has_nullable =
-                left_outer_nullable || right_ty.is_nullable() || right_requires_nullable;
-            let signature = FunctionSignature {
-                name: "contains".to_string(),
-                args_type: vec![
-                    DataType::Array(Box::new(target_base.clone())),
-                    target_base.clone(),
-                ],
-                return_type: DataType::Boolean,
+            // The former generic overload did not propagate NULL for element types that
+            // are not handled by a typed kernel (for example Binary, Tuple, and nested
+            // Array). Keep that behavior while retaining passthrough nullability for the
+            // original typed overloads.
+            let has_nullable = left_outer_nullable
+                || (supports_passthrough_nullable(&target_base)
+                    && (right_ty.is_nullable() || right_requires_nullable));
+            let typed_kernel = supports_passthrough_nullable(&target_base);
+            let signature = if typed_kernel {
+                FunctionSignature {
+                    name: "contains".to_string(),
+                    args_type: vec![
+                        DataType::Array(Box::new(target_base.clone())),
+                        target_base.clone(),
+                    ],
+                    return_type: DataType::Boolean,
+                }
+            } else {
+                FunctionSignature {
+                    name: "contains".to_string(),
+                    args_type: vec![
+                        maybe_nullable(
+                            DataType::Array(Box::new(target_base.clone())),
+                            left_outer_nullable,
+                        ),
+                        maybe_nullable(
+                            target_base.clone(),
+                            right_ty.is_nullable() || right_requires_nullable,
+                        ),
+                    ],
+                    return_type: DataType::Boolean,
+                }
             };
-            Some(Arc::new(Function::with_passthrough_nullable(
-                signature,
-                domain_evaluator(calc_contains_domain),
-                build_eval(&target_base),
-                None,
-                has_nullable,
-            )))
+            let function = if typed_kernel {
+                Function::with_passthrough_nullable(
+                    signature,
+                    domain_evaluator(calc_contains_domain),
+                    build_eval(&target_base),
+                    None,
+                    has_nullable,
+                )
+            } else {
+                Function {
+                    signature,
+                    eval: FunctionEval::Scalar {
+                        calc_domain: domain_evaluator(calc_contains_domain),
+                        eval: build_eval(&target_base),
+                        derive_stat: None,
+                    },
+                }
+            };
+            Some(Arc::new(function))
         }
         DataType::Array(elem_ty) => {
             let (target_base, left_elem_sig, right_sig) = if *elem_ty == DataType::Null
@@ -141,11 +175,7 @@ fn create_array_contains(
                 } else if *right_ty == DataType::Null {
                     (elem_ty.remove_nullable(), true)
                 } else {
-                    resolve_common_base_type(
-                        &elem_ty.remove_nullable(),
-                        &right_ty.remove_nullable(),
-                        auto_cast_rules,
-                    )?
+                    resolve_common_base_type(&elem_ty.remove_nullable(), right_ty, auto_cast_rules)?
                 };
                 let right_is_nullable = right_ty.is_nullable_or_null() || right_requires_nullable;
                 (
@@ -186,7 +216,7 @@ fn resolve_common_base_type(
     if elem_base == right_base {
         return Some((elem_base.clone(), false));
     }
-    if *right_base == DataType::Variant {
+    if right_base.remove_nullable() == DataType::Variant {
         if is_variant_auto_cast_target(elem_base) {
             return Some((elem_base.clone(), true));
         }
@@ -195,22 +225,38 @@ fn resolve_common_base_type(
         }
         return None;
     }
-    let target = match (elem_base, right_base) {
+    let target = match (elem_base, right_base.remove_nullable()) {
         (DataType::Number(NumberDataType::Float32), DataType::Decimal(_))
         | (DataType::Decimal(_), DataType::Number(NumberDataType::Float32)) => {
             DataType::Number(NumberDataType::Float64)
         }
+        (DataType::Decimal(left), DataType::Decimal(right)) => {
+            let scale = left.scale().max(right.scale());
+            let precision = scale + left.leading_digits().max(right.leading_digits());
+            if precision > i128::MAX_PRECISION {
+                DataType::Decimal(DecimalSize::new(precision, scale).ok()?)
+            } else {
+                common_super_type(elem_base.clone(), right_base.clone(), auto_cast_rules)?
+            }
+        }
         _ => common_super_type(elem_base.clone(), right_base.clone(), auto_cast_rules)?,
     };
-    if !can_auto_cast_to(elem_base, &target, auto_cast_rules, &[])
-        || !can_auto_cast_to(right_base, &target, auto_cast_rules, &[])
-    {
-        return None;
-    }
-    match target {
-        DataType::Nullable(inner) => Some((*inner, true)),
-        other => Some((other, false)),
-    }
+    let right_requires_nullable = target.is_nullable();
+    Some((target.remove_nullable().clone(), right_requires_nullable))
+}
+
+fn supports_passthrough_nullable(ty: &DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Number(_)
+            | DataType::Decimal(_)
+            | DataType::String
+            | DataType::Date
+            | DataType::Timestamp
+            | DataType::TimestampTz
+            | DataType::TimestampNtz
+            | DataType::Boolean
+    )
 }
 
 fn calc_contains_domain(_: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {

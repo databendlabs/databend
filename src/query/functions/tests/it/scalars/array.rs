@@ -1136,17 +1136,19 @@ fn test_contains_overload_stability_and_domains() {
 
     // 1. Overload selection for `contains` / `array_contains` must depend on argument types
     //    alone (never switching overload or return type between constant and column operands).
+    let family = registry.family("contains");
     let auto_cast = registry.get_auto_cast_rules("contains");
     let dynamic_cast = registry.get_dynamic_cast_rules("contains");
     for (left, right) in samples.iter().cartesian_product(&samples) {
         let probe_args = [col_expr(0, left), col_expr(1, right)];
-        let candidates = registry.search_candidates("contains", &[], &probe_args);
+        let types = [left, right];
+        let candidates = family.candidates(&[], types.into_iter());
         let matches = candidates
             .iter()
             .filter_map(|candidate| {
                 let f = &candidate.1;
                 let checked = type_check::try_check_function(
-                    &probe_args,
+                    types.into_iter(),
                     &f.signature,
                     auto_cast,
                     dynamic_cast,

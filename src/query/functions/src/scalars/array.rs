@@ -108,6 +108,8 @@ const ARRAY_SORT_FUNCTIONS: &[(&str, (bool, bool)); 4] = &[
 ];
 
 pub fn register(registry: &mut FunctionRegistry) {
+    // A NULL container can match both an indexed lookup and a generic lookup.
+    registry.register_preserve_column("get");
     registry.register_aliases("get", &["array_get"]);
     registry.register_aliases("length", &["array_length", "array_size"]);
     registry.register_aliases("slice", &["array_slice"]);
