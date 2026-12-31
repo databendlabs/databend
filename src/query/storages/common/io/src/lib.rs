@@ -31,6 +31,7 @@ pub use blocking_write::create_blocking_write;
 pub use buffer_reader::BufferReader;
 pub use files::Files;
 pub use files::dedup_file_locations;
+pub use io_plan::TrimmedRead;
 pub use merge_io_reader::MergeIOReader;
 pub use merge_io_result::MergeIOReadResult;
 pub use merge_io_result::OwnerMemory;

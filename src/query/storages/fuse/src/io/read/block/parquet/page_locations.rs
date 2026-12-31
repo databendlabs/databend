@@ -31,7 +31,7 @@ use super::page_header::pages;
 /// Scans Thrift page headers of a non-repeated column chunk (`max_rep_level == 0`) to build
 /// [`PageLocation`]s when multiple data pages exist, enabling `SerializedPageReader` to skip
 /// untouched V1 and V2 data pages under sparse `RowSelection`s without decompressing them.
-pub(super) fn non_repeated_page_locations(
+pub(crate) fn non_repeated_page_locations(
     chunk: &Buffer,
     total_rows: usize,
 ) -> Option<Vec<PageLocation>> {

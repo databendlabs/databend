@@ -147,7 +147,7 @@ fn block_index_metas(metas: &Vec<BlockIndexMeta>) -> usize {
 
 pub(crate) fn block_meta(b: &BlockMeta) -> usize {
     hash_map(&b.col_stats, |_, c| column_statistics(c))
-        + hash_map(&b.col_metas, |_, _| 0)
+        + hash_map(&b.col_metas, |_, meta| meta.heap_size())
         + option(&b.cluster_stats, cluster_statistics)
         + option(&b.partition_stats, |p| vec(&p.values, scalar))
         + location(&b.location)

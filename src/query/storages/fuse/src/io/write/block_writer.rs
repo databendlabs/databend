@@ -286,7 +286,7 @@ impl BlockBuilder {
             column_min_max,
         )?;
 
-        let (col_metas, buffer) = serialize_block_with_column_stats(
+        let (mut col_metas, buffer) = serialize_block_with_column_stats(
             &self.write_settings,
             &self.source_schema,
             Some(&col_stats),
@@ -318,6 +318,7 @@ impl BlockBuilder {
         {
             stats.level = 0;
         }
+        crate::io::page_directory::attach(&mut col_metas, &buffer, row_count as usize);
         let block_meta = BlockMeta {
             row_count,
             block_size: block_size as u64,

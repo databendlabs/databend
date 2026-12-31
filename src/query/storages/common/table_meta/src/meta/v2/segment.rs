@@ -32,7 +32,6 @@ use databend_common_expression::types::DecimalDataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_frozen_api::FrozenAPI;
 use databend_common_frozen_api::frozen_api;
-use enum_as_inner::EnumAsInner;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -767,36 +766,78 @@ impl SegmentInfo {
     }
 }
 
-#[derive(
-    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, EnumAsInner, FrozenAPI,
-)]
+#[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq, FrozenAPI)]
 pub enum ColumnMeta {
     Parquet(v0::ColumnMeta),
+    /// Projection shares the page directory with the segment cache.
+    ParquetWithPages(Arc<PagedColumn>),
+}
+
+#[derive(Serialize, Deserialize, Debug, Eq, PartialEq, FrozenAPI)]
+pub struct PagedColumn {
+    chunk: v0::ColumnMeta,
+    directory: PageDirectory,
+}
+
+#[derive(Serialize, Deserialize, Debug, Eq, PartialEq, FrozenAPI)]
+pub struct PageDirectory {
+    pub dictionary_size: u64,
+    pub pages: Vec<PageMeta>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Eq, PartialEq, FrozenAPI)]
+pub struct PageMeta {
+    /// Compressed bytes including the page header.
+    pub compressed_size: u32,
+    pub num_rows: u32,
 }
 
 impl ColumnMeta {
-    pub fn total_rows(&self) -> usize {
+    pub fn parquet(&self) -> &v0::ColumnMeta {
         match self {
-            ColumnMeta::Parquet(v) => v.num_values as usize,
+            Self::Parquet(chunk) => chunk,
+            Self::ParquetWithPages(column) => &column.chunk,
         }
+    }
+
+    pub fn set_page_directory(&mut self, directory: PageDirectory) {
+        *self = Self::ParquetWithPages(Arc::new(PagedColumn {
+            chunk: self.parquet().clone(),
+            directory,
+        }));
+    }
+
+    pub fn page_directory(&self) -> Option<&PageDirectory> {
+        match self {
+            Self::Parquet(_) => None,
+            Self::ParquetWithPages(column) => Some(&column.directory),
+        }
+    }
+
+    pub fn heap_size(&self) -> usize {
+        match self {
+            Self::Parquet(_) => 0,
+            Self::ParquetWithPages(column) => {
+                size_of::<PagedColumn>() + column.directory.pages.capacity() * size_of::<PageMeta>()
+            }
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.parquet().num_values as usize
     }
 
     pub fn offset_length(&self) -> (u64, u64) {
-        match self {
-            ColumnMeta::Parquet(v) => (v.offset, v.len),
-        }
+        let chunk = self.parquet();
+        (chunk.offset, chunk.len)
     }
 
     pub fn read_rows(&self, _range: Option<&Range<usize>>) -> u64 {
-        match self {
-            ColumnMeta::Parquet(v) => v.num_values,
-        }
+        self.parquet().num_values
     }
 
     pub fn read_bytes(&self, _range: &Option<Range<usize>>) -> u64 {
-        match self {
-            ColumnMeta::Parquet(v) => v.len,
-        }
+        self.parquet().len
     }
 }
 

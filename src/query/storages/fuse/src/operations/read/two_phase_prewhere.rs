@@ -22,6 +22,7 @@ use databend_common_catalog::plan::Projection;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::FunctionContext;
+use databend_storages_common_io::TrimmedRead;
 
 use super::read_block_context::ReadBlockContext;
 use super::read_state::EarlyBatchesOutput;
@@ -32,6 +33,7 @@ use crate::FuseBlockPartInfo;
 use crate::fuse_part::ColumnSizes;
 use crate::io::BlockReadResult;
 use crate::io::BlockReader;
+use crate::io::page_directory;
 
 /// IO and decode must agree on the same projection across the pipeline resize.
 pub(super) struct SharedPlan {
@@ -103,6 +105,7 @@ pub(super) struct TwoPhasePrewhere {
     stages: Vec<EarlyStage>,
     first_ids: HashSet<ColumnId>,
     rest_ids: HashSet<ColumnId>,
+    page_reader: Option<Arc<BlockReader>>,
     threshold: u64,
 }
 impl TwoPhasePrewhere {
@@ -151,6 +154,8 @@ impl TwoPhasePrewhere {
             stages,
             first_ids,
             rest_ids,
+            // Any unevaluated early stage still needs full-length column chunks.
+            page_reader: (count == plan.stages.len() && !ctx.has_virtual_reader()).then_some(rest),
             threshold: settings.get_prewhere_selectivity_threshold()?,
         }))
     }
@@ -165,6 +170,22 @@ impl TwoPhasePrewhere {
             .iter()
             .chain(&self.rest_ids)
             .all(|id| part.columns_meta.contains_key(id))
+    }
+
+    pub fn trim(
+        &self,
+        part: &FuseBlockPartInfo,
+        early: &mut EarlyBatchesOutput,
+    ) -> Option<TrimmedRead> {
+        let (read, windows) = page_directory::plan(
+            self.page_reader.as_deref()?,
+            &self.rest.read_settings(),
+            part,
+            &self.rest_ids,
+            early.selection.as_ref()?,
+        )?;
+        early.row_windows = Some(windows);
+        Some(read)
     }
 
     pub fn evaluate(

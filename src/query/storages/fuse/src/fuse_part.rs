@@ -225,7 +225,7 @@ impl PartInfo for FuseBlockPartInfo {
         size_of::<Self>()
             + self.location.capacity()
             + option(&self.bloom_filter_index_location, location)
-            + hash_map(&self.columns_meta, |_, _| 0)
+            + hash_map(&self.columns_meta, |_, meta| meta.heap_size())
             + option(&self.columns_stat, |stats| {
                 hash_map(stats, |_, s| column_statistics(s))
             })
@@ -233,7 +233,7 @@ impl PartInfo for FuseBlockPartInfo {
             + option(&self.block_meta_index, block_meta_index)
             + vec(&self.column_groups, |g| {
                 g.location.capacity()
-                    + hash_map(&g.columns_meta, |_, _| 0)
+                    + hash_map(&g.columns_meta, |_, meta| meta.heap_size())
                     + option(&g.bloom, |b| location(&b.location))
             })
     }

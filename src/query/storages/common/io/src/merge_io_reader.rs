@@ -33,9 +33,11 @@ use opendal::Scheme;
 use crate::MergeIOReadResult;
 use crate::ReadSettings;
 use crate::io_plan::CoalescedRanges;
+use crate::io_plan::TrimmedRead;
 use crate::io_plan::coalesce_ranges;
 use crate::io_plan::desired_split_parts;
 use crate::io_plan::split_range_balanced;
+use crate::io_plan::trim_splits;
 use crate::merge_io_result::OwnerMemory;
 
 /// Target total concurrent remote streams when deciding how aggressively to split
@@ -175,15 +177,50 @@ impl MergeIOReader {
         split_chunk_bytes: u64,
         tracker: &Arc<RemoteSplitTracker>,
     ) -> Result<MergeIOReadResult> {
-        if raw_ranges.is_empty() {
+        let plan = Self::plan_ranges(read_settings, raw_ranges);
+        Self::execute(op, location, plan, None, split_chunk_bytes, tracker).await
+    }
+
+    /// Plan on complete columns, then discard only unused ends of merged reads.
+    pub fn plan_trimmed(
+        settings: &ReadSettings,
+        full: &[(ColumnId, Range<u64>)],
+        trims: &HashMap<ColumnId, Range<u64>>,
+    ) -> Option<TrimmedRead> {
+        Self::plan_ranges(settings, full).trim(trims)
+    }
+
+    pub async fn read_trimmed(
+        op: Operator,
+        location: &str,
+        read: TrimmedRead,
+    ) -> Result<MergeIOReadResult> {
+        Self::execute(
+            op,
+            location,
+            read.plan,
+            Some(read.windows),
+            REMOTE_SPLIT_CHUNK_BYTES,
+            RemoteSplitTracker::global(),
+        )
+        .await
+    }
+
+    async fn execute(
+        op: Operator,
+        location: &str,
+        plan: CoalescedRanges,
+        windows: Option<Vec<Range<u64>>>,
+        split_chunk_bytes: u64,
+        tracker: &Arc<RemoteSplitTracker>,
+    ) -> Result<MergeIOReadResult> {
+        if plan.column_offsets.is_empty() {
             return Ok(MergeIOReadResult::create(
                 OwnerMemory::create(vec![]),
                 HashMap::new(),
                 location.to_string(),
             ));
         }
-
-        let plan = Self::plan_ranges(read_settings, raw_ranges);
         if plan.segments.is_empty() {
             let mut columns_chunk_offsets = HashMap::with_capacity(plan.column_offsets.len());
             for (col_id, idx, range) in plan.column_offsets {
@@ -228,18 +265,14 @@ impl MergeIOReader {
                 .map(|(idx, seg, desired_parts, active_guard)| {
                     let reader = reader.clone();
                     let tracker = tracker.clone();
-                    let len = seg.len();
+                    let window = windows
+                        .as_ref()
+                        .map(|w| w[idx].clone())
+                        .unwrap_or_else(|| seg.range.clone());
+                    let len = window.end - window.start;
 
                     UnlimitedFuture::create(async move {
                         let _active_guard = active_guard;
-
-                        if !is_remote {
-                            metrics_inc_remote_io_seeks_after_merged(1);
-                            metrics_inc_remote_io_read_bytes_after_merged(len);
-                            let mut buf = BytesMut::with_capacity(len as usize);
-                            reader.read_into(&mut buf, seg.range).await?;
-                            return Ok::<_, opendal::Error>((idx, Buffer::from(buf.freeze())));
-                        }
 
                         let parts = tracker.effective_split_parts(desired_parts);
 
@@ -252,11 +285,17 @@ impl MergeIOReader {
                             // allocates those buffers charged to no query. This buffer is charged
                             // to the reading query.
                             let mut buf = BytesMut::with_capacity(len as usize);
-                            reader.read_into(&mut buf, seg.range).await?;
-                            return Ok((idx, Buffer::from(buf.freeze())));
+                            reader.read_into(&mut buf, window).await?;
+                            return Ok::<_, opendal::Error>((idx, Buffer::from(buf.freeze())));
                         }
 
+                        let clipped = window != seg.range;
                         let sub_ranges = split_range_balanced(seg.range, parts);
+                        let sub_ranges = if clipped {
+                            trim_splits(sub_ranges, &window)
+                        } else {
+                            sub_ranges
+                        };
                         // Pre-allocate one contiguous buffer and split disjoint mutable slices so
                         // parallel sub-reads fill it in place and `unsplit` reassembles a single
                         // contiguous `Bytes` (`Buffer::count() == 1`) with zero extra copies.
@@ -461,6 +500,42 @@ mod tests {
         let chunk = result.owner_memory.get_chunk(0, "block").unwrap();
         assert_eq!(chunk.clone().count(), 1);
         assert_eq!(chunk.to_bytes().as_ref(), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn trim_keeps_gaps_and_drops_unused_split_requests() {
+        let data: Vec<u8> = (0..160).collect();
+        let http = RecordingHttp::new(data.clone());
+        let settings = ReadSettings {
+            max_gap_size: 4,
+            max_range_size: 48,
+            parquet_fast_read_bytes: u64::MAX,
+        };
+        let read = MergeIOReader::plan_trimmed(
+            &settings,
+            &[(0, 0..20), (1, 22..42), (2, 60..160)],
+            &HashMap::from([(0, 4..10), (1, 15..18), (2, 28..73)]),
+        )
+        .unwrap();
+        let result = MergeIOReader::execute(
+            OperatorBuilder::new(http.clone()).finish(),
+            "block",
+            read.plan,
+            Some(read.windows),
+            25,
+            &Arc::new(RemoteSplitTracker::new(16)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.recorded_ranges(), [4..40, 88..110, 110..133]);
+        for (id, expected) in [(0, 4..10), (1, 37..40), (2, 88..133)] {
+            let (index, offsets) = &result.columns_chunk_offsets[&id];
+            let buffer = result.owner_memory.get_chunk(*index, "block").unwrap();
+            assert_eq!(
+                buffer.slice(offsets.clone()).to_bytes().as_ref(),
+                &data[expected]
+            );
+        }
     }
 
     #[tokio::test]

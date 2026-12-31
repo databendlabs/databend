@@ -18,6 +18,7 @@ use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_io::TrimmedRead;
 
 use super::parquet_data_source::ParquetDataSource;
 use crate::FuseBlockPartInfo;
@@ -76,6 +77,25 @@ impl ReadBlockContext {
         self.block_read_ctx
             .read_files_by_merge_io(&self.read_settings, &fuse_part.data_files(), &None)
             .await
+    }
+
+    pub async fn read_trimmed(
+        &self,
+        part: &FuseBlockPartInfo,
+        plan: TrimmedRead,
+    ) -> Result<ParquetDataSource> {
+        debug_assert!(!self.has_virtual_reader());
+        let data = self
+            .block_read_ctx
+            .read_trimmed(&part.location, plan)
+            .await?;
+        Ok(ParquetDataSource {
+            data,
+            virtual_data: None,
+            condition: None,
+            io_skipped: false,
+            early: None,
+        })
     }
 
     #[async_backtrace::framed]

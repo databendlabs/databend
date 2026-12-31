@@ -336,5 +336,20 @@ select count(*), sum(a), sum(b), sum(n) from t where n <> 3 and s <> 'x1' and b 
 statement ok
 unset prewhere_selectivity_threshold
 
+# Nonadjacent data pages: keep both ends of a large chunk and skip the middle.
+statement ok
+create table page_ranges as select number as a, md5(to_string(number)) as s, sha2(to_string(number), 256) as p from numbers(262144)
+
+statement ok
+set prewhere_selectivity_threshold = 100
+
+query ITT
+select count(*), min(s), max(p) from page_ranges where (a < 500 or a >= 261800) and s <> 'not found'
+----
+844 00411460f7c92d2124a67ea0f4cb5f85 ff5a1ae012afa5d4c889c50ad427aaf545d31a4fac04ffc1c4d03d403ba4250a
+
+statement ok
+unset prewhere_selectivity_threshold
+
 statement ok
 drop database db_09_0065

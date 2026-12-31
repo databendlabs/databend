@@ -397,7 +397,7 @@ impl StreamBlockBuilder {
                     .as_ref()
                     .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
             });
-        let (col_metas, block_raw_data) =
+        let (mut col_metas, block_raw_data) =
             self.block_writer.finish(&self.properties.source_schema)?;
         let file_size = block_raw_data.len();
         let (vector_index_state, vector_stats) =
@@ -451,6 +451,7 @@ impl StreamBlockBuilder {
             inverted_index_metas.push(inverted.to_block_index_meta());
         }
         let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
+        crate::io::page_directory::attach(&mut col_metas, &block_raw_data, self.row_count);
         let block_meta = BlockMeta {
             row_count: self.row_count as u64,
             block_size: self.block_size as u64,

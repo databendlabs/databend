@@ -431,15 +431,11 @@ impl BlockReadContext {
         self.stored_fallback.as_deref()
     }
 
-    pub(crate) fn report_cache_metrics<'a>(
+    pub(crate) fn report_cache_metrics(
         &self,
         block_read_res: &BlockReadResult,
-        ranges: impl Iterator<Item = &'a std::ops::Range<u64>>,
+        bytes_read_from_storage: usize,
     ) {
-        let bytes_read_from_storage: usize = ranges
-            .map(|range| range.end as usize - range.start as usize)
-            .sum();
-
         let cache_metrics = self.ctx.get_data_cache_metrics();
         let read_from_disk_cache: usize = block_read_res
             .disk_column_data

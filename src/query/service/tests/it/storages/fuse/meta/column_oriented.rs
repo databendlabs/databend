@@ -177,7 +177,7 @@ fn check_column_stats_and_meta(
             if !projection.contains(col_id) {
                 continue;
             }
-            let col_meta = col_meta.as_parquet().unwrap();
+            let col_meta = col_meta.parquet();
             let meta = column_oriented_segment.meta_col(*col_id).unwrap();
             let meta = meta.as_tuple().unwrap();
             let offset = meta[0].index(i).unwrap();

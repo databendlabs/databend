@@ -51,7 +51,6 @@ use databend_storages_common_index::Index;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::encode_column_hll;
 use opendal::Buffer;
@@ -694,13 +693,13 @@ pub(super) fn try_patch_turbo(
                 let pre = if let Some(ready) = ready_passthrough_leaves.remove(&(lo + j)) {
                     ready
                 } else {
-                    let Some(ColumnMeta::Parquet(sm)) = block_meta.col_metas.get(&col_id) else {
+                    let Some(sm) = block_meta.col_metas.get(&col_id) else {
                         fallback_delta!(delta);
                     };
                     let Some(p) = passthrough_chunk_from_raw(
                         &raw_by_col_id[&col_id],
                         pq_comp,
-                        sm.num_values as i64,
+                        sm.parquet().num_values as i64,
                     ) else {
                         fallback_delta!(delta);
                     };

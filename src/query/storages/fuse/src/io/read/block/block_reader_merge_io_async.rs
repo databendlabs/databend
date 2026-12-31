@@ -25,8 +25,11 @@ use databend_common_metrics::storage::*;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::TableDataCacheKey;
+use databend_storages_common_cache::UnitsRead;
 use databend_storages_common_cache::kinds::column;
+use databend_storages_common_io::MergeIOReader;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_io::TrimmedRead;
 use databend_storages_common_table_meta::meta::BlockDataFile;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 
@@ -192,24 +195,41 @@ impl BlockReadContext {
             )
             .await
             .map_err(|err| self.file_owner.missing_file_error("Block file", err))?;
-        let remote: Vec<_> = ranges
-            .iter()
-            .filter(|(id, _)| !units.cached.contains_key(id))
-            .map(|(_, range)| range.clone())
-            .collect();
-        for range in &remote {
-            let len = range.end - range.start;
-            metrics_inc_remote_io_seeks(1);
-            metrics_inc_remote_io_read_bytes(len);
-            Profile::record_usize_profile(ProfileStatisticsName::ScanBytesFromRemote, len as usize);
-        }
-
+        let bytes = record_remote(&units);
         let block_read_res = BlockReadResult::from(units).with_column_arrays(cached_column_array);
-
-        self.report_cache_metrics(&block_read_res, remote.iter());
-
+        self.report_cache_metrics(&block_read_res, bytes);
         Ok(block_read_res)
     }
+
+    pub(crate) async fn read_trimmed(
+        &self,
+        location: &str,
+        plan: TrimmedRead,
+    ) -> Result<BlockReadResult> {
+        let fetched = MergeIOReader::read_trimmed(self.operator().clone(), location, plan)
+            .await
+            .map_err(|err| self.file_owner.missing_file_error("Block file", err))?;
+        let units = UnitsRead {
+            fetched,
+            cached: HashMap::new(),
+        };
+        let bytes = record_remote(&units);
+        let result = BlockReadResult::from(units);
+        self.report_cache_metrics(&result, bytes);
+        Ok(result)
+    }
+}
+
+fn record_remote(units: &UnitsRead) -> usize {
+    let mut bytes = 0;
+    for (_, range) in units.fetched.columns_chunk_offsets.values() {
+        let len = range.len();
+        metrics_inc_remote_io_seeks(1);
+        metrics_inc_remote_io_read_bytes(len as u64);
+        Profile::record_usize_profile(ProfileStatisticsName::ScanBytesFromRemote, len);
+        bytes += len;
+    }
+    bytes
 }
 
 struct ColumnCacheKeyBuilder<'a> {

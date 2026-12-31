@@ -38,6 +38,7 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::IndexType;
+use databend_storages_common_io::TrimmedRead;
 use databend_storages_common_pruner::RuntimeFilterExpr;
 
 use super::condition_cache;
@@ -59,7 +60,7 @@ use crate::pruning::ExprRuntimePruner;
 
 enum FirstRead {
     Runtime(BlockReadResult),
-    Prewhere(EarlyBatchesOutput),
+    Prewhere(EarlyBatchesOutput, Option<TrimmedRead>),
 }
 
 enum TwoPhaseStage {
@@ -73,6 +74,7 @@ enum TwoPhaseStage {
     /// Phase 1 matched at least one row; Phase 2 IO runs on `GlobalIORuntime` (`Event::Async`).
     ReadPhase2 {
         part: PartInfoPtr,
+        ctx: Arc<ReadBlockContext>,
         first: FirstRead,
     },
 }
@@ -280,15 +282,22 @@ impl ReadDataTransform {
     }
 
     async fn prune_by_runtime_filters(&self, part: &PartInfoPtr) -> Result<bool> {
-        let pruner = self.expr_runtime_pruner.clone().unwrap();
+        let pruner = self
+            .expr_runtime_pruner
+            .as_ref()
+            .ok_or_else(|| ErrorCode::Internal("AsyncReadDataTransform missing runtime pruner"))?;
         if pruner.is_empty() {
             return pruner.prune(part).await;
         }
         let runtime = GlobalPruningRuntime::try_instance()
             .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
         let part = part.clone();
+        let pruner = pruner.clone();
         let task = runtime.spawn(async move { pruner.prune(&part).await });
-        Runtime::try_join_all([task]).await?.pop().unwrap()
+        Runtime::try_join_all([task])
+            .await?
+            .pop()
+            .ok_or_else(|| ErrorCode::Internal("AsyncReadDataTransform missing pruning result"))?
     }
 
     async fn read_next(&mut self) -> Result<()> {
@@ -449,9 +458,10 @@ impl Processor for ReadDataTransform {
             return Ok(Event::Async);
         }
 
-        if self.input.has_data() {
-            let data = self.input.pull_data().unwrap()?;
-            self.input_data = Some(data);
+        if self.input.has_data()
+            && let Some(data) = self.input.pull_data()
+        {
+            self.input_data = Some(data?);
             return Ok(if self.shared.is_some() {
                 Event::Sync
             } else {
@@ -480,7 +490,10 @@ impl Processor for ReadDataTransform {
             } => {
                 let part_info = FuseBlockPartInfo::from_part(&part)?;
                 if prewhere {
-                    let output = self.prewhere.as_mut().unwrap().evaluate(part_info, &data)?;
+                    let plan = self.prewhere.as_mut().ok_or_else(|| {
+                        ErrorCode::Internal("AsyncReadDataTransform missing PREWHERE plan")
+                    })?;
+                    let mut output = plan.evaluate(part_info, &data)?;
                     if output
                         .selection
                         .as_ref()
@@ -496,9 +509,11 @@ impl Processor for ReadDataTransform {
                             )]),
                         ));
                     } else {
+                        let trim = plan.trim(part_info, &mut output);
                         self.phase = TwoPhaseStage::ReadPhase2 {
                             part,
-                            first: FirstRead::Prewhere(output),
+                            ctx: plan.rest.clone(),
+                            first: FirstRead::Prewhere(output, trim),
                         };
                     }
                     return Ok(());
@@ -514,6 +529,7 @@ impl Processor for ReadDataTransform {
                 )? {
                     self.phase = TwoPhaseStage::ReadPhase2 {
                         part,
+                        ctx: two_phase.remain_read_ctx().clone(),
                         first: FirstRead::Runtime(data),
                     };
                 }
@@ -529,24 +545,28 @@ impl Processor for ReadDataTransform {
     }
 
     async fn async_process(&mut self) -> Result<()> {
-        if let TwoPhaseStage::ReadPhase2 { part, first } =
+        if let TwoPhaseStage::ReadPhase2 { part, ctx, first } =
             std::mem::replace(&mut self.phase, TwoPhaseStage::Idle)
         {
             let part_info = FuseBlockPartInfo::from_part(&part)?;
-            let remain_ctx = match &first {
-                FirstRead::Runtime(_) => self.two_phase_rf.as_ref().unwrap().remain_read_ctx(),
-                FirstRead::Prewhere(_) => &self.prewhere.as_ref().unwrap().rest,
-            };
-            if let Some(mut source) = self
-                .read_with_recheck(part_info, remain_ctx.read_data(part.clone()))
-                .await?
-            {
+            let read = async {
                 match first {
                     FirstRead::Runtime(data) => {
-                        source.data = BlockReadResult::merge(vec![data, source.data])
+                        let mut source = ctx.read_data(part.clone()).await?;
+                        source.data = BlockReadResult::merge(vec![data, source.data]);
+                        Ok(source)
                     }
-                    FirstRead::Prewhere(early) => source.early = Some(early),
+                    FirstRead::Prewhere(early, trim) => {
+                        let mut source = match trim {
+                            Some(plan) => ctx.read_trimmed(part_info, plan).await?,
+                            None => ctx.read_data(part.clone()).await?,
+                        };
+                        source.early = Some(early);
+                        Ok(source)
+                    }
                 }
+            };
+            if let Some(source) = self.read_with_recheck(part_info, read).await? {
                 self.output_data = Some(DataBlock::empty_with_meta(DataSourceWithMeta::create(
                     vec![part],
                     vec![BlockSource::Parquet(source)],

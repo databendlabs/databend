@@ -29,6 +29,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_column::bitmap::compress;
 use databend_common_column::bitmap::expand;
 use databend_common_column::bitmap::utils::SlicesIterator;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
@@ -57,6 +58,7 @@ use crate::io::DataItem;
 use crate::io::FieldLevelsCache;
 use crate::io::ParquetBatches;
 use crate::io::RowSelection;
+use crate::io::page_directory::RowWindows;
 use crate::pruning::ExprBloomFilter;
 
 type BatchChunks = HashMap<ColumnId, Buffer>;
@@ -887,6 +889,7 @@ impl ReadState {
             None,
         )?;
         scan_stats.bytes += output.bytes;
+        let row_windows = output.row_windows;
         let candidates = output.selection;
         let retained_early = output
             .retained
@@ -933,6 +936,7 @@ impl ReadState {
             &self.pre_reader,
             part,
             pre_columns_chunks,
+            row_windows.as_ref(),
             candidates.as_ref(),
             self.prewhere_selectivity_threshold,
             &mut scan_stats.bytes,
@@ -1025,6 +1029,7 @@ impl ReadState {
             &self.remain_reader,
             part,
             remain_columns_chunks,
+            row_windows.as_ref(),
             bitmap_selection.as_ref(),
             self.prewhere_selectivity_threshold,
             &mut scan_stats.bytes,
@@ -1084,6 +1089,13 @@ impl ReadState {
             reader.can_parquet_batches()
                 && column_ids.iter().any(|id| columns_chunks.contains_key(id))
         };
+        // Shortened chunks have different row coordinates per leaf.
+        if evaluated
+            .as_ref()
+            .is_some_and(|early| early.row_windows.is_some())
+        {
+            return Ok(Err(columns_chunks));
+        }
         let completed = evaluated.as_ref().map_or(0, |output| output.completed);
         let can_pre = || can_batch(&self.pre_reader, pre_ids);
         let can_remain = || can_batch(&self.remain_reader, remain_ids);
@@ -1348,6 +1360,7 @@ impl ReadState {
 pub struct EarlyBatchesOutput {
     completed: usize,
     pub(super) selection: Option<Bitmap>,
+    pub(super) row_windows: Option<RowWindows>,
     retained: Option<BlockQueue>,
     bytes: usize,
 }
@@ -1433,6 +1446,7 @@ fn filter_early_stage(
         &early.reader,
         part,
         chunks,
+        None,
         candidates,
         threshold,
         &mut output.bytes,
@@ -1503,17 +1517,25 @@ fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
 
 /// Decode the columns and return the selection still to apply after decoding.
 /// Scan bytes account for the whole block regardless of pushdown.
+#[allow(clippy::too_many_arguments)]
 fn deserialize_selected<'a>(
     reader: &BlockReader,
     part: &FuseBlockPartInfo,
     chunks: HashMap<ColumnId, DataItem>,
+    windows: Option<&RowWindows>,
     selection: Option<&'a Bitmap>,
     threshold: u64,
     bytes: &mut usize,
     field_levels: &mut FieldLevelsCache,
 ) -> Result<(DataBlock, Option<&'a Bitmap>)> {
     let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
-    if let Some(selection) =
+    let block = if let Some(windows) = windows
+        && chunks.keys().any(|id| windows.contains_key(id))
+    {
+        let mask = selection
+            .ok_or_else(|| ErrorCode::Internal("missing selection for trimmed columns"))?;
+        decode_trimmed(reader, part, chunks, mask, windows, field_levels)?
+    } else if let Some(selection) =
         selection.filter(|selection| should_push_down_row_selection(selection, threshold))
     {
         let block = reader.deserialize_part(
@@ -1522,18 +1544,55 @@ fn deserialize_selected<'a>(
             Some(&RowSelection::from(selection)),
             Some(field_levels),
         )?;
-        let block = block.maybe_gc();
-        *bytes += estimate_block_bytes(
-            block_logical_bytes(&block),
-            block.num_rows(),
-            part.nums_rows,
-            chunk_bytes,
-        );
-        return Ok((block, None));
+        block.maybe_gc()
+    } else {
+        let block = reader.deserialize_part(part, chunks, None, Some(field_levels))?;
+        *bytes += chunk_bytes.decoded(block.memory_size());
+        return Ok((block, selection));
+    };
+    *bytes += estimate_block_bytes(
+        block_logical_bytes(&block),
+        block.num_rows(),
+        part.nums_rows,
+        chunk_bytes,
+    );
+    Ok((block, None))
+}
+
+/// Each leaf can have different page boundaries. Slice the final selection
+/// into its retained row space; interior gaps remain ordinary Parquet skips.
+fn decode_trimmed(
+    reader: &BlockReader,
+    part: &FuseBlockPartInfo,
+    chunks: HashMap<ColumnId, DataItem>,
+    mask: &Bitmap,
+    windows: &RowWindows,
+    levels: &mut FieldLevelsCache,
+) -> Result<DataBlock> {
+    let raw = into_raw_chunks(chunks).map_err(|_| ErrorCode::Internal("cached trimmed column"))?;
+    let mut entries = Vec::new();
+    for (i, field) in reader.schema().fields.iter().enumerate() {
+        let mut selected = mask.clone();
+        if let Some(rows) = windows.get(&field.column_id()) {
+            selected.slice(rows.start, rows.len());
+            if selected.true_count() != mask.true_count() {
+                return Err(ErrorCode::Internal("page selection lost rows"));
+            }
+        }
+        let entry = reader
+            .deserialize_selected_fields(
+                &[i],
+                selected.len(),
+                &raw,
+                part.compression,
+                Some(RowSelection::from(&selected).to_parquet()),
+                levels,
+            )?
+            .and_then(|mut m| m.remove(&i))
+            .ok_or_else(|| ErrorCode::Internal("missing page column"))?;
+        entries.push(entry);
     }
-    let block = reader.deserialize_part(part, chunks, None, Some(field_levels))?;
-    *bytes += chunk_bytes.decoded(block.memory_size());
-    Ok((block, selection))
+    Ok(DataBlock::new(entries, mask.true_count()))
 }
 
 /// The rows both selections set, where `None` sets every row.

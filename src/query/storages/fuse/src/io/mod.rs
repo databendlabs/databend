@@ -15,6 +15,7 @@
 pub mod cache;
 mod inverted_index_user_dictionary;
 mod locations;
+pub(crate) mod page_directory;
 pub mod read;
 mod segments;
 mod snapshots;
