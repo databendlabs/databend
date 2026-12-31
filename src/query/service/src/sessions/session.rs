@@ -169,6 +169,7 @@ impl Session {
         let mut session = manager.create_with_settings(SessionType::Dummy, settings, None)?;
         session.set_current_tenant(tenant)?;
         session.set_temp_tbl_mgr(self.temp_tbl_mgr());
+        session.set_task_session_scope(self.get_task_session_scope());
         let session = manager.register_session(session)?;
         session
             .privilege_mgr()
@@ -294,6 +295,14 @@ impl Session {
 
     pub fn set_current_catalog(&self, catalog_name: String) {
         self.session_ctx.set_current_catalog(catalog_name)
+    }
+
+    pub fn get_task_session_scope(&self) -> Option<String> {
+        self.session_ctx.get_task_session_scope()
+    }
+
+    pub fn set_task_session_scope(&self, scope: Option<String>) {
+        self.session_ctx.set_task_session_scope(scope)
     }
 
     pub fn get_current_tenant(&self) -> Tenant {

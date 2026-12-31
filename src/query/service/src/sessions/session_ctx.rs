@@ -92,6 +92,9 @@ pub struct SessionContext {
     client_session_id: RwLock<Option<String>>,
     current_warehouse: RwLock<Option<String>>,
     current_workload_group: RwLock<Option<String>>,
+    /// Isolates a task owner-role execution tree (`Session` + internal/worker sessions)
+    /// from other tasks sharing the same service user.
+    task_session_scope: RwLock<Option<String>>,
 }
 
 impl SessionContext {
@@ -116,6 +119,7 @@ impl SessionContext {
             temp_tbl_mgr: Mutex::new(TempTblMgr::init()),
             current_warehouse: Default::default(),
             current_workload_group: Default::default(),
+            task_session_scope: Default::default(),
         })
     }
 
@@ -435,5 +439,13 @@ impl SessionContext {
             return;
         }
         *self.current_workload_group.write() = Some(workload_group)
+    }
+
+    pub fn get_task_session_scope(&self) -> Option<String> {
+        self.task_session_scope.read().clone()
+    }
+
+    pub fn set_task_session_scope(&self, scope: Option<String>) {
+        *self.task_session_scope.write() = scope;
     }
 }

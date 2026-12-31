@@ -207,7 +207,11 @@ impl KillInterpreter {
             let mut denied = None;
             for session in manager.get_sessions_by_query_id(&access.tenant, id) {
                 let user = session.get_current_user().ok().map(|user| user.identity());
-                if access.can_access(session.get_current_tenant().tenant_name(), user.as_ref()) {
+                if access.can_access(
+                    session.get_current_tenant().tenant_name(),
+                    user.as_ref(),
+                    session.get_task_session_scope().as_deref(),
+                ) {
                     return Some(session);
                 }
                 // Keep a denied match so it cannot turn into sid/peer fallback.
@@ -291,7 +295,11 @@ impl KillInterpreter {
             .get_current_user()
             .ok()
             .map(|user| user.identity());
-        if !access.can_access(target_tenant.tenant_name(), target_user.as_ref()) {
+        if !access.can_access(
+            target_tenant.tenant_name(),
+            target_user.as_ref(),
+            kill_session.get_task_session_scope().as_deref(),
+        ) {
             return Err(ErrorCode::PermissionDenied(format!(
                 "Permission denied: not owner of target {}; global SUPER privilege is required",
                 self.plan.id

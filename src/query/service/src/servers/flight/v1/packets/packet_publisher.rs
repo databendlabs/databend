@@ -177,6 +177,9 @@ pub struct QueryEnv {
     /// statements bypass the disk cache (`TableContextCachePolicy`).
     #[serde(default)]
     pub cache_policy: CachePolicy,
+    /// Task owner-role session isolation scope propagated from the coordinator.
+    #[serde(default)]
+    pub task_session_scope: Option<String>,
 }
 
 impl QueryEnv {
@@ -209,6 +212,7 @@ impl QueryEnv {
         if let Some(workload_group) = &self.workload_group {
             session.set_current_workload_group(workload_group.clone());
         }
+        session.set_task_session_scope(self.task_session_scope.clone());
 
         let query_ctx = session.create_query_context_with_cluster(
             Arc::new(Cluster {

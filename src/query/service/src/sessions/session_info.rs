@@ -46,6 +46,7 @@ impl Session {
             tenant: self.get_current_tenant().tenant_name().to_string(),
             database: session_ctx.get_current_database(),
             user: session_ctx.get_current_user(),
+            task_session_scope: session_ctx.get_task_session_scope(),
             settings: self.get_settings(),
             client_address: session_ctx.get_client_host(),
             session_extra_info: self.process_extra_info(session_ctx),

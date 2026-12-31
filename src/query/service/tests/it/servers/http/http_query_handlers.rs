@@ -2607,12 +2607,54 @@ async fn test_task_owner_role_execution() -> anyhow::Result<()> {
         );
     }
 
-    // account_admin is bound by name only.
-    let resp = request(sql("select current_role()"), Some(("account_admin", None)))
+    // account_admin is bound by name only, and retains account_admin privileges such as
+    // managing global network_policy, while enable_task_owner_role_execution requires SUPER
+    // on the active current role rather than only via secondary roles.
+    let owner_admin = Some(("account_admin", None));
+    let resp = request(sql("select current_role()"), owner_admin.clone())
         .fetch_total()
         .await?
         .data();
     assert_eq!(unwrap_data(&resp, ""), vec![vec!["account_admin"]]);
+    for stmt in [
+        "create network policy task_owner_np allowed_ip_list=('127.0.0.0/8')",
+        "set global network_policy = 'task_owner_np'",
+        "unset global network_policy",
+        "drop network policy task_owner_np",
+    ] {
+        let reply = request(sql(stmt), owner_admin.clone())
+            .fetch_total()
+            .await?;
+        assert!(
+            reply.last().1.error.is_none(),
+            "{stmt}: {:?}",
+            reply.last().1.error
+        );
+    }
+    for secondary_only in [
+        "set global enable_task_owner_role_execution = 1",
+        "unset global enable_task_owner_role_execution",
+    ] {
+        let reply = request(
+            serde_json::json!({
+                "sql": secondary_only,
+                "session": { "role": "public" },
+            }),
+            owner_admin.clone(),
+        )
+        .fetch_total()
+        .await?;
+        let error = reply
+            .last()
+            .1
+            .error
+            .expect("secondary role must not change upgrade switch");
+        assert_eq!(
+            error.code,
+            ErrorCode::PERMISSION_DENIED,
+            "{secondary_only}: {error:?}"
+        );
+    }
 
     // Only a configured user may send an owner role, and it must be the role the task was bound
     // to.
@@ -2697,16 +2739,78 @@ async fn test_task_owner_role_execution() -> anyhow::Result<()> {
     assert!(!roles.contains(&"account_admin".to_string()), "{roles:?}");
 
     // A submitted query is killed with the owner role headers, by the user that submitted it.
-    let json = serde_json::json!({
+    // Concurrent tasks sharing the same service user remain isolated from non-SUPER owner roles
+    // in `system.processes` and `KILL`.
+    let sleep_json = serde_json::json!({
         "sql": "select sleep(1) from numbers(10)",
         "pagination": { "wait_time_secs": 0 },
     });
-    let mut req = request(json, owner_r1.clone());
+    let mut v0_req = request(sleep_json.clone(), None);
+    let (v0_status, v0_resp, _) = v0_req.fetch_begin().await?;
+    assert_eq!(v0_status, StatusCode::OK);
+    let v0_query_id = v0_resp.id.clone();
+    let v0_kill_uri = v0_resp.kill_uri.as_deref().expect("v0 kill uri");
+
+    let mut req = request(sleep_json, owner_r1.clone());
     let (status, resp, _) = req.fetch_begin().await?;
     assert_eq!(status, StatusCode::OK);
     assert!(resp.error.is_none(), "{:?}", resp.error);
+    let r1_query_id = resp.id.clone();
     let kill_uri = resp.kill_uri.as_deref().expect("kill uri");
     let page_uri = resp.next_uri.as_deref().expect("next page");
+
+    let visible_to_r1 = request(
+        sql("select current_query_id from system.processes where current_query_id is not null"),
+        owner_r1.clone(),
+    )
+    .fetch_total()
+    .await?
+    .data();
+    let visible_r1_ids = visible_to_r1
+        .iter()
+        .filter_map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(
+        !visible_r1_ids.contains(&v0_query_id),
+        "r1 must not see V0 task query: {visible_r1_ids:?}"
+    );
+    assert!(
+        !visible_r1_ids.contains(&r1_query_id),
+        "r1 must not see another r1 task query: {visible_r1_ids:?}"
+    );
+
+    for target_id in [&v0_query_id, &r1_query_id] {
+        let kill_reply = request(sql(&format!("kill query '{target_id}'")), owner_r1.clone())
+            .fetch_total()
+            .await?;
+        let err = kill_reply
+            .last()
+            .1
+            .error
+            .expect("non-SUPER task must not kill other task queries");
+        assert_eq!(err.code, ErrorCode::PERMISSION_DENIED, "{err:?}");
+    }
+
+    let visible_to_admin = request(
+        sql("select current_query_id from system.processes where current_query_id is not null"),
+        Some(("account_admin", None)),
+    )
+    .fetch_total()
+    .await?
+    .data();
+    let visible_admin_ids = visible_to_admin
+        .iter()
+        .filter_map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(
+        visible_admin_ids.contains(&v0_query_id) && visible_admin_ids.contains(&r1_query_id),
+        "account_admin task must see tenant queries: {visible_admin_ids:?}"
+    );
+    let v0_killed = request(sql(""), None)
+        .do_request_raw(Method::POST, v0_kill_uri)
+        .await?;
+    assert_eq!(v0_killed.status(), StatusCode::OK);
+
     // Even when the submission credential matches, malformed headers must not reach the handler.
     for (method, uri) in [(Method::GET, page_uri), (Method::POST, kill_uri)] {
         let invalid = request(sql(""), Some(("%GG", Some(created_on(&r1)))))

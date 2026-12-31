@@ -217,6 +217,7 @@ impl QueryFragmentsActions {
             user: self.ctx.get_current_user()?,
             audit_role_name: self.ctx.audit_role_name(),
             cache_policy: self.ctx.cache_policy(),
+            task_session_scope: self.ctx.get_current_session().get_task_session_scope(),
         })
     }
 

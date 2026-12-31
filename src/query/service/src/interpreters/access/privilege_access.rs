@@ -501,6 +501,18 @@ impl PrivilegeAccess {
         Ok(Some(object))
     }
 
+    async fn has_account_admin(&self) -> Result<bool> {
+        if self.ctx.get_current_user()?.is_account_admin() {
+            return Ok(true);
+        }
+        Ok(self
+            .ctx
+            .get_all_effective_roles()
+            .await?
+            .iter()
+            .any(|r| r.name == BUILTIN_ROLE_ACCOUNT_ADMIN))
+    }
+
     pub(super) fn access_system_history(
         &self,
         catalog_name: Option<&str>,
@@ -3147,13 +3159,17 @@ impl AccessChecker for PrivilegeAccess {
             Plan::Set(plan) => {
                 use databend_common_ast::ast::SetType;
                 if let SetType::SettingsGlobal = plan.set_type {
-                    plan.idents.iter()
-                        .try_for_each(|setting| {
-                            if setting.eq_ignore_ascii_case("network_policy") && !self.ctx.get_current_user()?.is_account_admin() {
-                                return Err(ErrorCode::PermissionDenied("Permission Denied: Setting of network_policy is restricted to account_admin role".to_string()));
-                            }
-                            Ok(())
-                        })?;
+                    if plan
+                        .idents
+                        .iter()
+                        .any(|setting| setting.eq_ignore_ascii_case("network_policy"))
+                        && !self.has_account_admin().await?
+                    {
+                        return Err(ErrorCode::PermissionDenied(
+                            "Permission Denied: Setting of network_policy is restricted to account_admin role"
+                                .to_string(),
+                        ));
+                    }
                     // For the upgrade switches, accept direct SUPER or SUPER on the current role only.
                     let current_role_only = plan.idents.iter().any(|setting| is_rbac_upgrade_setting(setting));
                     self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, current_role_only, false)
@@ -3166,14 +3182,17 @@ impl AccessChecker for PrivilegeAccess {
             Plan::Unset(plan) => {
                 use databend_common_ast::ast::SetType;
                 if let SetType::SettingsGlobal = plan.unset_type {
-                    plan.vars.iter()
-                        .try_for_each(|setting| {
-                            if setting.eq_ignore_ascii_case("network_policy") && !self.ctx.get_current_user()?.is_account_admin() {
-                                    return Err(ErrorCode::PermissionDenied("Permission Denied: Setting of network_policy is restricted to account_admin role".to_string()));
-                            }
-                            Ok(())
-                            }
-                        )?;
+                    if plan
+                        .vars
+                        .iter()
+                        .any(|setting| setting.eq_ignore_ascii_case("network_policy"))
+                        && !self.has_account_admin().await?
+                    {
+                        return Err(ErrorCode::PermissionDenied(
+                            "Permission Denied: Setting of network_policy is restricted to account_admin role"
+                                .to_string(),
+                        ));
+                    }
                     let current_role_only = plan.vars.iter().any(|setting| is_rbac_upgrade_setting(setting));
                     self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, current_role_only, false)
                         .await?;

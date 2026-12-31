@@ -425,9 +425,11 @@ impl<E> HTTPSessionEndpoint<E> {
             // Repeating the submission credential grants access to this query
             // even if the credential has since expired or changed.
             session.set_current_tenant(query.owner_tenant.clone())?;
+            login_history.user_name = query.user_name.clone();
             (query.user_name.clone(), Some(query))
         } else {
             let user_name = self.auth_manager.auth(&mut session, &credential).await?;
+            login_history.user_name = user_name.clone();
             if let Some(owner) = TaskOwnerRole::from_headers(req.headers())? {
                 // Polling reads the result of a submitted query and runs no new statement.
                 if !matches!(
@@ -445,7 +447,6 @@ impl<E> HTTPSessionEndpoint<E> {
             };
             (user_name, query)
         };
-        login_history.user_name = user_name.clone();
         let authenticated_tenant = session.get_current_tenant();
 
         let mut client_session = match decoded_client_session {
@@ -881,7 +882,10 @@ fn auth_error_response(
     };
     let method = req.method();
     let uri = req.uri();
-    if err.status() == StatusCode::UNAUTHORIZED {
+    if matches!(
+        err.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
         warn!(
             "Authentication failure: {method} {uri}, headers={:?}, error={}",
             sanitize_request_headers(headers),

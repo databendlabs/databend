@@ -39,9 +39,11 @@ pub const ENABLE_EXPERIMENTAL_CONNECTION_PRIVILEGE_CHECK: &str =
     "enable_experimental_connection_privilege_check";
 pub const ENABLE_EXPERIMENTAL_SEQUENCE_PRIVILEGE_CHECK: &str =
     "enable_experimental_sequence_privilege_check";
+pub const ENABLE_TASK_OWNER_ROLE_EXECUTION: &str = "enable_task_owner_role_execution";
 
 pub fn is_rbac_upgrade_setting(key: &str) -> bool {
     key.eq_ignore_ascii_case(ENABLE_EXPERIMENTAL_RBAC_CHECK)
         || key.eq_ignore_ascii_case(ENABLE_EXPERIMENTAL_CONNECTION_PRIVILEGE_CHECK)
         || key.eq_ignore_ascii_case(ENABLE_EXPERIMENTAL_SEQUENCE_PRIVILEGE_CHECK)
+        || key.eq_ignore_ascii_case(ENABLE_TASK_OWNER_ROLE_EXECUTION)
 }

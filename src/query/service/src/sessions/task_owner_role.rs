@@ -197,7 +197,9 @@ pub async fn run_as_task_owner_role(session: &Session, owner: &TaskOwnerRole) ->
     }
     owner
         .apply_to_session(session, task_owner_role_user(&user))
-        .await
+        .await?;
+    session.set_task_session_scope(Some(session.get_id()));
+    Ok(())
 }
 
 /// The user of a session that runs as a task owner role: the same name, host and authentication,

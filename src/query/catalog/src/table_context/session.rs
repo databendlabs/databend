@@ -41,6 +41,10 @@ pub trait TableContextSession: Send + Sync {
     fn get_session_type(&self) -> SessionType {
         unimplemented!()
     }
+
+    fn get_task_session_scope(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait TableContextSettings: Send + Sync {

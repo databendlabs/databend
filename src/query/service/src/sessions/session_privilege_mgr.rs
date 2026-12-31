@@ -401,8 +401,8 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
         }
 
         // 2. check the user's roles' privilege set
-        self.ensure_current_role().await?;
         let effective_roles = if check_current_role_only {
+            self.ensure_current_role().await?;
             if let Some(role) = self.get_current_role() {
                 vec![role]
             } else {
@@ -434,12 +434,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
             .unwrap_or_else(|| BUILTIN_ROLE_ACCOUNT_ADMIN.to_string());
 
         let effective_roles = if check_current_role_only {
-            if self
-                .get_auth_role()
-                .is_some_and(|r| r.expected_created_on.is_some())
-            {
-                self.ensure_current_role().await?;
-            }
+            self.ensure_current_role().await?;
             if let Some(role) = self.get_current_role() {
                 vec![role]
             } else {

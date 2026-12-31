@@ -24,6 +24,7 @@ use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::app_error::UnknownTableId;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_settings::Settings;
 use databend_common_storages_stream::stream_table::StreamStatus;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
@@ -64,7 +65,9 @@ async fn check_owner_role_reads_stream(
     stream_name: &str,
 ) -> Result<Arc<dyn Table>> {
     let session_manager = SessionManager::instance();
-    let mut session = session_manager.create_session(SessionType::Dummy).await?;
+    let settings = Settings::create(tenant.clone());
+    settings.load_session_changes().await?;
+    let mut session = session_manager.create_with_settings(SessionType::Dummy, settings, None)?;
     session.set_current_tenant(tenant.clone())?;
     let session = session_manager.register_session(session)?;
     let user = UserInfo::new_no_auth("task-owner-role-stream-status", "%");
