@@ -606,8 +606,35 @@ impl BasicHashJoin {
     }
 }
 
+fn column_slice_avoids_over_retaining(col: &Column) -> bool {
+    match col {
+        Column::Null { .. }
+        | Column::EmptyArray { .. }
+        | Column::EmptyMap { .. }
+        | Column::Boolean(_)
+        | Column::Number(_)
+        | Column::Decimal(_)
+        | Column::Date(_)
+        | Column::Timestamp(_)
+        | Column::TimestampTz(_)
+        | Column::TimestampNtz(_)
+        | Column::Interval(_) => true,
+        Column::Nullable(nullable) => column_slice_avoids_over_retaining(nullable.column()),
+        _ => false,
+    }
+}
+
+/// Returns true if `DataBlock::slice` shrinks every column's reported `memory_size()`
+/// proportionally (no shared variable-length data buffer retained from the parent block).
+fn slice_avoids_over_retaining(probe_block: &DataBlock) -> bool {
+    probe_block.columns().iter().all(|entry| match entry {
+        BlockEntry::Const(..) => true,
+        BlockEntry::Column(col) => column_slice_avoids_over_retaining(col),
+    })
+}
+
 /// Gather rows from `probe_block`, reusing `probe_block` (zero-copy `clone`/`slice`) when
-/// `indices` is a contiguous 1-to-1 run (common in PK-FK joins).
+/// `indices` is a contiguous 1-to-1 run without retaining oversized variable-length buffers.
 pub(super) fn take_probe_block(probe_block: &DataBlock, indices: &[u64]) -> Result<DataBlock> {
     let len = indices.len();
     if len == 0 {
@@ -622,11 +649,12 @@ pub(super) fn take_probe_block(probe_block: &DataBlock, indices: &[u64]) -> Resu
             .enumerate()
             .all(|(i, &row)| row as usize == first + i)
     {
-        return Ok(if first == 0 && len == probe_block.num_rows() {
-            probe_block.clone()
-        } else {
-            probe_block.slice(first..first + len)
-        });
+        if first == 0 && len == probe_block.num_rows() {
+            return Ok(probe_block.clone());
+        }
+        if slice_avoids_over_retaining(probe_block) {
+            return Ok(probe_block.slice(first..first + len));
+        }
     }
     DataBlock::take(probe_block, indices)
 }
@@ -859,6 +887,14 @@ mod tests {
         // Contiguous subrange (zero-copy slice)
         let sub = take_probe_block(&block, &[3, 4, 5, 6])?;
         assert_eq!(cols(&sub), cols(&block.slice(3..7)));
+
+        // Contiguous subrange compacts variable-length string buffers so memory_size() shrinks.
+        let wide = DataBlock::new_from_columns(vec![StringType::from_data(
+            (0..20).map(|i| format!("{i:0>1024}")).collect::<Vec<_>>(),
+        )]);
+        let wide_sub = take_probe_block(&wide, &[2, 3, 4, 5])?;
+        assert_eq!(cols(&wide_sub), cols(&wide.slice(2..6)));
+        assert!(wide_sub.memory_size() < wide.memory_size() / 2);
 
         // Non-contiguous gather & duplicate indices
         let idx: &[u64] = &[9, 2, 2, 0];
