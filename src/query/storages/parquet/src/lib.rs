@@ -91,5 +91,6 @@ pub use source::ParquetSourceType;
 pub use variant_codec::is_databend_variant_field;
 pub use variant_codec::is_parquet_variant_struct_field;
 pub use variant_codec::jsonb_array_to_parquet_variant;
+pub use variant_codec::jsonb_array_to_parquet_variant_with_mask;
 pub use variant_codec::parquet_variant_array_to_jsonb;
 pub use variant_codec::parquet_variant_struct_field;

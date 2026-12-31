@@ -128,12 +128,44 @@ pub fn parquet_variant_array_to_jsonb(array: &dyn Array) -> Result<ArrayRef> {
 /// Encodes a Databend `JSONB` binary array (`LargeBinaryArray`, `BinaryArray`, or `BinaryViewArray`)
 /// into the canonical Parquet `Variant` `StructArray` (`metadata: Binary non-null, value: Binary non-null`).
 pub fn jsonb_array_to_parquet_variant(array: &dyn Array) -> Result<ArrayRef> {
+    jsonb_array_to_parquet_variant_with_mask(array, None, true)
+}
+
+/// Encodes a Databend `JSONB` binary array into a Parquet `Variant` `StructArray` while honoring
+/// an optional `masked_rows` slice indicating rows masked out by an enclosing `NULL` container
+/// (such as a nullable `Struct` whose non-nullable `Variant` child holds uninitialized default
+/// bytes at parent-`NULL` positions).
+pub fn jsonb_array_to_parquet_variant_with_mask(
+    array: &dyn Array,
+    masked_rows: Option<&[bool]>,
+    target_nullable: bool,
+) -> Result<ArrayRef> {
     let num_rows = array.len();
+    if let Some(mask) = masked_rows
+        && mask.len() != num_rows
+    {
+        return Err(ErrorCode::Internal(format!(
+            "Variant ancestor null mask length {} does not match array length {num_rows}",
+            mask.len()
+        )));
+    }
     let mut builder = VariantArrayBuilder::new(num_rows);
 
     for row in 0..num_rows {
         if array.is_null(row) {
             builder.append_null();
+            continue;
+        }
+        if masked_rows.is_some_and(|m| m[row]) {
+            if target_nullable {
+                builder.append_null();
+            } else {
+                // Keep non-nullable child fields null-free for `StructArray::try_new` while
+                // avoiding decoding placeholder bytes under a NULL parent row.
+                builder.append_json("null").map_err(|e| {
+                    ErrorCode::Internal(format!("Failed to encode masked Variant placeholder: {e}"))
+                })?;
+            }
             continue;
         }
         let raw_bytes = extract_binary_row(array, row)?;

@@ -32,7 +32,7 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::NumberScalar;
 use databend_common_storages_parquet::is_parquet_variant_struct_field;
-use databend_common_storages_parquet::jsonb_array_to_parquet_variant;
+use databend_common_storages_parquet::jsonb_array_to_parquet_variant_with_mask;
 use iceberg::spec::Datum;
 use iceberg::spec::Literal;
 use iceberg::spec::PartitionKey;
@@ -307,11 +307,46 @@ fn convert_arrow_array_to_iceberg_field(
     array: &ArrayRef,
     target_field: &ArrowField,
 ) -> Result<ArrayRef> {
+    convert_arrow_array_to_iceberg_field_masked(array, target_field, None)
+}
+
+fn expand_offset_mask<O: arrow_array::OffsetSizeTrait>(
+    len: usize,
+    is_row_null: impl Fn(usize) -> bool,
+    parent_mask: Option<&[bool]>,
+    offsets: &[O],
+    child_len: usize,
+) -> Option<Vec<bool>> {
+    let mut mask: Option<Vec<bool>> = None;
+    for row in 0..len {
+        if is_row_null(row) || parent_mask.is_some_and(|m| m[row]) {
+            let start = offsets[row].as_usize();
+            let end = offsets[row + 1].as_usize();
+            if start < end {
+                let buf = mask.get_or_insert_with(|| vec![false; child_len]);
+                for slot in &mut buf[start..end] {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    mask
+}
+
+fn convert_arrow_array_to_iceberg_field_masked(
+    array: &ArrayRef,
+    target_field: &ArrowField,
+    masked_rows: Option<&[bool]>,
+) -> Result<ArrayRef> {
     if array.data_type() == &ArrowDataType::Null && target_field.is_nullable() {
         return Ok(new_null_array(target_field.data_type(), array.len()));
     }
     if is_parquet_variant_struct_field(target_field) {
-        return jsonb_array_to_parquet_variant(array.as_ref());
+        return jsonb_array_to_parquet_variant_with_mask(
+            array.as_ref(),
+            masked_rows,
+            target_field.is_nullable(),
+        );
     }
     if !field_contains_parquet_variant(target_field) {
         if array.data_type() == target_field.data_type() {
@@ -355,11 +390,21 @@ fn convert_arrow_array_to_iceberg_field(
                     target_children.len()
                 )));
             }
+            let child_mask = if sa.null_count() > 0 || masked_rows.is_some() {
+                Some(
+                    (0..sa.len())
+                        .map(|i| sa.is_null(i) || masked_rows.is_some_and(|m| m[i]))
+                        .collect::<Vec<bool>>(),
+                )
+            } else {
+                None
+            };
             let mut cols = Vec::with_capacity(target_children.len());
             for (col, child_field) in sa.columns().iter().zip(target_children.iter()) {
-                cols.push(convert_arrow_array_to_iceberg_field(
+                cols.push(convert_arrow_array_to_iceberg_field_masked(
                     col,
                     child_field.as_ref(),
+                    child_mask.as_deref(),
                 )?);
             }
             let out = StructArray::try_new(target_children.clone(), cols, sa.nulls().cloned())?;
@@ -367,7 +412,22 @@ fn convert_arrow_array_to_iceberg_field(
         }
         ArrowDataType::List(target_elem) => {
             if let Some(la) = array.as_any().downcast_ref::<ListArray>() {
-                let values = convert_arrow_array_to_iceberg_field(la.values(), target_elem)?;
+                let elem_mask = if la.null_count() > 0 || masked_rows.is_some() {
+                    expand_offset_mask(
+                        la.len(),
+                        |i| la.is_null(i),
+                        masked_rows,
+                        la.offsets(),
+                        la.values().len(),
+                    )
+                } else {
+                    None
+                };
+                let values = convert_arrow_array_to_iceberg_field_masked(
+                    la.values(),
+                    target_elem,
+                    elem_mask.as_deref(),
+                )?;
                 let out = ListArray::try_new(
                     target_elem.clone(),
                     la.offsets().clone(),
@@ -376,7 +436,22 @@ fn convert_arrow_array_to_iceberg_field(
                 )?;
                 Ok(Arc::new(out))
             } else if let Some(lla) = array.as_any().downcast_ref::<LargeListArray>() {
-                let values = convert_arrow_array_to_iceberg_field(lla.values(), target_elem)?;
+                let elem_mask = if lla.null_count() > 0 || masked_rows.is_some() {
+                    expand_offset_mask(
+                        lla.len(),
+                        |i| lla.is_null(i),
+                        masked_rows,
+                        lla.offsets(),
+                        lla.values().len(),
+                    )
+                } else {
+                    None
+                };
+                let values = convert_arrow_array_to_iceberg_field_masked(
+                    lla.values(),
+                    target_elem,
+                    elem_mask.as_deref(),
+                )?;
                 let tmp = LargeListArray::try_new(
                     target_elem.clone(),
                     lla.offsets().clone(),
@@ -399,7 +474,22 @@ fn convert_arrow_array_to_iceberg_field(
         }
         ArrowDataType::LargeList(target_elem) => {
             if let Some(lla) = array.as_any().downcast_ref::<LargeListArray>() {
-                let values = convert_arrow_array_to_iceberg_field(lla.values(), target_elem)?;
+                let elem_mask = if lla.null_count() > 0 || masked_rows.is_some() {
+                    expand_offset_mask(
+                        lla.len(),
+                        |i| lla.is_null(i),
+                        masked_rows,
+                        lla.offsets(),
+                        lla.values().len(),
+                    )
+                } else {
+                    None
+                };
+                let values = convert_arrow_array_to_iceberg_field_masked(
+                    lla.values(),
+                    target_elem,
+                    elem_mask.as_deref(),
+                )?;
                 let out = LargeListArray::try_new(
                     target_elem.clone(),
                     lla.offsets().clone(),
@@ -408,7 +498,22 @@ fn convert_arrow_array_to_iceberg_field(
                 )?;
                 Ok(Arc::new(out))
             } else if let Some(la) = array.as_any().downcast_ref::<ListArray>() {
-                let values = convert_arrow_array_to_iceberg_field(la.values(), target_elem)?;
+                let elem_mask = if la.null_count() > 0 || masked_rows.is_some() {
+                    expand_offset_mask(
+                        la.len(),
+                        |i| la.is_null(i),
+                        masked_rows,
+                        la.offsets(),
+                        la.values().len(),
+                    )
+                } else {
+                    None
+                };
+                let values = convert_arrow_array_to_iceberg_field_masked(
+                    la.values(),
+                    target_elem,
+                    elem_mask.as_deref(),
+                )?;
                 let tmp = ListArray::try_new(
                     target_elem.clone(),
                     la.offsets().clone(),
@@ -439,9 +544,23 @@ fn convert_arrow_array_to_iceberg_field(
                     array.data_type()
                 ))
             })?;
+            let elem_mask = if ma.null_count() > 0 || masked_rows.is_some() {
+                expand_offset_mask(
+                    ma.len(),
+                    |i| ma.is_null(i),
+                    masked_rows,
+                    ma.offsets(),
+                    ma.entries().len(),
+                )
+            } else {
+                None
+            };
             let entries_ref: ArrayRef = Arc::new(ma.entries().clone());
-            let converted_entries =
-                convert_arrow_array_to_iceberg_field(&entries_ref, target_entries_field.as_ref())?;
+            let converted_entries = convert_arrow_array_to_iceberg_field_masked(
+                &entries_ref,
+                target_entries_field.as_ref(),
+                elem_mask.as_deref(),
+            )?;
             let entries_struct = converted_entries
                 .as_any()
                 .downcast_ref::<StructArray>()
@@ -846,5 +965,53 @@ mod tests {
         let decoded_map_v =
             parquet_variant_array_to_jsonb(map_out.entries().column(1).as_ref()).unwrap();
         assert_eq!(decoded_map_v.len(), 1);
+
+        // Also verify a nullable STRUCT/TUPLE containing a required (non-nullable) VARIANT child:
+        // NULL rows hold empty default bytes (`b""`) in the underlying child column via
+        // `ColumnBuilder::push_default()`, which must be masked by parent validity without error.
+        let nullable_tup_dt = TableDataType::Nullable(Box::new(TableDataType::Tuple {
+            fields_name: vec!["k".to_string(), "v".to_string()],
+            fields_type: vec![TableDataType::String, TableDataType::Variant],
+        }));
+        let nullable_db_schema =
+            TableSchema::new(vec![TableField::new("opt_tup", nullable_tup_dt.clone())]);
+        let nullable_ice_schema = databend_schema_to_iceberg_schema(&nullable_db_schema).unwrap();
+        let nullable_arrow_schema =
+            Arc::new(iceberg_schema_to_parquet_arrow_schema(&nullable_ice_schema).unwrap());
+
+        let expr_dt = DataType::from(&nullable_tup_dt);
+        let mut builder = ColumnBuilder::with_capacity(&expr_dt, 3);
+        builder.push_default(); // Row 0: SQL NULL (leaves b"" in required Variant child!)
+        builder.push(
+            Scalar::Tuple(vec![Scalar::String("ok".to_string()), Scalar::Variant(jb1)]).as_ref(),
+        );
+        builder.push_default(); // Row 2: SQL NULL
+        let nullable_col = builder.build();
+
+        let nullable_rb = block_to_record_batch(
+            DataBlock::new_from_columns(vec![nullable_col]),
+            nullable_arrow_schema.clone(),
+        )
+        .unwrap();
+        assert_eq!(nullable_rb.num_rows(), 3);
+        let opt_struct = nullable_rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(opt_struct.is_null(0));
+        assert!(!opt_struct.is_null(1));
+        assert!(opt_struct.is_null(2));
+        // Required Variant child must stay null-free (`null_count() == 0`) while row 1 decodes cleanly.
+        assert_eq!(opt_struct.column(1).null_count(), 0);
+        let decoded_child = parquet_variant_array_to_jsonb(opt_struct.column(1).as_ref()).unwrap();
+        let large = decoded_child
+            .as_any()
+            .downcast_ref::<arrow_array::LargeBinaryArray>()
+            .unwrap();
+        assert_eq!(
+            jsonb::from_slice(large.value(1)).unwrap().to_string(),
+            r#"{"x":1}"#
+        );
     }
 }

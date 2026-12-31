@@ -960,14 +960,14 @@ pub fn iceberg_literal_to_sql_default_expr(lit: &Literal, ty: &IcebergType) -> O
             let dt = chrono::DateTime::from_timestamp_micros(*us)?;
             Some(format!(
                 "CAST('{}' AS TIMESTAMP)",
-                dt.format("%Y-%m-%d %H:%M:%S%.6f")
+                dt.format("%Y-%m-%dT%H:%M:%S%.6fZ")
             ))
         }
         (PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(ns)) => {
             let dt = chrono::DateTime::from_timestamp_micros(ns.div_euclid(1_000))?;
             Some(format!(
                 "CAST('{}' AS TIMESTAMP)",
-                dt.format("%Y-%m-%d %H:%M:%S%.6f")
+                dt.format("%Y-%m-%dT%H:%M:%S%.6fZ")
             ))
         }
         (PrimitiveType::String, PrimitiveLiteral::String(s)) => {
@@ -1442,7 +1442,7 @@ mod tests {
             "ts_tz",
             IcebergType::Primitive(PrimitiveType::Timestamptz),
         );
-        f_tstz.write_default = Some(Literal::timestamptz(1_700_000_000_123_456));
+        f_tstz.write_default = Some(Literal::timestamptz(0));
         let mut f_tstz_ns = NestedField::required(
             2,
             "ts_tz_ns",
@@ -1472,20 +1472,42 @@ mod tests {
             .unwrap();
 
         let fields = iceberg_schema_to_databend_fields(&ice_schema).unwrap();
+        // Verify evaluation under a non-UTC session timezone (`Asia/Shanghai`, UTC+8) preserves
+        // exact Iceberg microsecond instants without shifting by 8 hours.
+        let eval_under_tz = |expr_sql: &str, target: &TableDataType, tz_name: &str| -> Scalar {
+            let tokens = tokenize_sql(expr_sql).unwrap();
+            let ast = parse_expr(&tokens, Dialect::default()).unwrap();
+            let expr = ast_to_const_expr(&ast).unwrap();
+            let target_dt = DataType::from(target);
+            let casted = if expr.data_type() == &target_dt {
+                expr
+            } else {
+                check_cast(None, false, expr, &target_dt, &BUILTIN_FUNCTIONS).unwrap()
+            };
+            let func_ctx = FunctionContext {
+                tz: tz_name.parse().unwrap(),
+                ..Default::default()
+            };
+            let evaluator = Evaluator::new_constant(&func_ctx, &BUILTIN_FUNCTIONS);
+            match evaluator.run(&casted).unwrap() {
+                Value::Scalar(s) => s,
+                Value::Column(c) => c.index(0).unwrap().to_owned(),
+            }
+        };
         assert_eq!(
-            evaluate_constant_default_sql(
+            eval_under_tz(
                 fields[0].default_expr().unwrap(),
-                &TableDataType::Timestamp
-            )
-            .unwrap(),
-            Scalar::Timestamp(1_700_000_000_123_456)
+                &TableDataType::Timestamp,
+                "Asia/Shanghai"
+            ),
+            Scalar::Timestamp(0)
         );
         assert_eq!(
-            evaluate_constant_default_sql(
+            eval_under_tz(
                 fields[1].default_expr().unwrap(),
-                &TableDataType::Timestamp
-            )
-            .unwrap(),
+                &TableDataType::Timestamp,
+                "Asia/Shanghai"
+            ),
             Scalar::Timestamp(1_700_000_000_123_456)
         );
         assert_eq!(
