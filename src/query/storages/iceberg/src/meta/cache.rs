@@ -575,12 +575,12 @@ mod tests {
         budget_cache.seed(key_a2, Arc::new(IcebergStatistics::default()));
         budget_cache.record_manifest_index(
             key_a1,
-            Arc::new(SnapshotManifestIndex::new(Vec::new(), true)),
+            Arc::new(SnapshotManifestIndex::new(Vec::new(), true, true)),
             60,
         );
         budget_cache.record_manifest_index(
             key_a2,
-            Arc::new(SnapshotManifestIndex::new(Vec::new(), true)),
+            Arc::new(SnapshotManifestIndex::new(Vec::new(), true, true)),
             60,
         );
         assert!(budget_cache.peek_manifest_index(key_a1).is_none());

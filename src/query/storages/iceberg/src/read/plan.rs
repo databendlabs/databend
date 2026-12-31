@@ -87,6 +87,11 @@ pub(crate) async fn plan_read_partitions(
         ));
     }
 
+    let has_effective_filters = push_downs
+        .as_ref()
+        .and_then(|p| p.effective_filters(&BUILTIN_FUNCTIONS))
+        .is_some();
+
     if snapshot_schema.schema_id() == current_schema.schema_id() {
         let cached_index = match peek_snapshot_manifest_index(table, snapshot_id) {
             Some(idx) => Some(idx),
@@ -99,7 +104,7 @@ pub(crate) async fn plan_read_partitions(
             }
         };
         if let Some(manifest_index) = cached_index
-            && manifest_index.can_direct_plan()
+            && manifest_index.can_direct_plan(has_effective_filters)
         {
             return manifest_index.plan_partitions(
                 metadata,

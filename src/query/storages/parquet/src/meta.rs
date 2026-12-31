@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::FullParquetMeta;
 use databend_common_exception::ErrorCode;
@@ -101,7 +102,15 @@ pub async fn read_metadata_and_inline_bytes_cached(
         if let Some(hit) = cache.lookup(&location) {
             return Ok((Arc::clone(&hit), Some(bytes)));
         }
-        let parsed = Arc::new(decode_metadata_from_bytes(path, &bytes)?);
+        let owned_path = path.to_owned();
+        let bytes_for_decode = bytes.clone();
+        let parsed = GlobalQueryRuntime::run("decode_small_parquet_footer", async move {
+            Ok(Arc::new(decode_metadata_from_bytes(
+                &owned_path,
+                &bytes_for_decode,
+            )?))
+        })
+        .await?;
         let filled = cache.fill(&location, parsed);
         return Ok((Arc::clone(&filled), Some(bytes)));
     }

@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::PartStatistics;
@@ -62,8 +61,7 @@ pub struct PhysicalPlanBuilder {
     /// Pre-fetched `(pruned_columns, Result<(PartStatistics, Partitions)>)` queues keyed by
     /// `scan_id` so multi-table star/snowflake joins load and prune snapshots/manifests in
     /// parallel while `build_table_scan` consumes them in deterministic tree-walk order.
-    pub(crate) prefetched_scans:
-        HashMap<usize, VecDeque<(ColumnSet, Result<(PartStatistics, Partitions)>)>>,
+    pub(crate) prefetched_scans: super::scan_prefetch::PrefetchedScanMap,
 }
 
 impl PhysicalPlanBuilder {

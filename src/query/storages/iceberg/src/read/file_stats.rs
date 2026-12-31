@@ -22,11 +22,19 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataType;
+use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_storages_parquet::ParquetFileColumnBounds;
 use databend_common_storages_parquet::ParquetFileStats;
 use iceberg::spec::DataFile;
+use iceberg::spec::Literal;
+use iceberg::spec::PartitionSpec;
+use iceberg::spec::Schema;
+use iceberg::spec::Transform;
+use iceberg::spec::Type;
 
 use crate::meta::statistics::parse_datum;
+use crate::meta::statistics::parse_primitive_literal;
 
 /// Maximum data files and retained heap budget (`8 MiB`) per snapshot for cached per-file manifest
 /// bounds, plus a node-wide `128 MiB` cap across all cached snapshots.
@@ -111,63 +119,78 @@ pub(crate) fn collect_prunable_field_types(table_schema: &TableSchema) -> HashMa
     out
 }
 
-fn coerce_manifest_bound(scalar: Scalar, expected: &DataType) -> Option<Scalar> {
-    if &scalar.as_ref().infer_data_type() == expected {
-        return Some(scalar);
-    }
-    match (scalar, expected) {
-        // Iceberg stores `Date` bounds as days since UNIX epoch (`PrimitiveLiteral::Int`) and
-        // `Timestamp` bounds as microseconds since UNIX epoch (`PrimitiveLiteral::Long`), whereas
-        // `parse_datum` upcasts Int/Long to `Int64` for generic `Datum` statistics.
-        (
-            Scalar::Number(databend_common_expression::types::NumberScalar::Int64(v)),
-            DataType::Date,
-        ) => i32::try_from(v).ok().map(Scalar::Date),
-        (
-            Scalar::Number(databend_common_expression::types::NumberScalar::Int64(v)),
-            DataType::Timestamp,
-        ) => Some(Scalar::Timestamp(v)),
-        (
-            Scalar::Number(databend_common_expression::types::NumberScalar::Int64(v)),
-            DataType::Number(num_ty),
-        ) => {
-            use databend_common_expression::types::NumberDataType;
-            use databend_common_expression::types::NumberScalar;
-            match num_ty {
-                NumberDataType::Int8 => i8::try_from(v)
-                    .ok()
-                    .map(|n| Scalar::Number(NumberScalar::Int8(n))),
-                NumberDataType::Int16 => i16::try_from(v)
-                    .ok()
-                    .map(|n| Scalar::Number(NumberScalar::Int16(n))),
-                NumberDataType::Int32 => i32::try_from(v)
-                    .ok()
-                    .map(|n| Scalar::Number(NumberScalar::Int32(n))),
-                NumberDataType::Int64 => Some(Scalar::Number(NumberScalar::Int64(v))),
-                NumberDataType::UInt8 => u8::try_from(v)
-                    .ok()
-                    .map(|n| Scalar::Number(NumberScalar::UInt8(n))),
-                NumberDataType::UInt16 => u16::try_from(v)
-                    .ok()
-                    .map(|n| Scalar::Number(NumberScalar::UInt16(n))),
-                NumberDataType::UInt32 => u32::try_from(v)
-                    .ok()
-                    .map(|n| Scalar::Number(NumberScalar::UInt32(n))),
-                NumberDataType::UInt64 => u64::try_from(v)
-                    .ok()
-                    .map(|n| Scalar::Number(NumberScalar::UInt64(n))),
-                _ => None,
-            }
-        }
+fn number_scalar_to_i128(num: NumberScalar) -> Option<i128> {
+    match num {
+        NumberScalar::Int8(v) => Some(v as i128),
+        NumberScalar::Int16(v) => Some(v as i128),
+        NumberScalar::Int32(v) => Some(v as i128),
+        NumberScalar::Int64(v) => Some(v as i128),
+        NumberScalar::UInt8(v) => Some(v as i128),
+        NumberScalar::UInt16(v) => Some(v as i128),
+        NumberScalar::UInt32(v) => Some(v as i128),
+        NumberScalar::UInt64(v) => Some(v as i128),
         _ => None,
     }
 }
 
+fn coerce_manifest_bound(scalar: Scalar, expected: &DataType) -> Option<Scalar> {
+    if &scalar.as_ref().infer_data_type() == expected {
+        return Some(scalar);
+    }
+    let Scalar::Number(num) = scalar else {
+        return None;
+    };
+    let v = number_scalar_to_i128(num)?;
+    match expected {
+        // Iceberg stores `Date` bounds as days since UNIX epoch (`PrimitiveLiteral::Int` -> `Int32`)
+        // and `Timestamp` bounds as microseconds since UNIX epoch (`PrimitiveLiteral::Long` -> `Int64`).
+        DataType::Date => i32::try_from(v).ok().map(Scalar::Date),
+        DataType::Timestamp => i64::try_from(v).ok().map(Scalar::Timestamp),
+        DataType::Number(num_ty) => match num_ty {
+            NumberDataType::Int8 => i8::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::Int8(n))),
+            NumberDataType::Int16 => i16::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::Int16(n))),
+            NumberDataType::Int32 => i32::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::Int32(n))),
+            NumberDataType::Int64 => i64::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::Int64(n))),
+            NumberDataType::UInt8 => u8::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::UInt8(n))),
+            NumberDataType::UInt16 => u16::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::UInt16(n))),
+            NumberDataType::UInt32 => u32::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::UInt32(n))),
+            NumberDataType::UInt64 => u64::try_from(v)
+                .ok()
+                .map(|n| Scalar::Number(NumberScalar::UInt64(n))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Extracts per-file prunable column bounds and returns `(meta, filter_direct_plan_safe)`.
+///
+/// For `Transform::Identity` partition fields whose column min/max bounds were omitted in the
+/// manifest entry, exact `[val, val]` bounds are synthesized directly from `data_file.partition()`.
+/// `filter_direct_plan_safe` is `true` iff every non-`Void` partition field in `partition_spec` is
+/// non-`Bucket` and has column bounds in `meta.columns`, guaranteeing that `SnapshotManifestIndex`
+/// direct planning never loses partition pruning relative to `table.scan().with_filter(...)`.
 pub(crate) fn extract_data_file_meta(
     data_file: &DataFile,
     partition_spec_id: i32,
+    partition_spec: Option<&PartitionSpec>,
+    snapshot_schema: &Schema,
     prunable_fields: &HashMap<i32, DataType>,
-) -> IcebergDataFileMeta {
+) -> (IcebergDataFileMeta, bool) {
     let record_count = data_file.record_count();
     let mut columns = Vec::new();
     let lowers = data_file.lower_bounds();
@@ -205,25 +228,89 @@ pub(crate) fn extract_data_file_meta(
             null_count,
         });
     }
+
+    let mut filter_direct_plan_safe = true;
+    if let Some(spec) = partition_spec {
+        if record_count > 0 {
+            for (part_field, part_val_opt) in
+                spec.fields().iter().zip(data_file.partition().fields())
+            {
+                if !matches!(part_field.transform, Transform::Identity) {
+                    continue;
+                }
+                if columns.iter().any(|c| c.field_id == part_field.source_id) {
+                    continue;
+                }
+                let (Some(expected_ty), Some(Literal::Primitive(prim_lit)), Some(source_field)) = (
+                    prunable_fields.get(&part_field.source_id),
+                    part_val_opt.as_ref(),
+                    snapshot_schema.field_by_id(part_field.source_id),
+                ) else {
+                    continue;
+                };
+                let Type::Primitive(prim_ty) = source_field.field_type.as_ref() else {
+                    continue;
+                };
+                let Some(val) = parse_primitive_literal(prim_ty, prim_lit)
+                    .and_then(|s| coerce_manifest_bound(s, expected_ty))
+                else {
+                    continue;
+                };
+                if matches!(&val, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES) {
+                    continue;
+                }
+                columns.push(ParquetFileColumnBounds {
+                    field_id: part_field.source_id,
+                    min: val.clone(),
+                    max: val,
+                    null_count: 0,
+                });
+            }
+        }
+
+        for part_field in spec.fields() {
+            if matches!(part_field.transform, Transform::Void) {
+                continue;
+            }
+            if matches!(part_field.transform, Transform::Bucket(_))
+                || (record_count > 0 && !columns.iter().any(|c| c.field_id == part_field.source_id))
+            {
+                filter_direct_plan_safe = false;
+                break;
+            }
+        }
+    } else {
+        filter_direct_plan_safe = false;
+    }
+
     columns.sort_unstable_by_key(|c| c.field_id);
 
-    IcebergDataFileMeta {
-        partition_spec_id,
-        record_count,
-        columns,
-    }
+    (
+        IcebergDataFileMeta {
+            partition_spec_id,
+            record_count,
+            columns,
+        },
+        filter_direct_plan_safe,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use databend_common_expression::TableField;
-    use databend_common_expression::types::NumberDataType;
-    use databend_common_expression::types::NumberScalar;
+    use iceberg::spec::DataContentType;
+    use iceberg::spec::DataFileBuilder;
+    use iceberg::spec::DataFileFormat;
+    use iceberg::spec::Datum;
+    use iceberg::spec::NestedField;
+    use iceberg::spec::PrimitiveType;
+    use iceberg::spec::Struct;
+    use iceberg::spec::UnboundPartitionField;
 
     use super::*;
 
     #[test]
-    fn test_coerce_manifest_bound_handles_int32_date_timestamp_and_skips_floats() {
+    fn test_coerce_manifest_bound_handles_int32_date_timestamp_and_identity_partition_fallback() {
         let with_id = |name: &str, ty: TableDataType, id: u32| {
             let mut f = TableField::new(name, ty);
             f.column_id = id;
@@ -243,26 +330,80 @@ mod tests {
         assert_eq!(prunable.len(), 3);
         assert!(!prunable.contains_key(&4));
 
+        // Exercise real `parse_datum` outputs (`PrimitiveLiteral::Int` -> `NumberScalar::Int32`
+        // for `Int` and `Date`; `PrimitiveLiteral::Long` -> `NumberScalar::Int64` for `Timestamp`).
+        let parsed_int = parse_datum(&Datum::int(42)).expect("int datum");
         assert_eq!(
-            coerce_manifest_bound(
-                Scalar::Number(NumberScalar::Int64(42)),
-                prunable.get(&1).unwrap()
-            ),
+            coerce_manifest_bound(parsed_int, prunable.get(&1).unwrap()),
             Some(Scalar::Number(NumberScalar::Int32(42)))
         );
+        let parsed_date = parse_datum(&Datum::date(19_500)).expect("date datum");
         assert_eq!(
-            coerce_manifest_bound(
-                Scalar::Number(NumberScalar::Int64(19_500)),
-                prunable.get(&2).unwrap()
-            ),
+            coerce_manifest_bound(parsed_date, prunable.get(&2).unwrap()),
             Some(Scalar::Date(19_500))
         );
+        let parsed_ts =
+            parse_datum(&Datum::timestamp_micros(1_700_000_000_000_000)).expect("ts datum");
         assert_eq!(
-            coerce_manifest_bound(
-                Scalar::Number(NumberScalar::Int64(1_700_000_000_000_000)),
-                prunable.get(&3).unwrap()
-            ),
+            coerce_manifest_bound(parsed_ts, prunable.get(&3).unwrap()),
             Some(Scalar::Timestamp(1_700_000_000_000_000))
         );
+
+        // Identity-partitioned DataFile omitting `lower_bounds` / `upper_bounds` must synthesize
+        // exact `[val, val]` column bounds from `data_file.partition()` and remain filter-direct-safe,
+        // whereas an all-NULL identity partition without bounds marks `filter_direct_plan_safe = false`.
+        let ice_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "dt", Type::Primitive(PrimitiveType::Date)).into(),
+            ])
+            .build()
+            .unwrap();
+        let id_spec = PartitionSpec::builder(ice_schema.clone())
+            .with_spec_id(1)
+            .add_unbound_field(
+                UnboundPartitionField::builder()
+                    .source_id(2)
+                    .name("dt".to_string())
+                    .transform(Transform::Identity)
+                    .field_id(1000)
+                    .build(),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let df_non_null = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("s3://bucket/wh/dt=2023-05-24/f1.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(1024)
+            .record_count(10)
+            .partition_spec_id(1)
+            .partition(Struct::from_iter([Some(Literal::date(19_500))]))
+            .build()
+            .unwrap();
+        let (meta_ok, safe_ok) =
+            extract_data_file_meta(&df_non_null, 1, Some(&id_spec), &ice_schema, &prunable);
+        assert!(safe_ok);
+        assert_eq!(meta_ok.columns.len(), 1);
+        assert_eq!(meta_ok.columns[0].field_id, 2);
+        assert_eq!(meta_ok.columns[0].min, Scalar::Date(19_500));
+        assert_eq!(meta_ok.columns[0].max, Scalar::Date(19_500));
+
+        let df_null_part = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("s3://bucket/wh/dt=__HIVE_DEFAULT_PARTITION__/f2.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(1024)
+            .record_count(10)
+            .partition_spec_id(1)
+            .partition(Struct::from_iter([None]))
+            .build()
+            .unwrap();
+        let (_, safe_null) =
+            extract_data_file_meta(&df_null_part, 1, Some(&id_spec), &ice_schema, &prunable);
+        assert!(!safe_null);
     }
 }

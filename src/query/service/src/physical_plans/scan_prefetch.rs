@@ -22,6 +22,8 @@
 //! preloaded `(PartStatistics, Partitions)` in deterministic tree-walk order so query-result-cache
 //! SHA256 registration, scan progress counters, and `Metadata` state remain 100% deterministic.
 
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::Filters;
@@ -44,6 +46,11 @@ use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::physical_table_scan::PreparedTableScan;
 
 const MAX_CONCURRENT_SCAN_PREFETCH: usize = 16;
+
+pub(crate) type PrefetchedScanResult = Result<(PartStatistics, Partitions)>;
+pub(crate) type PrefetchedScanEntry = (ColumnSet, PrefetchedScanResult);
+pub(crate) type PrefetchedScanMap = HashMap<usize, VecDeque<PrefetchedScanEntry>>;
+type ScanPrefetchOutput = (usize, usize, ColumnSet, PrefetchedScanResult);
 
 struct ScanPrefetchTask {
     scan_id: usize,
@@ -188,12 +195,7 @@ impl PhysicalPlanBuilder {
         let ctx = self.ctx.clone();
         let dry_run = self.dry_run;
         let concurrency = MAX_CONCURRENT_SCAN_PREFETCH.min(tasks.len()).max(1);
-        let mut results: Vec<(
-            usize,
-            usize,
-            ColumnSet,
-            Result<(PartStatistics, Partitions)>,
-        )> = stream::iter(tasks.into_iter().enumerate())
+        let mut results: Vec<ScanPrefetchOutput> = stream::iter(tasks.into_iter().enumerate())
             .map(|(order_idx, task)| {
                 let ctx = ctx.clone();
                 async move {

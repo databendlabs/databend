@@ -91,6 +91,21 @@ pub(crate) fn deserialize_data_files(
     Ok(data_files)
 }
 
+pub(crate) fn verify_same_table_uuid(
+    bound: &iceberg::table::Table,
+    latest: &iceberg::table::Table,
+) -> Result<()> {
+    let bound_uuid = bound.metadata().uuid();
+    let latest_uuid = latest.metadata().uuid();
+    if bound_uuid != latest_uuid {
+        return Err(ErrorCode::UnknownTable(format!(
+            "Iceberg table '{}' was dropped and recreated during insert (expected UUID {bound_uuid}, found {latest_uuid})",
+            bound.identifier()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn commit_fast_append(
     table: iceberg::table::Table,
     catalog: Arc<dyn iceberg::Catalog>,
@@ -157,6 +172,7 @@ impl AsyncSink for IcebergCommitSink {
             // commit against a stale bind-time cached snapshot.
             let latest_table =
                 IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
+            verify_same_table_uuid(&table, &latest_table)?;
             let data_files = deserialize_data_files(&latest_table, &data_files_json)?;
             let (rows, committed) =
                 commit_fast_append(latest_table, catalog.clone(), data_files).await?;
@@ -349,5 +365,10 @@ mod tests {
             err.message().contains("Failed to deserialize data file"),
             "unexpected error: {err}"
         );
+
+        assert!(verify_same_table_uuid(&table, &table).is_ok());
+        let recreated = isolated_table();
+        let uuid_err = verify_same_table_uuid(&table, &recreated).unwrap_err();
+        assert_eq!(uuid_err.code(), ErrorCode::UNKNOWN_TABLE);
     }
 }

@@ -67,20 +67,30 @@ impl SnapshotManifestEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct SnapshotManifestIndex {
     entries: Vec<SnapshotManifestEntry>,
-    can_direct_plan: bool,
+    can_direct_plan_unfiltered: bool,
+    can_direct_plan_filtered: bool,
 }
 
 impl SnapshotManifestIndex {
-    pub fn new(mut entries: Vec<SnapshotManifestEntry>, can_direct_plan: bool) -> Self {
+    pub fn new(
+        mut entries: Vec<SnapshotManifestEntry>,
+        can_direct_plan_unfiltered: bool,
+        can_direct_plan_filtered: bool,
+    ) -> Self {
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Self {
             entries,
-            can_direct_plan,
+            can_direct_plan_unfiltered,
+            can_direct_plan_filtered: can_direct_plan_unfiltered && can_direct_plan_filtered,
         }
     }
 
-    pub fn can_direct_plan(&self) -> bool {
-        self.can_direct_plan
+    pub fn can_direct_plan(&self, has_filters: bool) -> bool {
+        if has_filters {
+            self.can_direct_plan_filtered
+        } else {
+            self.can_direct_plan_unfiltered
+        }
     }
 
     pub fn get_meta(&self, path: &str) -> Option<&IcebergDataFileMeta> {
@@ -319,8 +329,13 @@ mod tests {
             },
         ];
 
-        let index = SnapshotManifestIndex::new(entries, true);
-        assert!(index.can_direct_plan());
+        let index = SnapshotManifestIndex::new(entries.clone(), true, true);
+        assert!(index.can_direct_plan(false));
+        assert!(index.can_direct_plan(true));
+
+        let unfiltered_only = SnapshotManifestIndex::new(entries, true, false);
+        assert!(unfiltered_only.can_direct_plan(false));
+        assert!(!unfiltered_only.can_direct_plan(true));
         assert_eq!(
             index
                 .get_meta("s3://bucket/wh/db/t/data/f1.parquet")
@@ -343,11 +358,13 @@ mod tests {
         });
         let ge_expr = local_fn!("gte").call(vec![col_k, lit_150])?;
         let inv_expr = local_fn!("not").call(vec![ge_expr.clone()])?;
-        let mut push_downs = PushDownInfo::default();
-        push_downs.filters = Some(Filters {
-            filter: ge_expr.as_remote_expr(),
-            inverted_filter: inv_expr.as_remote_expr(),
-        });
+        let push_downs = PushDownInfo {
+            filters: Some(Filters {
+                filter: ge_expr.as_remote_expr(),
+                inverted_filter: inv_expr.as_remote_expr(),
+            }),
+            ..Default::default()
+        };
 
         let (stats, parts) = index.plan_partitions(
             &metadata,

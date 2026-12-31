@@ -1009,13 +1009,12 @@ fn rewrite_equality_predicate_types(
     }
 }
 
+type EqualityFieldMap = BTreeMap<i32, (TableField, arrow_schema::Field)>;
+
 fn unify_equality_delete_clauses(
     clauses: Vec<EqualityDeleteClause>,
-) -> Result<(
-    Vec<Expr<String>>,
-    BTreeMap<i32, (TableField, arrow_schema::Field)>,
-)> {
-    let mut equality_fields: BTreeMap<i32, (TableField, arrow_schema::Field)> = BTreeMap::new();
+) -> Result<(Vec<Expr<String>>, EqualityFieldMap)> {
+    let mut equality_fields: EqualityFieldMap = BTreeMap::new();
     let mut widened_expr_types: HashMap<String, DataType> = HashMap::new();
     let mut needs_rewrite = false;
 

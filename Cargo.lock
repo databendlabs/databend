@@ -4150,6 +4150,7 @@ dependencies = [
  "databend-common-users",
  "databend-meta-client",
  "databend-storages-common-cache",
+ "databend-storages-common-pruner",
  "databend-storages-common-stage",
  "databend-storages-common-table-meta",
  "databend_educe",

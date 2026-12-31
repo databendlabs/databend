@@ -191,6 +191,7 @@ impl IcebergStatistics {
             let mut index_entries: Option<Vec<SnapshotManifestEntry>> = Some(Vec::new());
             let mut file_index_bytes: usize = 0;
             let mut all_parquet_files = true;
+            let mut all_files_filter_direct_safe = true;
 
             let manifest_list = snapshot
                 .load_manifest_list(table.file_io(), table.metadata())
@@ -241,10 +242,22 @@ impl IcebergStatistics {
 
                     if let Some(entries) = index_entries.as_mut() {
                         if entries.len() < MAX_INDEXED_FILES_PER_SNAPSHOT {
+                            let spec_opt = table
+                                .metadata()
+                                .partition_spec_by_id(spec_id)
+                                .map(|s| s.as_ref());
+                            let (meta, filter_safe) = extract_data_file_meta(
+                                data_file,
+                                spec_id,
+                                spec_opt,
+                                &snapshot_schema,
+                                &prunable_fields,
+                            );
+                            all_files_filter_direct_safe &= filter_safe;
                             let manifest_entry = SnapshotManifestEntry {
                                 path: entry.file_path().to_string(),
                                 file_size_in_bytes: data_file.file_size_in_bytes(),
-                                meta: extract_data_file_meta(data_file, spec_id, &prunable_fields),
+                                meta,
                             };
                             let added_bytes = manifest_entry.approx_mem_bytes();
                             if file_index_bytes.saturating_add(added_bytes)
@@ -363,11 +376,17 @@ impl IcebergStatistics {
                 }
             }
 
-            let can_direct_plan = !statistics.has_delete_files && all_parquet_files;
+            let can_direct_plan_unfiltered = !statistics.has_delete_files && all_parquet_files;
+            let can_direct_plan_filtered =
+                can_direct_plan_unfiltered && all_files_filter_direct_safe;
             let manifest_index = index_entries.map(|entries| {
                 (
                     file_index_bytes,
-                    SnapshotManifestIndex::new(entries, can_direct_plan),
+                    SnapshotManifestIndex::new(
+                        entries,
+                        can_direct_plan_unfiltered,
+                        can_direct_plan_filtered,
+                    ),
                 )
             });
             statistics.computed_statistics = computed_statistics;
@@ -490,7 +509,14 @@ fn column_statistics_with_ndv(
 
 /// Try to parse iceberg [`Datum`] to databend [`Scalar`].
 pub fn parse_datum(data: &Datum) -> Option<Scalar> {
-    match data.literal() {
+    parse_primitive_literal(data.data_type(), data.literal())
+}
+
+pub(crate) fn parse_primitive_literal(
+    prim_type: &PrimitiveType,
+    literal: &PrimitiveLiteral,
+) -> Option<Scalar> {
+    match literal {
         PrimitiveLiteral::Boolean(v) => Some(Scalar::Boolean(*v)),
         PrimitiveLiteral::Int(v) => Some(Scalar::Number(i32::upcast_scalar(*v))),
         PrimitiveLiteral::Long(v) => Some(Int64Type::upcast_scalar(*v)),
@@ -504,7 +530,7 @@ pub fn parse_datum(data: &Datum) -> Option<Scalar> {
         PrimitiveLiteral::Binary(v) => Some(Scalar::Binary(v.clone())),
         // Iceberg use i128 to represent decimal
         PrimitiveLiteral::Int128(v) => {
-            if let PrimitiveType::Decimal { precision, scale } = data.data_type() {
+            if let PrimitiveType::Decimal { precision, scale } = prim_type {
                 Some(Scalar::Decimal(v.to_scalar(DecimalSize::new_unchecked(
                     *precision as u8,
                     *scale as u8,
