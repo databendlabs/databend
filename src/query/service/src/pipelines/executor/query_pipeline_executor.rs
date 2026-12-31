@@ -757,7 +757,8 @@ mod tests {
         assert!(sent);
         assert_ne!(send_thread, drop_thread);
 
-        // The graph owns the only receiver, so its drop closes the channel.
+        // The graph owns every receiver, including the one in the pending recv, so the
+        // channel closes only after the graph is dropped.
         let deadline = Instant::now() + timeout;
         while !data_tx.is_closed() {
             assert!(Instant::now() < deadline, "graph was not dropped");
