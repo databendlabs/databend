@@ -2751,11 +2751,13 @@ mod tests {
             order_by: &[],
         })?;
 
+        #[allow(clippy::arc_with_non_send_sync)]
+        let arena = Arc::new(Bump::new());
         let mut ht = AggregateHashTable::new(
             vec![DataType::String],
             vec![sum_d64, sum_d128, count_all],
             HashTableConfig::partial_aggregate(),
-            Arc::new(Bump::new()),
+            arena,
         );
         let mut probe = ProbeState::default();
 
