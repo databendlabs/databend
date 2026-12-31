@@ -20,6 +20,9 @@ echo "Starting Databend Query cluster enable private task"
 
 source ./tests/task/task_test_helpers.sh
 
+# Let the nodes run without a warehouse for a while: tasks must still run once they get one.
+sleep 3
+
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE WAREHOUSE wh1 WITH WAREHOUSE_SIZE = '1'\"}")
 check_response_error "$response"
 create_warehouse_1_query_id=$(echo $response | jq -r '.id')

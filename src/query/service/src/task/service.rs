@@ -117,6 +117,10 @@ const WATCH_AGAIN_MAX_DELAY: Duration = Duration::from_secs(30);
 /// The delay before a schedule that failed starts again.
 const SCHEDULE_RESTART_DELAY: Duration = Duration::from_secs(1);
 
+/// The delay before checking again whether this node has a warehouse, and before preparing again
+/// after a failure.
+const PREPARE_AGAIN_DELAY: Duration = Duration::from_secs(1);
+
 /// How long a query node's hold on the execution lease of a task outlives its last extension,
 /// which comes every 2 s while the node is up. Longer than a meta-service leader election, so
 /// that a live run is not taken as abandoned during one. A run whose query node cannot reach
@@ -263,12 +267,31 @@ impl TaskService {
                     break;
                 }
             }
-            if let Err(err) = task_service.prepare().await {
-                error!("prepare failed due to {}", err);
+            // Every task run is recorded in the tables created here, so handle no task message
+            // before they exist.
+            while let Err(err) = task_service.prepare_with_warehouse().await {
+                error!(
+                    "prepare failed due to {}; prepare again in {:?}",
+                    err, PREPARE_AGAIN_DELAY
+                );
+                sleep(PREPARE_AGAIN_DELAY).await;
             }
             task_service.work(&tenant, runtime).await;
         });
         Ok(())
+    }
+
+    /// Prepare once this node is assigned to a warehouse: it cannot create a table before.
+    async fn prepare_with_warehouse(&self) -> Result<()> {
+        let config = GlobalConfig::instance();
+        while ClusterDiscovery::instance()
+            .single_node_cluster(&config)
+            .await?
+            .unassign
+        {
+            sleep(PREPARE_AGAIN_DELAY).await;
+        }
+        self.prepare().await
     }
 
     /// Handle the task messages as they come, for as long as the process runs.
