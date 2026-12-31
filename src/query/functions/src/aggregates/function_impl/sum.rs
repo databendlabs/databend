@@ -26,6 +26,9 @@ use databend_common_expression::SELECTIVITY_THRESHOLD;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
+use databend_common_expression::aggregate::DenseGroupPlaces;
+use databend_common_expression::aggregate::MAX_DENSE_GROUPS;
+use databend_common_expression::aggregate::StateAddr;
 use databend_common_expression::aggregate_function::AggregateStateSettings;
 use databend_common_expression::aggregate_function::AggregateStateSettingsSelector;
 use databend_common_expression::aggregate_function::AggregateStateWritePolicy;
@@ -36,16 +39,20 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataKind;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::DecimalType;
+use databend_common_expression::types::EncodedView;
 use databend_common_expression::types::IntervalType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::decimal::Decimal;
 use databend_common_expression::types::i256;
+use databend_common_expression::types::number::F32;
+use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::Number;
 use databend_common_expression::utils::arithmetics_type::ResultTypeOfUnary;
 use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_decimal_mapped_type;
+use databend_common_expression::with_narrow_buffer;
 use databend_common_expression::with_number_mapped_type;
 use num_traits::AsPrimitive;
 
@@ -399,10 +406,82 @@ where
     sum
 }
 
+trait NumberSumOps: Number + std::ops::AddAssign {
+    const IS_INTEGER: bool;
+
+    fn wrapping_add_sum(self, rhs: Self) -> Self;
+
+    fn wrapping_mul_count(self, count: usize) -> Self;
+}
+
+macro_rules! impl_int_number_sum_ops {
+    ($($ty:ty),*) => {
+        $(
+            impl NumberSumOps for $ty {
+                const IS_INTEGER: bool = true;
+
+                #[inline(always)]
+                fn wrapping_add_sum(self, rhs: Self) -> Self {
+                    self.wrapping_add(rhs)
+                }
+
+                #[inline(always)]
+                fn wrapping_mul_count(self, count: usize) -> Self {
+                    self.wrapping_mul(count as $ty)
+                }
+            }
+        )*
+    };
+}
+
+impl_int_number_sum_ops!(i8, i16, i32, i64, u8, u16, u32, u64);
+
+impl NumberSumOps for F32 {
+    const IS_INTEGER: bool = false;
+
+    #[inline(always)]
+    fn wrapping_add_sum(self, rhs: Self) -> Self {
+        self + rhs
+    }
+
+    #[inline(always)]
+    fn wrapping_mul_count(self, count: usize) -> Self {
+        Self::from(self.0 * count as f32)
+    }
+}
+
+impl NumberSumOps for F64 {
+    const IS_INTEGER: bool = false;
+
+    #[inline(always)]
+    fn wrapping_add_sum(self, rhs: Self) -> Self {
+        self + rhs
+    }
+
+    #[inline(always)]
+    fn wrapping_mul_count(self, count: usize) -> Self {
+        Self::from(self.0 * count as f64)
+    }
+}
+
+#[inline]
+fn all_places_equal(places: &[StateAddr]) -> Option<StateAddr> {
+    let &first = places.first()?;
+    if places.last().copied()? != first {
+        return None;
+    }
+    let first_addr = first.as_usize();
+    let mut diff = 0usize;
+    for &p in places {
+        diff |= p.as_usize() ^ first_addr;
+    }
+    (diff == 0).then_some(first)
+}
+
 impl<T, R> UnaryState<NumberType<T>, NumberType<R>> for AggregateNumberSumState<NumberType<R>>
 where
     T: Number + AsPrimitive<R>,
-    R: Number + AsPrimitive<f64> + std::ops::AddAssign,
+    R: NumberSumOps + AsPrimitive<f64>,
 {
     type FunctionInfo = ();
 
@@ -425,35 +504,175 @@ where
             ColumnView::Const(value, rows) => {
                 let value: R = value.as_();
                 let count = validity.map_or(rows, Bitmap::true_count);
-                for _ in 0..count {
-                    self.value += value;
+                if R::IS_INTEGER {
+                    self.value = self.value.wrapping_add_sum(value.wrapping_mul_count(count));
+                } else {
+                    for _ in 0..count {
+                        self.value += value;
+                    }
                 }
             }
             ColumnView::Column(buffer) => {
-                self.value += sum_selected(
+                let delta = sum_selected(
                     buffer.iter().copied(),
                     // SAFETY: called with the indices of `validity`, which has the length of the column.
                     |i| unsafe { *buffer.get_unchecked(i) },
                     validity,
                 );
+                if R::IS_INTEGER {
+                    self.value = self.value.wrapping_add_sum(delta);
+                } else {
+                    self.value += delta;
+                }
             }
             // Keep validity-aware iteration on the original path below.
             column @ ColumnView::Encoded(_) if validity.is_none() => {
                 with_column_view_iter!(NumberType<T>, &column, |values| {
-                    self.value +=
+                    let delta =
                         sum_selected(values, |i| unsafe { column.index_unchecked(i) }, None);
+                    if R::IS_INTEGER {
+                        self.value = self.value.wrapping_add_sum(delta);
+                    } else {
+                        self.value += delta;
+                    }
                 });
             }
             ColumnView::Encoded(view) => {
-                self.value += sum_selected(
+                let delta = sum_selected(
                     view.iter(),
                     // SAFETY: as above.
                     |i| unsafe { view.index_unchecked(i) },
                     validity,
                 );
+                if R::IS_INTEGER {
+                    self.value = self.value.wrapping_add_sum(delta);
+                } else {
+                    self.value += delta;
+                }
             }
         }
         Ok(())
+    }
+
+    fn add_keys(
+        states: AggregateStateSet<'_>,
+        column: ColumnView<NumberType<T>>,
+        validity: Option<&Bitmap>,
+        function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        if !R::IS_INTEGER {
+            return with_column_view_iter!(NumberType<T>, &column, |values| {
+                states.try_for_each_state_value::<Self, _>(values, validity, |state, value| {
+                    state.add(value, function_info)
+                })
+            });
+        }
+
+        let (places, offset) = states.typed_places::<Self>()?;
+        let validity = validity.filter(|validity| validity.null_count() > 0);
+        match states.dense() {
+            Some(DenseGroupPlaces::Single(place)) => {
+                return place
+                    .next(offset)
+                    .get::<Self>()
+                    .add_batch(column, validity, function_info);
+            }
+            Some(DenseGroupPlaces::Indexed {
+                group_places,
+                group_ids,
+            }) => {
+                let num_groups = group_places.len();
+                if let ColumnView::Const(value, _) = column {
+                    let value: R = value.as_();
+                    let mut counts = [0usize; MAX_DENSE_GROUPS];
+                    match validity {
+                        Some(validity) => {
+                            for (&gid, valid) in group_ids.iter().zip(validity.iter()) {
+                                counts[gid as usize] += valid as usize;
+                            }
+                        }
+                        None => {
+                            for &gid in group_ids {
+                                counts[gid as usize] += 1;
+                            }
+                        }
+                    }
+                    for (g, place) in group_places.iter().enumerate().take(num_groups) {
+                        let state = place.next(offset).get::<Self>();
+                        state.value = state
+                            .value
+                            .wrapping_add_sum(value.wrapping_mul_count(counts[g]));
+                    }
+                    return Ok(());
+                }
+
+                let mut sums = [R::default(); MAX_DENSE_GROUPS * 4];
+                if let (ColumnView::Column(buffer), None) = (&column, validity) {
+                    let vals = buffer.as_slice();
+                    let (val_chunks, val_rem) = vals.as_chunks::<4>();
+                    let (id_chunks, id_rem) = group_ids.as_chunks::<4>();
+                    for (vc, ic) in val_chunks.iter().zip(id_chunks.iter()) {
+                        let s0 = (ic[0] as usize) << 2;
+                        let s1 = ((ic[1] as usize) << 2) | 1;
+                        let s2 = ((ic[2] as usize) << 2) | 2;
+                        let s3 = ((ic[3] as usize) << 2) | 3;
+                        sums[s0] = sums[s0].wrapping_add_sum(vc[0].as_());
+                        sums[s1] = sums[s1].wrapping_add_sum(vc[1].as_());
+                        sums[s2] = sums[s2].wrapping_add_sum(vc[2].as_());
+                        sums[s3] = sums[s3].wrapping_add_sum(vc[3].as_());
+                    }
+                    for (&v, &g) in val_rem.iter().zip(id_rem) {
+                        let s = (g as usize) << 2;
+                        sums[s] = sums[s].wrapping_add_sum(v.as_());
+                    }
+                } else {
+                    with_column_view_iter!(NumberType<T>, &column, |values| match validity {
+                        Some(validity) => {
+                            for ((value, &gid), valid) in
+                                values.zip(group_ids.iter()).zip(validity.iter())
+                            {
+                                if valid {
+                                    let s = (gid as usize) << 2;
+                                    sums[s] = sums[s].wrapping_add_sum(value.as_());
+                                }
+                            }
+                        }
+                        None => {
+                            for (idx, (value, &gid)) in values.zip(group_ids.iter()).enumerate() {
+                                let s = ((gid as usize) << 2) | (idx & 3);
+                                sums[s] = sums[s].wrapping_add_sum(value.as_());
+                            }
+                        }
+                    });
+                }
+
+                for (g, place) in group_places.iter().enumerate().take(num_groups) {
+                    let b = g << 2;
+                    let delta = sums[b]
+                        .wrapping_add_sum(sums[b + 1])
+                        .wrapping_add_sum(sums[b + 2].wrapping_add_sum(sums[b + 3]));
+                    let state = place.next(offset).get::<Self>();
+                    state.value = state.value.wrapping_add_sum(delta);
+                }
+                return Ok(());
+            }
+            None => {
+                if let Some(single) = all_places_equal(places) {
+                    return single.next(offset).get::<Self>().add_batch(
+                        column,
+                        validity,
+                        function_info,
+                    );
+                }
+            }
+        }
+
+        with_column_view_iter!(NumberType<T>, &column, |values| {
+            states.try_for_each_state_value::<Self, _>(values, validity, |state, value| {
+                state.value = state.value.wrapping_add_sum(value.as_());
+                Ok(())
+            })
+        })
     }
 
     fn merge(&mut self, rhs: &Self) -> Result<()> {
@@ -536,9 +755,1205 @@ where T: Decimal
     }
 }
 
+const DECIMAL_SUM_CHUNK_SIZE: usize = 4096;
+
+#[inline]
+fn checked_decimal_add<const SHOULD_CHECK_OVERFLOW: bool, T: Decimal>(
+    sum: T,
+    value: T,
+) -> Result<T> {
+    if SHOULD_CHECK_OVERFLOW {
+        let Some(next) = sum.checked_add(value) else {
+            return Err(decimal_sum_overflow_pair(sum, value));
+        };
+        if next > T::DECIMAL_MAX || next < T::DECIMAL_MIN {
+            return Err(decimal_sum_overflow(next));
+        }
+        Ok(next)
+    } else {
+        let mut next = sum;
+        next += value;
+        Ok(next)
+    }
+}
+
+fn decimal_add_batch_fallback<const SHOULD_CHECK_OVERFLOW: bool, T: Decimal>(
+    sum: &mut T,
+    column: &ColumnView<DecimalType<T>>,
+    validity: Option<&Bitmap>,
+) -> Result<()> {
+    let result;
+    with_column_view_iter!(DecimalType<T>, column, |values| {
+        result = (|| {
+            match validity {
+                Some(validity) => {
+                    for (value, valid) in values.zip(validity.iter()) {
+                        if valid {
+                            *sum = checked_decimal_add::<SHOULD_CHECK_OVERFLOW, T>(*sum, value)?;
+                        }
+                    }
+                }
+                None => {
+                    for value in values {
+                        *sum = checked_decimal_add::<SHOULD_CHECK_OVERFLOW, T>(*sum, value)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+    });
+    result
+}
+
+fn decimal_add_keys_fallback<const SHOULD_CHECK_OVERFLOW: bool, T: Decimal>(
+    places: &[StateAddr],
+    offset: usize,
+    column: &ColumnView<DecimalType<T>>,
+    validity: Option<&Bitmap>,
+) -> Result<()> {
+    let result;
+    with_column_view_iter!(DecimalType<T>, column, |values| {
+        result = (|| {
+            match validity {
+                Some(validity) => {
+                    for ((place, value), valid) in places.iter().zip(values).zip(validity.iter()) {
+                        if valid {
+                            let state = place
+                                .next(offset)
+                                .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, T>>();
+                            let sum = T::from_u64_array(state.value);
+                            let next = checked_decimal_add::<SHOULD_CHECK_OVERFLOW, T>(sum, value)?;
+                            state.value = next.to_u64_array();
+                        }
+                    }
+                }
+                None => {
+                    for (place, value) in places.iter().zip(values) {
+                        let state = place
+                            .next(offset)
+                            .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, T>>();
+                        let sum = T::from_u64_array(state.value);
+                        let next = checked_decimal_add::<SHOULD_CHECK_OVERFLOW, T>(sum, value)?;
+                        state.value = next.to_u64_array();
+                    }
+                }
+            }
+            Ok(())
+        })();
+    });
+    result
+}
+
+pub(super) trait DecimalSumOps: Decimal {
+    fn add_batch_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        state_value: &mut Self::U64Array,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()>;
+
+    fn add_keys_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        states: AggregateStateSet<'_>,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()>;
+}
+
+impl DecimalSumOps for i64 {
+    fn add_batch_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        state_value: &mut Self::U64Array,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()> {
+        let validity = validity.filter(|validity| validity.null_count() > 0);
+        let mut sum = i64::from_u64_array(*state_value);
+        let result = match &column {
+            ColumnView::Const(value, rows) => {
+                let count = validity.map_or(*rows, Bitmap::true_count);
+                add_const_i64::<SHOULD_CHECK_OVERFLOW>(&mut sum, *value, count)
+            }
+            ColumnView::Column(buffer) => match validity {
+                None => add_slice_i64::<SHOULD_CHECK_OVERFLOW>(&mut sum, buffer.as_slice()),
+                Some(validity) => add_slice_valid_i64::<SHOULD_CHECK_OVERFLOW>(
+                    &mut sum,
+                    buffer.as_slice(),
+                    validity,
+                ),
+            },
+            ColumnView::Encoded(EncodedView::For(for_col)) if validity.is_none() => {
+                let base = for_col.base();
+                let n = for_col.len();
+                let safe_margin = if SHOULD_CHECK_OVERFLOW {
+                    (i64::DECIMAL_MAX as u128).saturating_sub(sum.unsigned_abs() as u128)
+                } else {
+                    u128::MAX
+                };
+                with_narrow_buffer!(for_col.deltas(), |deltas| {
+                    let slice = deltas.as_slice();
+                    let mut max_delta = 0u64;
+                    let mut delta_sum = 0u128;
+                    for &d in slice {
+                        #[allow(clippy::unnecessary_cast)]
+                        let d = d as u64;
+                        max_delta |= d;
+                        delta_sum += d as u128;
+                    }
+                    let lo = base;
+                    let hi = base.saturating_add(max_delta as i128);
+                    let max_abs = lo.unsigned_abs().max(hi.unsigned_abs());
+                    let safe = !SHOULD_CHECK_OVERFLOW
+                        || (n as u128)
+                            .checked_mul(max_abs)
+                            .is_some_and(|ex| ex <= safe_margin);
+                    if safe {
+                        let total = (n as i128)
+                            .wrapping_mul(base)
+                            .wrapping_add(delta_sum as i128);
+                        sum = sum.wrapping_add(total as i64);
+                        Ok(())
+                    } else {
+                        decimal_add_batch_fallback::<SHOULD_CHECK_OVERFLOW, i64>(
+                            &mut sum, &column, None,
+                        )
+                    }
+                })
+            }
+            ColumnView::Encoded(EncodedView::Dict { keys, values }) if validity.is_none() => {
+                let dict = values.as_slice();
+                let mut abs_mask = 0u64;
+                for &v in dict {
+                    abs_mask |= (v ^ (v >> 63)) as u64;
+                }
+                let max_excursion = (keys.len() as u128) * ((abs_mask as u128) + 1);
+                let safe_margin = if SHOULD_CHECK_OVERFLOW {
+                    (i64::DECIMAL_MAX as u128).saturating_sub(sum.unsigned_abs() as u128)
+                } else {
+                    u128::MAX
+                };
+                if !SHOULD_CHECK_OVERFLOW || max_excursion <= safe_margin {
+                    with_narrow_buffer!(keys, |keys| {
+                        let slice = keys.as_slice();
+                        let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
+                        let (chunks, rem) = slice.as_chunks::<4>();
+                        for c in chunks {
+                            // SAFETY: dictionary keys are guaranteed in bounds of `dict`.
+                            unsafe {
+                                s0 = s0.wrapping_add(*dict.get_unchecked(c[0] as usize));
+                                s1 = s1.wrapping_add(*dict.get_unchecked(c[1] as usize));
+                                s2 = s2.wrapping_add(*dict.get_unchecked(c[2] as usize));
+                                s3 = s3.wrapping_add(*dict.get_unchecked(c[3] as usize));
+                            }
+                        }
+                        for &k in rem {
+                            // SAFETY: dictionary keys are guaranteed in bounds of `dict`.
+                            unsafe {
+                                s0 = s0.wrapping_add(*dict.get_unchecked(k as usize));
+                            }
+                        }
+                        let delta = s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3));
+                        sum = sum.wrapping_add(delta);
+                    });
+                    Ok(())
+                } else {
+                    decimal_add_batch_fallback::<SHOULD_CHECK_OVERFLOW, i64>(
+                        &mut sum, &column, None,
+                    )
+                }
+            }
+            _ => decimal_add_batch_fallback::<SHOULD_CHECK_OVERFLOW, i64>(
+                &mut sum, &column, validity,
+            ),
+        };
+        *state_value = sum.to_u64_array();
+        result
+    }
+
+    fn add_keys_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        states: AggregateStateSet<'_>,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()> {
+        let (places, offset) =
+            states.typed_places::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>()?;
+        let validity = validity.filter(|validity| validity.null_count() > 0);
+        match states.dense() {
+            Some(DenseGroupPlaces::Single(place)) => {
+                let state = place
+                    .next(offset)
+                    .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>();
+                return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
+                    &mut state.value,
+                    column,
+                    validity,
+                );
+            }
+            Some(DenseGroupPlaces::Indexed {
+                group_places,
+                group_ids,
+            }) => {
+                if add_keys_dense_i64::<SHOULD_CHECK_OVERFLOW>(
+                    group_places,
+                    offset,
+                    group_ids,
+                    &column,
+                    validity,
+                )? {
+                    return Ok(());
+                }
+                return decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i64>(
+                    places, offset, &column, validity,
+                );
+            }
+            None => {
+                if let Some(single) = all_places_equal(places) {
+                    let state = single
+                        .next(offset)
+                        .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>();
+                    return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
+                        &mut state.value,
+                        column,
+                        validity,
+                    );
+                }
+            }
+        }
+        decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i64>(places, offset, &column, validity)
+    }
+}
+
+fn add_const_i64<const SHOULD_CHECK_OVERFLOW: bool>(
+    sum: &mut i64,
+    value: i64,
+    count: usize,
+) -> Result<()> {
+    if count == 0 || value == 0 {
+        return Ok(());
+    }
+    if !SHOULD_CHECK_OVERFLOW {
+        *sum = sum.wrapping_add(value.wrapping_mul(count as i64));
+        return Ok(());
+    }
+    // Every step moves monotonically in the sign of `value`. If the initial and final sums
+    // both lie in `[DECIMAL_MIN, DECIMAL_MAX]`, every intermediate sum does too.
+    if *sum <= i64::DECIMAL_MAX
+        && *sum >= i64::DECIMAL_MIN
+        && let Some(delta) = (value as i128).checked_mul(count as i128)
+        && let Some(final_sum) = (*sum as i128).checked_add(delta)
+        && final_sum <= i64::DECIMAL_MAX as i128
+        && final_sum >= i64::DECIMAL_MIN as i128
+    {
+        *sum = final_sum as i64;
+        return Ok(());
+    }
+    for _ in 0..count {
+        *sum = checked_decimal_add::<true, i64>(*sum, value)?;
+    }
+    Ok(())
+}
+
+fn add_slice_i64<const SHOULD_CHECK_OVERFLOW: bool>(sum: &mut i64, values: &[i64]) -> Result<()> {
+    for chunk in values.chunks(DECIMAL_SUM_CHUNK_SIZE) {
+        let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
+        if !SHOULD_CHECK_OVERFLOW {
+            let (chunks, rem) = chunk.as_chunks::<4>();
+            for c in chunks {
+                s0 = s0.wrapping_add(c[0]);
+                s1 = s1.wrapping_add(c[1]);
+                s2 = s2.wrapping_add(c[2]);
+                s3 = s3.wrapping_add(c[3]);
+            }
+            for &v in rem {
+                s0 = s0.wrapping_add(v);
+            }
+            *sum = sum.wrapping_add(s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3)));
+            continue;
+        }
+
+        let (mut m0, mut m1, mut m2, mut m3) = (0u64, 0u64, 0u64, 0u64);
+        let (chunks, rem) = chunk.as_chunks::<4>();
+        for c in chunks {
+            let (v0, v1, v2, v3) = (c[0], c[1], c[2], c[3]);
+            s0 = s0.wrapping_add(v0);
+            s1 = s1.wrapping_add(v1);
+            s2 = s2.wrapping_add(v2);
+            s3 = s3.wrapping_add(v3);
+            m0 |= (v0 ^ (v0 >> 63)) as u64;
+            m1 |= (v1 ^ (v1 >> 63)) as u64;
+            m2 |= (v2 ^ (v2 >> 63)) as u64;
+            m3 |= (v3 ^ (v3 >> 63)) as u64;
+        }
+        for &v in rem {
+            s0 = s0.wrapping_add(v);
+            m0 |= (v ^ (v >> 63)) as u64;
+        }
+        let abs_mask = m0 | m1 | m2 | m3;
+        let max_excursion = (chunk.len() as u128) * ((abs_mask as u128) + 1);
+        let safe_margin = (i64::DECIMAL_MAX as u128).saturating_sub(sum.unsigned_abs() as u128);
+        if max_excursion <= safe_margin {
+            let delta = s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3));
+            *sum += delta;
+        } else {
+            for &v in chunk {
+                *sum = checked_decimal_add::<true, i64>(*sum, v)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_slice_valid_i64<const SHOULD_CHECK_OVERFLOW: bool>(
+    sum: &mut i64,
+    values: &[i64],
+    validity: &Bitmap,
+) -> Result<()> {
+    let mut offset = 0usize;
+    for chunk in values.chunks(DECIMAL_SUM_CHUNK_SIZE) {
+        let mut chunk_sum = 0i64;
+        let mut abs_mask = 0u64;
+        for (i, &v) in chunk.iter().enumerate() {
+            // SAFETY: `validity` has the same length as `values`.
+            let valid = unsafe { validity.get_bit_unchecked(offset + i) };
+            let mask = -(valid as i64);
+            let x = v & mask;
+            chunk_sum = chunk_sum.wrapping_add(x);
+            abs_mask |= (x ^ (x >> 63)) as u64;
+        }
+        let max_excursion = (chunk.len() as u128) * ((abs_mask as u128) + 1);
+        let safe_margin = if SHOULD_CHECK_OVERFLOW {
+            (i64::DECIMAL_MAX as u128).saturating_sub(sum.unsigned_abs() as u128)
+        } else {
+            u128::MAX
+        };
+        if !SHOULD_CHECK_OVERFLOW || max_excursion <= safe_margin {
+            *sum = sum.wrapping_add(chunk_sum);
+        } else {
+            for (i, &v) in chunk.iter().enumerate() {
+                // SAFETY: `validity` has the same length as `values`.
+                if unsafe { validity.get_bit_unchecked(offset + i) } {
+                    *sum = checked_decimal_add::<true, i64>(*sum, v)?;
+                }
+            }
+        }
+        offset += chunk.len();
+    }
+    Ok(())
+}
+
+/// Accumulates `column` into 4-lane per-group stack accumulators for `<= MAX_DENSE_GROUPS`
+/// distinct groups. Returns `Ok(true)` if handled, or `Ok(false)` (leaving all group states
+/// untouched) if the batch needs exact row-by-row overflow checking.
+fn add_keys_dense_i64<const SHOULD_CHECK_OVERFLOW: bool>(
+    group_places: &[StateAddr],
+    offset: usize,
+    group_ids: &[u8],
+    column: &ColumnView<DecimalType<i64>>,
+    validity: Option<&Bitmap>,
+) -> Result<bool> {
+    let num_groups = group_places.len();
+    let n = group_ids.len();
+    if let ColumnView::Const(value, _) = column {
+        let value = *value;
+        if value == 0 {
+            return Ok(true);
+        }
+        let mut counts = [0usize; MAX_DENSE_GROUPS];
+        match validity {
+            Some(validity) => {
+                for (&gid, valid) in group_ids.iter().zip(validity.iter()) {
+                    counts[gid as usize] += valid as usize;
+                }
+            }
+            None => {
+                for &gid in group_ids {
+                    counts[gid as usize] += 1;
+                }
+            }
+        }
+        if SHOULD_CHECK_OVERFLOW {
+            for (g, place) in group_places.iter().enumerate().take(num_groups) {
+                if counts[g] == 0 {
+                    continue;
+                }
+                let state = place
+                    .next(offset)
+                    .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>();
+                let cur = i64::from_u64_array(state.value);
+                let ok = (i64::DECIMAL_MIN..=i64::DECIMAL_MAX).contains(&cur)
+                    && (value as i128)
+                        .checked_mul(counts[g] as i128)
+                        .and_then(|d| (cur as i128).checked_add(d))
+                        .is_some_and(|s| {
+                            (i64::DECIMAL_MIN as i128..=i64::DECIMAL_MAX as i128).contains(&s)
+                        });
+                if !ok {
+                    return Ok(false);
+                }
+            }
+        }
+        for (g, place) in group_places.iter().enumerate().take(num_groups) {
+            if counts[g] == 0 {
+                continue;
+            }
+            let state = place
+                .next(offset)
+                .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>();
+            let cur = i64::from_u64_array(state.value);
+            let next = cur.wrapping_add(value.wrapping_mul(counts[g] as i64));
+            state.value = next.to_u64_array();
+        }
+        return Ok(true);
+    }
+
+    let mut sums = [0i64; MAX_DENSE_GROUPS * 4];
+    let mut abs_mask = 0u64;
+    match (column, validity) {
+        (ColumnView::Column(buffer), None) => {
+            let vals = buffer.as_slice();
+            let (val_chunks, val_rem) = vals.as_chunks::<4>();
+            let (id_chunks, id_rem) = group_ids.as_chunks::<4>();
+            for (vc, ic) in val_chunks.iter().zip(id_chunks.iter()) {
+                let (v0, v1, v2, v3) = (vc[0], vc[1], vc[2], vc[3]);
+                let s0 = (ic[0] as usize) << 2;
+                let s1 = ((ic[1] as usize) << 2) | 1;
+                let s2 = ((ic[2] as usize) << 2) | 2;
+                let s3 = ((ic[3] as usize) << 2) | 3;
+                sums[s0] = sums[s0].wrapping_add(v0);
+                sums[s1] = sums[s1].wrapping_add(v1);
+                sums[s2] = sums[s2].wrapping_add(v2);
+                sums[s3] = sums[s3].wrapping_add(v3);
+                abs_mask |=
+                    ((v0 ^ (v0 >> 63)) | (v1 ^ (v1 >> 63)) | (v2 ^ (v2 >> 63)) | (v3 ^ (v3 >> 63)))
+                        as u64;
+            }
+            for (&v, &g) in val_rem.iter().zip(id_rem) {
+                let s = (g as usize) << 2;
+                sums[s] = sums[s].wrapping_add(v);
+                abs_mask |= (v ^ (v >> 63)) as u64;
+            }
+        }
+        (ColumnView::Column(buffer), Some(validity)) => {
+            let vals = buffer.as_slice();
+            for (idx, (&v, &g)) in vals.iter().zip(group_ids.iter()).enumerate() {
+                // SAFETY: `validity` has the same length as `vals`.
+                let valid = unsafe { validity.get_bit_unchecked(idx) };
+                let x = v & -(valid as i64);
+                let s = ((g as usize) << 2) | (idx & 3);
+                sums[s] = sums[s].wrapping_add(x);
+                abs_mask |= (x ^ (x >> 63)) as u64;
+            }
+        }
+        (ColumnView::Encoded(EncodedView::Dict { keys, values }), None) => {
+            let dict = values.as_slice();
+            for &v in dict {
+                abs_mask |= (v ^ (v >> 63)) as u64;
+            }
+            with_narrow_buffer!(keys, |keys| {
+                let slice = keys.as_slice();
+                let (k_chunks, k_rem) = slice.as_chunks::<4>();
+                let (id_chunks, id_rem) = group_ids.as_chunks::<4>();
+                for (kc, ic) in k_chunks.iter().zip(id_chunks.iter()) {
+                    // SAFETY: dictionary keys are guaranteed in bounds of `dict`.
+                    let (v0, v1, v2, v3) = unsafe {
+                        (
+                            *dict.get_unchecked(kc[0] as usize),
+                            *dict.get_unchecked(kc[1] as usize),
+                            *dict.get_unchecked(kc[2] as usize),
+                            *dict.get_unchecked(kc[3] as usize),
+                        )
+                    };
+                    let s0 = (ic[0] as usize) << 2;
+                    let s1 = ((ic[1] as usize) << 2) | 1;
+                    let s2 = ((ic[2] as usize) << 2) | 2;
+                    let s3 = ((ic[3] as usize) << 2) | 3;
+                    sums[s0] = sums[s0].wrapping_add(v0);
+                    sums[s1] = sums[s1].wrapping_add(v1);
+                    sums[s2] = sums[s2].wrapping_add(v2);
+                    sums[s3] = sums[s3].wrapping_add(v3);
+                }
+                for (&k, &g) in k_rem.iter().zip(id_rem) {
+                    // SAFETY: dictionary keys are guaranteed in bounds of `dict`.
+                    let v = unsafe { *dict.get_unchecked(k as usize) };
+                    let s = (g as usize) << 2;
+                    sums[s] = sums[s].wrapping_add(v);
+                }
+            });
+        }
+        _ => {
+            with_column_view_iter!(DecimalType<i64>, column, |values| match validity {
+                Some(validity) => {
+                    for (idx, ((v, &g), valid)) in values
+                        .zip(group_ids.iter())
+                        .zip(validity.iter())
+                        .enumerate()
+                    {
+                        let x = v & -(valid as i64);
+                        let s = ((g as usize) << 2) | (idx & 3);
+                        sums[s] = sums[s].wrapping_add(x);
+                        abs_mask |= (x ^ (x >> 63)) as u64;
+                    }
+                }
+                None => {
+                    for (idx, (v, &g)) in values.zip(group_ids.iter()).enumerate() {
+                        let s = ((g as usize) << 2) | (idx & 3);
+                        sums[s] = sums[s].wrapping_add(v);
+                        abs_mask |= (v ^ (v >> 63)) as u64;
+                    }
+                }
+            });
+        }
+    }
+
+    if SHOULD_CHECK_OVERFLOW {
+        let max_excursion = (n as u128) * ((abs_mask as u128) + 1);
+        if max_excursion > i64::MAX as u128 {
+            return Ok(false);
+        }
+        for place in group_places.iter().take(num_groups) {
+            let state = place
+                .next(offset)
+                .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>();
+            let cur = i64::from_u64_array(state.value);
+            let safe_margin = (i64::DECIMAL_MAX as u128).saturating_sub(cur.unsigned_abs() as u128);
+            if max_excursion > safe_margin {
+                return Ok(false);
+            }
+        }
+    }
+
+    for (g, place) in group_places.iter().enumerate().take(num_groups) {
+        let b = g << 2;
+        let delta = sums[b]
+            .wrapping_add(sums[b + 1])
+            .wrapping_add(sums[b + 2].wrapping_add(sums[b + 3]));
+        let state = place
+            .next(offset)
+            .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>();
+        let cur = i64::from_u64_array(state.value);
+        state.value = cur.wrapping_add(delta).to_u64_array();
+    }
+    Ok(true)
+}
+
+impl DecimalSumOps for i128 {
+    fn add_batch_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        state_value: &mut Self::U64Array,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()> {
+        let validity = validity.filter(|validity| validity.null_count() > 0);
+        let mut sum = i128::from_u64_array(*state_value);
+        let result = match &column {
+            ColumnView::Const(value, rows) => {
+                let count = validity.map_or(*rows, Bitmap::true_count);
+                add_const_i128::<SHOULD_CHECK_OVERFLOW>(&mut sum, *value, count)
+            }
+            ColumnView::Column(buffer) => match validity {
+                None => add_slice_i128::<SHOULD_CHECK_OVERFLOW>(&mut sum, buffer.as_slice()),
+                Some(validity) => add_slice_valid_i128::<SHOULD_CHECK_OVERFLOW>(
+                    &mut sum,
+                    buffer.as_slice(),
+                    validity,
+                ),
+            },
+            ColumnView::Encoded(EncodedView::Dict { keys, values }) if validity.is_none() => {
+                let dict = values.as_slice();
+                let mut hi_mismatch = 0u64;
+                let mut abs_mask_lo = 0u64;
+                for &v in dict {
+                    let lo = v as i64;
+                    let hi = (v >> 64) as i64;
+                    let sign = lo >> 63;
+                    hi_mismatch |= (hi ^ sign) as u64;
+                    abs_mask_lo |= (lo ^ sign) as u64;
+                }
+                let max_excursion = (keys.len() as u128) * ((abs_mask_lo as u128) + 1);
+                let safe_margin = if SHOULD_CHECK_OVERFLOW {
+                    (i128::DECIMAL_MAX as u128).saturating_sub(sum.unsigned_abs())
+                } else {
+                    u128::MAX
+                };
+                if hi_mismatch == 0
+                    && max_excursion <= i64::MAX as u128
+                    && max_excursion <= safe_margin
+                {
+                    with_narrow_buffer!(keys, |keys| {
+                        let slice = keys.as_slice();
+                        let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
+                        let (chunks, rem) = slice.as_chunks::<4>();
+                        for c in chunks {
+                            // SAFETY: dictionary keys are guaranteed in bounds of `dict`.
+                            unsafe {
+                                s0 = s0.wrapping_add(*dict.get_unchecked(c[0] as usize) as i64);
+                                s1 = s1.wrapping_add(*dict.get_unchecked(c[1] as usize) as i64);
+                                s2 = s2.wrapping_add(*dict.get_unchecked(c[2] as usize) as i64);
+                                s3 = s3.wrapping_add(*dict.get_unchecked(c[3] as usize) as i64);
+                            }
+                        }
+                        for &k in rem {
+                            // SAFETY: dictionary keys are guaranteed in bounds of `dict`.
+                            unsafe {
+                                s0 = s0.wrapping_add(*dict.get_unchecked(k as usize) as i64);
+                            }
+                        }
+                        let delta = (s0 as i128 + s1 as i128) + (s2 as i128 + s3 as i128);
+                        sum = sum.wrapping_add(delta);
+                    });
+                    Ok(())
+                } else {
+                    decimal_add_batch_fallback::<SHOULD_CHECK_OVERFLOW, i128>(
+                        &mut sum, &column, None,
+                    )
+                }
+            }
+            _ => decimal_add_batch_fallback::<SHOULD_CHECK_OVERFLOW, i128>(
+                &mut sum, &column, validity,
+            ),
+        };
+        *state_value = sum.to_u64_array();
+        result
+    }
+
+    fn add_keys_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        states: AggregateStateSet<'_>,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()> {
+        let (places, offset) =
+            states.typed_places::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>()?;
+        let validity = validity.filter(|validity| validity.null_count() > 0);
+        match states.dense() {
+            Some(DenseGroupPlaces::Single(place)) => {
+                let state = place
+                    .next(offset)
+                    .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>();
+                return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
+                    &mut state.value,
+                    column,
+                    validity,
+                );
+            }
+            Some(DenseGroupPlaces::Indexed {
+                group_places,
+                group_ids,
+            }) => {
+                if add_keys_dense_i128::<SHOULD_CHECK_OVERFLOW>(
+                    group_places,
+                    offset,
+                    group_ids,
+                    &column,
+                    validity,
+                )? {
+                    return Ok(());
+                }
+                return decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i128>(
+                    places, offset, &column, validity,
+                );
+            }
+            None => {
+                if let Some(single) = all_places_equal(places) {
+                    let state = single
+                        .next(offset)
+                        .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>();
+                    return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
+                        &mut state.value,
+                        column,
+                        validity,
+                    );
+                }
+            }
+        }
+        decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i128>(places, offset, &column, validity)
+    }
+}
+
+fn add_const_i128<const SHOULD_CHECK_OVERFLOW: bool>(
+    sum: &mut i128,
+    value: i128,
+    count: usize,
+) -> Result<()> {
+    if count == 0 || value == 0 {
+        return Ok(());
+    }
+    if !SHOULD_CHECK_OVERFLOW {
+        *sum = sum.wrapping_add(value.wrapping_mul(count as i128));
+        return Ok(());
+    }
+    if (i128::DECIMAL_MIN..=i128::DECIMAL_MAX).contains(sum)
+        && let Some(delta) = value.checked_mul(count as i128)
+        && let Some(final_sum) = sum.checked_add(delta)
+        && (i128::DECIMAL_MIN..=i128::DECIMAL_MAX).contains(&final_sum)
+    {
+        *sum = final_sum;
+        return Ok(());
+    }
+    for _ in 0..count {
+        *sum = checked_decimal_add::<true, i128>(*sum, value)?;
+    }
+    Ok(())
+}
+
+fn add_slice_i128<const SHOULD_CHECK_OVERFLOW: bool>(
+    sum: &mut i128,
+    values: &[i128],
+) -> Result<()> {
+    for chunk in values.chunks(DECIMAL_SUM_CHUNK_SIZE) {
+        let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
+        let mut hi_mismatch = 0u64;
+        let mut abs_mask_lo = 0u64;
+        let (chunks, rem) = chunk.as_chunks::<4>();
+        for c in chunks {
+            macro_rules! step {
+                ($s:ident, $v:expr) => {{
+                    let v = $v;
+                    let lo = v as i64;
+                    let hi = (v >> 64) as i64;
+                    let sign = lo >> 63;
+                    $s = $s.wrapping_add(lo);
+                    hi_mismatch |= (hi ^ sign) as u64;
+                    abs_mask_lo |= (lo ^ sign) as u64;
+                }};
+            }
+            step!(s0, c[0]);
+            step!(s1, c[1]);
+            step!(s2, c[2]);
+            step!(s3, c[3]);
+        }
+        for &v in rem {
+            let lo = v as i64;
+            let hi = (v >> 64) as i64;
+            let sign = lo >> 63;
+            s0 = s0.wrapping_add(lo);
+            hi_mismatch |= (hi ^ sign) as u64;
+            abs_mask_lo |= (lo ^ sign) as u64;
+        }
+        let max_excursion = (chunk.len() as u128) * ((abs_mask_lo as u128) + 1);
+        let safe_margin = if SHOULD_CHECK_OVERFLOW {
+            (i128::DECIMAL_MAX as u128).saturating_sub(sum.unsigned_abs())
+        } else {
+            u128::MAX
+        };
+        if hi_mismatch == 0 && max_excursion <= i64::MAX as u128 && max_excursion <= safe_margin {
+            let delta = (s0 as i128 + s1 as i128) + (s2 as i128 + s3 as i128);
+            *sum = sum.wrapping_add(delta);
+        } else if !SHOULD_CHECK_OVERFLOW {
+            let mut delta = 0i128;
+            for &v in chunk {
+                delta = delta.wrapping_add(v);
+            }
+            *sum = sum.wrapping_add(delta);
+        } else {
+            // Wide values (> 64 bits) can still avoid per-row overflow checks if the
+            // worst-case excursion stays within `safe_margin`.
+            let mut delta = 0i128;
+            let mut abs_mask_128 = 0u128;
+            for &v in chunk {
+                delta = delta.wrapping_add(v);
+                abs_mask_128 |= (v ^ (v >> 127)) as u128;
+            }
+            let safe_128 = abs_mask_128
+                .checked_add(1)
+                .and_then(|bound| (chunk.len() as u128).checked_mul(bound))
+                .is_some_and(|ex| ex <= safe_margin);
+            if safe_128 {
+                *sum += delta;
+            } else {
+                for &v in chunk {
+                    *sum = checked_decimal_add::<true, i128>(*sum, v)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_slice_valid_i128<const SHOULD_CHECK_OVERFLOW: bool>(
+    sum: &mut i128,
+    values: &[i128],
+    validity: &Bitmap,
+) -> Result<()> {
+    let mut offset = 0usize;
+    for chunk in values.chunks(DECIMAL_SUM_CHUNK_SIZE) {
+        let mut chunk_sum = 0i64;
+        let mut hi_mismatch = 0u64;
+        let mut abs_mask_lo = 0u64;
+        for (i, &v) in chunk.iter().enumerate() {
+            // SAFETY: `validity` has the same length as `values`.
+            let valid = unsafe { validity.get_bit_unchecked(offset + i) };
+            let mask = -(valid as i64);
+            let lo = (v as i64) & mask;
+            let hi = ((v >> 64) as i64) & mask;
+            let sign = lo >> 63;
+            chunk_sum = chunk_sum.wrapping_add(lo);
+            hi_mismatch |= (hi ^ sign) as u64;
+            abs_mask_lo |= (lo ^ sign) as u64;
+        }
+        let max_excursion = (chunk.len() as u128) * ((abs_mask_lo as u128) + 1);
+        let safe_margin = if SHOULD_CHECK_OVERFLOW {
+            (i128::DECIMAL_MAX as u128).saturating_sub(sum.unsigned_abs())
+        } else {
+            u128::MAX
+        };
+        if hi_mismatch == 0 && max_excursion <= i64::MAX as u128 && max_excursion <= safe_margin {
+            *sum = sum.wrapping_add(chunk_sum as i128);
+        } else {
+            for (i, &v) in chunk.iter().enumerate() {
+                // SAFETY: `validity` has the same length as `values`.
+                if unsafe { validity.get_bit_unchecked(offset + i) } {
+                    *sum = checked_decimal_add::<SHOULD_CHECK_OVERFLOW, i128>(*sum, v)?;
+                }
+            }
+        }
+        offset += chunk.len();
+    }
+    Ok(())
+}
+
+/// 4-lane 64-bit stack accumulation for `Decimal128` across `<= MAX_DENSE_GROUPS` distinct
+/// groups. Falls back (`Ok(false)`) without mutating any state if any value exceeds 64 bits
+/// or any group's worst-case excursion could approach `DECIMAL_MAX`.
+fn add_keys_dense_i128<const SHOULD_CHECK_OVERFLOW: bool>(
+    group_places: &[StateAddr],
+    offset: usize,
+    group_ids: &[u8],
+    column: &ColumnView<DecimalType<i128>>,
+    validity: Option<&Bitmap>,
+) -> Result<bool> {
+    let num_groups = group_places.len();
+    let n = group_ids.len();
+    if let ColumnView::Const(value, _) = column {
+        let value = *value;
+        if value == 0 {
+            return Ok(true);
+        }
+        let mut counts = [0usize; MAX_DENSE_GROUPS];
+        match validity {
+            Some(validity) => {
+                for (&gid, valid) in group_ids.iter().zip(validity.iter()) {
+                    counts[gid as usize] += valid as usize;
+                }
+            }
+            None => {
+                for &gid in group_ids {
+                    counts[gid as usize] += 1;
+                }
+            }
+        }
+        if SHOULD_CHECK_OVERFLOW {
+            for (g, place) in group_places.iter().enumerate().take(num_groups) {
+                if counts[g] == 0 {
+                    continue;
+                }
+                let state = place
+                    .next(offset)
+                    .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>();
+                let cur = i128::from_u64_array(state.value);
+                let ok = (i128::DECIMAL_MIN..=i128::DECIMAL_MAX).contains(&cur)
+                    && value
+                        .checked_mul(counts[g] as i128)
+                        .and_then(|d| cur.checked_add(d))
+                        .is_some_and(|s| (i128::DECIMAL_MIN..=i128::DECIMAL_MAX).contains(&s));
+                if !ok {
+                    return Ok(false);
+                }
+            }
+        }
+        for (g, place) in group_places.iter().enumerate().take(num_groups) {
+            if counts[g] == 0 {
+                continue;
+            }
+            let state = place
+                .next(offset)
+                .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>();
+            let cur = i128::from_u64_array(state.value);
+            let next = cur.wrapping_add(value.wrapping_mul(counts[g] as i128));
+            state.value = next.to_u64_array();
+        }
+        return Ok(true);
+    }
+
+    let mut sums = [0i64; MAX_DENSE_GROUPS * 4];
+    let mut hi_mismatch = 0u64;
+    let mut abs_mask_lo = 0u64;
+    match (column, validity) {
+        (ColumnView::Column(buffer), None) => {
+            let vals = buffer.as_slice();
+            let (val_chunks, val_rem) = vals.as_chunks::<4>();
+            let (id_chunks, id_rem) = group_ids.as_chunks::<4>();
+            for (vc, ic) in val_chunks.iter().zip(id_chunks.iter()) {
+                macro_rules! step {
+                    ($v:expr, $gid:expr, $lane:expr) => {{
+                        let v = $v;
+                        let lo = v as i64;
+                        let hi = (v >> 64) as i64;
+                        let sign = lo >> 63;
+                        let slot = (($gid as usize) << 2) | $lane;
+                        sums[slot] = sums[slot].wrapping_add(lo);
+                        hi_mismatch |= (hi ^ sign) as u64;
+                        abs_mask_lo |= (lo ^ sign) as u64;
+                    }};
+                }
+                step!(vc[0], ic[0], 0);
+                step!(vc[1], ic[1], 1);
+                step!(vc[2], ic[2], 2);
+                step!(vc[3], ic[3], 3);
+            }
+            for (&v, &g) in val_rem.iter().zip(id_rem) {
+                let lo = v as i64;
+                let hi = (v >> 64) as i64;
+                let sign = lo >> 63;
+                let slot = (g as usize) << 2;
+                sums[slot] = sums[slot].wrapping_add(lo);
+                hi_mismatch |= (hi ^ sign) as u64;
+                abs_mask_lo |= (lo ^ sign) as u64;
+            }
+        }
+        (ColumnView::Column(buffer), Some(validity)) => {
+            let vals = buffer.as_slice();
+            for (idx, (&v, &g)) in vals.iter().zip(group_ids.iter()).enumerate() {
+                // SAFETY: `validity` has the same length as `vals`.
+                let valid = unsafe { validity.get_bit_unchecked(idx) };
+                let mask = -(valid as i64);
+                let lo = (v as i64) & mask;
+                let hi = ((v >> 64) as i64) & mask;
+                let sign = lo >> 63;
+                let slot = ((g as usize) << 2) | (idx & 3);
+                sums[slot] = sums[slot].wrapping_add(lo);
+                hi_mismatch |= (hi ^ sign) as u64;
+                abs_mask_lo |= (lo ^ sign) as u64;
+            }
+        }
+        _ => {
+            with_column_view_iter!(DecimalType<i128>, column, |values| match validity {
+                Some(validity) => {
+                    for (idx, ((v, &g), valid)) in values
+                        .zip(group_ids.iter())
+                        .zip(validity.iter())
+                        .enumerate()
+                    {
+                        let mask = -(valid as i64);
+                        let lo = (v as i64) & mask;
+                        let hi = ((v >> 64) as i64) & mask;
+                        let sign = lo >> 63;
+                        let slot = ((g as usize) << 2) | (idx & 3);
+                        sums[slot] = sums[slot].wrapping_add(lo);
+                        hi_mismatch |= (hi ^ sign) as u64;
+                        abs_mask_lo |= (lo ^ sign) as u64;
+                    }
+                }
+                None => {
+                    for (idx, (v, &g)) in values.zip(group_ids.iter()).enumerate() {
+                        let lo = v as i64;
+                        let hi = (v >> 64) as i64;
+                        let sign = lo >> 63;
+                        let slot = ((g as usize) << 2) | (idx & 3);
+                        sums[slot] = sums[slot].wrapping_add(lo);
+                        hi_mismatch |= (hi ^ sign) as u64;
+                        abs_mask_lo |= (lo ^ sign) as u64;
+                    }
+                }
+            });
+        }
+    }
+
+    let max_excursion = (n as u128) * ((abs_mask_lo as u128) + 1);
+    if hi_mismatch != 0 || max_excursion > i64::MAX as u128 {
+        return Ok(false);
+    }
+    if SHOULD_CHECK_OVERFLOW {
+        for place in group_places.iter().take(num_groups) {
+            let state = place
+                .next(offset)
+                .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>();
+            let cur = i128::from_u64_array(state.value);
+            let safe_margin = (i128::DECIMAL_MAX as u128).saturating_sub(cur.unsigned_abs());
+            if max_excursion > safe_margin {
+                return Ok(false);
+            }
+        }
+    }
+
+    for (g, place) in group_places.iter().enumerate().take(num_groups) {
+        let b = g << 2;
+        let delta =
+            (sums[b] as i128 + sums[b + 1] as i128) + (sums[b + 2] as i128 + sums[b + 3] as i128);
+        let state = place
+            .next(offset)
+            .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>();
+        let cur = i128::from_u64_array(state.value);
+        state.value = cur.wrapping_add(delta).to_u64_array();
+    }
+    Ok(true)
+}
+
+#[inline(always)]
+fn i256_fits_i64(v: i256) -> (i64, u64, u64) {
+    let (hi128, lo128) = v.0.into_words();
+    let lo = lo128 as i64;
+    let sign = lo >> 63;
+    let sign128 = sign as i128;
+    let lo_hi_mismatch = (((lo128 >> 64) as i64) ^ sign) as u64;
+    let hi_xor = hi128 ^ sign128;
+    let hi_mismatch = lo_hi_mismatch | (hi_xor as u64) | ((hi_xor >> 64) as u64);
+    let abs_lo = (lo ^ sign) as u64;
+    (lo, hi_mismatch, abs_lo)
+}
+
+#[inline]
+fn i256_within_i64_margin(sum: i256) -> bool {
+    let limit = i256::DECIMAL_MAX.0 - i256::from_i64(i64::MAX).0;
+    sum.0 <= limit && sum.0 >= -limit
+}
+
+impl DecimalSumOps for i256 {
+    fn add_batch_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        state_value: &mut Self::U64Array,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()> {
+        let validity = validity.filter(|validity| validity.null_count() > 0);
+        let mut sum = i256::from_u64_array(*state_value);
+        let result = match (&column, validity) {
+            (ColumnView::Column(buffer), None) => {
+                let mut res = Ok(());
+                for chunk in buffer.as_slice().chunks(DECIMAL_SUM_CHUNK_SIZE) {
+                    let (mut s0, mut s1, mut s2, mut s3) = (0i64, 0i64, 0i64, 0i64);
+                    let mut hi_mismatch = 0u64;
+                    let mut abs_mask_lo = 0u64;
+                    let (chunks, rem) = chunk.as_chunks::<4>();
+                    for c in chunks {
+                        let (l0, h0, a0) = i256_fits_i64(c[0]);
+                        let (l1, h1, a1) = i256_fits_i64(c[1]);
+                        let (l2, h2, a2) = i256_fits_i64(c[2]);
+                        let (l3, h3, a3) = i256_fits_i64(c[3]);
+                        s0 = s0.wrapping_add(l0);
+                        s1 = s1.wrapping_add(l1);
+                        s2 = s2.wrapping_add(l2);
+                        s3 = s3.wrapping_add(l3);
+                        hi_mismatch |= h0 | h1 | h2 | h3;
+                        abs_mask_lo |= a0 | a1 | a2 | a3;
+                    }
+                    for &v in rem {
+                        let (l0, h0, a0) = i256_fits_i64(v);
+                        s0 = s0.wrapping_add(l0);
+                        hi_mismatch |= h0;
+                        abs_mask_lo |= a0;
+                    }
+                    let max_excursion = (chunk.len() as u128) * ((abs_mask_lo as u128) + 1);
+                    if hi_mismatch == 0
+                        && max_excursion <= i64::MAX as u128
+                        && (!SHOULD_CHECK_OVERFLOW || i256_within_i64_margin(sum))
+                    {
+                        let delta = (s0 as i128 + s1 as i128) + (s2 as i128 + s3 as i128);
+                        sum += i256::from_i128_uncheck(delta);
+                    } else {
+                        for &v in chunk {
+                            match checked_decimal_add::<SHOULD_CHECK_OVERFLOW, i256>(sum, v) {
+                                Ok(next) => sum = next,
+                                Err(err) => {
+                                    res = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                res
+            }
+            _ => decimal_add_batch_fallback::<SHOULD_CHECK_OVERFLOW, i256>(
+                &mut sum, &column, validity,
+            ),
+        };
+        *state_value = sum.to_u64_array();
+        result
+    }
+
+    fn add_keys_decimal<const SHOULD_CHECK_OVERFLOW: bool>(
+        states: AggregateStateSet<'_>,
+        column: ColumnView<DecimalType<Self>>,
+        validity: Option<&Bitmap>,
+    ) -> Result<()> {
+        let (places, offset) =
+            states.typed_places::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i256>>()?;
+        let validity = validity.filter(|validity| validity.null_count() > 0);
+        match states.dense() {
+            Some(DenseGroupPlaces::Single(place)) => {
+                let state = place
+                    .next(offset)
+                    .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i256>>();
+                return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
+                    &mut state.value,
+                    column,
+                    validity,
+                );
+            }
+            Some(DenseGroupPlaces::Indexed {
+                group_places,
+                group_ids,
+            }) if validity.is_none() => {
+                if let ColumnView::Column(buffer) = &column {
+                    let num_groups = group_places.len();
+                    let n = group_ids.len();
+                    let mut sums = [0i64; MAX_DENSE_GROUPS * 4];
+                    let mut hi_mismatch = 0u64;
+                    let mut abs_mask_lo = 0u64;
+                    for (idx, (&v, &g)) in
+                        buffer.as_slice().iter().zip(group_ids.iter()).enumerate()
+                    {
+                        let (lo, hm, al) = i256_fits_i64(v);
+                        let slot = ((g as usize) << 2) | (idx & 3);
+                        sums[slot] = sums[slot].wrapping_add(lo);
+                        hi_mismatch |= hm;
+                        abs_mask_lo |= al;
+                    }
+                    let max_excursion = (n as u128) * ((abs_mask_lo as u128) + 1);
+                    let safe = hi_mismatch == 0
+                        && max_excursion <= i64::MAX as u128
+                        && (!SHOULD_CHECK_OVERFLOW
+                            || group_places.iter().take(num_groups).all(|place| {
+                                let state = place
+                                    .next(offset)
+                                    .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i256>>();
+                                i256_within_i64_margin(i256::from_u64_array(state.value))
+                            }));
+                    if safe {
+                        for (g, place) in group_places.iter().enumerate().take(num_groups) {
+                            let b = g << 2;
+                            let delta = (sums[b] as i128 + sums[b + 1] as i128)
+                                + (sums[b + 2] as i128 + sums[b + 3] as i128);
+                            let state = place
+                                .next(offset)
+                                .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i256>>();
+                            let mut cur = i256::from_u64_array(state.value);
+                            cur += i256::from_i128_uncheck(delta);
+                            state.value = cur.to_u64_array();
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            Some(DenseGroupPlaces::Indexed { .. }) => {}
+            None => {
+                if let Some(single) = all_places_equal(places) {
+                    let state = single
+                        .next(offset)
+                        .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i256>>();
+                    return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
+                        &mut state.value,
+                        column,
+                        validity,
+                    );
+                }
+            }
+        }
+        decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i256>(places, offset, &column, validity)
+    }
+}
+
 impl<const SHOULD_CHECK_OVERFLOW: bool, T> UnaryState<DecimalType<T>, DecimalType<T>>
     for AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, T>
-where T: Decimal + std::ops::AddAssign
+where T: DecimalSumOps
 {
     type FunctionInfo = ();
 
@@ -548,14 +1963,9 @@ where T: Decimal + std::ops::AddAssign
 
     #[inline]
     fn add(&mut self, value: T, _function_info: &Self::FunctionInfo) -> Result<()> {
-        let mut sum = T::from_u64_array(self.value);
-        sum += value;
-
-        if SHOULD_CHECK_OVERFLOW && (sum > T::DECIMAL_MAX || sum < T::DECIMAL_MIN) {
-            return Err(decimal_sum_overflow(sum));
-        }
-
-        self.value = sum.to_u64_array();
+        let sum = T::from_u64_array(self.value);
+        let next = checked_decimal_add::<SHOULD_CHECK_OVERFLOW, T>(sum, value)?;
+        self.value = next.to_u64_array();
         Ok(())
     }
 
@@ -565,41 +1975,16 @@ where T: Decimal + std::ops::AddAssign
         validity: Option<&Bitmap>,
         _function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        let validity = validity.filter(|validity| validity.null_count() > 0);
-        let mut sum = T::from_u64_array(self.value);
-        let result: Result<()>;
-        with_column_view_iter!(DecimalType<T>, &column, |values| {
-            let mut add = |value: T| {
-                let mut next = sum;
-                next += value;
-                // Check every intermediate sum, even if later values would cancel it.
-                if SHOULD_CHECK_OVERFLOW && (next > T::DECIMAL_MAX || next < T::DECIMAL_MIN) {
-                    return Err(decimal_sum_overflow(next));
-                }
-                sum = next;
-                Ok(())
-            };
-            result = (|| {
-                match validity {
-                    Some(validity) => {
-                        for (value, valid) in values.zip(validity.iter()) {
-                            if valid {
-                                add(value)?;
-                            }
-                        }
-                    }
-                    None => {
-                        for value in values {
-                            add(value)?;
-                        }
-                    }
-                }
-                Ok(())
-            })();
-        });
-        // Like `add`, an overflow keeps the last sum that did not overflow.
-        self.value = sum.to_u64_array();
-        result
+        T::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(&mut self.value, column, validity)
+    }
+
+    fn add_keys(
+        states: AggregateStateSet<'_>,
+        column: ColumnView<DecimalType<T>>,
+        validity: Option<&Bitmap>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        T::add_keys_decimal::<SHOULD_CHECK_OVERFLOW>(states, column, validity)
     }
 
     fn merge(&mut self, rhs: &Self) -> Result<()> {
@@ -665,6 +2050,18 @@ fn decimal_sum_overflow<T: Decimal>(sum: T) -> ErrorCode {
     ErrorCode::Overflow(format!(
         "Decimal overflow: {:?} not in [{}, {}]",
         sum,
+        T::DECIMAL_MIN,
+        T::DECIMAL_MAX,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn decimal_sum_overflow_pair<T: Decimal>(lhs: T, rhs: T) -> ErrorCode {
+    ErrorCode::Overflow(format!(
+        "Decimal overflow: {:?} + {:?} not in [{}, {}]",
+        lhs,
+        rhs,
         T::DECIMAL_MIN,
         T::DECIMAL_MAX,
     ))
@@ -917,10 +2314,30 @@ impl SumBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use bumpalo::Bump;
+    use databend_common_expression::AggrStateLoc;
+    use databend_common_expression::AggregateHashTable;
+    use databend_common_expression::BlockEntry;
+    use databend_common_expression::Column;
+    use databend_common_expression::FromData;
+    use databend_common_expression::HashTableConfig;
+    use databend_common_expression::PayloadFlushState;
+    use databend_common_expression::ProbeState;
+    use databend_common_expression::ProjectedBlock;
+    use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
+    use databend_common_expression::types::DecimalColumn;
+    use databend_common_expression::types::DictColumn;
     use databend_common_expression::types::Float64Type;
+    use databend_common_expression::types::ForColumn;
     use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NarrowBuffer;
+    use databend_common_expression::types::UInt64Type;
+    use databend_common_expression::types::string::StringType;
 
     use super::*;
+    use crate::aggregates::AGGR_REGISTRY;
 
     #[test]
     fn numeric_batch_accumulation_order() -> Result<()> {
@@ -1007,6 +2424,455 @@ mod tests {
         )?;
         unchecked.add_batch(ColumnView::Const(2, 3), None, &())?;
         assert_eq!(i128::from_u64_array(unchecked.value), 13);
+        Ok(())
+    }
+
+    #[test]
+    fn decimal64_batch_fast_paths_and_overflow() -> Result<()> {
+        // Multi-chunk plain slice (> 4096 rows) with positive and negative values.
+        let values: Vec<i64> = (0..10_000i64)
+            .map(|i| if i % 3 == 0 { -i * 100 } else { i * 50 })
+            .collect();
+        let expected: i64 = values.iter().sum();
+        let mut state = AggregateDecimalSumState::<true, i64>::default();
+        state.add_batch(ColumnView::Column(values.clone().into()), None, &())?;
+        assert_eq!(i64::from_u64_array(state.value), expected);
+
+        // Validity bitmap.
+        let validity: Bitmap = (0..values.len()).map(|i| i % 5 != 0).collect();
+        let expected_valid: i64 = values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 5 != 0)
+            .map(|(_, &v)| v)
+            .sum();
+        let mut state_v = AggregateDecimalSumState::<true, i64>::default();
+        state_v.add_batch(ColumnView::Column(values.into()), Some(&validity), &())?;
+        assert_eq!(i64::from_u64_array(state_v.value), expected_valid);
+
+        // Dictionary encoded Decimal64.
+        let dict_vals = vec![100i64, 250, -50, 5000];
+        let dict_keys: Vec<u8> = (0..5000).map(|i| (i % 4) as u8).collect();
+        let dict_expected: i64 = dict_keys.iter().map(|&k| dict_vals[k as usize]).sum();
+        let dict_view = ColumnView::<DecimalType<i64>>::Encoded(EncodedView::Dict {
+            keys: NarrowBuffer::U8(dict_keys.into()),
+            values: dict_vals.into(),
+        });
+        let mut state_dict = AggregateDecimalSumState::<true, i64>::default();
+        state_dict.add_batch(dict_view, None, &())?;
+        assert_eq!(i64::from_u64_array(state_dict.value), dict_expected);
+
+        // FOR encoded Decimal64.
+        let size = DecimalSize::new_unchecked(15, 2);
+        let deltas: Vec<u16> = (0..4500u16).map(|i| i % 500).collect();
+        let for_expected: i64 = deltas.iter().map(|&d| 1000i64 + d as i64).sum();
+        let for_col = ForColumn::new(
+            DataType::Decimal(size),
+            1000,
+            499,
+            NarrowBuffer::U16(deltas.into()),
+        );
+        let mut state_for = AggregateDecimalSumState::<true, i64>::default();
+        state_for.add_batch(ColumnView::Encoded(EncodedView::For(for_col)), None, &())?;
+        assert_eq!(i64::from_u64_array(state_for.value), for_expected);
+
+        // Const fast path & overflow.
+        let mut state_const = AggregateDecimalSumState::<true, i64>::default();
+        state_const.add_batch(ColumnView::Const(1234, 1000), None, &())?;
+        assert_eq!(i64::from_u64_array(state_const.value), 1_234_000);
+
+        let max = i64::DECIMAL_MAX;
+        let mut ov = AggregateDecimalSumState::<true, i64>::default();
+        assert!(
+            ov.add_batch(ColumnView::Column(vec![max, 1, -1].into()), None, &())
+                .is_err()
+        );
+        assert_eq!(i64::from_u64_array(ov.value), max);
+
+        let min = i64::DECIMAL_MIN;
+        let mut under = AggregateDecimalSumState::<true, i64>::default();
+        assert!(
+            under
+                .add_batch(ColumnView::Column(vec![min, -1, 1].into()), None, &())
+                .is_err()
+        );
+        assert_eq!(i64::from_u64_array(under.value), min);
+        Ok(())
+    }
+
+    #[test]
+    fn decimal128_and_256_batch_wide_and_overflow() -> Result<()> {
+        // Decimal128 narrow (fits i64) + wide (> i64::MAX) + cancellation overflow.
+        let narrow: Vec<i128> = (0..5000i128).map(|i| i * 1_000_000 - 2_000_000).collect();
+        let expected_narrow: i128 = narrow.iter().sum();
+        let mut s128 = AggregateDecimalSumState::<true, i128>::default();
+        s128.add_batch(ColumnView::Column(narrow.into()), None, &())?;
+        assert_eq!(i128::from_u64_array(s128.value), expected_narrow);
+
+        let wide_val: i128 = 100_000_000_000_000_000_000_000i128; // 10^23 > i64::MAX
+        let wide = vec![wide_val, -wide_val / 2, wide_val * 3];
+        let mut s128_wide = AggregateDecimalSumState::<true, i128>::default();
+        s128_wide.add_batch(ColumnView::Column(wide.into()), None, &())?;
+        assert_eq!(
+            i128::from_u64_array(s128_wide.value),
+            wide_val + (-wide_val / 2) + wide_val * 3
+        );
+
+        // Two DECIMAL_MAX values would wrap raw i128 if not checked_add.
+        let mut s128_wrap = AggregateDecimalSumState::<true, i128>::default();
+        assert!(
+            s128_wrap
+                .add_batch(
+                    ColumnView::Column(vec![i128::DECIMAL_MAX, i128::DECIMAL_MAX].into()),
+                    None,
+                    &()
+                )
+                .is_err()
+        );
+        assert_eq!(i128::from_u64_array(s128_wrap.value), i128::DECIMAL_MAX);
+
+        // Decimal256 narrow fast path + wide + overflow.
+        let d256_narrow: Vec<i256> = (0..5000i64).map(|i| i256::from_i64(i * 10 - 500)).collect();
+        let expected_256: i128 = (0..5000i128).map(|i| i * 10 - 500).sum();
+        let mut s256 = AggregateDecimalSumState::<true, i256>::default();
+        s256.add_batch(ColumnView::Column(d256_narrow.into()), None, &())?;
+        assert_eq!(
+            i256::from_u64_array(s256.value),
+            i256::from_i128_uncheck(expected_256)
+        );
+
+        let mut s256_ov = AggregateDecimalSumState::<true, i256>::default();
+        assert!(
+            s256_ov
+                .add_batch(
+                    ColumnView::Column(vec![i256::DECIMAL_MAX, i256::ONE, i256::MINUS_ONE].into()),
+                    None,
+                    &()
+                )
+                .is_err()
+        );
+        assert_eq!(i256::from_u64_array(s256_ov.value), i256::DECIMAL_MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_and_int_add_keys_dense_and_overflow_exactness() -> Result<()> {
+        let loc = [AggrStateLoc::Custom(0, 0)];
+
+        for num_groups in [1usize, 2, 4, 16, 64] {
+            let n = 1024usize;
+            let mut states64: Vec<AggregateDecimalSumState<true, i64>> = (0..num_groups)
+                .map(|_| AggregateDecimalSumState::default())
+                .collect();
+            let group_places: Vec<StateAddr> = states64
+                .iter_mut()
+                .map(|s| {
+                    StateAddr::from((s as *mut AggregateDecimalSumState<true, i64>).cast::<u8>())
+                })
+                .collect();
+            let group_ids: Vec<u8> = (0..n).map(|i| (i % num_groups) as u8).collect();
+            let places: Vec<StateAddr> = group_ids
+                .iter()
+                .map(|&g| group_places[g as usize])
+                .collect();
+            let vals: Vec<i64> = (0..n as i64)
+                .map(|i| if i % 7 == 0 { -i * 10 } else { i * 100 + 1 })
+                .collect();
+            let dense = if num_groups == 1 {
+                Some(DenseGroupPlaces::Single(group_places[0]))
+            } else {
+                Some(DenseGroupPlaces::Indexed {
+                    group_places: &group_places,
+                    group_ids: &group_ids,
+                })
+            };
+            let state_set = AggregateStateSet::new_with_dense(&places, &loc, dense);
+            AggregateDecimalSumState::<true, i64>::add_keys(
+                state_set,
+                ColumnView::Column(vals.clone().into()),
+                None,
+                &(),
+            )?;
+
+            let mut expected = vec![0i64; num_groups];
+            for (i, &v) in vals.iter().enumerate() {
+                expected[i % num_groups] += v;
+            }
+            for g in 0..num_groups {
+                assert_eq!(i64::from_u64_array(states64[g].value), expected[g]);
+            }
+
+            // Same check for Decimal128 with validity bitmap.
+            let mut states128: Vec<AggregateDecimalSumState<true, i128>> = (0..num_groups)
+                .map(|_| AggregateDecimalSumState::default())
+                .collect();
+            let group_places128: Vec<StateAddr> = states128
+                .iter_mut()
+                .map(|s| {
+                    StateAddr::from((s as *mut AggregateDecimalSumState<true, i128>).cast::<u8>())
+                })
+                .collect();
+            let places128: Vec<StateAddr> = group_ids
+                .iter()
+                .map(|&g| group_places128[g as usize])
+                .collect();
+            let vals128: Vec<i128> = vals.iter().map(|&v| v as i128 * 1_000_000).collect();
+            let validity: Bitmap = (0..n).map(|i| i % 3 != 0).collect();
+            let dense128 = if num_groups == 1 {
+                Some(DenseGroupPlaces::Single(group_places128[0]))
+            } else {
+                Some(DenseGroupPlaces::Indexed {
+                    group_places: &group_places128,
+                    group_ids: &group_ids,
+                })
+            };
+            let state_set128 = AggregateStateSet::new_with_dense(&places128, &loc, dense128);
+            AggregateDecimalSumState::<true, i128>::add_keys(
+                state_set128,
+                ColumnView::Column(vals128.clone().into()),
+                Some(&validity),
+                &(),
+            )?;
+
+            let mut expected128 = vec![0i128; num_groups];
+            for (i, &v) in vals128.iter().enumerate() {
+                if i % 3 != 0 {
+                    expected128[i % num_groups] += v;
+                }
+            }
+            for g in 0..num_groups {
+                assert_eq!(i128::from_u64_array(states128[g].value), expected128[g]);
+            }
+        }
+
+        // Overflow inside ONE group of a 2-group dense batch must fall back cleanly without
+        // mutating states via the 4-lane stack buffer before row-by-row processing.
+        let mut states = [
+            AggregateDecimalSumState::<true, i64> {
+                value: (i64::DECIMAL_MAX - 5).to_u64_array(),
+            },
+            AggregateDecimalSumState::<true, i64> {
+                value: 100i64.to_u64_array(),
+            },
+        ];
+        let gp = [
+            StateAddr::from(
+                (&mut states[0] as *mut AggregateDecimalSumState<true, i64>).cast::<u8>(),
+            ),
+            StateAddr::from(
+                (&mut states[1] as *mut AggregateDecimalSumState<true, i64>).cast::<u8>(),
+            ),
+        ];
+        // Row 0: group 1 += 50 -> 150
+        // Row 1: group 0 += 5  -> DECIMAL_MAX
+        // Row 2: group 0 += 1  -> OVERFLOW!
+        // Row 3: group 0 += -1 -> never reached!
+        let gids = [1u8, 0, 0, 0];
+        let places = [gp[1], gp[0], gp[0], gp[0]];
+        let state_set = AggregateStateSet::new_with_dense(
+            &places,
+            &loc,
+            Some(DenseGroupPlaces::Indexed {
+                group_places: &gp,
+                group_ids: &gids,
+            }),
+        );
+        let err = AggregateDecimalSumState::<true, i64>::add_keys(
+            state_set,
+            ColumnView::Column(vec![50i64, 5, 1, -1].into()),
+            None,
+            &(),
+        );
+        assert!(err.is_err());
+        assert_eq!(i64::from_u64_array(states[0].value), i64::DECIMAL_MAX);
+        assert_eq!(i64::from_u64_array(states[1].value), 150);
+
+        // Integer grouped add_keys parity.
+        let mut int_states = [
+            AggregateNumberSumState::<Int64Type>::default(),
+            AggregateNumberSumState::<Int64Type>::default(),
+        ];
+        let igp = [
+            StateAddr::from(
+                (&mut int_states[0] as *mut AggregateNumberSumState<Int64Type>).cast::<u8>(),
+            ),
+            StateAddr::from(
+                (&mut int_states[1] as *mut AggregateNumberSumState<Int64Type>).cast::<u8>(),
+            ),
+        ];
+        let iplaces = [igp[0], igp[1], igp[0], igp[1], igp[0]];
+        let igids = [0u8, 1, 0, 1, 0];
+        let iset = AggregateStateSet::new_with_dense(
+            &iplaces,
+            &loc,
+            Some(DenseGroupPlaces::Indexed {
+                group_places: &igp,
+                group_ids: &igids,
+            }),
+        );
+        <AggregateNumberSumState<Int64Type> as UnaryState<Int64Type, Int64Type>>::add_keys(
+            iset,
+            ColumnView::Column(vec![10i64, 20, 30, 40, 50].into()),
+            None,
+            &(),
+        )?;
+        assert_eq!(int_states[0].value, 90);
+        assert_eq!(int_states[1].value, 60);
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_hashtable_dense_groups_and_null_only_group() -> Result<()> {
+        let dec64_size = DecimalSize::new_unchecked(15, 2);
+        let dec128_size = DecimalSize::new_unchecked(30, 4);
+        let dec64_ty = DataType::Decimal(dec64_size);
+        let dec128_ty = DataType::Decimal(dec128_size);
+        let nullable_dec64_ty = dec64_ty.clone().wrap_nullable();
+
+        let sum_d64 = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "sum",
+            params: &[],
+            args_type: std::slice::from_ref(&nullable_dec64_ty),
+            distinct: false,
+            order_by: &[],
+        })?;
+        let sum_d128 = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "sum",
+            params: &[],
+            args_type: std::slice::from_ref(&dec128_ty),
+            distinct: false,
+            order_by: &[],
+        })?;
+        let count_all = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "count",
+            params: &[],
+            args_type: &[],
+            distinct: false,
+            order_by: &[],
+        })?;
+
+        let mut ht = AggregateHashTable::new(
+            vec![DataType::String],
+            vec![sum_d64, sum_d128, count_all],
+            HashTableConfig::partial_aggregate(),
+            Arc::new(Bump::new()),
+        );
+        let mut probe = ProbeState::default();
+
+        // Batch 1: 4 groups ("A", "B", "C", "D") where "D" has ONLY NULL values in col0.
+        let n = 400usize;
+        let dict_keys = NarrowBuffer::U8((0..n).map(|i| (i % 4) as u8).collect());
+        let dict_vals = StringType::from_data(vec!["A", "B", "C", "D"]);
+        let group_entry = BlockEntry::Column(Column::Encoded(Box::new(
+            databend_common_expression::types::EncodedColumn::Dict(DictColumn::new(
+                dict_keys, dict_vals,
+            )),
+        )));
+        let col0_vals: Vec<i64> = (0..n as i64).map(|i| (i + 1) * 10).collect();
+        let col0_valid: Bitmap = (0..n).map(|i| i % 4 != 3).collect();
+        let col0_entry = BlockEntry::Column(
+            Column::Decimal(DecimalColumn::Decimal64(
+                col0_vals.clone().into(),
+                dec64_size,
+            ))
+            .wrap_nullable(Some(col0_valid)),
+        );
+        let col1_vals: Vec<i128> = (0..n as i128).map(|i| (i + 1) * 1_000_000).collect();
+        let col1_entry = BlockEntry::Column(Column::Decimal(DecimalColumn::Decimal128(
+            col1_vals.clone().into(),
+            dec128_size,
+        )));
+
+        let groups = [group_entry];
+        let p0 = [col0_entry];
+        let p1 = [col1_entry];
+        let p2: [BlockEntry; 0] = [];
+        let params = [
+            ProjectedBlock::from(&p0[..]),
+            ProjectedBlock::from(&p1[..]),
+            ProjectedBlock::from(&p2[..]),
+        ];
+        ht.add_groups(&mut probe, (&groups[..]).into(), &params, (&[]).into(), n)?;
+
+        // Batch 2: single group "A" only (must NOT touch group "D"'s null flag!).
+        let n2 = 50usize;
+        let g2 = [BlockEntry::Column(StringType::from_data(vec!["A"; n2]))];
+        let c0_2 = [BlockEntry::Column(
+            Column::Decimal(DecimalColumn::Decimal64(
+                vec![100i64; n2].into(),
+                dec64_size,
+            ))
+            .wrap_nullable(None),
+        )];
+        let c1_2 = [BlockEntry::Column(Column::Decimal(
+            DecimalColumn::Decimal128(vec![500i128; n2].into(), dec128_size),
+        ))];
+        let params2 = [
+            ProjectedBlock::from(&c0_2[..]),
+            ProjectedBlock::from(&c1_2[..]),
+            ProjectedBlock::from(&p2[..]),
+        ];
+        ht.add_groups(&mut probe, (&g2[..]).into(), &params2, (&[]).into(), n2)?;
+
+        let mut flush = PayloadFlushState::default();
+        let mut results = std::collections::HashMap::new();
+        for payload in ht.into_payloads() {
+            while let Some(block) = payload.merge_result(&mut flush)? {
+                let s0 = block.get_by_offset(0).to_column();
+                let s1 = block.get_by_offset(1).to_column();
+                let cnt = block.get_by_offset(2).to_column();
+                let grp = block.get_by_offset(3).to_column();
+                for r in 0..block.num_rows() {
+                    let ScalarRef::String(k) = grp.index(r).unwrap() else {
+                        unreachable!()
+                    };
+                    let v0 = match s0.index(r).unwrap() {
+                        ScalarRef::Null => None,
+                        ScalarRef::Decimal(
+                            databend_common_expression::types::DecimalScalar::Decimal64(v, _),
+                        ) => Some(v),
+                        other => panic!("unexpected s0: {other:?}"),
+                    };
+                    let ScalarRef::Decimal(
+                        databend_common_expression::types::DecimalScalar::Decimal128(v1, _),
+                    ) = s1.index(r).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    let ScalarRef::Number(databend_common_expression::types::NumberScalar::UInt64(
+                        c,
+                    )) = cnt.index(r).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    results.insert(k.to_string(), (v0, v1, c));
+                }
+            }
+        }
+
+        assert_eq!(results.len(), 4);
+        let expected_a0: i64 = (0..n as i64)
+            .filter(|i| i % 4 == 0)
+            .map(|i| (i + 1) * 10)
+            .sum::<i64>()
+            + 100 * n2 as i64;
+        let expected_a1: i128 = (0..n as i128)
+            .filter(|i| i % 4 == 0)
+            .map(|i| (i + 1) * 1_000_000)
+            .sum::<i128>()
+            + 500 * n2 as i128;
+        assert_eq!(
+            results["A"],
+            (Some(expected_a0), expected_a1, 100 + n2 as u64)
+        );
+        // Group "D" had only NULLs in col0 -> MUST stay NULL!
+        let expected_d1: i128 = (0..n as i128)
+            .filter(|i| i % 4 == 3)
+            .map(|i| (i + 1) * 1_000_000)
+            .sum();
+        assert_eq!(results["D"], (None, expected_d1, 100));
+        // Also check UInt64Type sum0 / number path compiles cleanly.
+        let _ = UInt64Type::data_type();
         Ok(())
     }
 }

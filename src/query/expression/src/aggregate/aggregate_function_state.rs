@@ -22,13 +22,18 @@ use crate::ColumnBuilder;
 use crate::types::DataType;
 use crate::types::binary::BinaryColumnBuilder;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateAddr(*mut u8);
 
 impl StateAddr {
     #[inline]
     pub fn null() -> StateAddr {
         Self(std::ptr::null_mut())
+    }
+
+    #[inline]
+    pub fn as_usize(self) -> usize {
+        self.0 as usize
     }
 
     #[inline]
