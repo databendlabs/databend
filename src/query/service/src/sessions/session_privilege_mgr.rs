@@ -122,13 +122,20 @@ impl<'a> SessionPrivilegeManagerImpl<'a> {
         &self,
         names: Vec<String>,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        // Sorted by name, see `get_all_available_roles`.
         let roles = self.get_all_available_roles().await?;
-        Ok(names.into_iter().partition(|name| {
+        Ok(Self::partition_available_roles(&roles, names))
+    }
+
+    fn partition_available_roles(
+        roles: &[RoleInfo],
+        names: Vec<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        // Sorted by name, see `get_all_available_roles`.
+        names.into_iter().partition(|name| {
             roles
                 .binary_search_by(|r| r.name.as_str().cmp(name))
                 .is_ok()
-        }))
+        })
     }
 
     #[async_backtrace::framed]
@@ -252,48 +259,34 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
 
     #[async_backtrace::framed]
     async fn get_all_effective_roles(&self) -> Result<Vec<RoleInfo>> {
-        let secondary_roles = self.session_ctx.get_secondary_roles();
+        let available = self.get_all_available_roles().await?;
+        let Some(secondary_roles) = self.session_ctx.get_secondary_roles() else {
+            // SET SECONDARY ROLES ALL, return all the available roles
+            return Ok(available);
+        };
 
-        // SET SECONDARY ROLES ALL, return all the available roles
-        if secondary_roles.is_none() {
-            let available_roles = self.get_all_available_roles().await?;
-            return Ok(available_roles);
-        }
-
-        // Expand a restricted selection only within the validated root's closure.
+        // Expand a restricted selection only within the validated available closure.
         // A second lookup by name could observe a different generation of the cache.
-        if let Some(auth) = self.get_auth_role()
-            && auth.expected_created_on.is_some()
+        // The current role is always included in the effective roles.
+        let current = self.select_current_role(&available);
+        if self
+            .get_auth_role()
+            .is_some_and(|auth| auth.name == current)
         {
-            let available = self.get_all_available_roles().await?;
-            let current = self.select_current_role(&available);
-            if current == auth.name {
-                return Ok(available);
-            }
-            let roles: HashMap<_, _> = available.into_iter().map(|r| (r.name.clone(), r)).collect();
-            let mut selected = secondary_roles.unwrap_or_default();
-            selected.retain(|name| roles.contains_key(name));
-            selected.push(current);
-            return Ok(find_all_related_roles(&roles, &selected));
+            return Ok(available);
         }
-
-        // the current role is always included in the effective roles.
-        self.ensure_current_role().await?;
-        let mut role_names = self
-            .get_current_role()
-            .map(|r| vec![r.name])
-            .unwrap_or_default();
+        let mut role_names = vec![current];
 
         // if secondary_roles is set to be Some([]), only return the current role and its related roles.
         // if the secondary_roles is set to be non-empty, return both current_role and the secondary_roles
         // and their related roles.
-        let secondary_roles = secondary_roles.unwrap_or_default();
         if !secondary_roles.is_empty() {
             // The list may come from the client (HTTP session state) or predate a revoke, so
             // only the roles still available to the session take effect. HTTP requests and,
             // before each query, MySQL sessions reload the user whose grants the available
             // roles start from: see `Session::reload_authed_user`.
-            let (available, unavailable) = self.split_available_roles(secondary_roles).await?;
+            let (selected, unavailable) =
+                Self::partition_available_roles(&available, secondary_roles);
             if !unavailable.is_empty() {
                 debug!(
                     "Ignored secondary roles not available to the session: user: {}, roles: {}",
@@ -303,14 +296,11 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
                     unavailable.join(","),
                 );
             }
-            role_names.extend(available);
+            role_names.extend(selected);
         }
 
-        // find their related roles as the final effective roles
-        let role_cache = RoleCacheManager::instance();
-        let tenant = self.session_ctx.get_current_tenant();
-        let effective_roles = role_cache.find_related_roles(&tenant, &role_names).await?;
-        Ok(effective_roles)
+        let roles: HashMap<_, _> = available.into_iter().map(|r| (r.name.clone(), r)).collect();
+        Ok(find_all_related_roles(&roles, &role_names))
     }
 
     async fn set_current_warehouse(&self, warehouse: Option<String>) -> Result<()> {
