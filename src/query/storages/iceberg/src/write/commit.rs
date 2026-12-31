@@ -161,21 +161,22 @@ pub(crate) async fn commit_fast_append(
     Ok((insert_rows, committed))
 }
 
-pub(crate) async fn commit_fast_append_with_retry<L, Fut>(
+async fn retry_append_on_conflict<L, LFut, C, CFut>(
     bound_table: &iceberg::table::Table,
-    committer: &dyn IcebergCommitBackend,
-    data_files: Vec<DataFile>,
     mut reload_latest: L,
+    mut try_commit: C,
 ) -> Result<(u64, iceberg::table::Table)>
 where
-    L: FnMut() -> Fut,
-    Fut: Future<Output = Result<iceberg::table::Table>>,
+    L: FnMut() -> LFut,
+    LFut: Future<Output = Result<iceberg::table::Table>>,
+    C: FnMut(iceberg::table::Table) -> CFut,
+    CFut: Future<Output = Result<(u64, iceberg::table::Table)>>,
 {
     let mut backoff_ms = INITIAL_APPEND_BACKOFF_MS;
     for attempt in 0..MAX_APPEND_COMMIT_ATTEMPTS {
         let latest_table = reload_latest().await?;
         verify_compatible_write_metadata(bound_table, &latest_table)?;
-        match commit_fast_append(latest_table, committer, data_files.clone()).await {
+        match try_commit(latest_table).await {
             Ok(res) => return Ok(res),
             Err(err)
                 if attempt + 1 < MAX_APPEND_COMMIT_ATTEMPTS
@@ -188,6 +189,22 @@ where
         }
     }
     unreachable!("bounded loop always returns on final attempt")
+}
+
+pub(crate) async fn commit_fast_append_with_retry<L, Fut>(
+    bound_table: &iceberg::table::Table,
+    committer: &dyn IcebergCommitBackend,
+    data_files: Vec<DataFile>,
+    reload_latest: L,
+) -> Result<(u64, iceberg::table::Table)>
+where
+    L: FnMut() -> Fut,
+    Fut: Future<Output = Result<iceberg::table::Table>>,
+{
+    retry_append_on_conflict(bound_table, reload_latest, |latest_table| {
+        commit_fast_append(latest_table, committer, data_files.clone())
+    })
+    .await
 }
 
 #[async_trait]
@@ -383,63 +400,59 @@ mod tests {
         );
     }
 
-    struct FlakyConflictCommitBackend {
-        failures_remaining: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait]
-    impl IcebergCommitBackend for FlakyConflictCommitBackend {
-        async fn commit_updates(
-            &self,
-            table: &iceberg::table::Table,
-            requirements: Vec<TableRequirement>,
-            updates: Vec<TableUpdate>,
-        ) -> Result<iceberg::table::Table> {
-            let prev = self
-                .failures_remaining
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            if prev > 0 {
-                return Err(ErrorCode::Internal(
-                    "Iceberg commit conflict on 'db.t': 409 Conflict".to_string(),
-                ));
-            }
-            crate::catalog::commit_client::apply_table_updates(table, &requirements, updates)
-        }
-    }
-
     #[tokio::test]
-    async fn test_commit_fast_append_with_retry_recovers_from_conflicts() {
-        use iceberg::spec::DataContentType;
-        use iceberg::spec::DataFileBuilder;
-        use iceberg::spec::DataFileFormat;
-        use iceberg::spec::Struct;
-
+    async fn test_retry_append_on_conflict_recovers_and_stops_on_non_retryable_errors() {
         let table = isolated_table();
-        let df = DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path("memory:///wh/db/t/data/append-1.parquet".to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(512)
-            .record_count(7)
-            .partition(Struct::empty())
-            .partition_spec_id(0)
-            .build()
-            .unwrap();
-
-        let backend = FlakyConflictCommitBackend {
-            failures_remaining: std::sync::atomic::AtomicUsize::new(2),
-        };
         let reloads = std::sync::atomic::AtomicUsize::new(0);
-        let (rows, committed) = commit_fast_append_with_retry(&table, &backend, vec![df], || {
-            reloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let t = table.clone();
-            async move { Ok(t) }
-        })
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let (rows, committed) = retry_append_on_conflict(
+            &table,
+            || {
+                reloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let t = table.clone();
+                async move { Ok(t) }
+            },
+            |latest| {
+                let idx = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if idx < 2 {
+                        Err(ErrorCode::Internal(
+                            "Iceberg commit conflict on 'db.t': 409 Conflict".to_string(),
+                        ))
+                    } else {
+                        Ok((7, latest))
+                    }
+                }
+            },
+        )
         .await
         .unwrap();
 
         assert_eq!(rows, 7);
         assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 3);
-        assert!(committed.metadata().current_snapshot_id().is_some());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(committed.metadata().uuid(), table.metadata().uuid());
+
+        // Non-conflict errors must fail closed on the first attempt without retrying.
+        let non_retry_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let err = retry_append_on_conflict(
+            &table,
+            || {
+                let t = table.clone();
+                async move { Ok(t) }
+            },
+            |_latest| {
+                non_retry_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Err(ErrorCode::StorageOther("permanent I/O failure")) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message().contains("permanent I/O failure"));
+        assert_eq!(
+            non_retry_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 }

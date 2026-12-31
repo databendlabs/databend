@@ -29,20 +29,26 @@
 //!    on each resulting `DataFile` manifest entry.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::Arc;
 
 use arrow_array::Array;
 use arrow_array::Int64Array;
 use arrow_array::LargeStringArray;
 use arrow_array::StringArray;
 use arrow_array::StringViewArray;
+use bytes::Bytes;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_parquet::decode_deletion_vector_v1_blob;
 use databend_common_storages_parquet::encode_deletion_vector_v1_blob;
 use futures::StreamExt;
+use futures::TryFutureExt;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use futures::stream;
 use iceberg::io::FileIO;
 use iceberg::io::FileRead;
@@ -55,8 +61,13 @@ use iceberg::spec::DataFile;
 use iceberg::spec::DataFileBuilder;
 use iceberg::spec::DataFileFormat;
 use iceberg::spec::Struct;
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::statistics::Statistics as ParquetColumnStats;
 use roaring::RoaringTreemap;
 use uuid::Uuid;
 
@@ -65,6 +76,7 @@ use super::position_delete::POS_DELETE_POS_FIELD_ID;
 use crate::meta::v3::resolve_manifest_entries_lineage;
 
 const MANIFEST_SCAN_CONCURRENCY: usize = 16;
+const LEGACY_POS_DELETE_BATCH_SIZE: usize = 8192;
 const PUFFIN_HEADER_MAGIC_LEN: u64 = 4;
 const PUFFIN_REFERENCED_DATA_FILE_PROP: &str = "referenced-data-file";
 const PUFFIN_CARDINALITY_PROP: &str = "cardinality";
@@ -90,6 +102,7 @@ struct ExistingPuffinDv {
 #[derive(Clone, Debug)]
 struct ExistingParquetPosDelete {
     path: String,
+    file_size_in_bytes: u64,
     spec_id: i32,
     partition: Struct,
     seq: i64,
@@ -351,72 +364,143 @@ type ScannedBaseDvState = (
     HashSet<SupersededDvKey>,
 );
 
-/// Reads an Iceberg v2 Parquet position-delete file (`(file_path, pos)`), merging any deleted row
-/// positions belonging to `data_file_map` (with `del_seq >= data_seq`) into `out_bitmaps` and
-/// returning `true` iff EVERY row in the Parquet delete file is now superseded by those new DVs.
+struct IcebergAsyncParquetReader<R> {
+    reader: R,
+    size: u64,
+}
+
+impl<R: FileRead + Send + Unpin> AsyncFileReader for IcebergAsyncParquetReader<R> {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        Box::pin(
+            self.reader
+                .read(range.start..range.end)
+                .map_err(|err| parquet::errors::ParquetError::External(Box::new(err))),
+        )
+    }
+
+    fn get_metadata(
+        &mut self,
+        _options: Option<&'_ ArrowReaderOptions>,
+    ) -> BoxFuture<'_, parquet::errors::Result<Arc<ParquetMetaData>>> {
+        Box::pin(async move {
+            let size = self.size;
+            let meta = ParquetMetaDataReader::new()
+                .load_and_finish(self, size)
+                .await?;
+            Ok(Arc::new(meta))
+        })
+    }
+}
+
+/// Streams projected `(file_path, pos)` row groups of an Iceberg v2 Parquet position-delete file
+/// via bounded byte-range requests (pruning non-overlapping row groups using `file_path` min/max
+/// statistics and skipping any optional v2 `row` payload column), merging deleted row positions
+/// belonging to `data_file_map` (`del_seq >= data_seq`) into `out_bitmaps` and returning `true`
+/// iff every row in the Parquet delete file is superseded by those new DVs.
 async fn read_parquet_position_delete_file(
     file_io: &FileIO,
     delete_path: &str,
+    known_file_size: u64,
     data_file_map: &HashMap<String, (i32, Struct, i64)>,
     del_seq: i64,
     out_bitmaps: &mut HashMap<String, RoaringTreemap>,
 ) -> Result<bool> {
-    let bytes = file_io
-        .new_input(delete_path)
-        .map_err(|e| {
-            ErrorCode::StorageOther(format!(
-                "Failed to open v2 position-delete file '{delete_path}': {e:?}"
-            ))
-        })?
-        .read()
-        .await
-        .map_err(|e| {
-            ErrorCode::StorageOther(format!(
-                "Failed to read v2 position-delete file '{delete_path}': {e:?}"
-            ))
-        })?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(|e| {
-        ErrorCode::ParquetFileInvalid(format!(
-            "Invalid v2 position-delete Parquet file '{delete_path}': {e}"
+    let input = file_io.new_input(delete_path).map_err(|e| {
+        ErrorCode::StorageOther(format!(
+            "Failed to open v2 position-delete file '{delete_path}': {e:?}"
         ))
     })?;
-    let arrow_schema = builder.schema();
-    let find_col = |target_id: i32, fallback_name: &str| -> Option<usize> {
-        arrow_schema
-            .fields()
+    let size = if known_file_size > 0 {
+        known_file_size
+    } else {
+        input
+            .metadata()
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!(
+                    "Failed to stat v2 position-delete file '{delete_path}': {e:?}"
+                ))
+            })?
+            .size
+    };
+    let reader = input.reader().await.map_err(|e| {
+        ErrorCode::StorageOther(format!(
+            "Failed to open range reader for v2 position-delete file '{delete_path}': {e:?}"
+        ))
+    })?;
+    let builder = ParquetRecordBatchStreamBuilder::new(IcebergAsyncParquetReader { reader, size })
+        .await
+        .map_err(|e| {
+            ErrorCode::ParquetFileInvalid(format!(
+                "Invalid v2 position-delete Parquet file '{delete_path}': {e}"
+            ))
+        })?;
+
+    let parquet_schema = builder.parquet_schema();
+    let find_leaf = |target_id: i32, fallback_name: &str| -> Option<usize> {
+        parquet_schema
+            .columns()
             .iter()
-            .position(|f| {
-                f.metadata()
-                    .get(PARQUET_FIELD_ID_META_KEY)
-                    .and_then(|v| v.parse::<i32>().ok())
-                    == Some(target_id)
+            .position(|col| {
+                let info = col.self_type().get_basic_info();
+                col.path().parts().len() == 1 && info.has_id() && info.id() == target_id
             })
             .or_else(|| {
-                arrow_schema
-                    .fields()
-                    .iter()
-                    .position(|f| f.name().eq_ignore_ascii_case(fallback_name))
+                parquet_schema.columns().iter().position(|col| {
+                    col.path().parts().len() == 1
+                        && col.path().parts()[0].eq_ignore_ascii_case(fallback_name)
+                })
             })
     };
-    let path_idx = find_col(POS_DELETE_FILE_PATH_FIELD_ID, "file_path").ok_or_else(|| {
+    let path_leaf = find_leaf(POS_DELETE_FILE_PATH_FIELD_ID, "file_path").ok_or_else(|| {
         ErrorCode::ParquetFileInvalid(format!(
             "Missing `file_path` column in v2 position-delete file '{delete_path}'"
         ))
     })?;
-    let pos_idx = find_col(POS_DELETE_POS_FIELD_ID, "pos").ok_or_else(|| {
+    let pos_leaf = find_leaf(POS_DELETE_POS_FIELD_ID, "pos").ok_or_else(|| {
         ErrorCode::ParquetFileInvalid(format!(
             "Missing `pos` column in v2 position-delete file '{delete_path}'"
         ))
     })?;
 
-    let reader = builder.build().map_err(|e| {
-        ErrorCode::ParquetFileInvalid(format!(
-            "Failed to build reader for v2 position-delete file '{delete_path}': {e}"
-        ))
-    })?;
-
+    let mutated_paths: BTreeSet<&[u8]> = data_file_map.keys().map(String::as_bytes).collect();
     let mut all_rows_covered = true;
-    for batch_res in reader {
+    let mut selected_rgs = Vec::with_capacity(builder.metadata().num_row_groups());
+    for (rg_idx, rg) in builder.metadata().row_groups().iter().enumerate() {
+        if rg.num_rows() <= 0 {
+            continue;
+        }
+        if let Some(col_stats) = rg.column(path_leaf).statistics()
+            && !col_stats.is_min_max_deprecated()
+            && let ParquetColumnStats::ByteArray(stats) = col_stats
+            && let (Some(min), Some(max)) = (stats.min_bytes_opt(), stats.max_bytes_opt())
+            && (min > max || mutated_paths.range(min..=max).next().is_none())
+        {
+            if col_stats.null_count_opt() != Some(rg.num_rows() as u64) {
+                all_rows_covered = false;
+            }
+            continue;
+        }
+        selected_rgs.push(rg_idx);
+    }
+    if selected_rgs.is_empty() {
+        return Ok(all_rows_covered);
+    }
+
+    let projection = ProjectionMask::leaves(parquet_schema, [path_leaf, pos_leaf]);
+    let (path_idx, pos_idx) = if path_leaf < pos_leaf { (0, 1) } else { (1, 0) };
+    let mut stream = builder
+        .with_row_groups(selected_rgs)
+        .with_projection(projection)
+        .with_batch_size(LEGACY_POS_DELETE_BATCH_SIZE)
+        .build()
+        .map_err(|e| {
+            ErrorCode::ParquetFileInvalid(format!(
+                "Failed to build stream for v2 position-delete file '{delete_path}': {e}"
+            ))
+        })?;
+
+    while let Some(batch_res) = stream.next().await {
         let batch = batch_res.map_err(|e| {
             ErrorCode::ParquetFileInvalid(format!(
                 "Failed to decode v2 position-delete batch '{delete_path}': {e}"
@@ -556,6 +640,7 @@ async fn scan_partitions_and_existing_dvs(
                 DataContentType::PositionDeletes if df.file_format() == DataFileFormat::Parquet => {
                     candidate_parquet_pos_dels.push(ExistingParquetPosDelete {
                         path: df.file_path().to_string(),
+                        file_size_in_bytes: df.file_size_in_bytes(),
                         spec_id,
                         partition: df.partition().clone(),
                         seq: entry_seq,
@@ -585,6 +670,7 @@ async fn scan_partitions_and_existing_dvs(
         let all_rows_covered = read_parquet_position_delete_file(
             table.file_io(),
             &pos_del.path,
+            pos_del.file_size_in_bytes,
             &data_file_map,
             pos_del.seq,
             &mut legacy_pos_by_data_file,
@@ -699,21 +785,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_parquet_position_delete_file_merges_v2_positions_and_detects_full_coverage()
-    {
-        use std::sync::Arc;
-
+    async fn test_read_parquet_position_delete_file_streams_projected_row_groups_and_detects_coverage()
+     {
         use arrow_array::RecordBatch;
         use arrow_schema::DataType as ArrowDataType;
         use arrow_schema::Field as ArrowField;
         use arrow_schema::Schema as ArrowSchema;
         use parquet::arrow::ArrowWriter;
+        use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+        use parquet::file::properties::WriterProperties;
 
         let file_io = FileIOBuilder::new("memory").build().unwrap();
         let pos_del_path = "memory:///wh/db/t/data/legacy-v2-pos-del.parquet";
         let f1 = "memory:///wh/db/t/data/f1.parquet";
         let f2 = "memory:///wh/db/t/data/f2.parquet";
 
+        // Multi-row-group legacy v2 position-delete file (max_row_group_size = 2 -> RG0 has `f1`,
+        // RG1 has `f2`) plus an extra `row` payload column that projection must skip.
         let schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("file_path", ArrowDataType::Utf8, false).with_metadata(HashMap::from(
                 [(
@@ -725,18 +813,24 @@ mod tests {
                 PARQUET_FIELD_ID_META_KEY.to_string(),
                 POS_DELETE_POS_FIELD_ID.to_string(),
             )])),
+            ArrowField::new("row", ArrowDataType::Utf8, true),
         ]));
         let batch = RecordBatch::try_new(schema.clone(), vec![
             Arc::new(StringArray::from(vec![f1, f1, f2])),
             Arc::new(Int64Array::from(vec![1, 4, 2])),
+            Arc::new(StringArray::from(vec![Some("r1"), Some("r4"), Some("r2")])),
         ])
         .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
         let mut buf = Vec::new();
         {
-            let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
             writer.write(&batch).unwrap();
             writer.close().unwrap();
         }
+        let file_len = buf.len() as u64;
         file_io
             .new_output(pos_del_path)
             .unwrap()
@@ -744,12 +838,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Only `f1` is being mutated: `f1` gets {1, 4}, and `all_rows_covered` is false because `f2` remains.
+        // Only `f1` is being mutated: RG1 (`f2`) is pruned by min/max stats and marks
+        // `all_rows_covered = false` without decoding RG1; `f1` gets {1, 4}.
         let partial_map = HashMap::from([(f1.to_string(), (0, Struct::empty(), 1_i64))]);
         let mut partial_out = HashMap::new();
         let partial_covered = read_parquet_position_delete_file(
             &file_io,
             pos_del_path,
+            file_len,
             &partial_map,
             2,
             &mut partial_out,
@@ -767,10 +863,16 @@ mod tests {
             (f2.to_string(), (0, Struct::empty(), 1_i64)),
         ]);
         let mut full_out = HashMap::new();
-        let full_covered =
-            read_parquet_position_delete_file(&file_io, pos_del_path, &full_map, 2, &mut full_out)
-                .await
-                .unwrap();
+        let full_covered = read_parquet_position_delete_file(
+            &file_io,
+            pos_del_path,
+            0,
+            &full_map,
+            2,
+            &mut full_out,
+        )
+        .await
+        .unwrap();
         assert!(full_covered);
         assert_eq!(full_out[f2].iter().collect::<Vec<u64>>(), vec![2_u64]);
     }
