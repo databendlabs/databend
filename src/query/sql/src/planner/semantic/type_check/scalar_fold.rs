@@ -976,6 +976,31 @@ where A: TypeCheckAdapter
             )
             .collect::<Vec<_>>();
 
+        if folded_args.len() == 2 {
+            let pin =
+                BUILTIN_FUNCTIONS
+                    .family(func_name)
+                    .preserve_column_casts(&params, &call.id, [
+                        &folded_args[0].data_type,
+                        &folded_args[1].data_type,
+                    ]);
+            if pin != [false, false] {
+                let [left, right] = <[BoundScalar; 2]>::try_from(folded_args).ok().unwrap();
+                folded_args = vec![
+                    if pin[0] {
+                        self.pin_checked_arg(&call.args[0], left, &arg_facts[0])
+                    } else {
+                        left
+                    },
+                    if pin[1] {
+                        self.pin_checked_arg(&call.args[1], right, &arg_facts[1])
+                    } else {
+                        right
+                    },
+                ];
+            }
+        }
+
         // reorder
         if func_name == "eq"
             && folded_args.len() == 2
@@ -1009,6 +1034,29 @@ where A: TypeCheckAdapter
             data_type: return_type,
             facts,
         })
+    }
+
+    /// Materialize the cast that selected this overload so later constant or
+    /// cast substitutions cannot flip the call to a competing overload.
+    fn pin_checked_arg(
+        &self,
+        checked_arg: &EExpr<usize>,
+        arg: BoundScalar,
+        facts: &ArgFacts,
+    ) -> BoundScalar {
+        let dest_type = checked_arg.data_type().clone();
+        if dest_type == arg.data_type {
+            return arg;
+        }
+        let span = checked_arg.span().or(arg.scalar.span());
+        if let Some(value) = &facts.constant
+            && arg.facts.evaluable
+            && self.may_fold(FoldStep::ConstantCast)
+        {
+            return Self::folded_constant_of_type(span, value.clone(), dest_type);
+        }
+        let is_try = matches!(checked_arg, EExpr::Cast(cast) if cast.is_try);
+        self.bound_cast(span, is_try, arg, dest_type)
     }
 
     /// The branch an `if` call always yields. A constant branch is typed as

@@ -1123,6 +1123,21 @@ mod tests {
         assert_eq!(bind(&registry), Some(1));
         registry.register_preserve_column("f");
         assert_eq!(bind(&registry), Some(0));
+        registry.register_aliases("missing_target", &["dangling_alias"]);
+        assert!(registry.family("dangling_alias").is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a canonical function name")]
+    fn test_preserve_column_rejects_non_canonical_name() {
+        let mut registry = FunctionRegistry::empty();
+        registry.register_1_arg_core::<BooleanType, BooleanType, _, _>(
+            "f",
+            |_, _| FunctionDomain::Full,
+            |_, _| crate::Value::Scalar(true),
+        );
+        registry.register_aliases("f", &["f_alias"]);
+        registry.register_preserve_column("f_alias");
     }
 
     #[test]

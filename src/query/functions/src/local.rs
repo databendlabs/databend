@@ -74,7 +74,7 @@ impl LocalFunction {
         self.family.get_or_init(|| {
             let family = BUILTIN_FUNCTIONS.family(self.name);
             assert!(
-                BUILTIN_FUNCTIONS.contains(family.name()),
+                !family.is_empty(),
                 "function `{}` does not exist",
                 self.name
             );

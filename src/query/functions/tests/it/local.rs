@@ -129,6 +129,8 @@ fn assert_checks_as_check_function(function: &LocalFunction, params: &[Scalar], 
     }
 }
 
+/// Parity with `check_function` for the temporary `preserve_column` debt in
+/// `check_binary_overload_conflicts`; remove entries as those overloads are fixed.
 #[test]
 fn test_binary_overload_preferences() {
     let index = DataType::Number(NumberDataType::UInt8).wrap_nullable();
@@ -190,7 +192,7 @@ fn test_binary_overload_preferences() {
                     both.args[1].data_type(),
                     &DataType::Number(NumberDataType::Float64)
                 );
-                assert_eq!(mixed.generics, [decimal.clone()]);
+                assert_eq!(mixed.generics, std::slice::from_ref(&decimal));
                 assert_eq!(mixed.return_type, DataType::Boolean);
             }
             "get" => assert_eq!(mixed.return_type, DataType::Null),

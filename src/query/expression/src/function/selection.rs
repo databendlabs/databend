@@ -81,6 +81,11 @@ impl FunctionRegistry {
     /// For competing binary overloads, prefer not casting the sole column-dependent
     /// operand. This is a property of the family, not of an individual overload.
     pub fn register_preserve_column(&mut self, name: &str) {
+        assert!(
+            (self.funcs.contains_key(name) || self.factories.contains_key(name))
+                && !self.aliases.contains_key(name),
+            "`{name}` is not a canonical function name"
+        );
         self.preserve_column.insert(name.to_owned());
     }
 
@@ -140,6 +145,10 @@ fn normalized_name(name: &str) -> Cow<'_, str> {
 impl<'a> FunctionFamily<'a> {
     pub fn name(&self) -> &'a str {
         self.name
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.builtins.is_empty() && self.factories.is_empty()
     }
 
     /// Merge registrations before invoking factories. Peeking at a later
@@ -265,7 +274,7 @@ impl<'a> FunctionFamily<'a> {
         types: impl ExactSizeIterator<Item = &'t DataType> + Clone,
         shape: impl Fn(usize) -> Result<ArgumentShape>,
     ) -> Result<ResolvedFunction> {
-        if self.builtins.is_empty() && self.factories.is_empty() {
+        if self.is_empty() {
             return Err(ErrorCode::UnknownFunction(format!(
                 "function `{}` does not exist",
                 self.name
@@ -342,6 +351,47 @@ impl<'a> FunctionFamily<'a> {
             function,
             signature: checked,
         })
+    }
+
+    /// Which operands of a bound binary call need explicit casts so later
+    /// constant or cast substitutions cannot switch it to another overload.
+    pub fn preserve_column_casts(
+        &self,
+        params: &[Scalar],
+        chosen: &FunctionID,
+        types: [&DataType; 2],
+    ) -> [bool; 2] {
+        if !self.preserve_column {
+            return [false, false];
+        }
+        let mut matches = self
+            .iter_candidates(params, types.into_iter())
+            .filter_map(|c| {
+                let sig = try_check_function(
+                    types.into_iter(),
+                    &c.1.signature,
+                    self.auto_cast,
+                    self.dynamic_cast,
+                    self.registry,
+                )?;
+                Some((c.0 == *chosen, sig.arg_casts))
+            });
+        let Some((is_first, casts)) = matches.next() else {
+            return [false, false];
+        };
+        if !is_first {
+            return [true, true];
+        }
+        if casts.iter().all(|cast| cast.dest_type.is_none()) {
+            return [false, false];
+        }
+        let mut pin = [false, false];
+        for (_, other) in matches {
+            for i in 0..2 {
+                pin[i] |= casts[i].dest_type.is_some() && other[i].dest_type.is_none();
+            }
+        }
+        pin
     }
 }
 

@@ -2160,6 +2160,7 @@ mod tests {
         assert!(!sleep.depends_on_other_rows());
     }
 
+    /// Parity with `as_expr()` while `minus` still uses `preserve_column`.
     #[test]
     fn test_column_sensitive_call_matches_lowering() -> Result<()> {
         let byte = DataType::Number(NumberDataType::UInt8).wrap_nullable();
