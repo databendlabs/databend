@@ -156,10 +156,8 @@ pub fn default_search_ef(limit: usize) -> usize {
     limit.saturating_mul(2).max(MIN_DEFAULT_SEARCH_EF)
 }
 
-/// The graph search for a filter that passes `passing` of the `points` of the
-/// graph: ACORN when it passes at most `max_selectivity` of them, sweeping when it
-/// passes more, the plain search when it passes all. NULL rows are not points:
-/// they are not linked in the graph.
+/// Picks the graph search algorithm for `passing` of `points` non-NULL rows:
+/// ACORN at or below `max_selectivity`, sweeping below 1.0, plain HNSW otherwise.
 pub fn filtered_graph_algorithm(
     passing: usize,
     points: usize,
@@ -316,12 +314,8 @@ impl HNSWIndex {
         }
     }
 
-    /// [`Self::search_with_ef`] with the given search algorithm, on `rows` from
-    /// `valid_rows`, which pass no NULL row. The search returns rows of `rows` only;
-    /// sweeping also scores rejected rows, which NULL rows never are: they are not
-    /// in the graph. The other searches start from the first rows of `rows` when no
-    /// entry point of the graph passes it, as a NULL row there would be scored by
-    /// its placeholder vector.
+    /// [`Self::search_with_ef`] with `algorithm` on non-NULL `rows` from `valid_rows`.
+    /// Sweeping may score rejected graph points, never NULL rows (which are not linked).
     fn search_valid_rows(
         &self,
         limit: usize,
@@ -773,11 +767,7 @@ mod tests {
         let index = HNSWIndex::open(DistanceType::L2, 4, vectors.len(), &components, None)?;
         let query = [0.0; 4];
 
-        // Rows 5, 7, 9, ... pass: odd rows from 5. On a line, the graph links a row
-        // mostly to its adjacent rows, which the filter rejects: the plain filtered
-        // search cannot leave its entry point, while ACORN and sweeping cross the
-        // rejected rows. 14 of 32 rows pass, so `search_with_ef` would sweep: the
-        // algorithm is given.
+        // Odd rows >= 5 pass: ACORN and sweeping cross rejected neighbors on a line.
         let filter: Bitmap = (0..vectors.len()).map(|i| i % 2 == 1 && i >= 5).collect();
         let search = |algorithm| {
             index.search_with_algorithm(
@@ -1139,9 +1129,6 @@ mod tests {
         Ok(())
     }
 
-    /// A filter that passes half the rows: the plain filtered search gets stuck,
-    /// sweeping finds at least as many of the nearest passing rows, and
-    /// `search_with_ef` picks it.
     #[test]
     fn test_sweeping_search_recall_with_dense_filter() -> Result<()> {
         use rand::Rng as _;
@@ -1192,7 +1179,6 @@ mod tests {
         };
         let sweeping = recall(Some(SearchAlgorithm::Sweeping), ef)?;
         let plain = recall(Some(SearchAlgorithm::Hnsw), ef)?;
-        // An absolute floor too: a regression could still tie the plain search.
         assert!(sweeping >= 0.9, "sweeping recall {sweeping} < 0.9");
         assert!(
             sweeping >= plain,
@@ -1203,10 +1189,6 @@ mod tests {
         Ok(())
     }
 
-    /// The query sits in a tight ball of rejected rows, far from every passing row:
-    /// sweeping spends its budget before it finds a passing row, and the plain
-    /// filtered search completes it. The result holds passing rows only, each once,
-    /// at most `limit`, and finds at least what the plain search finds.
     #[test]
     fn test_sweeping_falls_back_when_its_budget_is_spent() -> Result<()> {
         use rand::Rng as _;

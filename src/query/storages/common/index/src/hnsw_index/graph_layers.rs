@@ -44,44 +44,31 @@ pub type FilteredPoints<'a> = dyn Fn(usize) -> Vec<PointOffsetType> + 'a;
 /// How many [`FilteredPoints`] to start from, per `ef`.
 const SEEDS_PER_EF: usize = 2;
 
-/// Sweeping scores at most `ef` plus this many rejected points per passing point it
-/// scores; past that, the plain filtered search completes it.
-///
-/// A filter unrelated to the vectors that passes more than `ACORN_MAX_SELECTIVITY`
-/// of the rows scores about 1.5 rejected points per passing one, so it never spends
-/// the budget. A filter that rejects the region around the query would have sweeping
-/// score that whole region: the budget bounds it. On Cohere with such a filter, 8
-/// keeps most of the recall of an unbounded sweep (0.915 vs 0.924, 0.902 at 2) for
-/// 1.5 times the scores of the plain search (2.1 unbounded).
+/// Max rejected points scored per passing point (plus `ef`) before sweeping falls
+/// back to the plain filtered search. Bounds traversal when the query sits in a
+/// rejected region.
 const SWEEPING_REJECTED_PER_PASSING: usize = 8;
 
 /// Result of [`GraphLayersBase::search_on_level_sweeping`].
 #[derive(Debug)]
 pub enum SweepOutcome {
-    /// Converged without exhausting the rejected-point budget.
     Finished(FixedLengthPriorityQueue<ScoredPointOffset>),
-    /// Stopped early after exhausting the rejected-point budget.
     BudgetSpent(FixedLengthPriorityQueue<ScoredPointOffset>),
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Sweeping searches of this thread that spent their budget and fell back to the
-    /// plain filtered search: tests check they reach that path.
+    /// Per-thread count of sweeping budget fallbacks, for tests.
     pub(crate) static SWEEPING_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SearchAlgorithm {
-    /// Classic HNSW; with a filter, rejected points are skipped, so a filter that
-    /// rejects many points cuts the graph apart.
+    /// Classic HNSW; skips rejected points.
     Hnsw,
-    /// For a filter that rejects most points: also explores the links of the
-    /// rejected points, two hops deep.
+    /// Sparse filters: also expands 2-hop neighbors through rejected points.
     Acorn,
-    /// For a filter that passes most points: rejected points are scored and
-    /// expanded as usual, but never returned. Weaviate's `sweeping` strategy;
-    /// hnswlib filters the same way.
+    /// Dense filters: scores and expands rejected points without returning them.
     Sweeping,
 }
 
@@ -309,12 +296,9 @@ pub trait GraphLayersBase {
         Ok(search_context.nearest)
     }
 
-    /// [`GraphLayersBase::search_on_level`] for [`SearchAlgorithm::Sweeping`]:
-    /// only passing points are kept and count toward `ef`. Stops, as hnswlib
-    /// does, once it holds `ef` of them and no candidate is nearer than the
-    /// farthest. Stops early with [`SweepOutcome::BudgetSpent`] once it scores
-    /// more than `ef` plus [`SWEEPING_REJECTED_PER_PASSING`] rejected points
-    /// per passing one.
+    /// Level search for [`SearchAlgorithm::Sweeping`]: scores and expands rejected
+    /// points, keeps only passing ones toward `ef`, and returns
+    /// [`SweepOutcome::BudgetSpent`] if rejected scores exceed the budget.
     fn search_on_level_sweeping(
         &self,
         level_entries: &[ScoredPointOffset],
@@ -328,8 +312,7 @@ pub trait GraphLayersBase {
         let passes = |point_id: PointOffsetType| {
             filter.is_none_or(|filter| filter.get_bit(point_id as usize))
         };
-        // The score a point must beat to matter: the farthest of `ef` passing
-        // points, none while there are fewer.
+        // Farthest of `ef` passing points, or `None` while fewer than `ef`.
         let bound = |nearest: &FixedLengthPriorityQueue<ScoredPointOffset>| {
             (nearest.len() >= ef)
                 .then(|| nearest.top().map(|point| point.score))
@@ -536,8 +519,7 @@ impl GraphLayers {
         None
     }
 
-    /// The level-0 entries of a search with `points_scorer`: its entry point,
-    /// descended greedily, or seeds; `None` when nothing passes.
+    /// Level-0 entry points for `points_scorer` (greedy descent or seeds), or `None`.
     fn level_entries(
         &self,
         points_scorer: &mut FilteredScorer,
@@ -566,11 +548,8 @@ impl GraphLayers {
         }))
     }
 
-    /// The `top` nearest passing points by sweeping. When sweeping spends its
-    /// budget of rejected points, the filter rejects the region of the query:
-    /// the plain filtered search, from a passing entry point, completes what it
-    /// found. The result then holds the nearest points of both: every point of
-    /// the plain result stays unless `top` nearer points push it out.
+    /// Sweeping search for the `top` nearest passing points. If the rejected-point
+    /// budget is spent, completes with a plain filtered search and merges both.
     fn search_sweeping(
         &self,
         top: usize,
@@ -581,8 +560,7 @@ impl GraphLayers {
         is_stopped: &AtomicBool,
     ) -> Result<Vec<ScoredPointOffset>> {
         let seeds_num = SEEDS_PER_EF * ef;
-        // Sweeping descends through rejected points too, so it starts from the top
-        // entry point of the graph even if the filter rejects it.
+        // Descend from the top entry point even if the filter rejects it.
         let mut unfiltered = points_scorer.unfiltered();
         let Some(entries) = self.level_entries(
             &mut unfiltered,
@@ -692,8 +670,8 @@ impl GraphLayers {
     }
 }
 
-/// The `top` nearest of two searches, best first, each point once.
-/// Both inputs must come from the same scorer so equal `idx` carries equal `score`.
+/// Merges two searches into the `top` nearest points, deduplicated by `idx`.
+/// Assumes equal `idx` carries equal `score`.
 fn merge_nearest(
     left: impl IntoIterator<Item = ScoredPointOffset>,
     right: impl IntoIterator<Item = ScoredPointOffset>,
@@ -712,7 +690,6 @@ mod tests {
 
     use super::*;
 
-    /// Best first, each point once (same `idx` shares one score), at most `top`.
     #[test]
     fn test_merge_nearest() {
         let point = |idx, score| ScoredPointOffset { idx, score };
