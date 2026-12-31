@@ -35,9 +35,9 @@ use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::BlockReader;
 use crate::io::VirtualColumnReader;
-use crate::operations::read::build_fuse_source_pipeline;
 use crate::operations::read::fuse_source::build_fuse_partitions_source_pipeline;
 use crate::operations::read::fuse_source::build_fuse_read_transform_pipeline;
+use crate::operations::read::fuse_source::build_fuse_source_pipeline_with_part_transform;
 
 type FuseDataReaders = (Arc<BlockReader>, Arc<Option<VirtualColumnReader>>);
 
@@ -226,6 +226,32 @@ impl FuseTable {
         )
     }
 
+    /// Like [`Self::do_read_data`], but lets the caller insert a transform on the
+    /// `BlockPartitionMeta` stream before block I/O and Parquet deserialization.
+    pub fn do_read_data_with_part_transform<F>(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+        pipeline: &mut Pipeline,
+        policy: CachePolicy,
+        add_part_transform: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut Pipeline) -> Result<()>,
+    {
+        let max_threads = ctx.get_settings().get_max_threads()? as usize;
+        let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
+        self.do_read_data_with_part_transform_and_parallelism(
+            ctx,
+            plan,
+            pipeline,
+            policy,
+            max_threads,
+            max_io_requests,
+            add_part_transform,
+        )
+    }
+
     pub(crate) fn do_read_data_with_parallelism(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -235,6 +261,31 @@ impl FuseTable {
         max_threads: usize,
         max_io_requests: usize,
     ) -> Result<()> {
+        self.do_read_data_with_part_transform_and_parallelism(
+            ctx,
+            plan,
+            pipeline,
+            policy,
+            max_threads,
+            max_io_requests,
+            |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn do_read_data_with_part_transform_and_parallelism<F>(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+        pipeline: &mut Pipeline,
+        policy: CachePolicy,
+        max_threads: usize,
+        max_io_requests: usize,
+        add_part_transform: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut Pipeline) -> Result<()>,
+    {
         let snapshot_loc = plan.statistics.snapshot.clone();
         let mut lazy_init_segments = Vec::with_capacity(plan.parts.len());
 
@@ -306,7 +357,7 @@ impl FuseTable {
         };
 
         let table_schema = self.schema_with_stream();
-        build_fuse_source_pipeline(
+        build_fuse_source_pipeline_with_part_transform(
             ctx.clone(),
             self.storage_format,
             table_schema,
@@ -317,6 +368,7 @@ impl FuseTable {
             max_io_requests,
             virtual_reader,
             rx,
+            add_part_transform,
         )?;
 
         Ok(())

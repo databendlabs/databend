@@ -122,6 +122,7 @@ pub use physical_sort::Sort;
 pub use physical_sort::SortStep;
 pub use physical_spatial_join::PhysicalSpatialJoin;
 pub use physical_table_scan::TableScan;
+pub(crate) use physical_table_scan::build_scan_output_pipeline;
 pub use physical_table_write_prepare::TableWritePrepare;
 pub use physical_top_n::FinalTopNPlan;
 pub use physical_top_n::PartialTopNPlan;

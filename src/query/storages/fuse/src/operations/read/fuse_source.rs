@@ -57,12 +57,44 @@ pub fn build_fuse_source_pipeline(
     table_schema: Arc<TableSchema>,
     pipeline: &mut Pipeline,
     block_reader: Arc<BlockReader>,
+    max_threads: usize,
+    plan: &DataSourcePlan,
+    max_io_requests: usize,
+    virtual_reader: Arc<Option<VirtualColumnReader>>,
+    receiver: Option<Receiver<Result<PartInfoPtr>>>,
+) -> Result<()> {
+    build_fuse_source_pipeline_with_part_transform(
+        ctx,
+        storage_format,
+        table_schema,
+        pipeline,
+        block_reader,
+        max_threads,
+        plan,
+        max_io_requests,
+        virtual_reader,
+        receiver,
+        |_| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_fuse_source_pipeline_with_part_transform<F>(
+    ctx: Arc<dyn TableContext>,
+    storage_format: FuseStorageFormat,
+    table_schema: Arc<TableSchema>,
+    pipeline: &mut Pipeline,
+    block_reader: Arc<BlockReader>,
     mut max_threads: usize,
     plan: &DataSourcePlan,
     mut max_io_requests: usize,
     virtual_reader: Arc<Option<VirtualColumnReader>>,
     receiver: Option<Receiver<Result<PartInfoPtr>>>,
-) -> Result<()> {
+    add_part_transform: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut Pipeline) -> Result<()>,
+{
     let original_max_io_requests = max_io_requests;
     (max_threads, max_io_requests) = adjust_threads_and_request(max_threads, max_io_requests, plan);
 
@@ -76,6 +108,8 @@ pub fn build_fuse_source_pipeline(
         receiver,
         source_batch_size,
     )?;
+
+    add_part_transform(pipeline)?;
 
     build_fuse_read_transform_pipeline(
         ctx,
