@@ -26,7 +26,9 @@ use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
 use super::basic::final_result_block;
+use super::basic::mark_scan_map_row;
 use super::basic::null_block;
+use super::basic::take_probe_block;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::common::wrap_nullable_block;
 use crate::pipelines::processors::transforms::hash_join::common::wrap_true_validity;
@@ -199,17 +201,16 @@ impl<'a, const CONJUNCT: bool, const FULL: bool> JoinStream
 
                     if FULL {
                         let row_ptr = self.probed_rows.matched_build[*idx as usize];
-                        self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
-                            [row_ptr.row_index as usize] = 1;
+                        mark_scan_map_row(self.join_state.scan_map.as_mut(), row_ptr);
                     }
                 }
 
                 let origin_rows = result_block.num_rows();
                 result_block = filter_executor.take(result_block, origin_rows, result_count)?;
             } else if FULL {
-                for row_ptr in &self.probed_rows.matched_build {
-                    self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
-                        [row_ptr.row_index as usize] = 1;
+                let scan_map = self.join_state.scan_map.as_mut();
+                for &row_ptr in &self.probed_rows.matched_build {
+                    mark_scan_map_row(scan_map, row_ptr);
                 }
             }
 
@@ -239,7 +240,7 @@ impl<'a, const CONJUNCT: bool, const FULL: bool> JoinStream
 
 impl<'a, const CONJUNCT: bool, const FULL: bool> OuterLeftHashJoinStream<'a, CONJUNCT, FULL> {
     fn take_probe(&self, rows: &[u64]) -> Result<DataBlock> {
-        let probe_block = DataBlock::take(&self.probe_data_block, rows)?;
+        let probe_block = take_probe_block(&self.probe_data_block, rows)?;
         Ok(match FULL {
             true => wrap_nullable_block(&probe_block),
             false => probe_block,
@@ -263,11 +264,7 @@ impl<'a, const CONJUNCT: bool, const FULL: bool> OuterLeftHashJoinStream<'a, CON
         } else {
             Vec::new()
         };
-        let unmatched_rows = if CONJUNCT {
-            Vec::new()
-        } else {
-            Vec::with_capacity(num_rows)
-        };
+        let unmatched_rows = Vec::new();
 
         Box::new(OuterLeftHashJoinStream::<'a, CONJUNCT, FULL> {
             desc,

@@ -26,11 +26,14 @@ use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
 use super::basic::final_result_block;
+use super::basic::mark_scan_map_row;
 use super::basic::null_block;
+use super::basic::take_probe_block;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::common::wrap_nullable_block;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
@@ -67,6 +70,10 @@ impl Join for OuterRightHashJoin {
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
+        if data.is_empty() || *self.basic_hash_join.state.build_rows == 0 {
+            return Ok(Box::new(EmptyJoinStream));
+        }
+
         let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
         match prepared.filter_executor {
             None => Ok(OuterRightHashJoinStream::<false>::create(
@@ -142,7 +149,7 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
 
             let probe_block = match self.probe_data_block.num_columns() {
                 0 => None,
-                _ => Some(wrap_nullable_block(&DataBlock::take(
+                _ => Some(wrap_nullable_block(&take_probe_block(
                     &self.probe_data_block,
                     self.probed_rows.matched_probe.as_slice(),
                 )?)),
@@ -163,9 +170,9 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
             let Some(filter_executor) = CONJUNCT.then_some(self.filter_executor.as_mut()).flatten()
             else {
                 if !self.scan_map_marked {
-                    for row_ptr in &self.probed_rows.matched_build {
-                        self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
-                            [row_ptr.row_index as usize] = 1;
+                    let scan_map = self.join_state.scan_map.as_mut();
+                    for &row_ptr in &self.probed_rows.matched_build {
+                        mark_scan_map_row(scan_map, row_ptr);
                     }
                 }
                 return Ok(Some(data_block));
@@ -177,10 +184,10 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
                     continue;
                 }
 
+                let scan_map = self.join_state.scan_map.as_mut();
                 for idx in filter_executor.true_selection().iter().take(res_rows) {
                     let row_ptr = self.probed_rows.matched_build[*idx as usize];
-                    self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
-                        [row_ptr.row_index as usize] = 1;
+                    mark_scan_map_row(scan_map, row_ptr);
                 }
 
                 let num_rows = data_block.num_rows();

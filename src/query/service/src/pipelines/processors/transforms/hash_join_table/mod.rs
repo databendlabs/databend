@@ -14,18 +14,22 @@
 
 mod hashjoin_hashtable;
 mod hashjoin_string_hashtable;
+mod partitioned_build;
+mod probe;
 mod traits;
 
 pub use databend_common_hashtable::RowPtr;
 pub use hashjoin_hashtable::HashJoinHashTable;
-pub(crate) use hashjoin_hashtable::PREFETCH_DISTANCE;
 pub use hashjoin_hashtable::RawEntry;
 pub use hashjoin_hashtable::hash_bits;
-pub(crate) use hashjoin_hashtable::prefetch_entry;
-pub(crate) use hashjoin_hashtable::should_prefetch;
 pub use hashjoin_string_hashtable::HashJoinStringHashTable;
 pub use hashjoin_string_hashtable::STRING_EARLY_SIZE;
 pub use hashjoin_string_hashtable::StringRawEntry;
+pub(crate) use partitioned_build::StagedChunk;
+pub(crate) use probe::PREFETCH_DISTANCE;
+pub(crate) use probe::prefetch_entry;
+pub(crate) use probe::prefetch_entry_non_null;
+pub(crate) use probe::should_prefetch;
 pub use traits::HashJoinHashtableLike;
 
 pub type HashJoinHashMap<K, const UNIQUE: bool = false> = HashJoinHashTable<K, UNIQUE>;

@@ -12,18 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::intrinsics::prefetch_read_data;
 use std::intrinsics::prefetch_write_data;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use databend_common_base::hints::assume;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_hashtable::HashtableKeyable;
 use databend_common_hashtable::RowPtr;
 
 use super::HashJoinHashtableLike;
+use super::partitioned_build::EntryLink;
+use super::partitioned_build::PartitionedBuildState;
+use super::partitioned_build::StagedChunk;
+use super::probe::PREFETCH_DISTANCE;
+use super::probe::combine_header;
+use super::probe::early_filtering_matched_probe_buckets;
+use super::probe::early_filtering_probe_buckets;
+use super::probe::new_header;
+use super::probe::probe_buckets;
+use super::probe::remove_header_tag;
+use super::probe::should_prefetch;
 
 pub struct RawEntry<K> {
     pub row_ptr: RowPtr,
@@ -31,62 +40,18 @@ pub struct RawEntry<K> {
     pub next: u64,
 }
 
-/// Hash join early filtering:
-/// For each bucket in the hash table, its type is u64. We use the upper 16 bits to store a tag
-/// for early filtering and the lower 48 bits to store a pointer to the RowEntry.  We construct
-/// the tag during the finalize phase of the hash join, encoding it into the upper 16 bits. During
-/// the probing phase, we can check the tag first. If the key is not found in the tag, we can avoid
-/// reading the RowEntry, which can reduce random memory accesses.
-pub const POINTER_BITS_SIZE: u64 = 48;
-pub const TAG_BITS_SIZE: u64 = 64 - POINTER_BITS_SIZE;
-pub const TAG_BITS_SIZE_MASK: u64 = TAG_BITS_SIZE - 1;
-pub const POINTER_MASK: u64 = (1 << POINTER_BITS_SIZE) - 1;
-pub const TAG_MASK: u64 = !POINTER_MASK;
-
-/// Generate a tag using hash % 16.
-#[inline(always)]
-pub fn tag(hash: u64) -> u64 {
-    1 << (POINTER_BITS_SIZE + (hash & TAG_BITS_SIZE_MASK))
-}
-
-/// Generate a tag and encode it into the upper 16 bits of bucket.
-#[inline(always)]
-pub fn new_header(ptr: u64, hash: u64) -> u64 {
-    ptr | tag(hash)
-}
-
-/// Combine the tags of new_header and old_header.
-#[inline(always)]
-pub fn combine_header(new_header: u64, old_header: u64) -> u64 {
-    new_header | (old_header & TAG_MASK)
-}
-
-/// Remove the tag from the bucket.
-#[inline(always)]
-pub fn remove_header_tag(old_header: u64) -> u64 {
-    old_header & POINTER_MASK
-}
-
-/// Obtain the tag by performing a right shift operation on the bucket,
-/// and then check if the key is in the tag.
-#[inline(always)]
-pub fn early_filtering(header: u64, hash: u64) -> bool {
-    ((header >> POINTER_BITS_SIZE) & (1 << (hash & TAG_BITS_SIZE_MASK))) != 0
-}
-
-/// Look ahead this many rows for bucket writes during build and entry reads during probe.
-pub(crate) const PREFETCH_DISTANCE: usize = 16;
-const PREFETCH_MIN_BYTES: usize = 1 << 20;
-
-#[inline]
-pub(crate) fn should_prefetch(bucket_count: usize) -> bool {
-    bucket_count >= PREFETCH_MIN_BYTES / size_of::<u64>()
+impl<K> EntryLink for RawEntry<K> {
+    #[inline(always)]
+    fn set_next(&mut self, next: u64) {
+        self.next = next;
+    }
 }
 
 /// Prefetch the bucket of `hash` to write it.
 #[inline(always)]
-fn prefetch_bucket(buckets: *const AtomicU64, hash_shift: usize, hash: u64) {
-    prefetch_write_data::<_, 3>(buckets.wrapping_add((hash >> hash_shift) as usize));
+fn prefetch_bucket(buckets: *const AtomicU64, hash_shift: usize, bucket_mask: usize, hash: u64) {
+    let idx = ((hash >> hash_shift) as usize) & bucket_mask;
+    prefetch_write_data::<_, 3>(buckets.wrapping_add(idx));
 }
 
 /// Hash each build key once, ahead of its atomic bucket update. A ring keeps the hashes
@@ -98,6 +63,7 @@ pub(crate) struct BucketPrefetcher<I> {
     // Other builders update these buckets concurrently. Never borrow them as a &[u64].
     buckets: *const AtomicU64,
     hash_shift: usize,
+    bucket_mask: usize,
     prefetch: bool,
 }
 
@@ -108,6 +74,8 @@ impl<I: Iterator<Item = u64>> BucketPrefetcher<I> {
         bucket_count: usize,
         mut ahead: I,
     ) -> Self {
+        debug_assert!(bucket_count.is_power_of_two());
+        let bucket_mask = bucket_count - 1;
         let prefetch = should_prefetch(bucket_count);
         let mut hashes = [0; PREFETCH_DISTANCE];
         for hash in hashes.iter_mut() {
@@ -116,7 +84,7 @@ impl<I: Iterator<Item = u64>> BucketPrefetcher<I> {
             };
             *hash = next;
             if prefetch {
-                prefetch_bucket(buckets, hash_shift, next);
+                prefetch_bucket(buckets, hash_shift, bucket_mask, next);
             }
         }
         BucketPrefetcher {
@@ -125,6 +93,7 @@ impl<I: Iterator<Item = u64>> BucketPrefetcher<I> {
             next: 0,
             buckets,
             hash_shift,
+            bucket_mask,
             prefetch,
         }
     }
@@ -138,18 +107,10 @@ impl<I: Iterator<Item = u64>> BucketPrefetcher<I> {
         if let Some(ahead) = self.ahead.next() {
             self.hashes[slot] = ahead;
             if self.prefetch {
-                prefetch_bucket(self.buckets, self.hash_shift, ahead);
+                prefetch_bucket(self.buckets, self.hash_shift, self.bucket_mask, ahead);
             }
         }
         hash
-    }
-}
-
-/// Prefetch the entry at `ptr`, if any.
-#[inline(always)]
-pub(crate) fn prefetch_entry(ptr: u64) {
-    if ptr != 0 {
-        prefetch_read_data::<_, 3>(ptr as *const u8);
     }
 }
 
@@ -165,7 +126,9 @@ pub fn hash_bits() -> u32 {
 pub struct HashJoinHashTable<K: HashtableKeyable, const UNIQUE: bool = false> {
     pub(crate) pointers: Box<[u64]>,
     pub(crate) atomic_pointers: *mut AtomicU64,
+    pub(crate) capacity: usize,
     pub(crate) hash_shift: usize,
+    pub(crate) partitioned_build: Option<PartitionedBuildState>,
     pub(crate) phantom: PhantomData<K>,
 }
 
@@ -179,13 +142,82 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashTable<K, UNIQUE> {
         let mut hashtable = Self {
             pointers: unsafe { Box::new_zeroed_slice(capacity).assume_init() },
             atomic_pointers: std::ptr::null_mut(),
+            capacity,
             hash_shift: (hash_bits() - capacity.trailing_zeros()) as usize,
+            partitioned_build: None,
             phantom: PhantomData,
         };
-        hashtable.atomic_pointers = unsafe {
-            std::mem::transmute::<*mut u64, *mut AtomicU64>(hashtable.pointers.as_mut_ptr())
-        };
+        hashtable.atomic_pointers = hashtable.pointers.as_mut_ptr().cast::<AtomicU64>();
         hashtable
+    }
+
+    pub(crate) fn with_build_row_num_and_chunks(row_num: usize, num_chunks: usize) -> Self {
+        let mut hashtable = Self::with_build_row_num(row_num);
+        hashtable.partitioned_build = PartitionedBuildState::try_new(
+            row_num,
+            hashtable.capacity,
+            hashtable.hash_shift,
+            num_chunks,
+        );
+        hashtable
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forced_partitioned_build(row_num: usize, num_chunks: usize) -> Self {
+        let mut hashtable = Self::with_build_row_num(row_num);
+        hashtable.partitioned_build = PartitionedBuildState::new_with_capacity(
+            hashtable.capacity,
+            hashtable.hash_shift,
+            num_chunks,
+        );
+        hashtable
+    }
+
+    #[inline]
+    pub(crate) fn is_partitioned(&self) -> bool {
+        self.partitioned_build.is_some()
+    }
+
+    /// # Safety
+    /// `base_ptr` must point to a contiguous slice of `hashes.len()` initialized `RawEntry<K>`s
+    /// (with `next == 0`) that remain alive through the probe phase.
+    pub(crate) unsafe fn scatter_chunk(
+        &self,
+        base_ptr: *mut RawEntry<K>,
+        hashes: &[u64],
+    ) -> StagedChunk {
+        let state = self
+            .partitioned_build
+            .as_ref()
+            .expect("scatter_chunk called on non-partitioned hash table");
+        unsafe { state.scatter_chunk(base_ptr, hashes) }
+    }
+
+    pub(crate) fn publish_staged_chunk(&self, chunk: Option<StagedChunk>) {
+        if let Some(state) = &self.partitioned_build {
+            state.publish_chunk(chunk);
+        }
+    }
+
+    pub(crate) fn abort_partitioned_build(&self) {
+        if let Some(state) = &self.partitioned_build {
+            state.abort();
+        }
+    }
+
+    pub(crate) fn build_next_partition(&self) -> bool {
+        let Some(state) = &self.partitioned_build else {
+            return false;
+        };
+        // SAFETY: `self.atomic_pointers` retains mutable provenance over the `self.capacity`
+        // bucket slots, and no probe thread reads `self.pointers` until every worker finishes
+        // `build_next_partition`.
+        unsafe {
+            state.build_next_partition::<RawEntry<K>>(
+                self.atomic_pointers.cast::<u64>(),
+                self.capacity,
+            )
+        }
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -193,12 +225,7 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashTable<K, UNIQUE> {
         &self,
         ahead: I,
     ) -> BucketPrefetcher<I> {
-        BucketPrefetcher::new(
-            self.atomic_pointers,
-            self.hash_shift,
-            self.pointers.len(),
-            ahead,
-        )
+        BucketPrefetcher::new(self.atomic_pointers, self.hash_shift, self.capacity, ahead)
     }
 
     /// # Safety
@@ -206,26 +233,23 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashTable<K, UNIQUE> {
     /// entry that stays alive through the probe phase.
     #[inline(always)]
     pub(crate) unsafe fn insert_hashed(&self, hash: u64, entry_ptr: *mut RawEntry<K>) {
-        let index = (hash >> self.hash_shift) as usize;
+        let index = ((hash >> self.hash_shift) as usize) & (self.capacity - 1);
         let new_header = new_header(entry_ptr as u64, hash);
-        // # Safety
-        // `index` is less than the capacity of hash table.
-        let mut old_header = unsafe { (*self.atomic_pointers.add(index)).load(Ordering::Relaxed) };
+        // SAFETY: `index < self.capacity`. No probe thread reads the bucket array or entry links
+        // until after the build-final pipeline barrier synchronizes all builders, so relaxed CAS
+        // ordering is sufficient for atomic head updates.
+        let slot = unsafe { &*self.atomic_pointers.add(index) };
+        let mut old_header = slot.load(Ordering::Relaxed);
         loop {
-            // TODO: compact concurrent link list if unique
-
-            let res = unsafe {
-                (*self.atomic_pointers.add(index)).compare_exchange_weak(
-                    old_header,
-                    combine_header(new_header, old_header),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                )
-            };
-            match res {
+            match slot.compare_exchange_weak(
+                old_header,
+                combine_header(new_header, old_header),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => break,
                 Err(x) => old_header = x,
-            };
+            }
         }
 
         unsafe { (*entry_ptr).next = remove_header_tag(old_header) };
@@ -239,50 +263,7 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashtableLike
 
     // Using hashes to probe hash table and converting them in-place to pointers for memory reuse.
     fn probe(&self, hashes: &mut [u64], bitmap: Option<Bitmap>) -> usize {
-        let mut valids = None;
-        if let Some(bitmap) = bitmap {
-            if bitmap.null_count() == bitmap.len() {
-                hashes.iter_mut().for_each(|hash| {
-                    *hash = 0;
-                });
-                return 0;
-            } else if bitmap.null_count() > 0 {
-                valids = Some(bitmap);
-            }
-        }
-        let mut count = 0;
-        match valids {
-            Some(valids) => {
-                valids
-                    .iter()
-                    .zip(hashes.iter_mut())
-                    .for_each(|(valid, hash)| {
-                        if valid {
-                            let header = self.pointers[(*hash >> self.hash_shift) as usize];
-                            if header != 0 {
-                                *hash = remove_header_tag(header);
-                                count += 1;
-                            } else {
-                                *hash = 0;
-                            }
-                        } else {
-                            *hash = 0;
-                        }
-                    });
-            }
-            None => {
-                hashes.iter_mut().for_each(|hash| {
-                    let header = self.pointers[(*hash >> self.hash_shift) as usize];
-                    if header != 0 {
-                        *hash = remove_header_tag(header);
-                        count += 1;
-                    } else {
-                        *hash = 0;
-                    }
-                });
-            }
-        }
-        count
+        probe_buckets(&self.pointers, self.hash_shift, hashes, bitmap)
     }
 
     // Perform early filtering probe, store matched indexes in `matched_selection` and store unmatched indexes
@@ -294,52 +275,14 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashtableLike
         matched_selection: &mut Vec<u32>,
         unmatched_selection: &mut Vec<u32>,
     ) -> (usize, usize) {
-        let mut valids = None;
-        if let Some(bitmap) = bitmap {
-            if bitmap.null_count() == bitmap.len() {
-                unmatched_selection.extend(0..bitmap.null_count() as u32);
-                return (0, hashes.len());
-            } else if bitmap.null_count() > 0 {
-                valids = Some(bitmap);
-            }
-        }
-
-        match valids {
-            Some(valids) => {
-                valids.iter().zip(hashes.iter_mut().enumerate()).for_each(
-                    |(valid, (idx, hash))| {
-                        if valid {
-                            let header = self.pointers[(*hash >> self.hash_shift) as usize];
-                            if header != 0 && early_filtering(header, *hash) {
-                                *hash = remove_header_tag(header);
-                                assume(matched_selection.len() < matched_selection.capacity());
-                                matched_selection.push(idx as u32);
-                            } else {
-                                assume(unmatched_selection.len() < unmatched_selection.capacity());
-                                unmatched_selection.push(idx as u32);
-                            }
-                        } else {
-                            assume(unmatched_selection.len() < unmatched_selection.capacity());
-                            unmatched_selection.push(idx as u32);
-                        }
-                    },
-                );
-            }
-            None => {
-                hashes.iter_mut().enumerate().for_each(|(idx, hash)| {
-                    let header = self.pointers[(*hash >> self.hash_shift) as usize];
-                    if header != 0 && early_filtering(header, *hash) {
-                        *hash = remove_header_tag(header);
-                        assume(matched_selection.len() < matched_selection.capacity());
-                        matched_selection.push(idx as u32);
-                    } else {
-                        assume(unmatched_selection.len() < unmatched_selection.capacity());
-                        unmatched_selection.push(idx as u32);
-                    }
-                });
-            }
-        }
-        (matched_selection.len(), unmatched_selection.len())
+        early_filtering_probe_buckets(
+            &self.pointers,
+            self.hash_shift,
+            hashes,
+            bitmap,
+            matched_selection,
+            unmatched_selection,
+        )
     }
 
     // Perform early filtering probe and store matched indexes in `selection`, return the number of matched indexes.
@@ -349,41 +292,13 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashtableLike
         bitmap: Option<Bitmap>,
         selection: &mut Vec<u32>,
     ) -> usize {
-        let mut valids = None;
-
-        if let Some(bitmap) = bitmap {
-            if bitmap.null_count() == bitmap.len() {
-                return 0;
-            } else if bitmap.null_count() > 0 {
-                valids = Some(bitmap);
-            }
-        }
-
-        if let Some(valids) = valids {
-            for (valid, (idx, hash)) in valids.iter().zip(hashes.iter_mut().enumerate()) {
-                if valid {
-                    let header = self.pointers[(*hash >> self.hash_shift) as usize];
-                    if header != 0 && early_filtering(header, *hash) {
-                        *hash = remove_header_tag(header);
-                        assume(selection.len() < selection.capacity());
-                        selection.push(idx as u32);
-                    }
-                }
-            }
-
-            return selection.len();
-        }
-
-        for (idx, hash) in hashes.iter_mut().enumerate() {
-            let header = self.pointers[(*hash >> self.hash_shift) as usize];
-            if header != 0 && early_filtering(header, *hash) {
-                *hash = remove_header_tag(header);
-                assume(selection.len() < selection.capacity());
-                selection.push(idx as u32);
-            }
-        }
-
-        selection.len()
+        early_filtering_matched_probe_buckets(
+            &self.pointers,
+            self.hash_shift,
+            hashes,
+            bitmap,
+            selection,
+        )
     }
 
     fn next_contains(&self, key: &Self::Key, mut ptr: u64) -> bool {
@@ -391,7 +306,7 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashtableLike
             if ptr == 0 {
                 break;
             }
-            let raw_entry = unsafe { &*(ptr as *mut RawEntry<K>) };
+            let raw_entry = unsafe { &*(ptr as *const RawEntry<K>) };
             if key == &raw_entry.key {
                 return true;
             }
@@ -403,6 +318,17 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashtableLike
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+
+    use databend_common_column::bitmap::MutableBitmap;
+    use databend_common_hashtable::FastHash;
+
+    use super::super::probe::PREFETCH_MIN_BYTES;
+    use super::super::probe::TAG_MASK;
+    use super::super::probe::early_filtering;
+    use super::super::probe::tag;
     use super::*;
 
     #[test]
@@ -419,5 +345,335 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn header_bloom_tag_filters_empty_and_collisions() {
+        // Every tag sets two distinct bits in bits 48..63 and never overlaps pointer bits.
+        for bits in 0..64u64 {
+            let t = tag(bits);
+            assert_eq!(t & !TAG_MASK, 0);
+            assert_eq!(t.count_ones(), 2);
+            assert!(!early_filtering(0, bits));
+        }
+
+        // Empirical false-positive rate on single-entry buckets should be ~1/64 (1.56%).
+        let mut fps = 0usize;
+        for b in 0..64u64 {
+            let hdr = new_header(0x1000, b);
+            assert!(early_filtering(hdr, b));
+            for p in 0..64u64 {
+                if p != b && early_filtering(hdr, p) {
+                    fps += 1;
+                }
+            }
+        }
+        assert_eq!(fps, 0, "distinct 6-bit tags must have zero collisions");
+
+        // Verify explicit same-bucket different-tag rejection and same-bucket same-tag false
+        // positive fallback to `next_contains`.
+        let table = HashJoinHashTable::<u64>::with_build_row_num(64);
+        let mut entry = Box::new(RawEntry {
+            row_ptr: RowPtr {
+                chunk_index: 0,
+                row_index: 7,
+            },
+            key: 42u64,
+            next: 0,
+        });
+        let inserted_hash = (5u64 << table.hash_shift) | 0b010_101;
+        unsafe { table.insert_hashed(inserted_hash, &mut *entry) };
+
+        // Same bucket, different tag -> rejected by all three probe methods without touching RawEntry.
+        let diff_tag_hash = (5u64 << table.hash_shift) | 0b101_010;
+        let mut h1 = [diff_tag_hash];
+        assert_eq!(table.probe(&mut h1, None), 0);
+        assert_eq!(h1[0], 0);
+
+        let mut h2 = [diff_tag_hash];
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        assert_eq!(
+            table.early_filtering_probe(&mut h2, None, &mut matched, &mut unmatched),
+            (0, 1)
+        );
+        assert!(matched.is_empty());
+        assert_eq!(unmatched, vec![0]);
+
+        let mut h3 = [diff_tag_hash];
+        let mut sel = Vec::new();
+        assert_eq!(
+            table.early_filtering_matched_probe(&mut h3, None, &mut sel),
+            0
+        );
+        assert!(sel.is_empty());
+
+        // Same bucket, same tag (hash collision false positive) -> passes tag check, rejected by `next_contains`.
+        let same_tag_hash = (5u64 << table.hash_shift) | 0b010_101;
+        let mut h4 = [same_tag_hash];
+        assert_eq!(table.probe(&mut h4, None), 1);
+        assert_ne!(h4[0], 0);
+        assert!(table.next_contains(&42u64, h4[0]));
+        assert!(!table.next_contains(&999u64, h4[0]));
+    }
+
+    fn verify_fixed_table_parity<const UNIQUE: bool>() {
+        const THREADS: usize = 16;
+        const PER_THREAD: usize = 1024;
+        const TOTAL: usize = THREADS * PER_THREAD;
+
+        let direct = Arc::new(HashJoinHashTable::<u64, UNIQUE>::with_build_row_num(TOTAL));
+        let partitioned = Arc::new(
+            HashJoinHashTable::<u64, UNIQUE>::with_forced_partitioned_build(TOTAL, THREADS),
+        );
+        assert!(partitioned.is_partitioned());
+
+        // Mix unique keys and heavy duplicate keys (mod 17) to exercise long collision chains.
+        let mut direct_arenas: Vec<Vec<RawEntry<u64>>> = (0..THREADS)
+            .map(|t| {
+                (0..PER_THREAD)
+                    .map(|i| {
+                        let key = if i % 4 == 0 {
+                            (i % 17) as u64
+                        } else {
+                            (t * PER_THREAD + i) as u64 * 3 + 100
+                        };
+                        RawEntry {
+                            row_ptr: RowPtr {
+                                chunk_index: t as u32,
+                                row_index: i as u32,
+                            },
+                            key,
+                            next: 0,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut part_arenas: Vec<Vec<RawEntry<u64>>> = direct_arenas
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|e| RawEntry {
+                        row_ptr: e.row_ptr,
+                        key: e.key,
+                        next: 0,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let expected: HashSet<u64> = direct_arenas
+            .iter()
+            .flat_map(|c| c.iter().map(|e| e.key))
+            .collect();
+
+        std::thread::scope(|s| {
+            let direct_refs: Vec<_> = direct_arenas
+                .iter_mut()
+                .map(|v| (v.as_mut_ptr() as usize, v.len()))
+                .collect();
+            let part_refs: Vec<_> = part_arenas
+                .iter_mut()
+                .map(|v| (v.as_mut_ptr() as usize, v.len()))
+                .collect();
+
+            for t in 0..THREADS {
+                let d = direct.clone();
+                let p = partitioned.clone();
+                let (d_ptr, len) = direct_refs[t];
+                let (p_ptr, _) = part_refs[t];
+                s.spawn(move || {
+                    let d_base = d_ptr as *mut RawEntry<u64>;
+                    let p_base = p_ptr as *mut RawEntry<u64>;
+                    let mut hashes = Vec::with_capacity(len);
+                    for i in 0..len {
+                        unsafe {
+                            let h = (*d_base.add(i)).key.fast_hash();
+                            d.insert_hashed(h, d_base.add(i));
+                            hashes.push(h);
+                        }
+                    }
+                    let staged = unsafe { p.scatter_chunk(p_base, &hashes) };
+                    p.publish_staged_chunk(Some(staged));
+                    while p.build_next_partition() {}
+                });
+            }
+        });
+
+        // Probe with hits, misses, and all-valid / partial-null / all-null bitmaps.
+        let probe_keys: Vec<u64> = (0..4096u64)
+            .map(|i| match i % 5 {
+                0 => i % 17,
+                1 => i * 3 + 100,
+                _ => 9_000_000 + i,
+            })
+            .collect();
+        let mut partial_nulls = MutableBitmap::with_capacity(probe_keys.len());
+        for i in 0..probe_keys.len() {
+            partial_nulls.push(i % 3 != 0);
+        }
+        let bitmaps = [
+            None,
+            Some(partial_nulls.into()),
+            Some(Bitmap::new_constant(false, probe_keys.len())),
+        ];
+
+        for bitmap in bitmaps {
+            for tbl in [&direct, &partitioned] {
+                let mut h_probe: Vec<u64> = probe_keys.iter().map(|k| k.fast_hash()).collect();
+                let _ = tbl.probe(&mut h_probe, bitmap.clone());
+
+                let mut h_ef: Vec<u64> = probe_keys.iter().map(|k| k.fast_hash()).collect();
+                let mut matched = Vec::new();
+                let mut unmatched = Vec::new();
+                let (m, u) = tbl.early_filtering_probe(
+                    &mut h_ef,
+                    bitmap.clone(),
+                    &mut matched,
+                    &mut unmatched,
+                );
+                assert_eq!(m + u, probe_keys.len());
+
+                let mut h_efm: Vec<u64> = probe_keys.iter().map(|k| k.fast_hash()).collect();
+                let mut sel = Vec::new();
+                let m2 = tbl.early_filtering_matched_probe(&mut h_efm, bitmap.clone(), &mut sel);
+                assert_eq!(m2, m);
+                assert_eq!(sel, matched);
+
+                let matched_set: HashSet<usize> = matched.iter().map(|&idx| idx as usize).collect();
+                let unmatched_set: HashSet<usize> =
+                    unmatched.iter().map(|&idx| idx as usize).collect();
+                assert_eq!(matched_set.len(), matched.len());
+                assert_eq!(unmatched_set.len(), unmatched.len());
+
+                for (i, &k) in probe_keys.iter().enumerate() {
+                    let is_valid = bitmap.as_ref().is_none_or(|b| b.get_bit(i));
+                    let want = is_valid && expected.contains(&k);
+                    assert_eq!(tbl.next_contains(&k, h_probe[i]), want);
+                    if matched_set.contains(&i) {
+                        assert!(!unmatched_set.contains(&i));
+                        assert_eq!(tbl.next_contains(&k, h_ef[i]), want);
+                        assert_eq!(tbl.next_contains(&k, h_efm[i]), want);
+                    } else {
+                        assert!(unmatched_set.contains(&i));
+                        assert!(!want, "early filtering must never produce false negatives");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_direct_and_partitioned_build_probe_parity() {
+        verify_fixed_table_parity::<false>();
+        verify_fixed_table_parity::<true>();
+    }
+
+    #[test]
+    fn partitioned_build_abort_unblocks_waiters() {
+        const THREADS: usize = 8;
+        let table = Arc::new(HashJoinHashTable::<u64>::with_forced_partitioned_build(
+            4096, THREADS,
+        ));
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let tbl = table.clone();
+                let b = barrier.clone();
+                s.spawn(move || {
+                    b.wait();
+                    if t == 0 {
+                        tbl.abort_partitioned_build();
+                    } else {
+                        assert!(!tbl.build_next_partition());
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn large_1m_row_partitioned_build_and_probe_parity() {
+        const THREADS: usize = 16;
+        const CHUNK_ROWS: usize = 65_536;
+        const TOTAL_ROWS: usize = THREADS * CHUNK_ROWS; // 1,048,576 rows (> PARTITION_BUILD_MIN_ROWS)
+
+        let table = Arc::new(HashJoinHashTable::<u64>::with_build_row_num_and_chunks(
+            TOTAL_ROWS, THREADS,
+        ));
+        assert!(table.is_partitioned());
+        assert!(should_prefetch(table.pointers.len()));
+
+        let mut arenas: Vec<Vec<RawEntry<u64>>> = (0..THREADS)
+            .map(|t| {
+                let base = (t * CHUNK_ROWS) as u64;
+                (0..CHUNK_ROWS)
+                    .map(|i| RawEntry {
+                        row_ptr: RowPtr {
+                            chunk_index: t as u32,
+                            row_index: i as u32,
+                        },
+                        // Even numbers in [0, 2 * TOTAL_ROWS)
+                        key: (base + i as u64) * 2,
+                        next: 0,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        std::thread::scope(|s| {
+            let ptrs: Vec<(usize, usize)> = arenas
+                .iter_mut()
+                .map(|v| (v.as_mut_ptr() as usize, v.len()))
+                .collect();
+            for (ptr, len) in ptrs {
+                let tbl = table.clone();
+                s.spawn(move || {
+                    let base = ptr as *mut RawEntry<u64>;
+                    let mut hashes = Vec::with_capacity(len);
+                    for i in 0..len {
+                        hashes.push(unsafe { (*base.add(i)).key.fast_hash() });
+                    }
+                    let staged = unsafe { tbl.scatter_chunk(base, &hashes) };
+                    tbl.publish_staged_chunk(Some(staged));
+                    while tbl.build_next_partition() {}
+                });
+            }
+        });
+
+        // Probe concurrently from 16 threads across both hits (even) and misses (odd).
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let tbl = table.clone();
+                s.spawn(move || {
+                    let start = (t * 8192) as u64;
+                    let keys: Vec<u64> = (start..start + 8192).collect();
+
+                    let mut h1: Vec<u64> = keys.iter().map(|k| k.fast_hash()).collect();
+                    let _ = tbl.probe(&mut h1, None);
+
+                    let mut h2: Vec<u64> = keys.iter().map(|k| k.fast_hash()).collect();
+                    let mut sel = Vec::new();
+                    let _ = tbl.early_filtering_matched_probe(&mut h2, None, &mut sel);
+
+                    let mut hits1 = 0usize;
+                    let mut hits2 = 0usize;
+                    for (i, &k) in keys.iter().enumerate() {
+                        let expect = k % 2 == 0;
+                        let found1 = tbl.next_contains(&k, h1[i]);
+                        let found2 = tbl.next_contains(&k, h2[i]);
+                        assert_eq!(found1, expect);
+                        assert_eq!(found2, expect);
+                        hits1 += found1 as usize;
+                        hits2 += found2 as usize;
+                    }
+                    assert_eq!(hits1, 4096);
+                    assert_eq!(hits2, 4096);
+                });
+            }
+        });
     }
 }
