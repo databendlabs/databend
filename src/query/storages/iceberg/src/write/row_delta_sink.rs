@@ -44,8 +44,6 @@ use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::sinks::AsyncSink;
-use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_storage::MutationStatus;
 use databend_storages_common_table_meta::meta::NUM_BLOCK_ID_BITS;
 use roaring::RoaringTreemap;
@@ -272,7 +270,23 @@ impl Processor for TransformIcebergRowIdPack {
     }
 }
 
+struct PreparedRowDeltaCommit {
+    explicit_delete_rows: u64,
+    data_files_json: Vec<String>,
+    all_deletes: BTreeMap<u32, RoaringTreemap>,
+    has_deletes: bool,
+}
+
+enum RowDeltaSinkState {
+    Pull,
+    ConsumeBlock(DataBlock),
+    FinalizeBitmaps,
+    Commit(PreparedRowDeltaCommit),
+    Finished,
+}
+
 pub struct IcebergRowDeltaSink {
+    input: Arc<InputPort>,
     ctx: Arc<dyn TableContext>,
     catalog_info: Arc<databend_common_meta_app::schema::CatalogInfo>,
     iceberg_table: iceberg::table::Table,
@@ -282,6 +296,7 @@ pub struct IcebergRowDeltaSink {
     data_files_json: Vec<String>,
     explicit_deletes: BTreeMap<u32, RoaringTreemap>,
     update_deletes: BTreeMap<u32, RoaringTreemap>,
+    state: RowDeltaSinkState,
 }
 
 impl IcebergRowDeltaSink {
@@ -292,7 +307,8 @@ impl IcebergRowDeltaSink {
         base_snapshot_id: Option<i64>,
         target_files: Arc<Vec<String>>,
     ) -> Result<ProcessorPtr> {
-        Ok(ProcessorPtr::create(AsyncSinker::create(input, Self {
+        Ok(ProcessorPtr::create(Box::new(Self {
+            input,
             ctx,
             catalog_info: table.get_table_info().catalog_info.clone(),
             iceberg_table: table.iceberg_table().clone(),
@@ -302,44 +318,103 @@ impl IcebergRowDeltaSink {
             data_files_json: Vec::new(),
             explicit_deletes: BTreeMap::new(),
             update_deletes: BTreeMap::new(),
+            state: RowDeltaSinkState::Pull,
         })))
     }
 }
 
 #[async_trait]
-impl AsyncSink for IcebergRowDeltaSink {
-    const NAME: &'static str = "IcebergRowDeltaSink";
-    const CALL_ON_FINISH_ON_ERROR: bool = false;
-
-    #[async_backtrace::framed]
-    async fn consume(&mut self, data_block: DataBlock) -> Result<bool> {
-        if let Some(meta) = data_block.get_meta() {
-            if let Some(data_meta) = IcebergDataFileMeta::downcast_ref_from(meta) {
-                self.data_files_json
-                    .extend(data_meta.data_files_json.iter().cloned());
-            } else if let Some(del_meta) = IcebergRowDeleteMeta::downcast_ref_from(meta) {
-                merge_row_delete_meta(
-                    &mut self.explicit_deletes,
-                    &mut self.update_deletes,
-                    del_meta,
-                )?;
-            }
-        }
-        Ok(false)
+impl Processor for IcebergRowDeltaSink {
+    fn name(&self) -> String {
+        "IcebergRowDeltaSink".to_string()
     }
 
-    async fn on_finish(&mut self) -> Result<()> {
-        let data_files_json = std::mem::take(&mut self.data_files_json);
-        let explicit_deletes = std::mem::take(&mut self.explicit_deletes);
-        let update_deletes = std::mem::take(&mut self.update_deletes);
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
 
-        let (explicit_delete_rows, all_deletes) =
-            combine_explicit_and_update_deletes(explicit_deletes, update_deletes)?;
-        let has_deletes = all_deletes.values().any(|bm| !bm.is_empty());
-
-        if data_files_json.is_empty() && !has_deletes {
-            return Ok(());
+    fn event(&mut self) -> Result<Event> {
+        match &self.state {
+            RowDeltaSinkState::Finished => {
+                self.input.finish();
+                Ok(Event::Finished)
+            }
+            RowDeltaSinkState::ConsumeBlock(_) | RowDeltaSinkState::FinalizeBitmaps => {
+                Ok(Event::Sync)
+            }
+            RowDeltaSinkState::Commit(_) => Ok(Event::Async),
+            RowDeltaSinkState::Pull => {
+                if self.input.has_data() {
+                    let block = self.input.pull_data().expect("checked has_data")?;
+                    self.state = RowDeltaSinkState::ConsumeBlock(block);
+                    return Ok(Event::Sync);
+                }
+                if self.input.is_finished() {
+                    self.state = RowDeltaSinkState::FinalizeBitmaps;
+                    return Ok(Event::Sync);
+                }
+                self.input.set_need_data();
+                Ok(Event::NeedData)
+            }
         }
+    }
+
+    fn process(&mut self) -> Result<()> {
+        match std::mem::replace(&mut self.state, RowDeltaSinkState::Pull) {
+            RowDeltaSinkState::ConsumeBlock(data_block) => {
+                if let Some(meta) = data_block.get_meta() {
+                    if let Some(data_meta) = IcebergDataFileMeta::downcast_ref_from(meta) {
+                        self.data_files_json
+                            .extend(data_meta.data_files_json.iter().cloned());
+                    } else if let Some(del_meta) = IcebergRowDeleteMeta::downcast_ref_from(meta) {
+                        merge_row_delete_meta(
+                            &mut self.explicit_deletes,
+                            &mut self.update_deletes,
+                            del_meta,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            RowDeltaSinkState::FinalizeBitmaps => {
+                let data_files_json = std::mem::take(&mut self.data_files_json);
+                let explicit_deletes = std::mem::take(&mut self.explicit_deletes);
+                let update_deletes = std::mem::take(&mut self.update_deletes);
+
+                let (explicit_delete_rows, all_deletes) =
+                    combine_explicit_and_update_deletes(explicit_deletes, update_deletes)?;
+                let has_deletes = all_deletes.values().any(|bm| !bm.is_empty());
+
+                if data_files_json.is_empty() && !has_deletes {
+                    self.state = RowDeltaSinkState::Finished;
+                } else {
+                    self.state = RowDeltaSinkState::Commit(PreparedRowDeltaCommit {
+                        explicit_delete_rows,
+                        data_files_json,
+                        all_deletes,
+                        has_deletes,
+                    });
+                }
+                Ok(())
+            }
+            other => {
+                self.state = other;
+                Ok(())
+            }
+        }
+    }
+
+    #[async_backtrace::framed]
+    async fn async_process(&mut self) -> Result<()> {
+        let RowDeltaSinkState::Commit(PreparedRowDeltaCommit {
+            explicit_delete_rows,
+            data_files_json,
+            all_deletes,
+            has_deletes,
+        }) = std::mem::replace(&mut self.state, RowDeltaSinkState::Finished)
+        else {
+            return Ok(());
+        };
 
         let bound_table = self.iceberg_table.clone();
         let catalog = self.catalog.clone();

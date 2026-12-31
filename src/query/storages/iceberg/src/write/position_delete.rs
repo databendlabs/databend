@@ -174,6 +174,14 @@ pub(crate) async fn write_position_delete_files(
         entry.or_default().push((path, bitmap));
     }
 
+    write_grouped_position_delete_files(table, group_keys, grouped).await
+}
+
+async fn write_grouped_position_delete_files(
+    table: &iceberg::table::Table,
+    group_keys: Vec<(i32, IcebergStruct)>,
+    mut grouped: HashMap<(i32, IcebergStruct), Vec<(&str, &RoaringTreemap)>>,
+) -> Result<Vec<(i32, DataFile)>> {
     let metadata = table.metadata();
     let props = metadata.properties();
     let writer_props = build_parquet_writer_properties(props)?;
@@ -316,15 +324,10 @@ mod tests {
     async fn test_write_position_delete_files_sorts_by_path_and_pos_with_bounds() {
         use iceberg::TableIdent;
         use iceberg::io::FileIOBuilder;
-        use iceberg::spec::DataFileBuilder;
         use iceberg::spec::FormatVersion;
         use iceberg::spec::PartitionSpec;
         use iceberg::spec::SortOrder;
         use iceberg::spec::TableMetadataBuilder;
-        use parking_lot::Mutex;
-
-        use crate::catalog::commit_client::InMemoryCommitBackend;
-        use crate::write::snapshot_commit::commit_row_delta;
 
         let schema = IcebergSchema::builder()
             .with_schema_id(0)
@@ -351,39 +354,34 @@ mod tests {
             .file_io(FileIOBuilder::new("memory").build().unwrap())
             .build()
             .unwrap();
-        let committer = InMemoryCommitBackend(Mutex::new(table.clone()));
 
-        let mk = |p: &str| {
-            DataFileBuilder::default()
-                .content(DataContentType::Data)
-                .file_path(p.to_string())
-                .file_format(DataFileFormat::Parquet)
-                .file_size_in_bytes(128)
-                .record_count(50)
-                .partition(IcebergStruct::empty())
-                .partition_spec_id(0)
-                .build()
-                .unwrap()
-        };
         let p_b = "memory:///wh/db/t_pos/data/b.parquet";
         let p_a = "memory:///wh/db/t_pos/data/a.parquet";
-        let table = commit_row_delta(table, &committer, None, vec![mk(p_b), mk(p_a)], vec![])
-            .await
-            .unwrap();
-        let snap_id = table.metadata().current_snapshot_id();
 
-        // Feed file_id 0 = b.parquet, file_id 1 = a.parquet out of lexicographic path order.
-        let target_files = vec![p_b.to_string(), p_a.to_string()];
+        // Corrupted out-of-bounds file_id (a state SQL cannot produce) must fail closed.
+        let mut oob_bm = RoaringTreemap::new();
+        oob_bm.insert(0);
+        let oob_err = write_position_delete_files(
+            &table,
+            None,
+            &[p_a.to_string()],
+            &BTreeMap::from([(7u32, oob_bm)]),
+        )
+        .await
+        .unwrap_err();
+        assert!(oob_err.message().contains("out of bounds"), "{oob_err}");
+
+        // Feed b.parquet before a.parquet directly to the file writer unit without committing
+        // any Iceberg snapshot (`AGENTS.md`: isolated unit test).
         let mut bm_b = RoaringTreemap::new();
         bm_b.insert(9);
         bm_b.insert(2);
         let mut bm_a = RoaringTreemap::new();
         bm_a.insert(7);
-        let mut deletes = BTreeMap::new();
-        deletes.insert(0, bm_b);
-        deletes.insert(1, bm_a);
+        let key = (0, IcebergStruct::empty());
+        let grouped = HashMap::from([(key.clone(), vec![(p_b, &bm_b), (p_a, &bm_a)])]);
 
-        let written = write_position_delete_files(&table, snap_id, &target_files, &deletes)
+        let written = write_grouped_position_delete_files(&table, vec![key], grouped)
             .await
             .unwrap();
         assert_eq!(written.len(), 1);

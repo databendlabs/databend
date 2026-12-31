@@ -17,6 +17,7 @@
 #![allow(clippy::collapsible_if, clippy::diverging_sub_expression)]
 
 mod catalog;
+mod io;
 mod meta;
 mod read;
 mod system;

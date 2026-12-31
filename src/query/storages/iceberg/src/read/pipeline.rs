@@ -26,7 +26,6 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
-use databend_common_storage::IcebergFileIO;
 use databend_common_storages_orc::ORCSource;
 use databend_common_storages_orc::StripeDecoder;
 use databend_common_storages_parquet::ParquetReaderBuilder;
@@ -40,6 +39,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use super::schema_resolver::IcebergParquetSchemaResolver;
 use super::schema_resolver::NAME_MAPPING_PROPERTY;
 use crate::catalog::credential::build_iceberg_file_io;
+use crate::io::IcebergFileIO;
 
 const ICEBERG_TABLE_FORMAT_OPT: &str = "write.format.default";
 const ICEBERG_TABLE_FORMAT_OPT_ORC: &str = "orc";

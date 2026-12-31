@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Physical plans for `DELETE`, `UPDATE`, and `MERGE INTO` across their three execution engines:
+//! Physical plans for `DELETE`, `UPDATE`, and `MERGE INTO` across their four execution engines:
 //! - [`direct`]: block-level predicate scan / partial-column rewrite (`ColumnMutation`, `MutationSource`);
 //! - [`in_place`]: row-ID in-place block patching (`MutationInPlace`);
 //! - [`cow`]: row-ID copy-on-write fallback (`Mutation`, `MutationSplit`, `MutationManipulate`, `MutationOrganize`);
+//! - [`iceberg`]: Iceberg v2 Merge-on-Read `RowDelta` mutations (`IcebergMutation`, `IcebergRowDeltaCommit`);
 //! - [`row_id_pipeline`], [`clause_expr`], and [`guard`]: shared row-ID pipeline/commit builders,
 //!   clause expression compilation, and pre-filter/lazy-column guards.
 

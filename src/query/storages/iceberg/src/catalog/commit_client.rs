@@ -535,22 +535,3 @@ async fn commit_s3tables_table(
         .map_err(|e| ErrorCode::Internal(format!("S3Tables commit failed: {e:?}")))?;
     Ok(staged)
 }
-
-#[cfg(test)]
-pub(crate) struct InMemoryCommitBackend(pub parking_lot::Mutex<iceberg::table::Table>);
-
-#[cfg(test)]
-#[async_trait]
-impl IcebergCommitBackend for InMemoryCommitBackend {
-    async fn commit_updates(
-        &self,
-        _table: &iceberg::table::Table,
-        requirements: Vec<TableRequirement>,
-        updates: Vec<TableUpdate>,
-    ) -> Result<iceberg::table::Table> {
-        let current = self.0.lock().clone();
-        let updated = apply_table_updates(&current, &requirements, updates)?;
-        *self.0.lock() = updated.clone();
-        Ok(updated)
-    }
-}

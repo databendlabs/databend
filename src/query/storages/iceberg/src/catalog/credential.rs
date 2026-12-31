@@ -25,9 +25,6 @@ use chrono::DateTime;
 use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_storage::IcebergFileIO;
-use databend_common_storage::IcebergPropsExpiry;
-use databend_common_storage::IcebergPropsRefresher;
 use iceberg::TableIdent;
 use iceberg::io::AwsCredential;
 use iceberg::io::AwsCredentialLoad;
@@ -35,6 +32,10 @@ use iceberg::io::CustomAwsCredentialLoader;
 use iceberg::io::FileIOBuilder;
 use reqwest::Client;
 use tokio::sync::Mutex;
+
+use crate::io::IcebergFileIO;
+use crate::io::IcebergPropsExpiry;
+use crate::io::IcebergPropsRefresher;
 
 const CREDENTIAL_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 const CREDENTIAL_REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30);

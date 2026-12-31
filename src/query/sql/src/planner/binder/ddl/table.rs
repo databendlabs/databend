@@ -27,7 +27,6 @@ use databend_common_ast::ast::ClusterOption;
 use databend_common_ast::ast::ClusterType as AstClusterType;
 use databend_common_ast::ast::ColumnDefinition;
 use databend_common_ast::ast::ColumnExpr;
-use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ConstraintDefinition;
 use databend_common_ast::ast::ConstraintType as AstConstraintType;
 use databend_common_ast::ast::CreateTableSource;
@@ -1064,7 +1063,12 @@ impl Binder {
                 .map(|partitions| {
                     partitions
                         .iter()
-                        .map(|partition| self.normalize_iceberg_partition_expr(partition))
+                        .map(|partition| {
+                            super::iceberg::normalize_iceberg_partition_expr(
+                                partition,
+                                &self.name_resolution_ctx,
+                            )
+                        })
                         .collect::<Result<Vec<_>>>()
                 })
                 .transpose()?
@@ -3028,153 +3032,6 @@ impl Binder {
             .get_settings()
             .get_ddl_column_type_nullable()
             .unwrap_or(true)
-    }
-
-    fn normalize_iceberg_column_ref(&self, expr: &AstExpr) -> Result<String> {
-        if let AstExpr::ColumnRef { column, .. } = expr
-            && column.database.is_none()
-            && column.table.is_none()
-            && let ColumnID::Name(ident) = &column.column
-        {
-            return Ok(normalize_identifier(ident, &self.name_resolution_ctx).name);
-        }
-        Err(ErrorCode::BadArguments(format!(
-            "Expected unqualified column name in Iceberg PARTITION BY expression, got `{expr}`"
-        )))
-    }
-
-    fn normalize_iceberg_interval_transform(
-        &self,
-        unit: &IntervalKind,
-        col_expr: &AstExpr,
-        full_expr: &AstExpr,
-    ) -> Result<String> {
-        let col = self.normalize_iceberg_column_ref(col_expr)?;
-        let fn_name = match unit {
-            IntervalKind::Year => "year",
-            IntervalKind::Month => "month",
-            IntervalKind::Day => "day",
-            IntervalKind::Hour => "hour",
-            _ => {
-                return Err(ErrorCode::BadArguments(format!(
-                    "Unsupported Iceberg temporal partition unit `{unit}` in `{full_expr}`: expected YEAR, MONTH, DAY, or HOUR"
-                )));
-            }
-        };
-        Ok(format!("{fn_name}({col})"))
-    }
-
-    fn normalize_iceberg_partition_expr(&self, expr: &AstExpr) -> Result<String> {
-        match expr {
-            AstExpr::ColumnRef { .. } => self.normalize_iceberg_column_ref(expr),
-            AstExpr::DateTrunc { unit, date, .. } => {
-                self.normalize_iceberg_interval_transform(unit, date, expr)
-            }
-            AstExpr::Extract {
-                kind, expr: inner, ..
-            }
-            | AstExpr::DatePart {
-                kind, expr: inner, ..
-            } => self.normalize_iceberg_interval_transform(kind, inner, expr),
-            AstExpr::FunctionCall { func, .. }
-                if !func.distinct
-                    && func.params.is_empty()
-                    && func.order_by.is_empty()
-                    && func.filter.is_none()
-                    && func.window.is_none()
-                    && func.lambda.is_none() =>
-            {
-                let fn_name = func.name.name.to_ascii_lowercase();
-                match (fn_name.as_str(), func.args.as_slice()) {
-                    ("identity", [col_expr]) => {
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        Ok(format!("identity({col})"))
-                    }
-                    ("year" | "years" | "to_year", [col_expr]) => {
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        Ok(format!("year({col})"))
-                    }
-                    ("month" | "months", [col_expr]) => {
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        Ok(format!("month({col})"))
-                    }
-                    ("day" | "days" | "to_date", [col_expr]) => {
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        Ok(format!("day({col})"))
-                    }
-                    ("hour" | "hours", [col_expr]) => {
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        Ok(format!("hour({col})"))
-                    }
-                    (
-                        "date_trunc",
-                        [
-                            AstExpr::Literal {
-                                value: Literal::String(unit),
-                                ..
-                            },
-                            col_expr,
-                        ],
-                    ) => {
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        let kind = match unit.trim().to_ascii_lowercase().as_str() {
-                            "year" | "years" => "year",
-                            "month" | "months" => "month",
-                            "day" | "days" => "day",
-                            "hour" | "hours" => "hour",
-                            _ => {
-                                return Err(ErrorCode::BadArguments(format!(
-                                    "Unsupported Iceberg date_trunc unit `{unit}` in `{expr}`"
-                                )));
-                            }
-                        };
-                        Ok(format!("{kind}({col})"))
-                    }
-                    (
-                        "bucket",
-                        [
-                            AstExpr::Literal {
-                                value: Literal::UInt64(n),
-                                ..
-                            },
-                            col_expr,
-                        ],
-                    ) => {
-                        let n = u32::try_from(*n).ok().filter(|&v| v >= 1).ok_or_else(|| {
-                            ErrorCode::BadArguments(format!(
-                                "Iceberg bucket count in `{expr}` must be a positive 32-bit integer"
-                            ))
-                        })?;
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        Ok(format!("bucket({n}, {col})"))
-                    }
-                    (
-                        "truncate",
-                        [
-                            AstExpr::Literal {
-                                value: Literal::UInt64(w),
-                                ..
-                            },
-                            col_expr,
-                        ],
-                    ) => {
-                        let w = u32::try_from(*w).ok().filter(|&v| v >= 1).ok_or_else(|| {
-                            ErrorCode::BadArguments(format!(
-                                "Iceberg truncate width in `{expr}` must be a positive 32-bit integer"
-                            ))
-                        })?;
-                        let col = self.normalize_iceberg_column_ref(col_expr)?;
-                        Ok(format!("truncate({w}, {col})"))
-                    }
-                    _ => Err(ErrorCode::BadArguments(format!(
-                        "Unsupported Iceberg PARTITION BY expression `{expr}`: expected column, year(col), month(col), day(col), hour(col), bucket(N, col), or truncate(W, col)"
-                    ))),
-                }
-            }
-            _ => Err(ErrorCode::BadArguments(format!(
-                "Unsupported Iceberg PARTITION BY expression `{expr}`: expected column, year(col), month(col), day(col), hour(col), bucket(N, col), or truncate(W, col)"
-            ))),
-        }
     }
 }
 

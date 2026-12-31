@@ -582,6 +582,7 @@ pub(crate) async fn commit_row_delta(
 mod tests {
     use std::sync::Arc;
 
+    use async_trait::async_trait;
     use iceberg::TableIdent;
     use iceberg::io::FileIOBuilder;
     use iceberg::spec::DataContentType;
@@ -592,17 +593,32 @@ mod tests {
     use iceberg::spec::SortOrder;
     use iceberg::spec::Struct;
     use iceberg::spec::TableMetadataBuilder;
+    use iceberg::spec::Transform;
     use iceberg::spec::Type;
-    use parking_lot::Mutex;
 
     use super::*;
-    use crate::catalog::commit_client::InMemoryCommitBackend;
+
+    struct FailIfCalledBackend;
+
+    #[async_trait]
+    impl IcebergCommitBackend for FailIfCalledBackend {
+        async fn commit_updates(
+            &self,
+            _table: &iceberg::table::Table,
+            _requirements: Vec<TableRequirement>,
+            _updates: Vec<TableUpdate>,
+        ) -> Result<iceberg::table::Table> {
+            panic!("commit_updates must never be called in isolated unit tests");
+        }
+    }
 
     fn make_table() -> iceberg::table::Table {
         let schema = Schema::builder()
             .with_schema_id(0)
             .with_fields(vec![
                 NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2, "legacy_part", Type::Primitive(PrimitiveType::String))
+                    .into(),
             ])
             .build()
             .unwrap();
@@ -639,111 +655,123 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn test_commit_row_delta_and_replace_all_lifecycle() {
-        let table = make_table();
-        let committer = InMemoryCommitBackend(Mutex::new(table.clone()));
+    #[test]
+    fn test_finalize_snapshot_summary_accumulates_and_clamps_corrupted_totals() {
+        let mut collector = SnapshotSummaryCollector::default();
+        let schema = Arc::new(Schema::builder().build().unwrap());
+        let spec = Arc::new(PartitionSpec::unpartition_spec());
+        collector.add_file(
+            &dummy_file(
+                "memory:///wh/db/t/data/f1.parquet",
+                DataContentType::Data,
+                40,
+            ),
+            schema.clone(),
+            spec.clone(),
+        );
+        collector.add_file(
+            &dummy_file(
+                "memory:///wh/db/t/data/del1.parquet",
+                DataContentType::PositionDeletes,
+                15,
+            ),
+            schema,
+            spec,
+        );
 
-        // 1. RowDelta insert 100 rows into empty table.
-        let t1 = commit_row_delta(
+        let corrupted_prev = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([
+                ("total-data-files".to_string(), "-99".to_string()),
+                ("total-records".to_string(), "100".to_string()),
+            ]),
+        };
+        let summary =
+            finalize_snapshot_summary(Operation::Overwrite, &collector, Some(&corrupted_prev));
+        assert_eq!(summary.operation, Operation::Overwrite);
+        assert_eq!(
+            summary
+                .additional_properties
+                .get("total-data-files")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            summary
+                .additional_properties
+                .get("total-records")
+                .map(String::as_str),
+            Some("140")
+        );
+        assert_eq!(
+            summary
+                .additional_properties
+                .get("total-delete-files")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            summary
+                .additional_properties
+                .get("total-position-deletes")
+                .map(String::as_str),
+            Some("15")
+        );
+    }
+
+    #[test]
+    fn test_schema_for_partition_spec_resolves_historical_schema_after_drop() {
+        let table = make_table();
+        let schema_v0 = table.metadata().current_schema().clone();
+        let legacy_spec = PartitionSpec::builder(schema_v0.clone())
+            .with_spec_id(1)
+            .add_partition_field("legacy_part", "legacy_part", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let schema_v1 = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let evolved_meta = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_schema(schema_v1)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        let resolved = schema_for_partition_spec(&evolved_meta, &legacy_spec);
+        assert_eq!(resolved.schema_id(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_commit_row_delta_rejects_stale_base_snapshot_without_committing() {
+        let table = make_table();
+        let backend = FailIfCalledBackend;
+        let err = commit_row_delta(
             table,
-            &committer,
-            None,
+            &backend,
+            Some(42),
             vec![dummy_file(
                 "memory:///wh/db/t/data/f1.parquet",
                 DataContentType::Data,
-                100,
+                10,
             )],
             vec![],
         )
         .await
-        .unwrap();
-        let snap1 = t1.metadata().current_snapshot_id();
-        assert!(snap1.is_some());
-        assert_eq!(
-            t1.metadata()
-                .current_snapshot()
-                .unwrap()
-                .summary()
-                .additional_properties
-                .get("total-records")
-                .map(String::as_str),
-            Some("100")
-        );
-
-        // 2. Concurrent stale snapshot mismatch must fail closed.
+        .unwrap_err();
         assert!(
-            commit_row_delta(t1.clone(), &committer, None, vec![], vec![(
-                0,
-                dummy_file(
-                    "memory:///wh/db/t/data/del1.parquet",
-                    DataContentType::PositionDeletes,
-                    5
-                )
-            )],)
-            .await
-            .is_err()
+            err.message().contains("modified concurrently"),
+            "unexpected error: {err}"
         );
-
-        // 3. RowDelta with 15 position deletes + 10 new data rows.
-        let t2 = commit_row_delta(
-            t1,
-            &committer,
-            snap1,
-            vec![dummy_file(
-                "memory:///wh/db/t/data/f2.parquet",
-                DataContentType::Data,
-                10,
-            )],
-            vec![(
-                0,
-                dummy_file(
-                    "memory:///wh/db/t/data/del1.parquet",
-                    DataContentType::PositionDeletes,
-                    15,
-                ),
-            )],
-        )
-        .await
-        .unwrap();
-        let props2 = &t2
-            .metadata()
-            .current_snapshot()
-            .unwrap()
-            .summary()
-            .additional_properties;
-        assert_eq!(
-            props2.get("total-data-files").map(String::as_str),
-            Some("2")
-        );
-        assert_eq!(
-            props2.get("total-delete-files").map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(
-            props2.get("total-position-deletes").map(String::as_str),
-            Some("15")
-        );
-
-        // 4. Truncate (`commit_replace_all` with empty added_data_files) zeroes out live totals.
-        let (rows, t3) = commit_replace_all(t2, &committer, vec![], Operation::Delete)
-            .await
-            .unwrap();
-        assert_eq!(rows, 0);
-        let props3 = &t3
-            .metadata()
-            .current_snapshot()
-            .unwrap()
-            .summary()
-            .additional_properties;
-        assert_eq!(
-            props3.get("total-data-files").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            props3.get("total-delete-files").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(props3.get("total-records").map(String::as_str), Some("0"));
     }
 }

@@ -48,7 +48,7 @@ const DEFAULT_CACHE_SIZE: usize = 1024;
 /// frequent recreation and token refresh operations.
 pub(crate) struct OperatorCache {
     cache: Arc<Mutex<LruCache<OperatorCacheKey, Operator>>>,
-    iceberg_cache: Arc<Mutex<LruCache<IcebergOperatorCacheKey, Operator>>>,
+    raw_cache: Arc<Mutex<LruCache<RawOperatorCacheKey, Operator>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -58,9 +58,9 @@ struct OperatorCacheKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct IcebergOperatorCacheKey {
+struct RawOperatorCacheKey {
     scheme: &'static str,
-    allow_insecure: bool,
+    endpoint_policy_scope: EndpointPolicyScope,
     has_io_runtime: bool,
     config: BTreeMap<String, String>,
 }
@@ -77,7 +77,7 @@ impl OperatorCache {
 
         Self {
             cache: Arc::new(Mutex::new(LruCache::new(cap))),
-            iceberg_cache: Arc::new(Mutex::new(LruCache::new(cap))),
+            raw_cache: Arc::new(Mutex::new(LruCache::new(cap))),
         }
     }
 
@@ -124,27 +124,28 @@ impl OperatorCache {
         Ok(operator)
     }
 
-    /// Reuses layered Iceberg [`Operator`]s across table scans and queries so repeated scans do not
-    /// recreate credential loaders or re-run STS/OIDC token exchanges. In-memory operators are
-    /// never shared globally.
-    pub(crate) fn get_or_create_iceberg(
+    /// Reuses layered [`Operator`]s built from dynamic scheme/option maps (such as external
+    /// catalog FileIO adapters) across scans and queries so repeated accesses do not recreate
+    /// credential loaders or re-run STS/OIDC token exchanges. In-memory operators are never shared
+    /// globally.
+    pub(crate) fn get_or_create_via_iter(
         &self,
         scheme: opendal::Scheme,
-        allow_insecure: bool,
+        endpoint_policy_scope: EndpointPolicyScope,
         config: HashMap<String, String>,
         build: impl FnOnce(opendal::Scheme, HashMap<String, String>) -> std::io::Result<Operator>,
     ) -> std::io::Result<Operator> {
         if scheme == opendal::Scheme::Memory {
             return build(scheme, config);
         }
-        let key = IcebergOperatorCacheKey {
+        let key = RawOperatorCacheKey {
             scheme: scheme.into_static(),
-            allow_insecure,
+            endpoint_policy_scope,
             has_io_runtime: GlobalIORuntime::try_instance().is_some(),
             config: config.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         };
         {
-            let mut cache = self.iceberg_cache.lock().unwrap();
+            let mut cache = self.raw_cache.lock().unwrap();
             if let Some(operator) = cache.get(&key) {
                 CACHE_HIT_COUNT.inc();
                 return Ok(operator.clone());
@@ -154,7 +155,7 @@ impl OperatorCache {
         CACHE_MISS_COUNT.inc();
         let operator = build(scheme, config)?;
         {
-            let mut cache = self.iceberg_cache.lock().unwrap();
+            let mut cache = self.raw_cache.lock().unwrap();
             if let Some(existing) = cache.get(&key) {
                 return Ok(existing.clone());
             }

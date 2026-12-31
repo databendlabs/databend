@@ -47,6 +47,7 @@ iceberg-catalog-rest = { workspace = true }
 iceberg-catalog-s3tables = { workspace = true }
 log = { workspace = true }
 lru = { workspace = true }
+opendal = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true }
 reqwest = { workspace = true }

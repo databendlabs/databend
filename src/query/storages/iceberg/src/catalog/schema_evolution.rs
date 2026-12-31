@@ -14,7 +14,7 @@
 
 //! Apache Iceberg schema evolution (`ALTER TABLE ... ADD / DROP / RENAME COLUMN`) via atomic
 //! catalog [`TableCommit`] updates (`TableUpdate::AddSchema` + `TableUpdate::SetCurrentSchema`),
-//! preserving Iceberg field IDs so existing Parquet/ORC data files resolve by ID without rewriting.
+//! preserving Iceberg field IDs so existing Parquet data files resolve by ID without rewriting.
 
 use std::sync::Arc;
 
@@ -25,6 +25,7 @@ use databend_common_exception::Result;
 use databend_common_expression::TableField;
 use iceberg::TableRequirement;
 use iceberg::TableUpdate;
+use iceberg::spec::DataFileFormat;
 use iceberg::spec::NestedField;
 use iceberg::spec::NestedFieldRef;
 use iceberg::spec::Schema as IcebergSchema;
@@ -43,6 +44,45 @@ pub enum IcebergAddColumnPosition {
     First,
     After(String),
     End,
+}
+
+const WRITE_FORMAT_DEFAULT_PROP: &str = "write.format.default";
+
+pub(crate) fn ensure_parquet_schema_evolution_supported(metadata: &TableMetadata) -> Result<()> {
+    if let Some(fmt) = metadata.properties().get(WRITE_FORMAT_DEFAULT_PROP)
+        && !fmt.eq_ignore_ascii_case("parquet")
+    {
+        return Err(ErrorCode::TableEngineNotSupported(format!(
+            "Iceberg schema evolution is only supported for Parquet tables (found {WRITE_FORMAT_DEFAULT_PROP}='{fmt}')"
+        )));
+    }
+    Ok(())
+}
+
+async fn ensure_live_snapshot_files_are_parquet(table: &iceberg::table::Table) -> Result<()> {
+    let meta = table.metadata();
+    let Some(snap) = meta.current_snapshot() else {
+        return Ok(());
+    };
+    let manifest_list = snap
+        .load_manifest_list(table.file_io(), meta)
+        .await
+        .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?;
+    for mf in manifest_list.entries() {
+        let manifest = mf
+            .load_manifest(table.file_io())
+            .await
+            .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
+        for entry in manifest.entries() {
+            if entry.is_alive() && entry.data_file().file_format() != DataFileFormat::Parquet {
+                return Err(ErrorCode::TableEngineNotSupported(format!(
+                    "Iceberg schema evolution is only supported when all live table files are Parquet (found {:?})",
+                    entry.data_file().file_format()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn evolve_schema_add_column(
@@ -284,9 +324,11 @@ impl IcebergTable {
                     "Iceberg table '{db_name}.{table_name}' was dropped and recreated concurrently"
                 )));
             }
+            ensure_parquet_schema_evolution_supported(meta)?;
             let Some(new_schema) = build(meta)? else {
                 return Ok(());
             };
+            ensure_live_snapshot_files_are_parquet(&latest).await?;
 
             let mut requirements = vec![
                 TableRequirement::UuidMatch { uuid: meta.uuid() },
@@ -453,5 +495,20 @@ mod tests {
         assert!(dropped_schema.field_by_name("labels").is_none());
         assert_eq!(dropped_schema.field_by_name("id").unwrap().id, 1);
         assert_eq!(dropped_schema.field_by_name("region").unwrap().id, 2);
+
+        // Tables configured with non-Parquet `write.format.default` (e.g. ORC) must fail closed.
+        assert!(ensure_parquet_schema_evolution_supported(&meta_v2).is_ok());
+        let orc_meta = meta_v2
+            .into_builder(None)
+            .set_properties(HashMap::from([(
+                "write.format.default".to_string(),
+                "orc".to_string(),
+            )]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let orc_err = ensure_parquet_schema_evolution_supported(&orc_meta).unwrap_err();
+        assert_eq!(orc_err.code(), ErrorCode::TABLE_ENGINE_NOT_SUPPORTED);
     }
 }
