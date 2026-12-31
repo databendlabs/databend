@@ -26,13 +26,20 @@ use databend_common_meta_app::schema::TableInfo;
 /// IDs of tables whose data failed to be removed.
 pub type VacuumDropTablesResult = Result<HashSet<u64>>;
 
+/// Only explicit maintenance has already been authorized to use session retention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VacuumMode {
+    Automatic,
+    Explicit { respect_flash_back: bool },
+}
+
 #[async_trait::async_trait]
 pub trait VacuumHandler: Sync + Send + 'static {
     async fn do_vacuum2(
         &self,
         table: &dyn Table,
         ctx: Arc<dyn TableContext>,
-        respect_flash_back: bool,
+        mode: VacuumMode,
     ) -> Result<()>;
 
     async fn do_vacuum_drop_tables(

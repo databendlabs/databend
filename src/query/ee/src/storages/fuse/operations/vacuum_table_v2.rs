@@ -36,6 +36,7 @@ use databend_common_storages_fuse::io::TableFiles;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::is_gc_candidate_segment_block;
 use databend_common_storages_fuse::operations::slice_summary;
+use databend_enterprise_features::vacuum::VacuumMode;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::VACUUM2_OBJECT_KEY_PREFIX;
@@ -120,7 +121,7 @@ struct GcRootSnapshotCtx {
 pub async fn do_vacuum2(
     table: &dyn Table,
     ctx: Arc<dyn TableContext>,
-    respect_flash_back: bool,
+    mode: VacuumMode,
 ) -> Result<()> {
     // Maintenance, also from a table function or procedure: `CachePolicy::MAINTENANCE` for the
     // rest of the statement, whose reads are this vacuum's.
@@ -145,7 +146,7 @@ pub async fn do_vacuum2(
         protected_segment_zone_maps,
         protected_table_statistics,
         snapshots_to_gc,
-    }) = vacuum_base_snapshot_phase(fuse_table, &ctx, respect_flash_back).await?
+    }) = vacuum_base_snapshot_phase(fuse_table, &ctx, mode).await?
     else {
         info!("Table {} has no snapshot, stopping vacuum", table_info.desc);
         return Ok(());
@@ -752,7 +753,7 @@ fn defer_on_incomplete_history<T>(result: Result<T>, what: &str) -> Result<Optio
 async fn vacuum_base_snapshot_phase(
     fuse_table: &FuseTable,
     ctx: &Arc<dyn TableContext>,
-    respect_flash_back: bool,
+    mode: VacuumMode,
 ) -> Result<Option<GcRootSnapshotCtx>> {
     let catalog = ctx
         .get_catalog(fuse_table.get_table_info().catalog())
@@ -775,7 +776,7 @@ async fn vacuum_base_snapshot_phase(
     // scans still share the configured concurrency budget with one another.
     let Some(Some(mut selection)) = defer_on_incomplete_history(
         fuse_table
-            .prepare_snapshot_gc_selection(ctx, respect_flash_back, &owner_bound)
+            .prepare_snapshot_gc_selection(ctx, mode, &owner_bound)
             .await,
         "owner",
     )?
