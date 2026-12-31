@@ -25,6 +25,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BLOCK_NAME_COL_NAME;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
@@ -36,17 +37,78 @@ use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangeResult;
 use databend_storages_common_pruner::RuntimeFilterPruneContext;
+use databend_storages_common_table_meta::meta::BlockDataFile;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::column_oriented_segment::*;
+use tokio::sync::OnceCell;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::PrunedColumnOrientedSegmentMeta;
 use crate::FuseBlockPartInfo;
+use crate::FuseStorageFormat;
+use crate::io::BlockReader;
+use crate::io::read::read_column_oriented_segment;
 use crate::pruning::BlockPruner;
 use crate::pruning::BloomIndexFile;
+use crate::pruning::PruningContext;
+
+fn column_meta(column: &Column, row: usize) -> ColumnMeta {
+    let fields = column.as_tuple().unwrap();
+    ColumnMeta::Parquet(ColumnMetaV0 {
+        offset: fields[0].as_number().unwrap().as_u_int64().unwrap()[row],
+        len: fields[1].as_number().unwrap().as_u_int64().unwrap()[row],
+        num_values: fields[2].as_number().unwrap().as_u_int64().unwrap()[row],
+    })
+}
+
+type TextColumnMetas = HashMap<ColumnId, Column>;
+
+async fn block_text_metas(
+    cache: &OnceCell<Result<TextColumnMetas>>,
+    block_idx: usize,
+    load: impl Future<Output = Result<TextColumnMetas>>,
+) -> Result<HashMap<ColumnId, ColumnMeta>> {
+    // Share failures too: retrying a failed segment read for each block can
+    // serialize the entire batch behind the same storage error.
+    let metas = cache
+        .get_or_init(|| load)
+        .await
+        .as_ref()
+        .map_err(Clone::clone)?;
+    Ok(metas
+        .iter()
+        .map(|(id, col)| (*id, column_meta(col, block_idx)))
+        .collect())
+}
+
+async fn text_column_metas(
+    ctx: &PruningContext,
+    reader: &BlockReader,
+    segment: &ColumnOrientedSegment,
+    location: &str,
+) -> Result<TextColumnMetas> {
+    let mut ids = reader.projected_schema.to_leaf_column_id_set();
+    if let Some(stored) = reader.stored_fallback.as_deref() {
+        ids.extend(stored.missing_with_deps(|_| false).1);
+    }
+    let mut cols = segment.col_meta_cols(&ids);
+    ids.retain(|id| !cols.contains_key(id));
+    if !ids.is_empty() {
+        let projection = ids.iter().copied().map(meta_name).collect();
+        let extra = read_column_oriented_segment(
+            ctx.dal.clone(),
+            location,
+            &projection,
+            ctx.ctx.cache_policy(),
+        )
+        .await?;
+        cols.extend(extra.col_meta_cols(&ids));
+    }
+    Ok(cols)
+}
 
 pub struct ColumnOrientedBlockPruneSink {
     block_pruner: Arc<BlockPruner>,
@@ -118,7 +180,6 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
 
         let range_pruner = &self.block_pruner.pruning_ctx.range_pruner;
         let bloom_pruner = &self.block_pruner.pruning_ctx.bloom_pruner;
-        let inverted_index_pruner = &self.block_pruner.pruning_ctx.inverted_index_pruner;
         let runtime_stats_pruner = match self.runtime_filter_prune_context.as_ref() {
             Some(context) => context.runtime_stats_pruner().await?,
             None => None,
@@ -136,6 +197,14 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
         let pruning_semaphore = &self.block_pruner.pruning_ctx.pruning_semaphore;
 
         let mut pruning_tasks = Vec::with_capacity(block_num);
+        // The scan projection may omit the searched text (e.g. count(*)). Fetch
+        // its chunk locations at most once, only if a surviving block needs them.
+        let inverted_index = self
+            .block_pruner
+            .pruning_ctx
+            .inverted_index_pruner
+            .as_ref()
+            .map(|pruner| Arc::new((pruner.clone(), OnceCell::new())));
 
         for block_idx in 0..block_num {
             self.block_pruner.pruning_ctx.check_aborting()?;
@@ -153,7 +222,7 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
             let segment_location = segment_location.clone();
             let range_pruner = range_pruner.clone();
             let bloom_pruner = bloom_pruner.clone();
-            let inverted_index_pruner = inverted_index_pruner.clone();
+            let inverted_index = inverted_index.clone();
             let inverted_index_metas = segment.inverted_index_metas(block_idx)?;
             let sender = self.sender.as_ref().unwrap().clone();
             let compression_col = compression_col.clone();
@@ -274,13 +343,39 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                         }
                     }
 
-                    let inverted_index_matches = match inverted_index_pruner {
-                        Some(inverted_index_pruner) => {
+                    let inverted_index_matches = match inverted_index.as_deref() {
+                        Some((inverted_index_pruner, text_metas)) => {
                             let matches = inverted_index_pruner
                                 .should_keep(
+                                    &pruning_ctx,
                                     &location_path,
                                     inverted_index_metas.as_deref(),
                                     row_count,
+                                    block_size,
+                                    async |reader, settings| {
+                                        let load = text_column_metas(
+                                            &pruning_ctx,
+                                            reader,
+                                            &segment,
+                                            &segment_location.location.0,
+                                        );
+                                        let col_metas =
+                                            block_text_metas(text_metas, block_idx, load).await?;
+                                        let files = [BlockDataFile {
+                                            location: &location_path,
+                                            col_metas: &col_metas,
+                                            compression,
+                                        }];
+                                        let data = reader
+                                            .read_files_by_merge_io(settings, &files, &None)
+                                            .await?;
+                                        reader.deserialize_files(
+                                            row_count as usize,
+                                            &files,
+                                            data.columns_chunks()?,
+                                            &FuseStorageFormat::Parquet,
+                                        )
+                                    },
                                 )
                                 .await?;
                             if matches.is_none() {
@@ -319,19 +414,7 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                     // Collect column metadata
                     for column_id in &column_ids {
                         if let Some(meta) = segment.meta_col(*column_id) {
-                            let meta = meta.index(block_idx).unwrap();
-                            let meta = meta.as_tuple().unwrap();
-                            let offset = meta[0].as_number().unwrap().as_u_int64().unwrap();
-                            let length = meta[1].as_number().unwrap().as_u_int64().unwrap();
-                            let num_values = meta[2].as_number().unwrap().as_u_int64().unwrap();
-                            columns_meta.insert(
-                                *column_id,
-                                ColumnMeta::Parquet(ColumnMetaV0 {
-                                    offset: *offset,
-                                    len: *length,
-                                    num_values: *num_values,
-                                }),
-                            );
+                            columns_meta.insert(*column_id, column_meta(&meta, block_idx));
                         }
                     }
 
@@ -364,5 +447,44 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                 .await?;
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use futures::future::join_all;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn text_metas_loaded_once_per_segment_even_on_error() {
+        let attempts = Cell::new(0);
+        let error = ErrorCode::StorageOther("failed to load text metadata");
+        for fail in [true, false] {
+            let cache = OnceCell::new();
+            let results = join_all((0..64).map(|block_idx| {
+                block_text_metas(&cache, block_idx, async {
+                    attempts.set(attempts.get() + 1);
+                    tokio::task::yield_now().await;
+                    if fail {
+                        return Err(error.clone());
+                    }
+                    Ok(HashMap::new())
+                })
+            }))
+            .await;
+            assert_eq!(attempts.replace(0), 1);
+            for result in results {
+                if fail {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code(), error.code());
+                    assert_eq!(err.message(), error.message());
+                } else {
+                    assert!(result.unwrap().is_empty());
+                }
+            }
+        }
     }
 }
