@@ -11,7 +11,7 @@ db="iceberg_noop_ddl"
 # Run one statement in the iceberg catalog and print the error it is expected to return.
 error_of() {
 	echo ">>>> $1"
-	printf 'USE CATALOG iceberg_rest;\n%s\n' "$1" | bendsql_connect_root 2>&1
+	printf 'USE CATALOG iceberg_rest;\n%s\n' "$1" | bendsql_connect_root 2>&1 | sed 's/^Error: APIError: /Error: /'
 	echo "<<<<"
 }
 
