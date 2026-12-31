@@ -47,6 +47,9 @@ statement ok
 SET vector_index_build_threshold = 0
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 SET enable_compact_after_write = 0
 
 statement ok
@@ -917,6 +920,9 @@ UNSET data_retention_time_in_days
 
 statement ok
 UNSET enable_table_snapshot_stats
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 UNSET vector_index_build_threshold

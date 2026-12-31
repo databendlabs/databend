@@ -63,6 +63,7 @@ use crate::operations::mutation::SerializeDataMeta;
 use crate::operations::recluster::ReclusterIndexInput;
 use crate::operations::recluster::ReclusterIndexOutput;
 use crate::operations::recluster::ReclusterIndexRowRange;
+use crate::operations::table_index::IndexBuildThresholds;
 use crate::operations::table_index::create_block_index_specs;
 use crate::operations::table_index::create_column_group_index_specs;
 use crate::statistics::ClusterStatsGenerator;
@@ -298,12 +299,11 @@ impl TransformSerializeBlock {
         } else {
             None
         };
-        let vector_build_threshold =
-            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let build_thresholds = IndexBuildThresholds::from_ctx(ctx.as_ref())?;
         let block_index_specs = create_block_index_specs(
             table,
             source_schema.clone(),
-            vector_build_threshold,
+            build_thresholds,
             !kind.builds_async_indexes(),
         )?;
 

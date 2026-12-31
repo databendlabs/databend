@@ -97,6 +97,10 @@ async fn apply_block_pruning(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_pruner() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
+    fixture
+        .default_session()
+        .get_settings()
+        .set_inverted_index_build_threshold(0)?;
 
     let ctx = fixture.new_query_ctx().await?;
     fixture.create_default_database().await?;

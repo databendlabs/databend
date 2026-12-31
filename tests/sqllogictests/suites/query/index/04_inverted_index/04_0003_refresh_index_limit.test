@@ -15,6 +15,9 @@ statement ok
 SET vector_index_build_threshold = 0;
 
 statement ok
+SET inverted_index_build_threshold = 0;
+
+statement ok
 CREATE TABLE t (
     id INT,
     body STRING,
@@ -279,6 +282,9 @@ CROSS JOIN (
 ) b;
 ----
 1
+
+statement ok
+UNSET inverted_index_build_threshold;
 
 statement ok
 USE default;

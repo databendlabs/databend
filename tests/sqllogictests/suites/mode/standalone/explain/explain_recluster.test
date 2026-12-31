@@ -16,6 +16,9 @@ statement ok
 SET enable_compact_after_write = 0
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 SET max_threads = 4
 
 # 1a. Wide-column + Variant Virtual Column + Text & JSON Inverted Index Merge
@@ -295,6 +298,9 @@ UNSET enable_recluster_inverted_index_merge
 
 statement ok
 UNSET max_threads
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 UNSET enable_compact_after_write

@@ -18,6 +18,9 @@ SET max_threads = 4
 statement ok
 SET enable_recluster_inverted_index_merge = 1
 
+statement ok
+SET inverted_index_build_threshold = 0
+
 # 1. Linear `RECLUSTER` and `enable_range_recluster = 0` `RECLUSTER FINAL` with Variant virtual
 # columns (multi-byte UTF-8 + sparse dynamic subpaths), Text + JSON inverted indexes, and ADD COLUMN.
 statement ok
@@ -183,6 +186,9 @@ SELECT count(), sum(k) FROM spans_lin WHERE query('attrs.score:[200 TO 399]')
 
 statement ok
 UNSET enable_range_recluster
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 UNSET enable_recluster_inverted_index_merge

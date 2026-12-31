@@ -204,7 +204,7 @@ impl BlockIndexWriter for VectorIndexBlockWriter {
     fn needs_file_size(&self, rows: usize, block_size: usize) -> bool {
         !self
             .thresholds
-            .should_build_vector_index(self.build_threshold, rows, block_size, 0)
+            .should_build_index(self.build_threshold, rows, block_size, 0)
     }
 
     fn finish(
@@ -215,7 +215,7 @@ impl BlockIndexWriter for VectorIndexBlockWriter {
         let pending =
             self.builder
                 .finalize_block(&self.locations, self.table_meta_timestamps, |rows| {
-                    self.thresholds.should_build_vector_index(
+                    self.thresholds.should_build_index(
                         self.build_threshold,
                         rows,
                         block_size,

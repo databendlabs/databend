@@ -1017,6 +1017,9 @@ async fn test_hilbert_and_range_core_execution_with_lineage_and_in_mem_sort() ->
     assert_eq!(h_snap.summary.row_count, 500);
 
     // 2. Range wide-table Lineage Gather + Inverted Index Merge + in-memory bucket sort on key change.
+    fixture
+        .execute_command("SET inverted_index_build_threshold = 0")
+        .await?;
     let r_tbl = format!("{db}.t_range_lineage_fts");
     fixture
         .execute_command(&format!(

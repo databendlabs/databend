@@ -552,6 +552,7 @@ mod tests {
 
     #[test]
     fn test_inverted_spec_full_writer_output_is_mergeable() -> Result<()> {
+        use databend_common_expression::BlockThresholds;
         use databend_common_expression::DataBlock;
         use databend_common_expression::FromData;
         use databend_common_expression::TableDataType;
@@ -559,6 +560,7 @@ mod tests {
         use databend_common_expression::TableSchema;
         use databend_common_expression::types::StringType;
         use databend_storages_common_index::MergeSourceDirectory;
+        use databend_storages_common_table_meta::meta::TableMetaTimestamps;
         use opendal::services::Memory;
 
         use crate::io::TableMetaLocationGenerator;
@@ -578,16 +580,12 @@ mod tests {
             user_dictionary: None,
         };
         let locations = TableMetaLocationGenerator::new("reuse".into());
-        let spec = builder.into_write_spec();
+        let spec = builder.into_write_spec(BlockThresholds::default(), 0);
         let context = BlockIndexWriteContext {
             func_ctx: Default::default(),
             physical_schema: schema,
             meta_locations: locations,
-            table_meta_timestamps:
-                databend_storages_common_table_meta::meta::TableMetaTimestamps::new(
-                    None,
-                    chrono::Duration::hours(1),
-                ),
+            table_meta_timestamps: TableMetaTimestamps::new(None, chrono::Duration::hours(1)),
             bloom_location: ("bloom.parquet".into(), 0),
             operator: Operator::new(Memory::default()).unwrap().finish(),
             write_settings: WriteSettings::default(),
@@ -624,7 +622,8 @@ mod tests {
             options: BTreeMap::new(),
             user_dictionary: None,
         };
-        let spec: Box<dyn BlockIndexSpec> = Box::new(builder.into_write_spec());
+        let spec: Box<dyn BlockIndexSpec> =
+            Box::new(builder.into_write_spec(BlockThresholds::default(), 0));
         assert!(spec.prepare_merge(&[])?.is_none());
         let mut metas = vec![BlockIndexMeta {
             index_name: "text_idx".into(),

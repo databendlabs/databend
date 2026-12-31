@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
@@ -108,13 +109,23 @@ impl InvertedIndexBuilder {
         location_generator.gen_inverted_index_v2_location(&self.version, table_meta_timestamps)
     }
 
-    pub(crate) fn into_write_spec(self) -> InvertedIndexWriteSpec {
-        InvertedIndexWriteSpec { builder: self }
+    pub(crate) fn into_write_spec(
+        self,
+        thresholds: BlockThresholds,
+        build_threshold: usize,
+    ) -> InvertedIndexWriteSpec {
+        InvertedIndexWriteSpec {
+            builder: self,
+            thresholds,
+            build_threshold,
+        }
     }
 }
 
 pub(crate) struct InvertedIndexWriteSpec {
     builder: InvertedIndexBuilder,
+    thresholds: BlockThresholds,
+    build_threshold: usize,
 }
 
 impl BlockIndexSpec for InvertedIndexWriteSpec {
@@ -137,42 +148,172 @@ impl BlockIndexSpec for InvertedIndexWriteSpec {
             ),
             INVERTED_INDEX_FILE_FORMAT_VERSION,
         );
-        Ok(Box::new(InvertedIndexBlockWriter {
-            index_name: self.builder.name.clone(),
-            index_version: self.builder.version.clone(),
-            location: location.clone(),
-            source_schema: context.physical_schema,
-            writer: InvertedIndexWriter::try_create(
-                Arc::new(self.builder.schema.clone()),
-                &self.builder.options,
-                context.operator,
-                location.0,
-                self.builder.user_dictionary.clone(),
-            )?,
-        }))
+        let writer = LazyInvertedIndexWriter::try_create(
+            self.builder.clone(),
+            context.operator,
+            location,
+            &context.physical_schema,
+            self.thresholds,
+            self.build_threshold,
+        )?;
+        Ok(Box::new(InvertedIndexBlockWriter { writer }))
     }
 }
 
 struct InvertedIndexBlockWriter {
-    index_name: String,
-    index_version: String,
-    location: Location,
-    source_schema: TableSchemaRef,
-    writer: InvertedIndexWriter,
+    writer: LazyInvertedIndexWriter,
 }
 
 impl BlockIndexWriter for InvertedIndexBlockWriter {
     fn write(&mut self, block: &DataBlock) -> Result<()> {
-        self.writer.add_block(&self.source_schema, block)
+        self.writer.add_block(block)
+    }
+
+    fn needs_file_size(&self, rows: usize, block_size: usize) -> bool {
+        self.writer.needs_file_size(rows, block_size)
     }
 
     fn finish(
         self: Box<Self>,
-        _block_size: usize,
-        _file_size: usize,
+        block_size: usize,
+        file_size: usize,
     ) -> Result<PendingBlockIndexOutput> {
+        let inverted = self
+            .writer
+            .finish(block_size, file_size)?
+            .into_iter()
+            .collect();
+        Ok(PendingBlockIndexOutput {
+            inverted,
+            ..Default::default()
+        })
+    }
+}
+
+/// Defers creating the Tantivy writer until the block crosses the inverted-index threshold
+/// (or is full for compaction), so small blocks pay no tokenization or storage write cost while
+/// large streaming blocks still switch eagerly to streaming Tantivy spill.
+pub(crate) struct LazyInvertedIndexWriter {
+    builder: InvertedIndexBuilder,
+    operator: Operator,
+    location: Location,
+    /// `(source_column_offset, non_null_data_type)` in `builder.schema` field order.
+    source_fields: Vec<(usize, DataType)>,
+    thresholds: BlockThresholds,
+    build_threshold: usize,
+    rows: usize,
+    estimated_bytes: usize,
+    state: LazyInvertedState,
+}
+
+enum LazyInvertedState {
+    Buffering(Vec<DataBlock>),
+    Building(InvertedIndexWriter),
+}
+
+impl LazyInvertedIndexWriter {
+    pub(crate) fn try_create(
+        builder: InvertedIndexBuilder,
+        operator: Operator,
+        location: Location,
+        source_schema: &TableSchemaRef,
+        thresholds: BlockThresholds,
+        build_threshold: usize,
+    ) -> Result<Self> {
+        let mut source_fields = Vec::with_capacity(builder.schema.num_fields());
+        for field in builder.schema.fields() {
+            let offset = source_schema.index_of(field.name().as_str())?;
+            source_fields.push((offset, field.data_type().remove_nullable()));
+        }
+        let state = if build_threshold == 0 {
+            LazyInvertedState::Building(InvertedIndexWriter::try_create(
+                Arc::new(builder.schema.clone()),
+                &builder.options,
+                operator.clone(),
+                location.0.clone(),
+                builder.user_dictionary.clone(),
+            )?)
+        } else {
+            LazyInvertedState::Buffering(Vec::new())
+        };
+        Ok(Self {
+            builder,
+            operator,
+            location,
+            source_fields,
+            thresholds,
+            build_threshold,
+            rows: 0,
+            estimated_bytes: 0,
+            state,
+        })
+    }
+
+    pub(crate) fn add_block(&mut self, block: &DataBlock) -> Result<()> {
+        if block.is_empty() {
+            return Ok(());
+        }
+        self.rows += block.num_rows();
+        self.estimated_bytes += block.estimate_block_size(block.num_columns());
+        match &mut self.state {
+            LazyInvertedState::Building(writer) => {
+                writer.add_block_with_offsets(&self.source_fields, block)
+            }
+            LazyInvertedState::Buffering(buffered) => {
+                if self.thresholds.should_build_index(
+                    self.build_threshold,
+                    self.rows,
+                    self.estimated_bytes,
+                    0,
+                ) {
+                    let mut writer =
+                        create_inverted_writer(&self.builder, &self.operator, &self.location.0)?;
+                    for pending in buffered.drain(..) {
+                        writer.add_projected_block(&pending)?;
+                    }
+                    writer.add_block_with_offsets(&self.source_fields, block)?;
+                    self.state = LazyInvertedState::Building(writer);
+                } else {
+                    buffered.push(project_block(&self.source_fields, block));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn needs_file_size(&self, rows: usize, block_size: usize) -> bool {
+        matches!(self.state, LazyInvertedState::Buffering(_))
+            && !self
+                .thresholds
+                .should_build_index(self.build_threshold, rows, block_size, 0)
+    }
+
+    pub(crate) fn finish(
+        self,
+        block_size: usize,
+        file_size: usize,
+    ) -> Result<Option<WrittenInvertedIndex>> {
+        let writer = match self.state {
+            LazyInvertedState::Building(writer) => writer,
+            LazyInvertedState::Buffering(buffered) => {
+                if !self.thresholds.should_build_index(
+                    self.build_threshold,
+                    self.rows,
+                    block_size,
+                    file_size,
+                ) {
+                    return Ok(None);
+                }
+                let mut writer =
+                    create_inverted_writer(&self.builder, &self.operator, &self.location.0)?;
+                for pending in buffered {
+                    writer.add_projected_block(&pending)?;
+                }
+                writer
+            }
+        };
         let start = Instant::now();
-        let sizes = self.writer.finalize()?;
+        let sizes = writer.finalize()?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let total_size = sizes.bundle + sizes.siblings;
         metrics_inc_block_inverted_index_generate_milliseconds(elapsed_ms);
@@ -183,18 +324,36 @@ impl BlockIndexWriter for InvertedIndexBlockWriter {
             "Finish build inverted index: location={}, bundle={} bytes, siblings={} bytes in {} ms",
             self.location.0, sizes.bundle, sizes.siblings, elapsed_ms
         );
-        let written_index = WrittenInvertedIndex {
-            index_name: self.index_name,
-            index_version: self.index_version,
+        Ok(Some(WrittenInvertedIndex {
+            index_name: self.builder.name,
+            index_version: self.builder.version,
             location: self.location,
             bundle_size: sizes.bundle,
             total_size,
-        };
-        Ok(PendingBlockIndexOutput {
-            inverted: vec![written_index],
-            ..Default::default()
-        })
+        }))
     }
+}
+
+fn create_inverted_writer(
+    builder: &InvertedIndexBuilder,
+    operator: &Operator,
+    location: &str,
+) -> Result<InvertedIndexWriter> {
+    InvertedIndexWriter::try_create(
+        Arc::new(builder.schema.clone()),
+        &builder.options,
+        operator.clone(),
+        location.to_string(),
+        builder.user_dictionary.clone(),
+    )
+}
+
+fn project_block(source_fields: &[(usize, DataType)], block: &DataBlock) -> DataBlock {
+    let entries = source_fields
+        .iter()
+        .map(|(offset, _)| block.get_by_offset(*offset).clone())
+        .collect();
+    DataBlock::new(entries, block.num_rows())
 }
 
 pub fn create_inverted_index_builders(
@@ -247,7 +406,10 @@ pub fn create_inverted_index_builders(
 
 /// `SingleSegmentIndexWriter` uses its budget only to size the initial term hash table, capped at
 /// 2^19 entries (4 MiB); anything above ~12 MiB reaches that cap. The arena itself grows on demand.
-const INDEX_WRITER_TABLE_SIZING_HINT: usize = 16 * 1024 * 1024;
+pub(crate) const INDEX_WRITER_TABLE_SIZING_HINT: usize = 16 * 1024 * 1024;
+
+const ABORT_CHECK_ROW_STRIDE: usize = 1024;
+const ABORT_CHECK_BYTES: usize = 64 * 1024;
 
 pub struct InvertedIndexWriter {
     schema: DataSchemaRef,
@@ -344,49 +506,39 @@ impl InvertedIndexWriter {
 
     pub fn add_block(&mut self, source_schema: &TableSchemaRef, block: &DataBlock) -> Result<()> {
         let mut field_indexes = Vec::with_capacity(self.schema.num_fields());
-        for field in self.schema.fields() {
-            let ty = field.data_type().remove_nullable();
-            let field_index = source_schema.index_of(field.name().as_str())?;
-            field_indexes.push((field_index, ty))
+        for (field, schema_field) in self.index_fields.iter().zip(self.schema.fields()) {
+            let ty = schema_field.data_type().remove_nullable();
+            let field_index = source_schema.index_of(schema_field.name().as_str())?;
+            field_indexes.push((*field, field_index, ty));
         }
+        write_block_documents(&mut self.index_writer, &field_indexes, block, || Ok(()))
+    }
 
-        for i in 0..block.num_rows() {
-            let mut doc = TantivyDocument::new();
-            for (field, (field_index, ty)) in self.index_fields.iter().zip(&field_indexes) {
-                let field = *field;
-                let column = block.get_by_offset(*field_index);
-                match unsafe { column.index_unchecked(i) } {
-                    ScalarRef::String(text) => doc.add_text(field, text),
-                    ScalarRef::Variant(jsonb_val) => {
-                        let raw_jsonb = RawJsonb::new(jsonb_val);
-                        if let Ok(value) = from_raw_jsonb::<serde_json::Value>(&raw_jsonb) {
-                            if value.is_object() {
-                                let owned_value = OwnedValue::from(value);
-                                doc.add_field_value(field, &owned_value);
-                            } else {
-                                // tantivy only support object JSON,
-                                // convert other JSON to object with an empty key.
-                                let owned_value = OwnedValue::from(value);
-                                let mut wrap_owned_value = BTreeMap::new();
-                                wrap_owned_value.insert("".to_string(), owned_value);
-                                doc.add_object(field, wrap_owned_value);
-                            }
-                        } else {
-                            doc.add_object(field, BTreeMap::new());
-                        }
-                    }
-                    _ => {
-                        if ty == &DataType::Variant {
-                            doc.add_object(field, BTreeMap::new());
-                        } else {
-                            doc.add_text(field, "");
-                        }
-                    }
-                }
-            }
-            self.index_writer.add_document(doc)?;
-        }
-        Ok(())
+    pub(crate) fn add_block_with_offsets(
+        &mut self,
+        source_fields: &[(usize, DataType)],
+        block: &DataBlock,
+    ) -> Result<()> {
+        let field_indexes: Vec<_> = self
+            .index_fields
+            .iter()
+            .zip(source_fields)
+            .map(|(&field, (offset, ty))| (field, *offset, ty.clone()))
+            .collect();
+        write_block_documents(&mut self.index_writer, &field_indexes, block, || Ok(()))
+    }
+
+    pub(crate) fn add_projected_block(&mut self, block: &DataBlock) -> Result<()> {
+        let field_indexes: Vec<_> = self
+            .index_fields
+            .iter()
+            .zip(self.schema.fields())
+            .enumerate()
+            .map(|(offset, (&field, schema_field))| {
+                (field, offset, schema_field.data_type().remove_nullable())
+            })
+            .collect();
+        write_block_documents(&mut self.index_writer, &field_indexes, block, || Ok(()))
     }
 
     #[async_backtrace::framed]
@@ -413,6 +565,64 @@ impl InvertedIndexWriter {
         let sizes = builder.write_to(&mut data)?;
         Ok((data, sizes))
     }
+}
+
+/// Indexes the specified `(tantivy_field, block_column_offset, non_null_type)` entries of `block`
+/// into `index_writer`, invoking `check_abort` periodically for query cancellation responsiveness.
+pub(crate) fn write_block_documents(
+    index_writer: &mut SingleSegmentIndexWriter,
+    fields: &[(Field, usize, DataType)],
+    block: &DataBlock,
+    mut check_abort: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut bytes_since_check = 0usize;
+    for row in 0..block.num_rows() {
+        if row != 0 && row.is_multiple_of(ABORT_CHECK_ROW_STRIDE) {
+            check_abort()?;
+        }
+        let mut doc = TantivyDocument::new();
+        for &(field, col_offset, ref ty) in fields {
+            let column = block.get_by_offset(col_offset);
+            match column.index(row) {
+                Some(ScalarRef::String(text)) => {
+                    bytes_since_check = bytes_since_check.saturating_add(text.len());
+                    doc.add_text(field, text);
+                }
+                Some(ScalarRef::Variant(jsonb_val)) => {
+                    bytes_since_check = bytes_since_check.saturating_add(jsonb_val.len());
+                    let raw_jsonb = RawJsonb::new(jsonb_val);
+                    if let Ok(value) = from_raw_jsonb::<serde_json::Value>(&raw_jsonb) {
+                        if value.is_object() {
+                            let owned_value = OwnedValue::from(value);
+                            doc.add_field_value(field, &owned_value);
+                        } else {
+                            // tantivy only support object JSON,
+                            // convert other JSON to object with an empty key.
+                            let owned_value = OwnedValue::from(value);
+                            let mut wrap_owned_value = BTreeMap::new();
+                            wrap_owned_value.insert("".to_string(), owned_value);
+                            doc.add_object(field, wrap_owned_value);
+                        }
+                    } else {
+                        doc.add_object(field, BTreeMap::new());
+                    }
+                }
+                _ => {
+                    if *ty == DataType::Variant {
+                        doc.add_object(field, BTreeMap::new());
+                    } else {
+                        doc.add_text(field, "");
+                    }
+                }
+            }
+        }
+        index_writer.add_document(doc)?;
+        if bytes_since_check >= ABORT_CHECK_BYTES {
+            check_abort()?;
+            bytes_since_check = 0;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn create_tokenizer_manager(
@@ -1110,5 +1320,97 @@ mod merge_tests {
             .await;
             assert_eq!(matched, expected, "output {output} mixed warmup");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_lazy_inverted_index_writer_threshold_and_streaming_transition() -> Result<()> {
+        crate::test_utils::init_test_globals()?;
+        let (data_schema, source_schema) = schemas();
+        let builder = InvertedIndexBuilder {
+            name: "ft".to_string(),
+            version: "v1".to_string(),
+            schema: data_schema.as_ref().clone(),
+            options: index_options(),
+            user_dictionary: None,
+        };
+        let thresholds = BlockThresholds::new(1000, 1_000_000, 100_000, 4);
+        let operator = Operator::new(Memory::default())?.finish();
+
+        // 1. Small block below threshold skips building and writes nothing.
+        let mut small = LazyInvertedIndexWriter::try_create(
+            builder.clone(),
+            operator.clone(),
+            (
+                "lazy/small.index".to_string(),
+                INVERTED_INDEX_FILE_FORMAT_VERSION,
+            ),
+            &source_schema,
+            thresholds,
+            100,
+        )?;
+        small.add_block(&block(0..10))?;
+        assert!(small.needs_file_size(10, 500));
+        assert!(small.finish(500, 200)?.is_none());
+        assert!(!operator.exists("lazy/small.index").await?);
+
+        // 2. Wide block below row threshold but full by file_size builds on finish.
+        let mut wide = LazyInvertedIndexWriter::try_create(
+            builder.clone(),
+            operator.clone(),
+            (
+                "lazy/wide.index".to_string(),
+                INVERTED_INDEX_FILE_FORMAT_VERSION,
+            ),
+            &source_schema,
+            thresholds,
+            100,
+        )?;
+        wide.add_block(&block(0..10))?;
+        assert!(wide.needs_file_size(10, 500));
+        let written = wide
+            .finish(500, 80_000)?
+            .expect("full by file_size must build");
+        assert!(operator.exists(&written.location.0).await?);
+        let matched = filter(
+            &operator,
+            &written.location.0,
+            written.bundle_size,
+            10,
+            "body:alpha",
+            &[Field::from_field_id(0)],
+        )
+        .await;
+        assert_eq!(matched, vec![0, 4, 8]);
+
+        // 3. Multi-batch stream crosses row threshold mid-stream and indexes all batches.
+        let mut stream = LazyInvertedIndexWriter::try_create(
+            builder,
+            operator.clone(),
+            (
+                "lazy/stream.index".to_string(),
+                INVERTED_INDEX_FILE_FORMAT_VERSION,
+            ),
+            &source_schema,
+            thresholds,
+            12,
+        )?;
+        stream.add_block(&block(0..8))?;
+        assert!(stream.needs_file_size(8, 400));
+        stream.add_block(&block(8..16))?;
+        assert!(!stream.needs_file_size(16, 800));
+        let written = stream
+            .finish(800, 300)?
+            .expect("stream crossing threshold must build");
+        let matched = filter(
+            &operator,
+            &written.location.0,
+            written.bundle_size,
+            16,
+            "body:alpha",
+            &[Field::from_field_id(0)],
+        )
+        .await;
+        assert_eq!(matched, vec![0, 4, 8, 12]);
+        Ok(())
     }
 }

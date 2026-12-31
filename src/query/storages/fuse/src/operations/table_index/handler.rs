@@ -20,7 +20,9 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::future::Future;
+use std::hash::Hash;
 
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
@@ -47,6 +49,42 @@ pub(crate) enum BlockIndexState {
     ProbeStorage,
 }
 
+/// Row-count thresholds for building vector and inverted secondary indexes.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub struct IndexBuildThresholds {
+    pub vector: usize,
+    pub inverted: usize,
+}
+
+impl IndexBuildThresholds {
+    pub fn from_ctx(ctx: &dyn TableContext) -> Result<Self> {
+        let settings = ctx.get_settings();
+        Ok(Self {
+            vector: settings.get_vector_index_build_threshold()? as usize,
+            inverted: settings.get_inverted_index_build_threshold()? as usize,
+        })
+    }
+}
+
+/// Shared clean-ledger digest input for threshold-gated secondary indexes.
+pub(super) fn hash_threshold_config(
+    table: &FuseTable,
+    build_threshold: usize,
+    hasher: &mut DefaultHasher,
+) {
+    let thresholds = table.get_block_thresholds();
+    build_threshold.hash(hasher);
+    (
+        thresholds.max_rows_per_block,
+        thresholds.min_rows_per_block,
+        thresholds.max_bytes_per_block,
+        thresholds.min_bytes_per_block,
+        thresholds.max_compressed_per_block,
+        thresholds.min_compressed_per_block,
+    )
+        .hash(hasher);
+}
+
 /// Shared planning context passed to [`RefreshIndexHandler::inspect`] and
 /// [`RefreshIndexHandler::probe_storage`].
 #[derive(Clone)]
@@ -54,7 +92,7 @@ pub(crate) struct InspectContext {
     pub operator: Operator,
     pub cache_policy: CachePolicy,
     pub thresholds: BlockThresholds,
-    pub vector_build_threshold: usize,
+    pub build_thresholds: IndexBuildThresholds,
 }
 
 /// Per-block typed footer cache shared across sibling handlers probing the same block.
@@ -116,7 +154,7 @@ pub(crate) trait RefreshIndexHandler: Send + Sync + 'static {
     fn hash_config(
         &self,
         _table: &FuseTable,
-        _vector_threshold: usize,
+        _build_thresholds: IndexBuildThresholds,
         _hasher: &mut DefaultHasher,
     ) {
     }
@@ -165,7 +203,12 @@ pub(crate) trait ErasedRefreshHandler: Send + Sync {
     fn distributable(&self) -> bool;
     fn auto_refresh(&self, block: &BlockMeta, on_unmaterialized_stored: bool) -> bool;
     fn validate_block(&self, block: &BlockMeta) -> Result<()>;
-    fn hash_config(&self, table: &FuseTable, vector_threshold: usize, hasher: &mut DefaultHasher);
+    fn hash_config(
+        &self,
+        table: &FuseTable,
+        build_thresholds: IndexBuildThresholds,
+        hasher: &mut DefaultHasher,
+    );
     fn inspect(&self, spec: &IndexSpec, block: &BlockMeta, cx: &InspectContext) -> BlockIndexState;
     async fn probe_storage(
         &self,
@@ -213,8 +256,13 @@ impl<H: RefreshIndexHandler> ErasedRefreshHandler for TypedHandler<H> {
         self.0.validate_block(block)
     }
 
-    fn hash_config(&self, table: &FuseTable, vector_threshold: usize, hasher: &mut DefaultHasher) {
-        self.0.hash_config(table, vector_threshold, hasher);
+    fn hash_config(
+        &self,
+        table: &FuseTable,
+        build_thresholds: IndexBuildThresholds,
+        hasher: &mut DefaultHasher,
+    ) {
+        self.0.hash_config(table, build_thresholds, hasher);
     }
 
     fn inspect(&self, spec: &IndexSpec, block: &BlockMeta, cx: &InspectContext) -> BlockIndexState {

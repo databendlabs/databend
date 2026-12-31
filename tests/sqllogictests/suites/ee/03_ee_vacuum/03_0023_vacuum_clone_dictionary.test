@@ -19,6 +19,9 @@ statement ok
 SET data_retention_time_in_days = 0
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 DROP DATABASE IF EXISTS db_03_clone_dictionary
 
 statement ok
@@ -108,6 +111,9 @@ query I
 SELECT count() FROM chained WHERE match(c, 'AI')
 ----
 2
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 UNSET data_retention_time_in_days

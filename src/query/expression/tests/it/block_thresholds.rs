@@ -34,14 +34,14 @@ fn test_is_full() {
 }
 
 #[test]
-fn test_should_build_vector_index() {
+fn test_should_build_index() {
     let t = default_thresholds();
-    assert!(!t.should_build_vector_index(500, 499, 799_999, 79_999));
-    assert!(t.should_build_vector_index(500, 500, 1000, 1000));
-    assert!(t.should_build_vector_index(500, 100, 800_000, 1000));
-    assert!(t.should_build_vector_index(500, 100, 1000, 80_000));
-    assert!(t.should_build_vector_index(1000, 800, 1000, 1000));
-    assert!(t.should_build_vector_index(0, 1, 1, 1));
+    assert!(!t.should_build_index(500, 499, 799_999, 79_999));
+    assert!(t.should_build_index(500, 500, 1000, 1000));
+    assert!(t.should_build_index(500, 100, 800_000, 1000));
+    assert!(t.should_build_index(500, 100, 1000, 80_000));
+    assert!(t.should_build_index(1000, 800, 1000, 1000));
+    assert!(t.should_build_index(0, 1, 1, 1));
 }
 
 #[test]

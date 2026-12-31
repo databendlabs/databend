@@ -184,9 +184,9 @@ impl BlockThresholds {
         (pieces.min(size.rows.max(1)), by_bytes)
     }
 
-    /// Compaction may leave a full block untouched, even below the vector row threshold.
+    /// Compaction may leave a full block untouched, even below the index row threshold.
     #[inline]
-    pub fn should_build_vector_index(
+    pub fn should_build_index(
         &self,
         build_threshold: usize,
         row_count: usize,

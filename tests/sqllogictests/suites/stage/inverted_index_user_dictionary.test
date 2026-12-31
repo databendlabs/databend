@@ -12,6 +12,9 @@ statement ok
 USE test_ii_userdict
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 CREATE TABLE news (id INT, content STRING)
 
 statement ok
@@ -452,6 +455,9 @@ UNSET VARIABLE clone_dict_snapshot
 
 statement ok
 SET enable_experimental_clone_table = 0
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 DROP DATABASE test_ii_userdict

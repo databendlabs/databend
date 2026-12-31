@@ -134,10 +134,10 @@ impl RefreshPlanCarry {
 fn compute_plan_carry_digest(
     table: &FuseTable,
     component: &RefreshComponentFilter,
-    vector_threshold: usize,
+    build_thresholds: table_index::IndexBuildThresholds,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
-    compute_refresh_digest(table, vector_threshold).hash(&mut hasher);
+    compute_refresh_digest(table, build_thresholds).hash(&mut hasher);
     format!("{component:?}").hash(&mut hasher);
     (
         table.change_tracking_enabled(),
@@ -597,9 +597,9 @@ pub async fn plan_unified_refresh(
             });
     }
 
-    let vector_build_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
+    let build_thresholds = table_index::IndexBuildThresholds::from_ctx(ctx.as_ref())?;
     if let Some(c) = carry.as_deref_mut() {
-        let digest = compute_plan_carry_digest(table, component, vector_build_threshold);
+        let digest = compute_plan_carry_digest(table, component, build_thresholds);
         if c.plan_digest != Some(digest) {
             c.plan_digest = Some(digest);
             c.verified_segments.clear();
@@ -726,7 +726,7 @@ pub async fn plan_unified_refresh(
             operator: table.get_operator(),
             cache_policy: ctx_policy,
             thresholds: table.get_block_thresholds(),
-            vector_build_threshold,
+            build_thresholds,
         },
         change_tracking: table.change_tracking_enabled(),
         policy,

@@ -84,10 +84,9 @@ use parquet::file::metadata::KeyValue;
 async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
 
-    fixture
-        .default_session()
-        .get_settings()
-        .set_data_retention_time_in_days(0)?;
+    let settings = fixture.default_session().get_settings();
+    settings.set_data_retention_time_in_days(0)?;
+    settings.set_inverted_index_build_threshold(0)?;
     fixture.create_default_database().await?;
     fixture.create_string_table().await?;
 
@@ -256,6 +255,7 @@ async fn test_partial_compact_refreshes_untouched_blocks() -> anyhow::Result<()>
     let fixture = TestFixture::setup().await?;
     let settings = fixture.default_session().get_settings();
     settings.set_setting("enable_compact_after_write".into(), "0".into())?;
+    settings.set_inverted_index_build_threshold(0)?;
     fixture.create_default_database().await?;
     let database = fixture.default_db_name();
     let table_name = fixture.default_table_name();
@@ -592,6 +592,7 @@ async fn refresh_batch_fixture(mode: RefreshBatchMode) -> anyhow::Result<TestFix
     settings.set_max_threads(2)?;
     // The blocks of the test have 2 rows.
     settings.set_vector_index_build_threshold(0)?;
+    settings.set_inverted_index_build_threshold(0)?;
     settings.set_enable_experimental_virtual_column(1)?;
     settings.set_setting("enable_compact_after_write".into(), "0".into())?;
     fixture.create_default_database().await?;

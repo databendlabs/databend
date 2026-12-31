@@ -1077,7 +1077,7 @@ impl VectorIndexPruner {
                 Some(location) => BlockVectors::Index(location),
                 None => {
                     // The writer may have used different thresholds, or the index is ASYNC.
-                    if self.block_thresholds.should_build_vector_index(
+                    if self.block_thresholds.should_build_index(
                         self.build_threshold,
                         block_meta.row_count as usize,
                         block_meta.block_size as usize,

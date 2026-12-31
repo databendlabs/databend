@@ -31,6 +31,7 @@ use super::mutation::SegmentIndex;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::JsonPathStatisticsBuilder;
+use crate::operations::table_index::IndexBuildThresholds;
 use crate::operations::table_index::create_block_index_specs;
 use crate::statistics::ClusterStatsGenerator;
 
@@ -97,10 +98,9 @@ impl FuseTable {
         let ndv_columns_map = self
             .approx_distinct_cols()
             .distinct_column_fields(new_schema.clone(), RangeIndex::supported_table_type)?;
-        let vector_build_threshold =
-            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let build_thresholds = IndexBuildThresholds::from_ctx(ctx.as_ref())?;
         let block_index_specs =
-            create_block_index_specs(self, new_schema.clone(), vector_build_threshold, true)?;
+            create_block_index_specs(self, new_schema.clone(), build_thresholds, true)?;
 
         let json_path_statistics_builder = if self.enable_virtual_column() {
             JsonPathStatisticsBuilder::try_create(

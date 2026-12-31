@@ -1106,6 +1106,14 @@ impl Settings {
         self.try_set_u64("vector_index_build_threshold", val)
     }
 
+    pub fn get_inverted_index_build_threshold(&self) -> Result<u64> {
+        self.try_get_u64("inverted_index_build_threshold")
+    }
+
+    pub fn set_inverted_index_build_threshold(&self, val: u64) -> Result<()> {
+        self.try_set_u64("inverted_index_build_threshold", val)
+    }
+
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_pruning")? == 1)
     }

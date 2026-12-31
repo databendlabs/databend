@@ -12,6 +12,9 @@ statement ok
 SET enable_compact_after_write = 0
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 CREATE TABLE docs (id INT NOT NULL, title STRING NOT NULL, body STRING NULL)
 
 statement ok
@@ -86,27 +89,27 @@ SELECT id FROM docs WHERE match(body, 'run') AND id > 4 ORDER BY score() DESC LI
 ----
 6
 
-# Do not flatten unsupported subtrees or approximate a composed score.
-statement error 1602
-SELECT id FROM docs WHERE query('title:red OR body:"run blue"')
+# Queries outside TextMatcher (phrase, prefix, fuzzy, boost, range, IN, multi-term SCORE())
+# evaluate via an in-memory Tantivy index and must match the persisted index bit-for-bit.
+statement ok
+CREATE VIEW extra_hits AS
+SELECT label, array_sort(array_agg(id)) AS ids FROM (
+    SELECT 'phrase_or' AS label, id FROM docs WHERE query('title:red OR body:"run blue"')
+    UNION ALL SELECT 'phrase_prefix', id FROM docs WHERE query('body:"run bl"*')
+    UNION ALL SELECT 'fuzzy', id FROM docs WHERE match(body, 'run', 'fuzziness=1')
+    UNION ALL SELECT 'boost', id FROM docs WHERE match('body^2', 'run')
+    UNION ALL SELECT 'range', id FROM docs WHERE query('body:[blue TO yellow]')
+    UNION ALL SELECT 'in_set', id FROM docs WHERE query('body: IN [run blue]')
+) AS hits GROUP BY label
 
-statement error 1602
-SELECT id FROM docs WHERE query('body:"run bl"*')
+statement ok
+CREATE TABLE unbuilt_extra AS SELECT * FROM extra_hits
 
-statement error 1602
-SELECT id FROM docs WHERE match(body, 'run', 'fuzziness=1')
+statement ok
+CREATE TABLE unbuilt_multi AS SELECT id, score() AS s FROM docs WHERE match(body, 'run blue')
 
-statement error 1602
-SELECT id FROM docs WHERE match('body^2', 'run')
-
-statement error 1602
-SELECT id FROM docs WHERE query('body:[blue TO yellow]')
-
-statement error 1602
-SELECT id FROM docs WHERE query('body: IN [run blue]')
-
-statement error 1602
-SELECT score() FROM docs WHERE match(body, 'run blue')
+statement ok
+CREATE TABLE unbuilt_boost AS SELECT id, score() AS s FROM docs WHERE match('body^2', 'run')
 
 # Run exactly the same predicates before, during and after REFRESH. Keep
 # duplicate ids so that matching a repeated term twice cannot go unnoticed.
@@ -146,6 +149,15 @@ CREATE TABLE mixed_top AS SELECT id, score() AS s FROM docs WHERE match(body, 'r
 statement ok
 CREATE TABLE mixed_bool AS SELECT * FROM bool_hits
 
+statement ok
+CREATE TABLE mixed_extra AS SELECT * FROM extra_hits
+
+statement ok
+CREATE TABLE mixed_multi AS SELECT id, score() AS s FROM docs WHERE match(body, 'run blue')
+
+statement ok
+CREATE TABLE mixed_boost AS SELECT id, score() AS s FROM docs WHERE match('body^2', 'run')
+
 query I
 REFRESH INVERTED INDEX ft ON docs
 ----
@@ -180,6 +192,32 @@ optional 1 1
 repeated 1 1
 same_term 1 1
 stop_word 1 1
+
+query TBB
+SELECT b.label, u.ids = b.ids, m.ids = b.ids
+FROM extra_hits b FULL JOIN unbuilt_extra u ON b.label = u.label
+FULL JOIN mixed_extra m ON b.label = m.label ORDER BY b.label
+----
+boost 1 1
+fuzzy 1 1
+in_set 1 1
+phrase_or 1 1
+phrase_prefix 1 1
+range 1 1
+
+query II
+WITH built_multi AS (SELECT id, score() AS s FROM docs WHERE match(body, 'run blue'))
+SELECT count(*), count_if(u.s = b.s AND m.s = b.s)
+FROM built_multi b FULL JOIN unbuilt_multi u ON b.id = u.id FULL JOIN mixed_multi m ON b.id = m.id
+----
+6 6
+
+query II
+WITH built_boost AS (SELECT id, score() AS s FROM docs WHERE match('body^2', 'run'))
+SELECT count(*), count_if(u.s = b.s AND m.s = b.s)
+FROM built_boost b FULL JOIN unbuilt_boost u ON b.id = u.id FULL JOIN mixed_boost m ON b.id = m.id
+----
+5 5
 
 query I
 SELECT id FROM docs WHERE query('body:"run blue"') ORDER BY id
@@ -301,17 +339,25 @@ SELECT count(*) FROM objects WHERE match(title, 'the')
 ----
 0
 
-statement error 1602
+query I
 SELECT count(*) FROM objects WHERE match(body, '*')
+----
+1
 
-statement error 1602
+query I
 SELECT count(*) FROM objects WHERE match('title,body', '*')
+----
+1
 
-statement error 1602
+query I
 SELECT count(*) FROM objects WHERE match(body, 'hello')
+----
+0
 
-statement error 1602
+query I
 SELECT count(*) FROM objects WHERE query('body.name:foo')
+----
+1
 
 statement ok
 REFRESH INVERTED INDEX obj ON objects
@@ -327,7 +373,7 @@ SELECT count(*) FROM objects WHERE query('body.name:foo')
 1
 
 statement ok
-UNSET enable_compact_after_write
+UNSET (enable_compact_after_write, inverted_index_build_threshold)
 
 statement ok
 DROP DATABASE test_fts_fallback

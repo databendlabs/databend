@@ -15,6 +15,9 @@ SET enable_stored_column_rewrite = 0
 statement ok
 SET vector_index_build_threshold = 0
 
+statement ok
+SET inverted_index_build_threshold = 0
+
 ## 1. A refresh builds STORED columns and the indexes and virtual columns on them together.
 
 statement ok
@@ -359,7 +362,7 @@ OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
 ----
 
 statement ok
-UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold, enable_experimental_clone_table)
+UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold, inverted_index_build_threshold, enable_experimental_clone_table)
 
 statement ok
 USE default

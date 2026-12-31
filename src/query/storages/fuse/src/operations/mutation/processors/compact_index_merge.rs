@@ -44,6 +44,7 @@ use crate::operations::ReclusterIndexOutput;
 use crate::operations::SerializeBlock;
 use crate::operations::index_merge_writer_budget;
 use crate::operations::table_has_inverted_index;
+use crate::operations::table_index::IndexBuildThresholds;
 
 /// Sources whose inverted indexes average fewer bytes are indexed again: opening a small
 /// index costs about as much as tokenizing its rows. On S3, sources of 18 KiB merged 28%
@@ -54,7 +55,7 @@ const MIN_SOURCE_INDEX_BYTES: u64 = 64 << 10;
 pub struct CompactIndexMerger {
     table: FuseTable,
     ctx: Arc<dyn TableContext>,
-    vector_build_threshold: usize,
+    build_thresholds: IndexBuildThresholds,
     table_meta_timestamps: TableMetaTimestamps,
     max_running: usize,
     budget: usize,
@@ -81,7 +82,7 @@ impl CompactIndexMerger {
         let budget =
             index_merge_writer_budget(settings.get_max_memory_usage()? as usize, max_running);
         Ok(Some(Arc::new(CompactIndexMerger {
-            vector_build_threshold: settings.get_vector_index_build_threshold()? as usize,
+            build_thresholds: IndexBuildThresholds::from_ctx(ctx.as_ref())?,
             table: table.clone(),
             ctx,
             table_meta_timestamps,
@@ -124,7 +125,7 @@ impl CompactIndexMerger {
             &self.table,
             source_rows,
             metas,
-            self.vector_build_threshold,
+            self.build_thresholds,
         )?
         else {
             return Ok(None);

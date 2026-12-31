@@ -397,10 +397,10 @@ impl BlockPruner {
                         PruningCostKind::BlocksInverted,
                         inverted_index_pruner.should_keep(
                             &pruning_ctx,
-                            &block_meta.location.0,
                             block_meta.inverted_index_metas.as_deref(),
                             row_count,
                             block_meta.block_size,
+                            block_meta.file_size,
                             async |reader, settings| {
                                 reader
                                     .read_by_meta(

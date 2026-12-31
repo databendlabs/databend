@@ -35,6 +35,7 @@ use databend_common_meta_app::schema::TableIndexType;
 use databend_storages_common_index::BloomIndex;
 
 use super::handler::ErasedRefreshHandler;
+use super::handler::IndexBuildThresholds;
 use super::handler::erase_handler;
 use super::inverted::InvertedRefreshHandler;
 use super::ngram::NgramRefreshHandler;
@@ -99,7 +100,7 @@ pub(crate) fn has_size_dependent_index(table: &FuseTable) -> bool {
 
 pub(crate) fn hash_index_refresh_configs(
     table: &FuseTable,
-    vector_threshold: usize,
+    build_thresholds: IndexBuildThresholds,
     hasher: &mut DefaultHasher,
 ) {
     let mut seen_kinds = Vec::new();
@@ -110,19 +111,19 @@ pub(crate) fn hash_index_refresh_configs(
             let kind = handler.kind_id();
             if !seen_kinds.contains(&kind) {
                 seen_kinds.push(kind);
-                handler.hash_config(table, vector_threshold, hasher);
+                handler.hash_config(table, build_thresholds, hasher);
             }
         }
     }
 }
 
 /// Builds the write-time / compaction [`BlockIndexSpec`]s for `table`.
-/// `vector_build_threshold` is the `vector_index_build_threshold` setting; `sync_only` skips
+/// `build_thresholds` holds the vector and inverted index build thresholds; `sync_only` skips
 /// `ASYNC` secondary indexes.
 pub(crate) fn create_block_index_specs(
     table: &FuseTable,
     schema: TableSchemaRef,
-    vector_build_threshold: usize,
+    build_thresholds: IndexBuildThresholds,
     sync_only: bool,
 ) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
     let columns = table
@@ -130,16 +131,18 @@ pub(crate) fn create_block_index_specs(
         .bloom_index_fields(schema.clone(), BloomIndex::supported_type)?;
     let indexes = &table.table_info.meta.indexes;
     let ngram_args = FuseTable::create_ngram_index_args(indexes, &table.schema(), sync_only)?;
+    let thresholds = table.get_block_thresholds();
     let mut specs: Vec<Arc<dyn BlockIndexSpec>> =
         vec![Arc::new(BloomIndexWriteSpec::new(columns, ngram_args))];
     for builder in create_inverted_index_builders(table, sync_only)? {
-        specs.push(Arc::new(builder.into_write_spec()));
+        specs.push(Arc::new(
+            builder.into_write_spec(thresholds, build_thresholds.inverted),
+        ));
     }
     if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), sync_only)? {
-        specs.push(Arc::new(builder.into_write_spec(
-            table.get_block_thresholds(),
-            vector_build_threshold,
-        )));
+        specs.push(Arc::new(
+            builder.into_write_spec(thresholds, build_thresholds.vector),
+        ));
     }
     if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, sync_only) {
         specs.push(Arc::new(builder.into_write_spec()));
@@ -202,7 +205,7 @@ mod tests {
         assert!(!ng.distributable());
         assert!(sp.distributable());
 
-        assert!(!inv.size_dependent());
+        assert!(inv.size_dependent());
         assert!(vec.size_dependent());
         assert!(!ng.size_dependent());
         assert!(!sp.size_dependent());

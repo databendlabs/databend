@@ -34,6 +34,7 @@ use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_sql::plans::RefreshSelection;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::IndexBuildThresholds;
 use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
 use databend_common_storages_fuse::operations::RefreshCleanLedger;
 use databend_common_storages_fuse::operations::RefreshCommitOutcome;
@@ -189,9 +190,13 @@ struct CleanProof {
 
 impl CleanProof {
     fn of(ctx: &QueryContext, table: &FuseTable) -> Result<Self> {
-        let threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let settings = ctx.get_settings();
+        let build_thresholds = IndexBuildThresholds {
+            vector: settings.get_vector_index_build_threshold()? as usize,
+            inverted: settings.get_inverted_index_build_threshold()? as usize,
+        };
         Ok(Self {
-            digest: compute_refresh_digest(table, threshold),
+            digest: compute_refresh_digest(table, build_thresholds),
             snapshot: table.snapshot_loc(),
         })
     }

@@ -1491,7 +1491,13 @@ select count() from fuse_snapshot('test_virtual_column', 't_s1_mixed_lifecycle')
 # REFRESH INVERTED INDEX, DELETE, and COMPACT must all preserve `S1` without
 # regressing any surviving pathless block back to `S0`.
 statement ok
+set inverted_index_build_threshold = 0
+
+statement ok
 refresh inverted index idx_note on t_s1_mixed_lifecycle
+
+statement ok
+unset inverted_index_build_threshold
 
 query I
 refresh virtual column on t_s1_mixed_lifecycle

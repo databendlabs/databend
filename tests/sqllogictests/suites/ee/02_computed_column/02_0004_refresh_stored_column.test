@@ -21,6 +21,9 @@ USE test_refresh_stored_column
 statement ok
 SET enable_stored_column_rewrite = 0
 
+statement ok
+SET inverted_index_build_threshold = 0
+
 ## 1. Instant metadata-only ADD COLUMN ... STORED on a multi-block table.
 statement ok
 CREATE TABLE t1 (
@@ -1069,6 +1072,9 @@ SELECT id, v_obj['k']::INT FROM t_s1_stored_vc ORDER BY id
 ----
 1 10
 2 20
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 UNSET enable_stored_column_rewrite

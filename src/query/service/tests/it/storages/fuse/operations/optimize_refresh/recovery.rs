@@ -425,6 +425,68 @@ async fn test_vector_threshold_clean_state_and_ledger_config_digest() -> anyhow:
     Ok(())
 }
 
+/// Inverted index blocks below `inverted_index_build_threshold` inspect as `Clean`, and lowering
+/// `inverted_index_build_threshold` alters the handler's `hash_config` digest so `OPTIMIZE TABLES`
+/// re-discovers the table instead of skipping it from `RefreshCleanLedger`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_inverted_threshold_clean_state_and_ledger_config_digest() -> anyhow::Result<()> {
+    let (fixture, db) = setup_fixture().await?;
+    for sql in [
+        "SET inverted_index_build_threshold = 1000",
+        "CREATE TABLE t_inv (id INT NOT NULL, body STRING NOT NULL)",
+        "INSERT INTO t_inv VALUES (1, 'alpha beta'), (2, 'gamma delta')",
+        "CREATE ASYNC INVERTED INDEX inv_idx ON t_inv(body)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+
+    let below = &optimize_rows(&fixture, "OPTIMIZE TABLE t_inv REFRESH").await?[0];
+    assert_eq!(
+        (below.status.as_str(), below.refreshed_blocks),
+        ("CLEAN", 0)
+    );
+
+    let batch_sql = format!("OPTIMIZE TABLES FROM {db} REFRESH");
+    assert!(optimize_rows(&fixture, &batch_sql).await?.is_empty());
+
+    let (_, before_fuse) = fuse_table(&fixture, &db, "t_inv").await?;
+    let before_segs = snapshot_segments(&before_fuse).await?;
+    assert!(
+        segment_blocks(&before_fuse, &before_segs[0]).await?[0]
+            .inverted_index_size
+            .is_none()
+    );
+
+    fixture
+        .execute_command("SET inverted_index_build_threshold = 0")
+        .await?;
+    let built = optimize_rows(&fixture, &batch_sql).await?;
+    fixture
+        .execute_command("UNSET inverted_index_build_threshold")
+        .await?;
+
+    assert_eq!(built.len(), 1);
+    assert_eq!(
+        (
+            built[0].table.as_str(),
+            built[0].components.as_str(),
+            built[0].refreshed_blocks,
+            built[0].status.as_str(),
+        ),
+        ("t_inv", "index", 1, "DONE")
+    );
+    assert!(optimize_rows(&fixture, &batch_sql).await?.is_empty());
+
+    let (_, after_fuse) = fuse_table(&fixture, &db, "t_inv").await?;
+    let after_segs = snapshot_segments(&after_fuse).await?;
+    assert!(
+        segment_blocks(&after_fuse, &after_segs[0]).await?[0]
+            .inverted_index_size
+            .is_some()
+    );
+    Ok(())
+}
+
 /// Multi-round planning carries location-keyed verified segment state so completed prefix segments
 /// are not re-decoded or re-checked via `stat` on later rounds, while definition changes invalidate
 /// the carried set.
