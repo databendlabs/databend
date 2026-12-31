@@ -47,6 +47,7 @@ use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::ProjectSet;
 use crate::physical_plans::RangeJoin;
 use crate::physical_plans::Sort;
+use crate::physical_plans::SortStep;
 use crate::physical_plans::TableScan;
 use crate::physical_plans::UnionAll;
 use crate::physical_plans::Window;
@@ -125,13 +126,23 @@ fn is_eligible_storage_table_scan(scan: &TableScan) -> bool {
     {
         return false;
     }
+    if scan.internal_column.is_some()
+        || scan.source.internal_columns.is_some()
+        || scan.source.base_block_ids.is_some()
+    {
+        return false;
+    }
     true
 }
 
 #[recursive::recursive]
 fn inspect_plan_for_local_collapse(plan: &PhysicalPlan, summary: &mut CollapseSummary) -> bool {
     if let Some(exchange) = Exchange::from_physical_plan(plan) {
-        if exchange.kind != FragmentKind::Merge || !exchange.keys.is_empty() {
+        if exchange.kind != FragmentKind::Merge
+            || !exchange.keys.is_empty()
+            || !exchange.allow_adjust_parallelism
+            || exchange.ignore_exchange
+        {
             return false;
         }
         summary.merge_exchanges += 1;
@@ -173,7 +184,7 @@ fn inspect_plan_for_local_collapse(plan: &PhysicalPlan, summary: &mut CollapseSu
     }
 
     if let Some(sort) = Sort::from_physical_plan(plan) {
-        if sort.broadcast_id.is_some() {
+        if !matches!(sort.step, SortStep::Single) || sort.broadcast_id.is_some() {
             return false;
         }
         return inspect_plan_for_local_collapse(&sort.input, summary);
@@ -326,6 +337,31 @@ mod tests {
             allow_adjust_parallelism: true,
         });
         assert!(try_collapse_to_local_plan(ctx.as_ref(), &hash_exchange).is_none());
+
+        // `Exchange::MergeSort` (`FragmentKind::Merge` with `allow_adjust_parallelism = false`)
+        // and multi-stage distributed `SortStep::{Partial, Final}` must NEVER collapse locally.
+        let merge_sort_exchange = PhysicalPlan::new(Exchange {
+            meta: PhysicalPlanMeta::new("Exchange"),
+            input: make_scan("FUSE", PartitionsShuffleKind::Mod, 100, 1024),
+            kind: FragmentKind::Merge,
+            keys: vec![],
+            ignore_exchange: false,
+            allow_adjust_parallelism: false,
+        });
+        assert!(try_collapse_to_local_plan(ctx.as_ref(), &merge_sort_exchange).is_none());
+
+        let distributed_partial_sort = Exchange::merge(PhysicalPlan::new(Sort {
+            meta: PhysicalPlanMeta::new("Sort"),
+            input: make_scan("FUSE", PartitionsShuffleKind::Mod, 100, 1024),
+            order_by: vec![],
+            limit: None,
+            step: SortStep::Partial,
+            pre_projection: None,
+            broadcast_id: None,
+            enable_fixed_rows: false,
+            stat_info: None,
+        }));
+        assert!(try_collapse_to_local_plan(ctx.as_ref(), &distributed_partial_sort).is_none());
 
         // Active broadcast registrations must reject local collapse WITHOUT draining or resetting
         // `ctx.broadcast_registry()`, so subsequent `build_distributed_pipeline` calls still emit

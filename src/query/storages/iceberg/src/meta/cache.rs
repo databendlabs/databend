@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use databend_common_base::base::GlobalInstance;
@@ -57,6 +59,13 @@ use crate::read::file_stats::MAX_GLOBAL_FILE_INDEX_BYTES;
 const SNAPSHOT_STATS_CACHE_CAPACITY: usize = 4096;
 const TABLE_CACHE_TTL: Duration = Duration::from_secs(600);
 pub(crate) const SEP_STR: &str = "\u{001f}";
+static ICEBERG_CACHE_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic generation bumped on every local Iceberg DDL/DML cache eviction so concurrent
+/// in-flight misses that started before an eviction never leave a pre-mutation table cached.
+pub(crate) fn current_cache_mutation_epoch() -> u64 {
+    ICEBERG_CACHE_MUTATION_EPOCH.load(Ordering::Acquire)
+}
 
 /// Loads an [`IcebergTable`] by its `{catalog}\u{1f}{database}\u{1f}{table}` cache key.
 pub struct IcebergTableLoader {
@@ -69,9 +78,12 @@ pub type IcebergTableReader = TTLReader<IcebergTableLoader>;
 fn hash_sorted_props(props: &HashMap<String, String>, hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
 
-    props.len().hash(hasher);
-    let mut entries: Vec<_> = props.iter().collect();
+    let mut entries: Vec<(&str, &str)> = props
+        .iter()
+        .map(|(k, v)| (k.trim_matches('"'), v.as_str()))
+        .collect();
     entries.sort_unstable_by_key(|(k, _)| *k);
+    entries.len().hash(hasher);
     for (k, v) in entries {
         k.hash(hasher);
         v.hash(hasher);
@@ -198,6 +210,7 @@ pub(crate) fn try_iceberg_table_cache_reader(
 /// Immediately evicts `(info, database_name, table_name)` from `memory_cache_iceberg_table`
 /// (and invalidates any cached snapshot statistics for its UUID) after a local DDL or DML change.
 pub(crate) fn evict_table_cache(info: &CatalogInfo, database_name: &str, table_name: &str) {
+    ICEBERG_CACHE_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel);
     let Some(manager) = GlobalInstance::try_get::<Arc<CacheManager>>() else {
         return;
     };
@@ -209,28 +222,6 @@ pub(crate) fn evict_table_cache(info: &CatalogInfo, database_name: &str, table_n
         invalidate_table_statistics(iceberg_tbl.iceberg_table().metadata().uuid());
     }
     cache.evict(&key);
-}
-
-/// Atomically installs a freshly committed [`IcebergTable`] into `memory_cache_iceberg_table`
-/// and invalidates any cached snapshot statistics for its table UUID so subsequent `SELECT`
-/// and `INSERT` statements immediately observe the new snapshot without extra catalog RPCs.
-pub(crate) fn refresh_cached_table(
-    info: &CatalogInfo,
-    database_name: &str,
-    table_name: &str,
-    iceberg_table: IcebergTable,
-) {
-    invalidate_table_statistics(iceberg_table.iceberg_table().metadata().uuid());
-    let Some(manager) = GlobalInstance::try_get::<Arc<CacheManager>>() else {
-        return;
-    };
-    let cache = manager.cache::<kinds::iceberg::Table>();
-    let key = table_cache_key(info, database_name, table_name);
-    let credential_refresh_at = vended_credential_refresh_at(iceberg_table.iceberg_table());
-    cache.put(
-        &key,
-        IcebergTableCacheValue::new(Arc::new(iceberg_table), credential_refresh_at),
-    );
 }
 
 /// Fast non-network lookup for a non-expired cached [`IcebergTable`] in `memory_cache_iceberg_table`,
@@ -461,7 +452,6 @@ pub(crate) fn invalidate_table_statistics(table_uuid: Uuid) {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
 
     use super::*;
 
@@ -523,6 +513,10 @@ mod tests {
 
         let err = parse_table_cache_key("db1\u{001f}tbl1").unwrap_err();
         assert!(err.message().contains("Invalid iceberg table cache key"));
+
+        let epoch_before = current_cache_mutation_epoch();
+        evict_table_cache(&info_a, "db1", "tbl1");
+        assert!(current_cache_mutation_epoch() > epoch_before);
         Ok(())
     }
 

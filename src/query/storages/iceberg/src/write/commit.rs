@@ -37,10 +37,8 @@ use iceberg::transaction::Transaction;
 
 use super::rolling_writer::IcebergDataFileMeta;
 use crate::IcebergTable;
-use crate::catalog::credential::with_refreshing_credentials;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
-use crate::meta::cache::refresh_cached_table;
 
 /// Coordinator commit sink that gathers serialized [`DataFile`] descriptors from all writer
 /// lanes/nodes and commits a single atomic `FastAppend` Iceberg snapshot.
@@ -174,24 +172,11 @@ impl AsyncSink for IcebergCommitSink {
                 IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
             verify_same_table_uuid(&table, &latest_table)?;
             let data_files = deserialize_data_files(&latest_table, &data_files_json)?;
-            let (rows, committed) =
-                commit_fast_append(latest_table, catalog.clone(), data_files).await?;
-            match with_refreshing_credentials(catalog.clone(), committed).and_then(|tbl| {
-                IcebergTable::from_iceberg_table(
-                    catalog,
-                    catalog_info.clone(),
-                    &db_name,
-                    &table_name,
-                    tbl,
-                )
-            }) {
-                Ok(fresh_iceberg) => {
-                    refresh_cached_table(&catalog_info, &db_name, &table_name, fresh_iceberg);
-                }
-                Err(_) => {
-                    evict_table_cache(&catalog_info, &db_name, &table_name);
-                }
-            }
+            let (rows, _) = commit_fast_append(latest_table, catalog.clone(), data_files).await?;
+            // Evict the cached table rather than installing `update_table`'s return value directly:
+            // `RestCatalog::update_table` builds `FileIO` without `LoadTableResult.config` vended
+            // storage credentials, whereas evicting lets the next access reload via `load_table`.
+            evict_table_cache(&catalog_info, &db_name, &table_name);
             Ok::<u64, ErrorCode>(rows)
         })
         .await?;

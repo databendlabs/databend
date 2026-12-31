@@ -23,6 +23,7 @@
 //! SHA256 registration, scan progress counters, and `Metadata` state remain 100% deterministic.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -51,6 +52,17 @@ pub(crate) type PrefetchedScanResult = Result<(PartStatistics, Partitions)>;
 pub(crate) type PrefetchedScanEntry = (ColumnSet, PrefetchedScanResult);
 pub(crate) type PrefetchedScanMap = HashMap<usize, VecDeque<PrefetchedScanEntry>>;
 type ScanPrefetchOutput = (usize, usize, ColumnSet, PrefetchedScanResult);
+type PrefetchTableKey = (String, u64, u64, String);
+
+fn prefetch_table_key(table: &dyn Table) -> PrefetchTableKey {
+    let info = table.get_table_info();
+    (
+        info.catalog_info.catalog_name().to_string(),
+        info.ident.table_id,
+        info.ident.seq,
+        info.desc.clone(),
+    )
+}
 
 struct ScanPrefetchTask {
     scan_id: usize,
@@ -115,6 +127,7 @@ impl PhysicalPlanBuilder {
         &self,
         s_expr: &PExpr,
         required: &ColumnSet,
+        seen_tables: &mut HashSet<PrefetchTableKey>,
         tasks: &mut Vec<ScanPrefetchTask>,
     ) -> Result<()> {
         match s_expr.plan() {
@@ -127,6 +140,12 @@ impl PhysicalPlanBuilder {
                     ..
                 } = self.prepare_table_scan(scan, required, false)?;
                 if !is_prefetch_eligible_table(table.as_ref()) {
+                    return Ok(());
+                }
+                // Prefetch at most the first scan of each distinct underlying table (`Metadata`
+                // assigns a separate `table_index` per FROM alias on self-joins) so repeated
+                // scans hit the populated per-table prune/manifest cache instead of racing cold.
+                if !seen_tables.insert(prefetch_table_key(table.as_ref())) {
                     return Ok(());
                 }
                 if !project_internal_columns.is_empty() {
@@ -148,20 +167,35 @@ impl PhysicalPlanBuilder {
                 if let PhysicalRelOperator::MaterializedCTE(cte) = left_child.plan()
                     && let Some(cte_required) = self.cte_required_columns.get(&cte.cte_name)
                 {
-                    self.collect_scan_prefetch_tasks(left_child.child(0)?, cte_required, tasks)?;
+                    self.collect_scan_prefetch_tasks(
+                        left_child.child(0)?,
+                        cte_required,
+                        seen_tables,
+                        tasks,
+                    )?;
                 }
-                self.collect_scan_prefetch_tasks(s_expr.child(1)?, required, tasks)
+                self.collect_scan_prefetch_tasks(s_expr.child(1)?, required, seen_tables, tasks)
             }
             PhysicalRelOperator::MaterializedCTE(cte) => {
                 if let Some(cte_required) = self.cte_required_columns.get(&cte.cte_name) {
-                    self.collect_scan_prefetch_tasks(s_expr.child(0)?, cte_required, tasks)?;
+                    self.collect_scan_prefetch_tasks(
+                        s_expr.child(0)?,
+                        cte_required,
+                        seen_tables,
+                        tasks,
+                    )?;
                 }
                 Ok(())
             }
             _ => {
                 let children_req = self.derive_children_required_columns(s_expr, required)?;
                 for (idx, child_req) in children_req.into_iter().enumerate() {
-                    self.collect_scan_prefetch_tasks(s_expr.child(idx)?, &child_req, tasks)?;
+                    self.collect_scan_prefetch_tasks(
+                        s_expr.child(idx)?,
+                        &child_req,
+                        seen_tables,
+                        tasks,
+                    )?;
                 }
                 Ok(())
             }
@@ -183,9 +217,10 @@ impl PhysicalPlanBuilder {
             return;
         }
 
+        let mut seen_tables = HashSet::with_capacity(scan_count);
         let mut tasks = Vec::with_capacity(scan_count);
         if self
-            .collect_scan_prefetch_tasks(s_expr, required, &mut tasks)
+            .collect_scan_prefetch_tasks(s_expr, required, &mut seen_tables, &mut tasks)
             .is_err()
             || tasks.len() < 2
         {

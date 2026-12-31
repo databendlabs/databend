@@ -224,19 +224,22 @@ Exchange(Merge)
     │                                                           │       │                               ├── probe keys: [catalog_sales.cs_item_sk (#58), catalog_sales.cs_order_number (#60)]
     │                                                           │       │                               ├── other filters: []
     │                                                           │       │                               ├── runtime filters: [#11: catalog_returns.cr_item_sk (#79) -> catalog_sales.cs_item_sk (#58), #12: catalog_returns.cr_order_number (#93) -> catalog_sales.cs_order_number (#60)]
-    │                                                           │       │                               ├── Exchange(Broadcast)
+    │                                                           │       │                               ├── Exchange(Hash)
+    │                                                           │       │                               │   ├── Exchange(Hash): keys: [catalog_returns.cr_item_sk (#79), catalog_returns.cr_order_number (#93)]
     │                                                           │       │                               │   └── Scan
     │                                                           │       │                               │       ├── table: default.catalog_returns (#3)
     │                                                           │       │                               │       ├── filters: []
     │                                                           │       │                               │       ├── order by: []
     │                                                           │       │                               │       ├── limit: NONE
     │                                                           │       │                               │       └── runtime filters: [#10: catalog_returns.cr_item_sk (#79)]
-    │                                                           │       │                               └── Scan
-    │                                                           │       │                                   ├── table: default.catalog_sales (#2)
-    │                                                           │       │                                   ├── filters: []
-    │                                                           │       │                                   ├── order by: []
-    │                                                           │       │                                   ├── limit: NONE
-    │                                                           │       │                                   └── runtime filters: [#10: catalog_sales.cs_item_sk (#58), #11: catalog_sales.cs_item_sk (#58), #12: catalog_sales.cs_order_number (#60)]
+    │                                                           │       │                               └── Exchange(Hash)
+    │                                                           │       │                                   ├── Exchange(Hash): keys: [catalog_sales.cs_item_sk (#58), catalog_sales.cs_order_number (#60)]
+    │                                                           │       │                                   └── Scan
+    │                                                           │       │                                       ├── table: default.catalog_sales (#2)
+    │                                                           │       │                                       ├── filters: []
+    │                                                           │       │                                       ├── order by: []
+    │                                                           │       │                                       ├── limit: NONE
+    │                                                           │       │                                       └── runtime filters: [#10: catalog_sales.cs_item_sk (#58), #11: catalog_sales.cs_item_sk (#58), #12: catalog_sales.cs_order_number (#60)]
     │                                                           │       └── Scan
     │                                                           │           ├── table: default.store_returns (#1)
     │                                                           │           ├── filters: []

@@ -40,6 +40,7 @@ use iceberg::TableIdent;
 
 use super::mutable_catalog::IcebergMutableCatalog;
 use crate::IcebergTable;
+use crate::meta::cache::current_cache_mutation_epoch;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::cache::table_cache_key;
@@ -91,7 +92,11 @@ impl Database for IcebergDatabase {
         let info = self.ctl.info();
         if let Some(reader) = try_iceberg_table_cache_reader(catalog.clone(), info.clone()) {
             let cache_key = table_cache_key(&info, self.name(), table_name);
+            let epoch_before = current_cache_mutation_epoch();
             let table = reader.read(&cache_key).await.map(|v| v.table())?;
+            if current_cache_mutation_epoch() != epoch_before {
+                reader.remove(&cache_key);
+            }
             return Ok(table);
         }
         let table =

@@ -142,17 +142,9 @@ impl SnapshotManifestIndex {
 
         let mut read_rows = 0usize;
         let mut read_bytes = 0usize;
-        let mut total_buckets = 0usize;
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(self.entries.len());
 
         for entry in &self.entries {
-            let bucket_count = if entry.file_size_in_bytes > rowgroup_hint_bytes {
-                entry.file_size_in_bytes.div_ceil(rowgroup_hint_bytes) as usize
-            } else {
-                1
-            };
-            total_buckets += bucket_count;
-
             if let Some(pruner) = &range_pruner {
                 if entry.meta.record_count == 0 {
                     continue;
@@ -183,7 +175,7 @@ impl SnapshotManifestIndex {
             );
         }
 
-        let partitions_total = total_buckets.max(parts.len());
+        let partitions_total = parts.len();
         Ok((
             PartStatistics::new_exact(read_rows, read_bytes, parts.len(), partitions_total),
             Partitions::create(PartitionsShuffleKind::Mod, parts),
@@ -375,7 +367,7 @@ mod tests {
         )?;
         assert_eq!(parts.len(), 2);
         assert_eq!(stats.read_rows, 150);
-        assert_eq!(stats.partitions_total, 3);
+        assert_eq!(stats.partitions_total, 2);
         Ok(())
     }
 }
