@@ -39,6 +39,7 @@ use databend_common_meta_app::schema::ListTableTagsReq;
 use databend_common_meta_app::schema::LvtUpdate;
 use databend_common_meta_app::schema::TableInfo;
 use databend_enterprise_features::vacuum::VacuumHandler;
+use databend_enterprise_features::vacuum::VacuumMode;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Table;
 use databend_storages_common_cache::TableSnapshot;
@@ -265,17 +266,14 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         vacuum_handler: &dyn VacuumHandler,
-        respect_flash_back: bool,
+        mode: VacuumMode,
     ) {
         warn!(
             "Vacuuming table: {}, ident: {}",
             self.table_info.name, self.table_info.ident
         );
 
-        if let Err(e) = vacuum_handler
-            .do_vacuum2(self, ctx, respect_flash_back)
-            .await
-        {
+        if let Err(e) = vacuum_handler.do_vacuum2(self, ctx, mode).await {
             // Vacuum in a best-effort manner, errors are ignored
             warn!("Vacuum table {} failed : {}", self.table_info.name, e);
         } else {
@@ -970,9 +968,21 @@ impl FuseTable {
     pub async fn prepare_snapshot_gc_selection(
         &self,
         ctx: &Arc<dyn TableContext>,
-        respect_flash_back: bool,
+        mode: VacuumMode,
         observed_lvt: &LeastVisibleTime,
     ) -> Result<Option<SnapshotGcSelection>> {
+        let (retention_policy, respect_flash_back) = match mode {
+            VacuumMode::Explicit { respect_flash_back } => (
+                self.get_data_retention_policy(&ctx.get_settings())?,
+                respect_flash_back,
+            ),
+            VacuumMode::Automatic => {
+                let Some(policy) = self.auto_vacuum_policy(ctx.as_ref()).await? else {
+                    return Ok(None);
+                };
+                (policy, true)
+            }
+        };
         let Some(latest_snapshot) = self
             .read_table_snapshot_with_policy(ctx.cache_policy())
             .await?
@@ -990,7 +1000,6 @@ impl FuseTable {
             ))
         })?;
         let start = Instant::now();
-        let retention_policy = self.get_data_retention_policy(ctx.as_ref())?;
         let snapshot_location_prefix = self.meta_location_generator().snapshot_location_prefix();
 
         let mut is_vacuum_all = false;
@@ -1277,7 +1286,7 @@ pub async fn vacuum_tables_from_info(
         .await?;
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
         fuse_table
-            .vacuum_table(ctx.clone(), vacuum_handler.as_ref(), true)
+            .vacuum_table(ctx.clone(), vacuum_handler.as_ref(), VacuumMode::Automatic)
             .await;
     }
 

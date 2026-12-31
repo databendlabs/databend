@@ -1,0 +1,68 @@
+statement ok
+CREATE OR REPLACE DATABASE vacuum_tag_flashback
+
+statement ok
+USE vacuum_tag_flashback
+
+statement ok
+SET enable_experimental_table_ref = 1
+
+statement ok
+SET data_retention_time_in_days = 0
+
+statement ok
+CREATE TABLE t (c INT)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+INSERT INTO t VALUES (2)
+
+# This is the snapshot that FLASHBACK will restore.
+statement ok
+ALTER TABLE t CREATE TAG flashback_point
+
+statement ok
+INSERT INTO t VALUES (3)
+
+statement ok
+INSERT INTO t VALUES (4)
+
+# This tag points to an abandoned snapshot newer than the FLASHBACK GC root.
+statement ok
+ALTER TABLE t CREATE TAG abandoned_head
+
+statement ok
+ALTER TABLE t FLASHBACK TO (TAG => flashback_point)
+
+statement ok
+VACUUM TABLE t
+
+# VACUUM must preserve the data referenced only by the newer TAG.
+query I
+SELECT count(*) FROM t AT (TAG => abandoned_head)
+----
+4
+
+query I
+SELECT sum(c) FROM t AT (TAG => abandoned_head)
+----
+10
+
+# FLASHBACK still changes the current table to the tagged two-row snapshot.
+query I
+SELECT count(*) FROM t
+----
+2
+
+query I
+SELECT sum(c) FROM t
+----
+3
+
+statement ok
+UNSET (enable_experimental_table_ref, data_retention_time_in_days)
+
+statement ok
+DROP DATABASE vacuum_tag_flashback

@@ -85,6 +85,7 @@ use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::set_s3_storage_class;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_settings::Settings;
 use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::ClusterKeys;
@@ -1061,19 +1062,21 @@ impl FuseTable {
     /// Policy is determined in the following priority order:
     ///   1. Table options (number of snapshots first, then time period)
     ///   2. Settings (number of snapshots first, then time period)
-    pub fn get_data_retention_policy(&self, ctx: &dyn TableContext) -> Result<RetentionPolicy> {
+    pub(crate) fn get_data_retention_policy(&self, settings: &Settings) -> Result<RetentionPolicy> {
         if let Some(policy) = self.get_table_level_retention_policy()? {
             return Ok(policy);
         }
+        Self::settings_retention_policy(settings)
+    }
 
-        if let Some(num_snapshots) = self.try_get_setting_num_snapshots_to_keep(ctx)? {
-            return Ok(RetentionPolicy::ByNumOfSnapshotsToKeep(
-                num_snapshots as usize,
-            ));
+    pub(crate) fn settings_retention_policy(settings: &Settings) -> Result<RetentionPolicy> {
+        let count = settings.get_data_retention_num_snapshots_to_keep()?;
+        if count > 0 {
+            return Ok(RetentionPolicy::ByNumOfSnapshotsToKeep(count as usize));
         }
-
-        let duration = self.get_data_retention_period_from_settings(ctx)?;
-        Ok(RetentionPolicy::ByTimePeriod(duration))
+        Ok(RetentionPolicy::ByTimePeriod(Duration::days(
+            settings.get_data_retention_time_in_days()? as i64,
+        )))
     }
 
     /// Returns the retention policy that another clone-group member may apply to this table.
@@ -1101,7 +1104,7 @@ impl FuseTable {
         )))
     }
 
-    fn get_table_level_retention_policy(&self) -> Result<Option<RetentionPolicy>> {
+    pub(crate) fn get_table_level_retention_policy(&self) -> Result<Option<RetentionPolicy>> {
         if self.is_transient() {
             return Ok(Some(RetentionPolicy::ByNumOfSnapshotsToKeep(1)));
         }
@@ -1132,16 +1135,6 @@ impl FuseTable {
         Ok(None)
     }
 
-    fn try_get_setting_num_snapshots_to_keep(&self, ctx: &dyn TableContext) -> Result<Option<u64>> {
-        let settings_value = ctx
-            .get_settings()
-            .get_data_retention_num_snapshots_to_keep()?;
-        if settings_value > 0 {
-            return Ok(Some(settings_value));
-        }
-        Ok(None)
-    }
-
     fn try_get_table_option_retention_period(&self) -> Result<Option<Duration>> {
         if let Some(v) = self
             .table_info
@@ -1153,12 +1146,6 @@ impl FuseTable {
             return Ok(Some(Duration::hours(retention_period as i64)));
         }
         Ok(None)
-    }
-
-    fn get_data_retention_period_from_settings(&self, ctx: &dyn TableContext) -> Result<Duration> {
-        Ok(Duration::days(
-            ctx.get_settings().get_data_retention_time_in_days()? as i64,
-        ))
     }
 
     pub fn get_storage_format(&self) -> FuseStorageFormat {

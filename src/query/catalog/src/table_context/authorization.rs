@@ -20,6 +20,7 @@ use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeType;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 
@@ -51,6 +52,11 @@ pub trait TableContextAuthorization: Send + Sync {
         _object: &OwnershipObject,
         _check_current_role_only: bool,
     ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether the caller may supply a session policy for this table's automatic VACUUM.
+    async fn can_vacuum_table(&self, _table: &TableInfo) -> Result<bool> {
         Ok(false)
     }
 

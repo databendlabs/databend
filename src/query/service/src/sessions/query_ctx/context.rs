@@ -131,6 +131,42 @@ impl TableContextAuthorization for QueryContext {
             .await
     }
 
+    async fn can_vacuum_table(&self, table: &TableInfo) -> Result<bool> {
+        let session = self.get_current_session();
+        // SUPER is a global grant. As for VACUUM TABLE, table and database owners
+        // may also maintain the table under their effective roles.
+        if session
+            .has_privilege(&GrantObject::Global, UserPrivilegeType::Super, false)
+            .await?
+        {
+            return Ok(true);
+        }
+        let catalog_name = table.catalog();
+        let catalog = self.get_catalog(catalog_name).await?;
+        // Refresh by ID keeps the old description. Never authorize a renamed or
+        // replaced table using the owner of the database at its former name.
+        let (resolved, Some(db_id)) = catalog
+            .get_table_with_db_id(&self.get_tenant(), table.database_name()?, &table.name)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if resolved.get_id() != table.ident.table_id {
+            return Ok(false);
+        }
+        let owner = OwnershipObject::Table {
+            catalog_name: catalog_name.to_owned(),
+            db_id,
+            table_id: table.ident.table_id,
+        };
+        let database_owner = OwnershipObject::Database {
+            catalog_name: catalog_name.to_owned(),
+            db_id,
+        };
+        Ok(session.has_ownership(&owner, false).await?
+            || session.has_ownership(&database_owner, false).await?)
+    }
+
     async fn get_visibility_checker(
         &self,
         ignore_ownership: bool,

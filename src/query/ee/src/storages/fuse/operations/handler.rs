@@ -22,6 +22,7 @@ use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableInfo;
 use databend_enterprise_features::vacuum::VacuumDropTablesResult;
 use databend_enterprise_features::vacuum::VacuumHandler;
+use databend_enterprise_features::vacuum::VacuumMode;
 use databend_enterprise_features::vacuum::VacuumTempOptions;
 use databend_enterprise_features::vacuum::set_vacuum_handler;
 
@@ -36,9 +37,9 @@ impl VacuumHandler for RealVacuumHandler {
         &self,
         table: &dyn Table,
         ctx: Arc<dyn TableContext>,
-        respect_flash_back: bool,
+        mode: VacuumMode,
     ) -> Result<()> {
-        do_vacuum2(table, ctx, respect_flash_back).await
+        do_vacuum2(table, ctx, mode).await
     }
 
     async fn do_vacuum_drop_tables(

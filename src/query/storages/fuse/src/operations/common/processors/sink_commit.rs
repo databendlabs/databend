@@ -45,6 +45,7 @@ use databend_common_sql::TtlBinding;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::TruncateMode;
 use databend_enterprise_features::vacuum::VacuumHandler;
+use databend_enterprise_features::vacuum::VacuumMode;
 use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockTopN;
@@ -60,7 +61,6 @@ use log::info;
 use opendal::Operator;
 
 use crate::FUSE_OPT_KEY_ENABLE_AUTO_ANALYZE;
-use crate::FUSE_OPT_KEY_ENABLE_AUTO_VACUUM;
 use crate::FuseTable;
 use crate::io::MetaWriter;
 use crate::io::TableMetaLocationGenerator;
@@ -123,7 +123,7 @@ pub struct CommitSink<F: SnapshotGenerator> {
     table: Arc<dyn Table>,
     copied_files: Option<UpsertTableCopiedFileReq>,
     snapshot_gen: F,
-    purge_mode: Option<PurgeMode>,
+    purge_mode: Option<VacuumMode>,
     retries: u64,
     max_retry_elapsed: Option<Duration>,
     backoff: ExponentialBackoff,
@@ -148,12 +148,6 @@ pub struct CommitSink<F: SnapshotGenerator> {
     // refresh, sequence validation, and metadata CAS.
     acquire_commit_lock: bool,
     expected_ttl: Option<TtlBinding>,
-}
-
-#[derive(Debug)]
-enum PurgeMode {
-    PurgeAllHistory,
-    PurgeAccordingToRetention,
 }
 
 impl<F> CommitSink<F>
@@ -224,13 +218,15 @@ where F: SnapshotGenerator + Send + Sync + 'static
         ctx: &dyn TableContext,
         table: &FuseTable,
         snapshot_gen: &F,
-    ) -> Result<Option<PurgeMode>> {
+    ) -> Result<Option<VacuumMode>> {
         let mode = if Self::need_to_purge_all_history(table, snapshot_gen) {
-            Some(PurgeMode::PurgeAllHistory)
+            Some(VacuumMode::Explicit {
+                respect_flash_back: true,
+            })
         } else if snapshot_gen.skip_auto_vacuum() {
             None
-        } else if is_auto_vacuum_enabled(ctx, table)? {
-            Some(PurgeMode::PurgeAccordingToRetention)
+        } else if table.may_auto_vacuum(ctx)? {
+            Some(VacuumMode::Automatic)
         } else {
             None
         };
@@ -427,33 +423,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
             .as_any()
             .downcast_ref::<AppendGenerator>()
             .is_some_and(|g| !g.is_overwrite())
-    }
-
-    async fn clean_history(&self, purge_mode: &PurgeMode) -> Result<()> {
-        {
-            let table_info = self.table.get_table_info();
-            info!(
-                "cleaning historical data. table: {}, ident: {}, purge_mode {:?}",
-                table_info.desc, table_info.ident, purge_mode
-            );
-        }
-
-        let latest = self.table.refresh(self.ctx.as_ref()).await?;
-        let tbl = FuseTable::try_from_table(latest.as_ref())?;
-
-        if let Some(vacuum_handler) = &self.vacuum_handler {
-            let respect_flash_back = true;
-            tbl.vacuum_table(
-                self.ctx.clone(),
-                vacuum_handler.as_ref(),
-                respect_flash_back,
-            )
-            .await;
-        } else {
-            info!("No vacuum handler available for auto vacuuming, please verify your license");
-        }
-
-        Ok(())
     }
 
     /// Commits pending stream meta updates without creating a new snapshot for the target table.
@@ -964,22 +933,22 @@ where F: SnapshotGenerator + Send + Sync + 'static
                                 .await?;
                         }
 
-                        if let Some(purge_mode) = &self.purge_mode {
-                            // Flag to determine whether to vacuum data immediately or defer it
-                            let mut purge_immediately = true;
-                            {
+                        if let Some(mode) = self.purge_mode {
+                            let deferred = {
                                 let txn_mgr_ref = self.ctx.txn_mgr();
                                 let mut txn_mgr = txn_mgr_ref.lock();
                                 if txn_mgr.is_active() {
-                                    // If inside an active transaction, schedule the table for purging after
-                                    // the transaction completes
                                     txn_mgr.defer_table_purge(table_info);
-                                    purge_immediately = false;
+                                    true
+                                } else {
+                                    false
                                 }
-                            }
-                            if purge_immediately {
-                                // No inside an active transaction, safe to vacuum data immediately
-                                self.clean_history(purge_mode).await?;
+                            };
+                            if !deferred && let Some(handler) = &self.vacuum_handler {
+                                // The vacuum handler refreshes the committed head before selecting the GC root.
+                                FuseTable::try_from_table(self.table.as_ref())?
+                                    .vacuum_table(self.ctx.clone(), handler.as_ref(), mode)
+                                    .await;
                             }
                         }
 
@@ -1119,19 +1088,5 @@ where F: SnapshotGenerator + Send + Sync + 'static
             _ => return Err(ErrorCode::Internal("It's a bug.")),
         }
         Ok(())
-    }
-}
-
-pub fn is_auto_vacuum_enabled(ctx: &dyn TableContext, table: &FuseTable) -> Result<bool> {
-    // Priority for auto vacuum:
-    // - If table-level option `FUSE_OPT_KEY_ENABLE_AUTO_VACUUM` is set, it takes precedence.
-    // - If table-level option is not set, fall back to the setting.
-    match table
-        .table_info
-        .options()
-        .get(FUSE_OPT_KEY_ENABLE_AUTO_VACUUM)
-    {
-        Some(value) => Ok(value.parse::<u32>()? != 0),
-        None => ctx.get_settings().get_enable_auto_vacuum(),
     }
 }
