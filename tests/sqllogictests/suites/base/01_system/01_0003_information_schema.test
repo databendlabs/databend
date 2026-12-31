@@ -96,6 +96,17 @@ select table_type from information_schema.TABLES where table_schema='default' an
 ----
 VIEW
 
+query TI
+select table_name, count(*) from information_schema.TABLES where table_schema='default' and table_name in ('t', 'v_t') group by table_name order by table_name
+----
+t 1
+v_t 1
+
+query B
+select count(*) = 2 from (select table_name from information_schema.TABLES limit 2)
+----
+1
+
 statement ok
 drop table if exists t
 

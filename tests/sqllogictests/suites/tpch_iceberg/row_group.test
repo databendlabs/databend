@@ -1,0 +1,79 @@
+# Prepared by scripts/prepare_iceberg_test_data.py: k = 0..999 in one file, a row
+# group per 100 rows, v is NULL for k < 100. Position deletes remove k % 100 = 7
+# and all of 300..399.
+statement ok
+DROP CATALOG IF EXISTS ctl;
+
+statement ok
+CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:9002'
+);
+
+query III
+SELECT count(*), count(v), sum(k) FROM ctl.test.t_row_groups;
+----
+891 792 460287
+
+# Deletes stay aligned after leading row groups are pruned.
+query IIT
+SELECT k, v, s FROM ctl.test.t_row_groups WHERE k BETWEEN 505 AND 509 ORDER BY k;
+----
+505 5 s505
+506 6 s506
+508 8 s508
+509 9 s509
+
+query II
+SELECT count(*), sum(k) FROM ctl.test.t_row_groups WHERE k >= 250 AND k < 450;
+----
+99 34543
+
+query I
+SELECT count(*) FROM ctl.test.t_row_groups WHERE k BETWEEN 300 AND 399;
+----
+0
+
+query I
+SELECT count(*) FROM ctl.test.t_row_groups WHERE v IS NULL;
+----
+99
+
+query I
+SELECT count(*) FROM ctl.test.t_row_groups WHERE k > 1000;
+----
+0
+
+# The build side of a join prunes row groups at runtime.
+query IIT
+SELECT t.k, t.v, t.s FROM ctl.test.t_row_groups t
+JOIN (SELECT number + 705 AS k FROM numbers(4)) n ON t.k = n.k ORDER BY t.k;
+----
+705 5 s705
+706 6 s706
+708 8 s708
+
+query I
+SELECT count(*) FROM ctl.test.t_row_groups t
+JOIN (SELECT number + 5000 AS k FROM numbers(4)) n ON t.k = n.k;
+----
+0
+
+query II
+SELECT k, v FROM ctl.test.t_row_groups WHERE k < 910 ORDER BY k DESC LIMIT 4;
+----
+909 9
+908 8
+906 6
+905 5
+
+query I
+SELECT count(*) FROM (SELECT k FROM ctl.test.t_row_groups LIMIT 150);
+----
+150
+
+statement ok
+DROP CATALOG IF EXISTS ctl;

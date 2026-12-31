@@ -13,10 +13,32 @@
 // limitations under the License.
 
 use arrow_flight::FlightData;
+use tonic::Code;
+use tonic::Status;
 
 use crate::ErrorCode;
 use crate::Result;
 use crate::SerializedError;
+
+impl ErrorCode {
+    /// Encodes this error as a status for a query Flight RPC.
+    pub fn into_flight_status(self) -> Status {
+        let error = SerializedError {
+            code: self.code(),
+            name: self.name(),
+            message: self.message(),
+            span: self.span(),
+            stacks: self.stacks().iter().map(Into::into).collect(),
+            backtrace: self.backtrace,
+        };
+
+        match serde_json::to_vec(&error) {
+            // h2 uses Internal for transport failures. Use Unknown for query errors.
+            Ok(details) => Status::with_details(Code::Unknown, error.message, details.into()),
+            Err(error) => Status::unknown(error.to_string()),
+        }
+    }
+}
 
 impl From<ErrorCode> for FlightData {
     fn from(error: ErrorCode) -> Self {

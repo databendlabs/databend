@@ -282,6 +282,9 @@ impl App {
         args: &UpsertArgs,
         client_config: &GrpcClientConfig,
     ) -> anyhow::Result<()> {
+        // Keep this import local so reads still use ClientHandle's forwarding get_kv.
+        use databend_meta_client::kvapi::KvApiExt;
+
         let addresses = vec![args.grpc_api_address.clone()];
         let client = self.new_grpc_client(addresses, client_config)?;
 
@@ -681,6 +684,8 @@ enum CtlCommand {
 ///   ```
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn main() -> anyhow::Result<()> {
+    databend_common_base::tls::ensure_crypto_provider();
+
     let app = App::parse();
 
     let mut builder = tokio::runtime::Builder::new_current_thread();

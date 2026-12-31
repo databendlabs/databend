@@ -346,7 +346,15 @@ impl<'a> ParquetReaderBuilder<'a> {
             }
         };
 
+        let (_, output_leaves, _, _) = self.built_output.as_ref().unwrap();
+        let mut read_leaves = output_leaves.clone();
+        read_leaves.extend(self.built_predicate.iter().flat_map(|(_, leaves)| leaves));
+        read_leaves.extend(self.built_topk.iter().map(|topk| topk.leaf_id));
+        read_leaves.sort_unstable();
+        read_leaves.dedup();
+
         Ok(RowGroupReader {
+            read_leaves,
             ctx: self.ctx.clone(),
             op_registry: self.op_registry.clone(),
             batch_size,

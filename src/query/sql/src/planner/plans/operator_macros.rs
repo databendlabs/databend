@@ -135,7 +135,6 @@ macro_rules! impl_match_rel_op {
             $operator::RecursiveCteScan($rel_op) => $rel_op.$method($($arg),*),
             $operator::AsyncFunction($rel_op) => $rel_op.$method($($arg),*),
             $operator::Mutation($rel_op) => $rel_op.$method($($arg),*),
-            $operator::CompactBlock($rel_op) => $rel_op.$method($($arg),*),
             $operator::MutationSource($rel_op) => $rel_op.$method($($arg),*),
             $operator::MaterializedCTE($rel_op) => $rel_op.$method($($arg),*),
             $operator::MaterializedCTERef($rel_op) => $rel_op.$method($($arg),*),

@@ -72,7 +72,7 @@ impl TablesTable {
             NULL AS table_collation,
             NULL AS data_free,
             comment AS table_comment
-        FROM {}.system.tables ORDER BY table_schema;",
+        FROM {}.system.tables;",
             ctl_name
         );
 

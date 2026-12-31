@@ -28,12 +28,12 @@ use databend_common_io::geometry::geometry_from_str;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
-use databend_common_sql::plans::RefreshTableIndexPlan;
+use databend_common_sql::plans::RefreshPlan;
 use databend_common_storage::read_parquet_schema_async_rs;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_query::interpreters::Interpreter;
-use databend_query::interpreters::RefreshTableIndexInterpreter;
+use databend_query::interpreters::RefreshInterpreter;
 use databend_query::sessions::QueryContext;
 use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
@@ -146,40 +146,31 @@ async fn test_fuse_do_refresh_spatial_index() -> anyhow::Result<()> {
     };
     catalog.create_table_index(req2).await?;
 
-    let refresh_index_plan1 = RefreshTableIndexPlan {
-        index_type: databend_common_ast::ast::TableIndexType::Spatial,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name1.clone(),
-        segment_locs: None,
-        limit: None,
+    let refresh = |ctx: Arc<QueryContext>, idx: &str| {
+        let plan = RefreshPlan::legacy_table_index(
+            databend_common_ast::ast::TableIndexType::Spatial,
+            fixture.default_catalog_name(),
+            fixture.default_db_name(),
+            fixture.default_table_name(),
+            idx.to_string(),
+            None,
+        );
+        async move {
+            let interpreter = RefreshInterpreter::try_create(ctx.clone(), plan)?;
+            interpreter
+                .execute(ctx)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        }
     };
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan1)?;
-    let _ = interpreter
-        .execute(ctx.clone())
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    refresh(ctx.clone(), &index_name1).await?;
 
     check_index_data(ctx.clone(), table.clone(), vec![index_name1.clone()]).await?;
 
     let ctx = fixture.new_query_ctx().await?;
-    let refresh_index_plan2 = RefreshTableIndexPlan {
-        index_type: databend_common_ast::ast::TableIndexType::Spatial,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name2.clone(),
-        segment_locs: None,
-        limit: None,
-    };
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan2)?;
-    let _ = interpreter
-        .execute(ctx.clone())
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    refresh(ctx.clone(), &index_name2).await?;
 
     check_index_data(ctx.clone(), table.clone(), vec![index_name1, index_name2]).await?;
 

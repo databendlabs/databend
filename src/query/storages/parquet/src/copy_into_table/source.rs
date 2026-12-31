@@ -184,8 +184,7 @@ impl Processor for ParquetCopySource {
                                     &ReadSettings::from_settings(&self.ctx.get_settings())?,
                                     self.batch_size,
                                 )
-                                .await?
-                                .expect("reader must exist");
+                                .await?;
                             {
                                 self.state = State::ReadRowGroup((projection, reader));
                             }

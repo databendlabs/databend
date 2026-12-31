@@ -18,9 +18,17 @@ python3 scripts/find_compat.py -q 1.2.600   # compatible metasrv for query 1.2.6
 python3 scripts/find_compat.py -m 1.2.400   # compatible query for metasrv 1.2.400
 ```
 
+Query built with `databend-meta-client` `261129.1.0` requires a Meta protocol
+version of `260217.0.0` or later. Databend `1.2.890-nightly` is the first
+bundle with a server that meets this requirement. Upgrade Meta before Query.
+
 ## For Developers
 
-Regenerate: update the known versions in `src/`, then:
+The tables cover released Databend versions. When a dependency bump changes a
+floor, update the live `--cmd ver` binary floors in [`../src/lib.rs`](../src/lib.rs)
+separately. The most recent release can still use the old dependencies.
+
+To regenerate the tables, update the known versions in `src/`, then:
 
 ```bash
 make

@@ -83,6 +83,56 @@ pub fn ensure_legacy_block(block_meta: &BlockMeta, operation: &str) -> Result<()
     Ok(())
 }
 
+/// Result of planning a bounded maintenance round while skipping segments claimed by
+/// concurrent maintenance tasks.
+pub struct PlanOutcome<T> {
+    pub plan: Option<T>,
+    /// True if at least one candidate segment was skipped because another maintenance job
+    /// currently holds a segment claim on it.
+    pub skipped_claimed: bool,
+}
+
+impl<T> PlanOutcome<T> {
+    pub fn empty(skipped_claimed: bool) -> Self {
+        Self {
+            plan: None,
+            skipped_claimed,
+        }
+    }
+
+    pub fn planned(plan: T, skipped_claimed: bool) -> Self {
+        Self {
+            plan: Some(plan),
+            skipped_claimed,
+        }
+    }
+}
+
+/// Filters a chunk of segment locations starting at `chunk_start_idx`, dropping any location
+/// currently held in `claimed_segments` and returning `(locations, original_indices, skipped)`.
+pub(crate) fn filter_unclaimed_segment_chunk(
+    chunk: &[databend_storages_common_table_meta::meta::Location],
+    chunk_start_idx: usize,
+    claimed_segments: &std::collections::HashSet<String>,
+) -> (
+    Vec<databend_storages_common_table_meta::meta::Location>,
+    Vec<usize>,
+    bool,
+) {
+    let mut to_read = Vec::with_capacity(chunk.len());
+    let mut to_read_indices = Vec::with_capacity(chunk.len());
+    let mut skipped = false;
+    for (offset, loc) in chunk.iter().enumerate() {
+        if claimed_segments.contains(&loc.0) {
+            skipped = true;
+            continue;
+        }
+        to_read.push(loc.clone());
+        to_read_indices.push(chunk_start_idx + offset);
+    }
+    (to_read, to_read_indices, skipped)
+}
+
 /// Check the shared access gate for table-ref operations.
 pub fn check_table_ref_access(ctx: &dyn TableContext) -> Result<()> {
     if !ctx

@@ -102,6 +102,7 @@ impl AsyncSink for CommitMultiTableInsert {
         let mut top_ns = HashMap::with_capacity(self.commit_metas.len());
         let mut imperfect_counts = HashMap::with_capacity(self.commit_metas.len());
         let mut logical_deltas = HashMap::with_capacity(self.commit_metas.len());
+        let mut new_segment_locs = Vec::with_capacity(self.commit_metas.len());
         let insert_rows = std::mem::take(&mut self.insert_rows);
         for (table_id, commit_meta) in std::mem::take(&mut self.commit_metas).into_iter() {
             let table = self.tables.get(&table_id).unwrap();
@@ -138,6 +139,7 @@ impl AsyncSink for CommitMultiTableInsert {
                 logical_deltas.insert(table_id, prepared.logical_delta);
                 imperfect_counts.insert(table_id, prepared.imperfect_count);
             }
+            new_segment_locs.push((table_id, commit_meta.new_segment_locs));
             snapshot_generators.insert(table_id, snapshot_generator);
             top_ns.insert(table_id, commit_meta.top_n);
             hlls.insert(table_id, commit_meta.hll);
@@ -210,6 +212,11 @@ impl AsyncSink for CommitMultiTableInsert {
                             *imperfect_count,
                         );
                     }
+                }
+                for (table_id, locations) in new_segment_locs {
+                    self.ctx
+                        .written_segment_locations()
+                        .extend(table_id, locations);
                 }
                 self.ctx
                     .mutation_state()

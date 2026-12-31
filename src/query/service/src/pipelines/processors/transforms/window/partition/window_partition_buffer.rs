@@ -22,15 +22,12 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::sorts::SortedBlockIterator;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 use parquet::file::metadata::RowGroupMetaData;
 
 use crate::pipelines::processors::transforms::DataProcessorStrategy;
 use crate::sessions::QueryContext;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataWriter;
@@ -137,12 +134,7 @@ impl PartitionFileWriter {
         );
 
         if bytes_written > 0 {
-            SpillAdapter::add_spill_file(
-                ctx,
-                Location::Remote(path.clone()),
-                Layout::Parquet,
-                bytes_written,
-            );
+            ctx.add_spill_file(path.clone(), bytes_written);
         }
 
         Ok(PartitionFileReader {

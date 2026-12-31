@@ -776,8 +776,7 @@ impl DPhpyOptimizer {
             | RelOperator::AsyncFunction(_)
             | RelOperator::RecursiveCteScan(_)
             | RelOperator::Mutation(_)
-            | RelOperator::MutationSource(_)
-            | RelOperator::CompactBlock(_) => Ok((Arc::new(s_expr.clone()), true)),
+            | RelOperator::MutationSource(_) => Ok((Arc::new(s_expr.clone()), true)),
         }
     }
 

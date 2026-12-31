@@ -146,4 +146,33 @@ SELECT
 
 print("Table iceberg.test.t_variant_metadata created with Iceberg v3 variant data")
 
+# One data file with a row group per 100 rows and a position delete file, so that
+# deleted positions must stay aligned when row groups are pruned.
+spark.sql("DROP TABLE IF EXISTS iceberg.test.t_row_groups")
+spark.sql("""
+CREATE TABLE iceberg.test.t_row_groups (
+  k INT,
+  v INT,
+  s STRING
+)
+USING iceberg
+TBLPROPERTIES (
+  'format-version'='2',
+  'write.delete.mode'='merge-on-read',
+  'write.parquet.row-group-size-bytes'='1',
+  'write.parquet.row-group-check-min-record-count'='100',
+  'write.parquet.row-group-check-max-record-count'='100'
+);
+""")
+spark.sql("""
+INSERT INTO iceberg.test.t_row_groups
+SELECT CAST(id AS INT), IF(id < 100, NULL, CAST(id % 10 AS INT)), concat('s', id)
+FROM range(0, 1000, 1, 1)
+""")
+spark.sql("""
+DELETE FROM iceberg.test.t_row_groups WHERE k % 100 = 7 OR k BETWEEN 300 AND 399
+""")
+
+print("Table iceberg.test.t_row_groups created with row groups and position deletes")
+
 spark.stop()

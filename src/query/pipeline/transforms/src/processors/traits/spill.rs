@@ -14,25 +14,8 @@
 
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_storages_common_cache::TempPath;
 
 use crate::MemorySettings;
-
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub enum Location {
-    Remote(String),
-    Local(TempPath),
-}
-
-impl Location {
-    pub fn is_local(&self) -> bool {
-        matches!(self, Location::Local(_))
-    }
-
-    pub fn is_remote(&self) -> bool {
-        matches!(self, Location::Remote(_))
-    }
-}
 
 /// A prefetched spill block, decoded on the consuming processor's thread.
 pub trait SpillReader: Send {
@@ -42,16 +25,8 @@ pub trait SpillReader: Send {
 pub trait SortSpiller: Clone + Send + Sync + 'static {
     type Reader: SpillReader;
 
-    fn spill(&self, data_block: DataBlock) -> Result<String>;
+    /// Writes `blocks` as one block, and returns the path to read it from.
+    fn spill(&self, blocks: Vec<DataBlock>) -> Result<String>;
     fn reader(&self, location: &str) -> Result<Self::Reader>;
     fn memory_settings(&self) -> &MemorySettings;
-}
-
-#[async_trait::async_trait]
-pub trait DataBlockSpill: Clone + Send + Sync + 'static {
-    async fn spill(&self, data_block: DataBlock) -> Result<Location> {
-        self.merge_and_spill(vec![data_block]).await
-    }
-    async fn merge_and_spill(&self, data_block: Vec<DataBlock>) -> Result<Location>;
-    async fn restore(&self, location: &Location) -> Result<DataBlock>;
 }

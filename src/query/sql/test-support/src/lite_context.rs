@@ -169,7 +169,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
                 let thread_name = std::thread::current().name().unwrap().to_string();
                 GlobalInstance::init_testing(&thread_name);
                 GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-                LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+                LiteLicenseManager::init();
                 SecurityPolicyCacheManager::init().unwrap();
             });
         });
@@ -181,7 +181,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
         INIT_GLOBALS.call_once(|| {
             GlobalInstance::init_production();
             GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-            LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+            LiteLicenseManager::init();
             SecurityPolicyCacheManager::init().expect("init security policy cache manager");
         });
     }
@@ -189,12 +189,13 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
 
 struct LiteLicenseManager;
 
-impl LicenseManager for LiteLicenseManager {
-    fn init(_tenant: String) -> Result<()> {
+impl LiteLicenseManager {
+    fn init() {
         GlobalInstance::set(Arc::new(LicenseManagerSwitch::create(Box::new(Self))));
-        Ok(())
     }
+}
 
+impl LicenseManager for LiteLicenseManager {
     fn instance() -> Arc<Box<dyn LicenseManager>> {
         GlobalInstance::get()
     }
@@ -276,6 +277,18 @@ impl DummyCatalog {
         {
             let mut fake = fake.clone();
             fake.table_info.meta.engine = engine.to_string();
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
+    fn set_table_cluster_key(&self, database: &str, table_name: &str, cluster_key: String) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.cluster_key_v2 = Some((0, cluster_key));
             tables.insert(key, Arc::new(fake));
         }
     }
@@ -408,6 +421,10 @@ impl Table for FakeTable {
 
     fn support_index(&self) -> bool {
         self.table_info.engine().eq_ignore_ascii_case("FUSE")
+    }
+
+    fn cluster_key_meta(&self) -> Option<(u32, String)> {
+        self.table_info.meta.cluster_key_meta()
     }
 
     fn change_tracking_enabled(&self) -> bool {
@@ -1555,6 +1572,21 @@ impl LiteTableContext {
                 if matches!(stmt.engine, Some(Engine::Fuse)) {
                     self.default_catalog
                         .set_table_engine(&database, &table_name, "FUSE");
+                }
+                if let Some(cluster_by) = stmt.cluster_by
+                    && !cluster_by.cluster_exprs.is_empty()
+                {
+                    let cluster_key = format!(
+                        "({})",
+                        cluster_by
+                            .cluster_exprs
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    self.default_catalog
+                        .set_table_cluster_key(&database, &table_name, cluster_key);
                 }
                 Ok(())
             }

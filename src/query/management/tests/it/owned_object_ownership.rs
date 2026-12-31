@@ -59,7 +59,7 @@ async fn test_create_replaces_stale_owner() -> anyhow::Result<()> {
         let udf = UserDefinedFunction::create_lambda_udf(NAME, vec!["p".into()], "p + 1", "");
         UdfMgr::create(kv.clone(), &tenant)
             .add_udf_with_owner(udf, false, role)
-            .await??;
+            .await?;
 
         let udf_key = UdfIdent::new(&tenant, NAME).to_string_key();
         assert!(kv.get_kv(&udf_key).await?.is_some());

@@ -153,7 +153,6 @@ fn visit_group_by_keys(child: &SExpr, visitor: &mut impl FnMut(Symbol, &DataType
         | RelOperator::MutationSource(_)
         | RelOperator::MaterializedCTE(_)
         | RelOperator::MaterializedCTERef(_)
-        | RelOperator::CompactBlock(_)
         | RelOperator::Sequence(_) => {}
     }
     Ok(())

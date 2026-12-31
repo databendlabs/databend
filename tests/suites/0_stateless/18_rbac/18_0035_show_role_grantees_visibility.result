@@ -1,0 +1,9 @@
+=== without global GRANT: only the current user and its available roles ===
+grantees_0035_shared	ROLE	grantees_0035_visible_role
+grantees_0035_shared	USER	grantees_0035_visible
+=== without global GRANT: a role the user does not hold has no visible grantee ===
+=== with global GRANT: every grantee ===
+grantees_0035_shared	ROLE	grantees_0035_hidden_role
+grantees_0035_shared	ROLE	grantees_0035_visible_role
+grantees_0035_shared	USER	grantees_0035_hidden
+grantees_0035_shared	USER	grantees_0035_visible

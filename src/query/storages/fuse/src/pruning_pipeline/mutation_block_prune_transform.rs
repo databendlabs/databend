@@ -151,6 +151,7 @@ impl BlockMetaAccumulatingTransform<PrunedCompactSegmentMeta> for MutationSegmen
             &info,
             CachePolicy::READ_ONLY,
             &self.pruning_ctx.pruning_cost,
+            None,
         )?;
         if block_metas.is_empty() {
             return Ok(None);

@@ -222,7 +222,7 @@ impl<E: ColumnarFileEncoder + 'static> Processor for ColumnarFileWriter<E> {
                 self.current_partition = Some(partition);
             }
 
-            self.input_bytes += block.memory_size();
+            self.input_bytes += block.stored_memory_size();
             self.row_counts += block.num_rows();
             self.encoder.write(block, &self.schema)?;
 

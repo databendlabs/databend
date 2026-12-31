@@ -20,6 +20,10 @@ use crate::types::DecimalSize;
 use crate::types::NumberDataType;
 use crate::types::i256;
 
+mod exact_scalar;
+
+pub use exact_scalar::convert_constant_exact;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversionClass {
     /// Same logical type, no conversion needed.

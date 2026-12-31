@@ -1,0 +1,47 @@
+statement ok
+DROP DATABASE IF EXISTS ee_stream_cols_db
+
+statement ok
+CREATE DATABASE ee_stream_cols_db
+
+statement ok
+CREATE TABLE ee_stream_cols_db.base_t1 (
+    id BIGINT NOT NULL DEFAULT 1 COMMENT 'pk_col',
+    label VARCHAR NULL DEFAULT 'init'
+)
+
+statement ok
+CREATE STREAM ee_stream_cols_db.st_t1 ON TABLE ee_stream_cols_db.base_t1
+
+query I
+SELECT count(*) FROM system.columns WHERE database = 'ee_stream_cols_db'
+----
+4
+
+query I
+SELECT count(*) FROM information_schema.columns WHERE table_schema = 'ee_stream_cols_db'
+----
+4
+
+query TTTTTTTTT
+SELECT database, table, name, type, data_type, default_kind, default_expression, is_nullable, comment
+FROM system.columns
+WHERE database = 'ee_stream_cols_db'
+ORDER BY table, name
+----
+ee_stream_cols_db base_t1 id Int64 BIGINT DEFAULT 1 NO pk_col
+ee_stream_cols_db base_t1 label Nullable(String) VARCHAR DEFAULT 'init' YES (empty)
+ee_stream_cols_db st_t1 id Int64 BIGINT DEFAULT 1 NO (empty)
+ee_stream_cols_db st_t1 label Nullable(String) VARCHAR DEFAULT 'init' YES (empty)
+
+query TT
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_schema = 'ee_stream_cols_db' AND table_name LIKE 'st_%'
+ORDER BY 1, 2
+----
+st_t1 id
+st_t1 label
+
+statement ok
+DROP DATABASE ee_stream_cols_db

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod display;
+mod display_maintenance;
 mod display_plan;
 mod display_rel_operator;
 

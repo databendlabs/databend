@@ -18,11 +18,14 @@ SELECT count() FROM system.settings WHERE name IN (
     'enable_hive_parquet_predict_pushdown',
     'enable_materialized_cte',
     'enable_new_copy_for_text_formats',
+    'enable_range_recluster',
+    'enable_recluster_multiway_merge',
     'enable_refresh_aggregating_index_after_write',
     'hive_parquet_chunk_size',
     'join_spilling_buffer_threshold_per_proc_mb',
     'join_spilling_partition_bits',
     'nested_loop_join_threshold',
+    'recluster_depth_reduction',
     'storage_read_buffer_size',
     'use_parquet2'
 )
@@ -41,9 +44,18 @@ SET enable_bloom_runtime_filter = 0
 statement ok
 SET enable_experimental_new_join = 0
 
-# Retired settings no longer check the value: the range was 0 to 16.
+# Retired settings no longer check the value: the range was 0 to 16 / 0 to 1 / 0 to 100.
 statement ok
 SET join_spilling_partition_bits = 32
+
+statement ok
+SET enable_range_recluster = 2
+
+statement ok
+SET enable_recluster_multiway_merge = 2
+
+statement ok
+SET recluster_depth_reduction = 200
 
 statement ok
 SET GLOBAL enable_distributed_compact = 1
@@ -55,7 +67,7 @@ statement ok
 UNSET collation
 
 statement ok
-UNSET (enable_experimental_new_join, join_spilling_partition_bits)
+UNSET (enable_experimental_new_join, join_spilling_partition_bits, enable_range_recluster, enable_recluster_multiway_merge, recluster_depth_reduction)
 
 statement ok
 UNSET GLOBAL enable_distributed_compact

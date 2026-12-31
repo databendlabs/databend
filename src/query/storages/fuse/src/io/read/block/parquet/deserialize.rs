@@ -355,7 +355,7 @@ pub fn column_chunks_to_record_batch_with_codecs(
 /// `record` with its `Dictionary(UInt32, Binary)` columns, which the dictionary hints of a
 /// [`ParquetReadSchema`] give, retyped as `Dictionary(UInt32, Utf8)` without validation: the
 /// values are strings Databend wrote, see [`trusted_utf8_schema`].
-fn dictionary_values_as_utf8(
+pub(super) fn dictionary_values_as_utf8(
     record: RecordBatch,
 ) -> databend_common_exception::Result<RecordBatch> {
     let is_binary_dictionary = |data_type: &ArrowDataType| {

@@ -93,6 +93,9 @@ CREATE ROW ACCESS POLICY clone_visible_rows AS (id INT) RETURNS BOOLEAN -> id < 
 statement ok
 ALTER TABLE secured_source MODIFY COLUMN secret SET MASKING POLICY clone_secret_mask
 
+statement error Raw table metadata is unavailable
+SELECT * FROM fuse_block_statistics('db_clone_policy_validation', 'secured_source')
+
 statement ok
 ALTER TABLE secured_source ADD ROW ACCESS POLICY clone_visible_rows ON (id)
 
@@ -116,6 +119,9 @@ SELECT id, redacted FROM secured_history
 # Source policy removal must not remove definitions or reverse references on the clone.
 statement ok
 ALTER TABLE secured_source MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement error Raw table metadata is unavailable
+SELECT * FROM fuse_dump_snapshots('db_clone_policy_validation', 'secured_source')
 
 statement ok
 ALTER TABLE secured_source DROP ROW ACCESS POLICY clone_visible_rows

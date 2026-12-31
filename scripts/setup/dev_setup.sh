@@ -887,7 +887,7 @@ if [[ "$INSTALL_BUILD_TOOLS" == "true" ]]; then
 	# Any call to cargo will make rustup install the correct toolchain
 	cargo version
 
-	install_sccache "v0.12.0"
+	install_sccache "v0.22.0"
 	install_cargo_nextest
 	install_cargo_valgrind
 fi

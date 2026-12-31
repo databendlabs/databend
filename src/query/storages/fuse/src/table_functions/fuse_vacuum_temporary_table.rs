@@ -60,7 +60,9 @@ fn parse_temp_table_session<'a>(
     let legacy_layout = has_temp_table_id(1);
     let tenant_layout = has_temp_table_id(2);
     let user_index = match (legacy_layout, tenant_layout) {
-        (true, false) => 1,
+        // Legacy layout paths lack a tenant segment and cannot be safely attributed
+        // to the caller's tenant on shared storage; skip them instead of deleting.
+        (true, false) => return Ok(None),
         (false, true) if parts.get(1) == Some(&tenant_name) => 2,
         (false, true) => return Ok(None),
         _ => {
@@ -239,32 +241,6 @@ mod tests {
             .unwrap()
             .unwrap()
         );
-        assert_eq!(
-            (
-                "root",
-                "legacy-session",
-                "_tmp_tbl/root/legacy-session".to_string()
-            ),
-            parse_temp_table_session(
-                &format!("_tmp_tbl/root/legacy-session/1/{TEMP_TBL_ID_BEGIN}/_b/block.parquet"),
-                "tenant_a"
-            )
-            .unwrap()
-            .unwrap()
-        );
-        assert_eq!(
-            (
-                "tenant_a",
-                "mysql-session",
-                "_tmp_tbl/tenant_a/mysql-session".to_string()
-            ),
-            parse_temp_table_session(
-                &format!("_tmp_tbl/tenant_a/mysql-session/1/{TEMP_TBL_ID_BEGIN}/_b/block.parquet"),
-                "tenant_a"
-            )
-            .unwrap()
-            .unwrap()
-        );
     }
 
     #[test]
@@ -285,5 +261,25 @@ mod tests {
     fn test_rejects_invalid_temp_table_path() {
         assert!(parse_temp_table_session("_tmp_tbl/root", "tenant_a").is_err());
         assert!(parse_temp_table_session("other/root/session/block.parquet", "tenant_a").is_err());
+    }
+
+    #[test]
+    fn test_skips_legacy_layout_without_tenant_segment() {
+        assert!(
+            parse_temp_table_session(
+                &format!("_tmp_tbl/root/legacy-session/1/{TEMP_TBL_ID_BEGIN}/_b/block.parquet"),
+                "tenant_a"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            parse_temp_table_session(
+                &format!("_tmp_tbl/tenant_a/mysql-session/1/{TEMP_TBL_ID_BEGIN}/_b/block.parquet"),
+                "tenant_a"
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

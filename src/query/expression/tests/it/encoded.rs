@@ -807,6 +807,44 @@ fn test_nullable_wraps_encoded_column() {
     assert_eq!(value.decode_owned(), Value::Column(expected));
 }
 
+/// The logical size is that of the decoded rows, whatever the dictionary holds besides them.
+#[test]
+fn test_encoded_logical_size() {
+    let long = "x".repeat(100_000);
+    let dict = dict_column(&[&long, "a long enough string", "b"], &[1, 2, 1]);
+    let strings = StringType::from_data(vec!["a long enough string", "b", "a long enough string"]);
+    assert_eq!(dict.memory_size(true), strings.memory_size(true));
+    assert!(dict.memory_size(false) > long.len());
+
+    // The key of a null row is a placeholder, here of the long value.
+    let validity = Bitmap::from_iter([true, false, true]);
+    let nullable =
+        dict_column(&[&long, "a", "b"], &[1, 0, 2]).wrap_nullable(Some(validity.clone()));
+    let expected = StringType::from_data(vec!["a", "", "b"]).wrap_nullable(Some(validity));
+    assert_eq!(nullable.memory_size(true), expected.memory_size(true));
+
+    let numbers = Int64Type::from_data(vec![1000, 1001, 1000]);
+    for encoded in [encode(&numbers), build_dict(&numbers)] {
+        assert_eq!(encoded.memory_size(true), numbers.memory_size(true));
+    }
+    assert_eq!(dict.slice(0..0).memory_size(true), 0);
+
+    // The stored size is that of the plain column, where short strings are inlined in the views.
+    assert_eq!(dict.stored_memory_size(), strings.memory_size(false));
+    assert_eq!(nullable.stored_memory_size(), expected.memory_size(false));
+    let inlined = dict_column(&["abc", "defg"], &[0, 1, 0]);
+    let expected = StringType::from_data(vec!["abc", "defg", "abc"]);
+    assert_eq!(inlined.stored_memory_size(), 3 * 16);
+    assert_eq!(expected.stored_memory_size(), 3 * 16);
+    assert_eq!(inlined.memory_size(true), expected.memory_size(true));
+
+    // A dictionary with more values than rows is dropped, a smaller one is kept.
+    let few_rows = dict.slice(0..2).maybe_gc();
+    assert_eq!(few_rows, strings.slice(0..2));
+    assert!(few_rows.memory_size(false) < 1000);
+    assert!(dict.maybe_gc().is_dict_encoded());
+}
+
 #[test]
 fn test_encoded_row_serialization() {
     let n = 5;

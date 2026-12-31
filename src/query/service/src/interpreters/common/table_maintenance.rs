@@ -17,6 +17,9 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::database::Database;
+use databend_common_catalog::plan::Filters;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContextCluster;
@@ -25,14 +28,18 @@ use databend_common_exception::Result;
 use databend_common_exception::StackTrace;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
+use databend_common_functions::local_fn;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::DefaultExprBinder;
 use databend_common_sql::Planner;
 use databend_common_sql::RewriteItem;
+use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::plans::Mutation;
+use databend_common_sql::plans::PinnedTableTarget;
 use databend_common_sql::plans::Plan;
+use databend_common_sql::plans::ScalarExpr;
 use databend_common_storages_fuse::FuseTable;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -43,6 +50,7 @@ use crate::interpreters::Interpreter;
 use crate::interpreters::MutationInterpreter;
 use crate::interpreters::build_insert_select_physical_plan;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::check_expected_table_id;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::pipelines::PipelineBuildResult;
@@ -51,7 +59,70 @@ use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
+use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
+
+/// Resolves `database` and verifies its ID matches `expected_id` if given.
+pub(crate) async fn resolve_database(
+    ctx: &Arc<QueryContext>,
+    catalog: &str,
+    database: &str,
+    expected_id: Option<u64>,
+) -> Result<Arc<dyn Database>> {
+    let resolved = ctx
+        .get_catalog(catalog)
+        .await?
+        .get_database(&ctx.get_tenant(), database)
+        .await?;
+    let id = resolved.get_db_info().database_id.db_id;
+    match expected_id {
+        Some(expected) if id != expected => Err(ErrorCode::InvalidOperation(format!(
+            "Maintenance target changed: database '{database}' resolved to id {id}, expected {expected}"
+        ))),
+        _ => Ok(resolved),
+    }
+}
+
+/// Verifies a loaded table still matches the target pinned at bind/hook or authorization time.
+pub(crate) async fn verify_pinned_table(
+    ctx: &Arc<QueryContext>,
+    catalog: &str,
+    database: &str,
+    table: &dyn Table,
+    pinned: Option<PinnedTableTarget>,
+) -> Result<()> {
+    let Some(pinned) = pinned else {
+        return Ok(());
+    };
+    check_expected_table_id(table.get_id(), Some(pinned.table_id))?;
+    if let Some(expected_temp) = pinned.is_temp
+        && table.is_temp() != expected_temp
+    {
+        return Err(ErrorCode::InvalidOperation(format!(
+            "Maintenance target changed: table '{database}.{}' changed temporary status",
+            table.name()
+        )));
+    }
+    if let Some(expected_db_id) = pinned.database_id {
+        resolve_database(ctx, catalog, database, Some(expected_db_id)).await?;
+    }
+    Ok(())
+}
+
+/// Evicts cached metadata, loads `catalog.database.table`, and verifies its pinned target.
+pub(crate) async fn load_maintenance_table(
+    ctx: &Arc<QueryContext>,
+    catalog: &str,
+    database: &str,
+    table: &str,
+    pinned: Option<PinnedTableTarget>,
+) -> Result<Arc<dyn Table>> {
+    ctx.evict_table_from_cache(catalog, database, table)?;
+    ctx.clear_table_meta_timestamps_cache();
+    let tbl = ctx.get_table(catalog, database, table).await?;
+    verify_pinned_table(ctx, catalog, database, tbl.as_ref(), pinned).await?;
+    Ok(tbl)
+}
 
 /// Runs `build_res` to completion within the statement that built it, so that the statement
 /// can act on the outcome.
@@ -59,7 +130,7 @@ pub(crate) async fn execute_pipeline(
     ctx: &Arc<QueryContext>,
     mut build_res: PipelineBuildResult,
 ) -> Result<()> {
-    build_res.set_max_threads(ctx.get_settings().get_max_threads()? as usize);
+    build_res.set_max_threads((ctx.get_settings().get_max_threads()? as usize).max(1));
     let executor_settings = ExecutorSettings::try_create(ctx.clone())?;
     build_res.main_pipeline.set_on_finished(always_callback(
         QueryFinishHooks::nested_with_hooks().into_callback(ctx.clone()),
@@ -67,8 +138,28 @@ pub(crate) async fn execute_pipeline(
     let mut pipelines = build_res.sources_pipelines;
     pipelines.push(build_res.main_pipeline);
     let executor = PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
-    ctx.set_executor(executor.get_inner())?;
-    executor.execute().await
+    let result = match ctx.set_executor(executor.get_inner()) {
+        Ok(()) => executor.execute().await,
+        Err(err) => Err(err),
+    };
+    drop(executor);
+    ctx.clear_pending_round_error();
+    result
+}
+
+/// Converts a bound boolean scalar predicate into a [`PushDownInfo`] filter pair for
+/// storage-level pruning.
+pub(crate) fn scalar_to_push_down(scalar: &ScalarExpr) -> Result<PushDownInfo> {
+    let filter =
+        cast_expr_to_non_null_boolean(scalar.as_expr_with(&|col| col.column_name.clone())?)?;
+    let inverted_filter = local_fn!("not").call(vec![filter.clone()])?;
+    Ok(PushDownInfo {
+        filters: Some(Filters {
+            filter: filter.as_remote_expr(),
+            inverted_filter: inverted_filter.as_remote_expr(),
+        }),
+        ..PushDownInfo::default()
+    })
 }
 
 /// The error to return for a rewrite of `table` from the snapshot `base` that failed with

@@ -26,6 +26,8 @@ use databend_common_catalog::plan::Projection;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
 use databend_common_catalog::runtime_filter_info::*;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_column::bitmap::compress;
+use databend_common_column::bitmap::expand;
 use databend_common_column::bitmap::utils::SlicesIterator;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -59,11 +61,11 @@ use crate::pruning::ExprBloomFilter;
 
 type BatchChunks = HashMap<ColumnId, Buffer>;
 
-/// Fewest rows per block of [`ReadState::start_batches`]. A Parquet data page holds
-/// about 1 MiB, so smaller batches would share their pages anyway, while each batch costs
-/// a reader call and one more block downstream. With a smaller `max_block_size` (tests go
-/// down to 1), batches keep this size and downstream operators split them as before.
-const MIN_BATCH_ROWS: usize = 8192;
+/// Rows per block of [`ReadState::start_batches`], whatever `max_block_size` is: the batches in
+/// flight on all threads should fit the CPU caches, or the threads wait for memory. A Parquet
+/// data page holds about 1 MiB, so smaller batches would share their pages anyway, while each
+/// batch costs a reader call and one more block downstream.
+const BATCH_ROWS: usize = 8192;
 
 #[derive(Clone)]
 pub enum RuntimeFilterPredicateRef {
@@ -348,9 +350,6 @@ pub struct ReadState {
     pub use_single_prewhere_reader: bool,
     /// Static stage and column-mapping plan computed once from the readers and `output_schema`.
     plan: ReadPlan,
-    /// Rows per block of [`Self::start_batches`]: the `max_block_size` setting, at
-    /// least [`MIN_BATCH_ROWS`].
-    batch_rows: usize,
     /// The key of the prewhere filter in the condition cache, if it is cached.
     condition_key: Option<u128>,
     /// The key of the leading conjunct of the prewhere filter in the condition cache, if it has
@@ -640,7 +639,6 @@ impl ReadState {
             prewhere_selectivity_threshold,
             use_single_prewhere_reader,
             plan,
-            batch_rows: max_block_size.max(MIN_BATCH_ROWS),
             condition_key,
             leading_key,
             leading,
@@ -653,12 +651,12 @@ impl ReadState {
         &mut self,
         block: &DataBlock,
         num_rows: usize,
-    ) -> Result<(MutableBitmap, Bitmap)> {
+    ) -> Result<(Bitmap, Bitmap)> {
         let leading = self.leading.as_mut().unwrap();
         let conjunct: Bitmap = leading.conjunct.select_to_bitmap(block)?.into();
         let selected = num_rows - conjunct.null_count();
         if selected == 0 {
-            return Ok((MutableBitmap::from_len_zeroed(num_rows), conjunct));
+            return Ok((Bitmap::new_zeroed(num_rows), conjunct));
         }
         let rows = if selected == num_rows {
             block.clone()
@@ -666,8 +664,7 @@ impl ReadState {
             block.clone().filter_with_bitmap(&conjunct)?
         };
         let rest: Bitmap = leading.rest.select_to_bitmap(&rows)?.into();
-        let filter = expand_selection(&conjunct, &rest);
-        Ok((filter.iter().collect(), conjunct))
+        Ok((expand(&conjunct, &rest), conjunct))
     }
 
     pub fn filter(&mut self, block: &DataBlock) -> Result<Option<MutableBitmap>> {
@@ -734,7 +731,7 @@ impl ReadState {
             && self.filters_deterministic
             && self.runtime_filters.is_empty()
             && self.remain_column_ids.is_empty()
-            && part.nums_rows > MIN_BATCH_ROWS
+            && part.nums_rows > BATCH_ROWS
             && self.pre_reader.can_parquet_batches()
             && !pre_columns_chunks.is_empty()
         {
@@ -745,7 +742,7 @@ impl ReadState {
                         part,
                         pre_chunks,
                         None,
-                        MIN_BATCH_ROWS,
+                        BATCH_ROWS,
                         &mut self.pre_field_levels,
                     )?;
                     let mut bytes = 0;
@@ -760,9 +757,9 @@ impl ReadState {
                             leading_bits.extend_from_bitmap(&leading);
                             bitmap
                         } else {
-                            self.filter(&batch)?.unwrap()
+                            self.filter(&batch)?.unwrap().into()
                         };
-                        bits.extend_from_bitmap(&bitmap.into());
+                        bits.extend_from_bitmap(&bitmap);
                     }
                     let bitmap: Bitmap = bits.into();
                     if let Some(key) = record {
@@ -868,9 +865,8 @@ impl ReadState {
             condition_cache::insert(key, part, &leading);
             Some(bitmap)
         } else {
-            self.filter(&preread_block)?
-        }
-        .map(Bitmap::from);
+            self.filter(&preread_block)?.map(Bitmap::from)
+        };
         if let Some(key) = record
             && (self.early.is_none() || unpruned)
         {
@@ -879,7 +875,7 @@ impl ReadState {
                 .clone()
                 .unwrap_or_else(|| MutableBitmap::from_len_set(num_rows).into());
             let bitmap = match &candidates {
-                Some(candidates) => expand_selection(candidates, &bitmap),
+                Some(candidates) => expand(candidates, &bitmap),
                 None => bitmap,
             };
             condition_cache::insert(key, part, &bitmap);
@@ -890,7 +886,7 @@ impl ReadState {
             Some(filter_bitmap) if !self.runtime_filters.is_empty() => {
                 let filtered_block = preread_block.clone().filter_with_bitmap(filter_bitmap)?;
                 self.runtime_filter(&filtered_block, filtered_block.num_rows())?
-                    .map(|bitmap| expand_selection(filter_bitmap, &bitmap.into()))
+                    .map(|bitmap| expand(filter_bitmap, &bitmap.into()))
             }
             // Also called without Bloom filters, to preserve the profile entry emitted before
             // expression probes were supported.
@@ -905,7 +901,7 @@ impl ReadState {
             && let Some(rows) = selected_rows(part)
         {
             let rows = match &candidates {
-                Some(candidates) => compress_selection(candidates, &rows),
+                Some(candidates) => compress(candidates, &rows),
                 None => rows,
             };
             bitmap_selection = and_selection(bitmap_selection, Some(rows));
@@ -916,7 +912,7 @@ impl ReadState {
         }
         // Back to the rows of the block.
         let bitmap_selection = match (candidates, bitmap_selection) {
-            (Some(candidates), Some(later)) => Some(expand_selection(&candidates, &later)),
+            (Some(candidates), Some(later)) => Some(expand(&candidates, &later)),
             (Some(candidates), None) => Some(candidates),
             (None, selection) => selection,
         };
@@ -968,15 +964,15 @@ impl ReadState {
         })
     }
 
-    /// Starts decoding an oversized block in batches of at most `max_block_size` rows (at
-    /// least [`MIN_BATCH_ROWS`]), each holding its own Parquet page buffers. The batches are
-    /// decoded one at a time by [`BlockBatches::next_batches`], as the caller pulls them.
+    /// Starts decoding a block larger than [`BATCH_ROWS`] in batches of at most that many rows,
+    /// each holding its own Parquet page buffers. The batches are decoded one at a time by
+    /// [`BlockBatches::next_batches`], as the caller pulls them.
     ///
     /// Supports unfiltered scans, deterministic prewhere predicates (including staged early
     /// conjuncts), Bloom runtime filters, and index row selections
     /// (`BlockMetaIndex::selected_rows`). Gives `columns_chunks` back when the block needs no
     /// splitting or must be decoded whole (non-deterministic filter, count-only scan without
-    /// early stage or runtime filters, condition cache, column array cache, or encoded columns),
+    /// early stage or runtime filters, condition cache, or column array cache),
     /// checked for every reader before Pass 1 so runtime filter stats are never mutated for it.
     pub(crate) fn start_batches<'a>(
         &mut self,
@@ -1002,7 +998,7 @@ impl ReadState {
         let can_remain = || can_batch(&self.remain_reader, remain_ids);
         // The condition cache is read and filled by `deserialize_and_filter` only.
         let can_start = self.condition_key.is_none()
-            && part.nums_rows > self.batch_rows
+            && part.nums_rows > BATCH_ROWS
             && (self.prewhere_executor.is_none() || self.filters_deterministic)
             && !(no_output_columns && self.early.is_none() && self.runtime_filters.is_empty())
             && !(pre_ids.is_empty()
@@ -1054,7 +1050,7 @@ impl ReadState {
                     self.early.as_mut(),
                     &self.pre_reader,
                     self.prewhere_selectivity_threshold,
-                    self.batch_rows,
+                    BATCH_ROWS,
                     part,
                     early_chunks,
                     pre_chunks,
@@ -1089,7 +1085,7 @@ impl ReadState {
                     self.early.as_mut(),
                     &self.pre_reader,
                     self.prewhere_selectivity_threshold,
-                    self.batch_rows,
+                    BATCH_ROWS,
                     part,
                     early_chunks,
                     pre_chunks,
@@ -1111,7 +1107,7 @@ impl ReadState {
                         let mut late_bits = MutableBitmap::with_capacity(expected_rows);
                         let mut any_late_filtered = false;
                         let mut kept_pre = (!pre_output_indices.is_empty())
-                            .then(|| BlockCoalescer::new(Some(self.batch_rows)));
+                            .then(|| BlockCoalescer::new(Some(BATCH_ROWS)));
                         {
                             let mut filter_eval = FilterEvaluator {
                                 filter: self.prewhere_executor.as_mut(),
@@ -1144,7 +1140,7 @@ impl ReadState {
                         let pre_bytes = pre_stage.scan_bytes(part.nums_rows);
                         let selection: Option<Bitmap> = match pre_stage.early_selection {
                             Some(early_sel) => Some(if any_late_filtered {
-                                expand_selection(&early_sel, &late_bits.into())
+                                expand(&early_sel, &late_bits.into())
                             } else {
                                 early_sel
                             }),
@@ -1201,7 +1197,7 @@ impl ReadState {
             part,
             remain_chunks,
             row_selection.as_ref(),
-            self.batch_rows,
+            BATCH_ROWS,
             &mut self.remain_field_levels,
         )?;
         let offset_cursor = need_row_offsets.then(|| RowOffsetCursor::new(selection.clone()));
@@ -1343,7 +1339,7 @@ fn filter_early_stage(
         };
         let bitmap = and_selection(
             Some(bitmap),
-            selected_rows(part).map(|rows| compress_selection(candidates, &rows)),
+            selected_rows(part).map(|rows| compress(candidates, &rows)),
         )
         .unwrap();
         let retained = (!early.retained_indices.is_empty() && bitmap.null_count() < bitmap.len())
@@ -1354,27 +1350,20 @@ fn filter_early_stage(
             })
             .transpose()?;
         return Ok(EarlyStageOutput {
-            selection: expand_selection(candidates, &bitmap),
+            selection: expand(candidates, &bitmap),
             retained,
             bytes,
         });
     }
     let pruned = selected_rows(part);
-    if part.nums_rows > MIN_BATCH_ROWS && early.reader.can_parquet_batches() && !chunks.is_empty() {
+    if part.nums_rows > BATCH_ROWS && early.reader.can_parquet_batches() && !chunks.is_empty() {
         match into_raw_chunks(chunks) {
             Ok(raw) => {
                 let EarlyBatchesOutput {
                     selection,
                     retained,
                     bytes,
-                } = run_early_stage_batches(
-                    early,
-                    part,
-                    raw,
-                    pruned.as_ref(),
-                    MIN_BATCH_ROWS,
-                    None,
-                )?;
+                } = run_early_stage_batches(early, part, raw, pruned.as_ref(), BATCH_ROWS, None)?;
                 let retained = retained
                     .map(BlockQueue::into_concat_block)
                     .transpose()?
@@ -1405,25 +1394,6 @@ fn filter_early_stage(
         retained,
         bytes,
     })
-}
-
-/// Sets the rows of `outer` to the bits of `inner`, which has a bit per row `outer` sets.
-fn expand_selection(outer: &Bitmap, inner: &Bitmap) -> Bitmap {
-    debug_assert_eq!(outer.len() - outer.null_count(), inner.len());
-    let mut inner = inner.iter();
-    outer
-        .iter()
-        .map(|set| set && inner.next().unwrap())
-        .collect()
-}
-
-/// The bits of `selection` at the rows `outer` sets: the inverse of [`expand_selection`].
-fn compress_selection(outer: &Bitmap, selection: &Bitmap) -> Bitmap {
-    outer
-        .iter()
-        .zip(selection.iter())
-        .filter_map(|(set, selected)| set.then_some(selected))
-        .collect()
 }
 
 fn runtime_filter_column_is_projectable(
@@ -1683,11 +1653,11 @@ fn start_pre_stage(
 ) -> Result<PreStageStart> {
     let chunk_bytes = ChunkBytes::of_buffers(part, &pre_chunks);
     if let Some(early) = early {
-        // Keep filter-only early passes at `MIN_BATCH_ROWS`; when early columns are retained
+        // Keep filter-only early passes at `BATCH_ROWS`; when early columns are retained
         // for later stages, decode and coalesce them to `batch_rows` so late batches are not
         // fragmented into tiny slices.
         let decode_batch_rows = if early.retained_indices.is_empty() {
-            MIN_BATCH_ROWS
+            BATCH_ROWS
         } else {
             batch_rows
         };
@@ -2177,7 +2147,7 @@ impl FilterEvaluator<'_> {
                     &filtered_block,
                     filtered_block.num_rows(),
                 )?
-                .map(|runtime_bitmap| expand_selection(filter_bitmap, &runtime_bitmap.into()))
+                .map(|runtime_bitmap| expand(filter_bitmap, &runtime_bitmap.into()))
             }
             // Preserve the profile entry even when there is no Bloom filter to evaluate.
             _ => eval_runtime_filters(self.runtime_filters, self.func_ctx, block, num_rows)?
@@ -2225,7 +2195,7 @@ fn eval_runtime_filters(
                 filter
                     .filter_columns(&cols, num_rows)?
                     .into_mut()
-                    .right_or_else(|b| b.iter().collect())
+                    .right_or_else(Bitmap::make_mut)
             }
         };
         runtime_filter.stats.record_bloom(
@@ -2605,18 +2575,6 @@ mod tests {
         let sparse_bitmap: Bitmap = sparse_bitmap.into();
 
         assert!(!should_push_down_row_selection(&sparse_bitmap, 0));
-    }
-
-    #[test]
-    fn test_expand_and_compress_selection() {
-        let outer: Bitmap = [false, true, true, false, true].into_iter().collect();
-        let inner: Bitmap = [true, false, true].into_iter().collect();
-
-        let expanded = expand_selection(&outer, &inner);
-        assert_eq!(expanded.iter().collect::<Vec<_>>(), vec![
-            false, true, false, false, true
-        ]);
-        assert_eq!(compress_selection(&outer, &expanded), inner);
     }
 
     #[test]

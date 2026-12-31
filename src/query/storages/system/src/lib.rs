@@ -66,6 +66,8 @@ mod user_functions_table;
 mod users_table;
 mod util;
 mod virtual_columns_table;
+mod visibility;
+mod work_queue;
 mod zero_table;
 
 pub use backtrace_table::BacktraceTable;
@@ -133,6 +135,7 @@ pub use temp_files_table::TempFilesTable;
 pub use user_functions_table::UserFunctionsTable;
 pub use users_table::UsersTable;
 pub use util::generate_default_catalog_meta;
+pub use util::has_global_grant;
 pub use virtual_columns_table::VirtualColumnsTable;
 pub use zero_table::ZeroTable;
 

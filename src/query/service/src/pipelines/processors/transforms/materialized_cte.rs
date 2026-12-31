@@ -41,9 +41,6 @@ use databend_common_storages_parquet::ReadSettings;
 use parquet::file::metadata::RowGroupMetaData;
 
 use crate::sessions::QueryContext;
-use crate::spillers::Layout;
-use crate::spillers::Location;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 
@@ -176,11 +173,7 @@ impl MaterializedCteSink {
         }
         let (bytes_written, row_groups) = writer.close()?;
         if bytes_written > 0 {
-            self.ctx.add_spill_file(
-                Location::Remote(path.clone()),
-                Layout::Parquet,
-                bytes_written,
-            );
+            self.ctx.add_spill_file(path.clone(), bytes_written);
         }
         Ok(row_group_ranges
             .into_iter()

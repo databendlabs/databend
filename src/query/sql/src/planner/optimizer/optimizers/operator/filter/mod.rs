@@ -12,16 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod common;
+mod constant_substitution;
 mod deduplicate_join_condition;
-mod equivalent_constants_visitor;
 mod infer_filter;
+mod normalize_comparison;
 mod normalize_disjunctive_filter;
 mod pull_up_filter;
 
-pub use common::*;
+pub use constant_substitution::rewrite_filter_constants;
 pub use deduplicate_join_condition::DeduplicateJoinConditionOptimizer;
-pub use equivalent_constants_visitor::EquivalentConstantsVisitor;
 pub use infer_filter::InferFilterOptimizer;
 pub use infer_filter::JoinProperty;
 pub use normalize_disjunctive_filter::NormalizeDisjunctiveFilterOptimizer;

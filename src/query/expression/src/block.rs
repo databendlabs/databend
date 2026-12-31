@@ -675,6 +675,18 @@ impl DataBlock {
         self.columns().iter().map(|entry| entry.memory_size()).sum()
     }
 
+    /// [`Self::memory_size`], with encoded columns counted as decoded, see
+    /// [`Column::stored_memory_size`].
+    pub fn stored_memory_size(&self) -> usize {
+        self.columns()
+            .iter()
+            .map(|entry| match entry {
+                BlockEntry::Const(scalar, _, _) => scalar.as_ref().memory_size(),
+                BlockEntry::Column(column) => column.stored_memory_size(),
+            })
+            .sum()
+    }
+
     #[inline]
     pub fn profile_statistics(&self) -> BlockProfileStatistics {
         self.get_meta()
@@ -1010,6 +1022,16 @@ impl DataBlock {
         }
 
         DataBlock::new(columns, self.num_rows)
+    }
+
+    /// Decodes the encoded columns, see [`Column::decode_owned`].
+    pub fn decode_owned(self) -> DataBlock {
+        let num_rows = self.num_rows;
+        let entries = self.entries.into_iter().map(|entry| match entry {
+            BlockEntry::Column(column) => BlockEntry::Column(column.decode_owned()),
+            entry => entry,
+        });
+        DataBlock::from_iter(entries, num_rows)
     }
 }
 

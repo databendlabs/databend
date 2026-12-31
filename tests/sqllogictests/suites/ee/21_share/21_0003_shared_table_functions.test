@@ -1,6 +1,6 @@
-# Shared table diagnostics remain readable, but cannot restore provider objects
-# or read arbitrary block paths. Uses the sharing suites' sandbox tenants and S3
-# connection; per-user SELECT and ownership checks are covered by EE Rust tests.
+# Shared table diagnostics remain readable for the current snapshot only, but cannot
+# restore provider objects or read arbitrary block paths. Uses the sharing suites' sandbox
+# tenants and S3 connection; per-user SELECT and ownership checks are covered by EE Rust tests.
 statement ok
 SET sandbox_tenant = 'shared_functions_provider'
 
@@ -15,6 +15,25 @@ CREATE OR REPLACE DATABASE functions_provider
 
 statement ok
 CREATE TABLE functions_provider.t(a INT, v VARIANT)
+
+# The provider deletes a row before sharing the table. Its snapshot stays in the history.
+statement ok
+INSERT INTO functions_provider.t SELECT 11, parse_json('{"private": 1}')
+
+statement ok
+SET VARIABLE private_snapshot = (
+    SELECT snapshot_id FROM fuse_snapshot('functions_provider', 't')
+    ORDER BY timestamp DESC LIMIT 1
+)
+
+statement ok
+SET VARIABLE private_time = (
+    SELECT timestamp FROM fuse_snapshot('functions_provider', 't')
+    ORDER BY timestamp DESC LIMIT 1
+)
+
+statement ok
+DELETE FROM functions_provider.t WHERE a = 11
 
 statement ok
 INSERT INTO functions_provider.t SELECT 73, parse_json('{"public": 1}')
@@ -52,6 +71,34 @@ query I
 SELECT row_count FROM fuse_snapshot('functions_shared', 't')
 ----
 1
+
+# A consumer cannot travel back on a shared table: the history holds the row the provider
+# deleted before sharing, and the share does not record when each consumer gained access.
+query I
+SELECT snapshot:summary:row_count::INT FROM fuse_dump_snapshots('functions_shared', 't') LIMIT 10
+----
+1
+
+statement error (?s).*Time travel is not supported on shared table.*
+SELECT a FROM functions_shared.t AT (SNAPSHOT => $private_snapshot)
+
+statement error (?s).*Time travel is not supported on shared table.*
+SELECT a FROM functions_shared.t AT (TIMESTAMP => $private_time::TIMESTAMP)
+
+statement error (?s).*Time travel is not supported on shared table.*
+SELECT a FROM functions_shared.t AT (SNAPSHOT => $private_snapshot, NO_CHECK => true)
+
+statement error (?s).*Time travel is not supported on shared table.*
+SELECT * FROM fuse_block_statistics('functions_shared', 't', $private_snapshot)
+
+# The current snapshot can still be named.
+statement ok
+SET VARIABLE current_snapshot = (SELECT snapshot_id FROM fuse_snapshot('functions_shared', 't'))
+
+query I
+SELECT statistics:min::INT FROM fuse_block_statistics('functions_shared', 't', $current_snapshot) WHERE column_name = 'a'
+----
+73
 
 query T
 SELECT `table` FROM table_statistics('functions_shared')
@@ -102,6 +149,15 @@ DROP CONNECTION functions_conn
 
 statement ok
 DROP DATABASE functions_provider
+
+statement ok
+UNSET VARIABLE private_snapshot
+
+statement ok
+UNSET VARIABLE private_time
+
+statement ok
+UNSET VARIABLE current_snapshot
 
 statement ok
 SET sandbox_tenant = ''

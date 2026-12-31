@@ -201,6 +201,11 @@ jobs:
           sha: ${{ github.sha }}
           target: ${{ matrix.arch.target }}
           artifacts: ${{ matrix.group.artifacts }}
+      # The test deployments keep their data on this S3 server, see
+      # scripts/ci/deploy/config.
+      - name: Setup Minio
+        if: matrix.group.test
+        uses: ./.github/actions/setup_minio
       - name: Basic Sqllogic Test
         if: matrix.group.test
         shell: bash

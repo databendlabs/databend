@@ -52,11 +52,10 @@ use super::state_combinator;
 /// combinations difficult to extend. Add the combination to the function's
 /// build context and update the evaluator and its state description together.
 ///
-/// Keep concrete evaluator types through the remaining composition steps and
-/// erase the final call at the execution boundary. Deliberate internal erasure
-/// can limit monomorphization, such as DISTINCT's nested evaluator; it must not
-/// force callers to wrap a completed call or erase an evaluator merely to return
-/// it from a type-dispatch helper.
+/// The evaluator is erased when it enters the combinator. Combinators only
+/// rearrange inputs and states, so keeping its type would compile each of them
+/// once per evaluator, over a thousand times. They must forward the batch
+/// methods, `merge_states_keys` included, to keep one dynamic call per batch.
 pub(crate) trait Combinator {
     /// The evaluator consumes nullable columns itself. Retain them through
     /// input adaptors so input-presence and non-null presence stay distinct.
@@ -77,7 +76,7 @@ pub(crate) trait Combinator {
         signature: AggregateSignature,
         metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef>;
 }
 
@@ -102,15 +101,12 @@ pub(crate) struct StateCombinator {
     pub(crate) plan: StateCombinatorPlan,
 }
 
-fn finish<I>(
+fn finish(
     signature: AggregateSignature,
     call_metadata: AggregateMetadata,
     state: AggregateStateDescription,
-    eval: I,
-) -> AggregateCallRef
-where
-    I: AggregateEval,
-{
+    eval: Box<dyn AggregateEval>,
+) -> AggregateCallRef {
     Arc::new(AggregateCallInstance::new(
         signature,
         FunctionInputLayout::Identity,
@@ -120,16 +116,13 @@ where
     ))
 }
 
-fn finish_with_input_layout<I>(
+fn finish_with_input_layout(
     signature: AggregateSignature,
     input_layout: FunctionInputLayout,
     call_metadata: AggregateMetadata,
     state: AggregateStateDescription,
-    eval: I,
-) -> AggregateCallRef
-where
-    I: AggregateEval,
-{
+    eval: Box<dyn AggregateEval>,
+) -> AggregateCallRef {
     Arc::new(AggregateCallInstance::new(
         signature,
         input_layout,
@@ -139,15 +132,12 @@ where
     ))
 }
 
-fn finish_with_order_by<I>(
+fn finish_with_order_by(
     signature: AggregateSignature,
     call_metadata: AggregateMetadata,
     state: AggregateStateDescription,
-    eval: I,
-) -> AggregateCallRef
-where
-    I: AggregateEval,
-{
+    eval: Box<dyn AggregateEval>,
+) -> AggregateCallRef {
     if signature.order_by.is_empty() {
         return finish(signature, call_metadata, state, eval);
     }
@@ -155,7 +145,7 @@ where
     let (input_types, order_by) =
         sort_combinator::sort_runtime_inputs(&signature.args_type, &signature.order_by);
     let state = sort_combinator::sort_state_description(&state);
-    let eval = sort_combinator::SortEval::new(eval, input_types, order_by);
+    let eval = Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
     finish(signature, call_metadata, state, eval)
 }
 
@@ -165,7 +155,7 @@ impl Combinator for PlainCombinator {
         signature: AggregateSignature,
         call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         if ORDERED {
             Ok(finish_with_order_by(signature, call_metadata, state, eval))
@@ -186,16 +176,16 @@ impl Combinator for IfCombinator {
         signature: AggregateSignature,
         call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         if !ORDERED || signature.order_by.is_empty() {
-            let eval = if_combinator::IfEval::new(
+            let eval = Box::new(if_combinator::IfEval::new(
                 eval,
                 self.condition_index,
                 self.nested_args_type.len(),
                 self.always_false,
                 self.strip_nullable_input,
-            );
+            ));
             return Ok(finish(signature, call_metadata, state, eval));
         }
 
@@ -241,13 +231,13 @@ impl Combinator for IfCombinator {
             })
             .collect::<Vec<_>>();
         if nested_order_by.is_empty() {
-            let eval = if_combinator::IfEval::new(
+            let eval = Box::new(if_combinator::IfEval::new(
                 eval,
                 runtime_condition_index,
                 self.nested_args_type.len(),
                 self.always_false,
                 self.strip_nullable_input,
-            );
+            ));
             return Ok(finish_with_input_layout(
                 signature,
                 input_layout,
@@ -260,14 +250,14 @@ impl Combinator for IfCombinator {
         let (input_types, order_by) =
             sort_combinator::sort_runtime_inputs(&self.nested_args_type, &nested_order_by);
         let state = sort_combinator::sort_state_description(&state);
-        let eval = sort_combinator::SortEval::new(eval, input_types, order_by);
-        let eval = if_combinator::IfEval::new(
+        let eval = Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
+        let eval = Box::new(if_combinator::IfEval::new(
             eval,
             runtime_condition_index,
             self.nested_args_type.len(),
             self.always_false,
             self.strip_nullable_input,
-        );
+        ));
         Ok(finish_with_input_layout(
             signature,
             input_layout,
@@ -284,7 +274,7 @@ impl<const SKIP_NULLS: bool> Combinator for UnaryDistinctCombinator<SKIP_NULLS> 
         signature: AggregateSignature,
         call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         // No values can enter the distinct set for a statically NULL argument.
         if SKIP_NULLS && self.arg_type.is_null() {
@@ -307,7 +297,7 @@ impl<const SKIP_NULLS: bool> Combinator for UnaryDistinctCombinator<SKIP_NULLS> 
                 &signature.order_by,
             );
             let state = sort_combinator::sort_state_description(&state);
-            let eval = sort_combinator::SortEval::new(eval, input_types, order_by);
+            let eval = Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
             return super::create_unary_distinct::<SKIP_NULLS, _>(
                 PlainCombinator,
                 signature,
@@ -339,7 +329,7 @@ impl Combinator for StateCombinator {
         signature: AggregateSignature,
         call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         let (signature, state, eval) = self.wrap(signature, state, eval)?;
         if ORDERED {
@@ -351,19 +341,16 @@ impl Combinator for StateCombinator {
 }
 
 impl StateCombinator {
-    fn wrap<I>(
+    fn wrap(
         self,
         signature: AggregateSignature,
         state: AggregateStateDescription,
-        eval: I,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<(
         AggregateSignature,
         AggregateStateDescription,
-        state_combinator::StateEval<I>,
-    )>
-    where
-        I: AggregateEval,
-    {
+        Box<dyn AggregateEval>,
+    )> {
         let state = if self.plan.nullable_input_result_flag {
             state_combinator::nullable_input_state_description(&state)
         } else {
@@ -388,11 +375,11 @@ impl StateCombinator {
         Ok((
             signature,
             state,
-            state_combinator::StateEval::new(
+            Box::new(state_combinator::StateEval::new(
                 eval,
                 self.plan.strip_nullable_input,
                 self.plan.nullable_input_result_flag,
-            ),
+            )),
         ))
     }
 }
@@ -408,7 +395,7 @@ impl Combinator for MultiArgDistinctCombinator {
         signature: AggregateSignature,
         metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         if !signature.order_by.is_empty() {
             return Err(ErrorCode::BadArguments(

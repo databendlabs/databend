@@ -22,7 +22,6 @@ use databend_common_ast::parser::mask_raw_sql_secrets;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::base::SpillProgress;
 use databend_common_base::runtime::CatchUnwindFuture;
-use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_exception::ResultExt;
@@ -31,7 +30,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::Scalar;
 use databend_common_settings::Settings;
 use databend_common_storage::DataOperator;
-use databend_storages_common_cache::TempDirManager;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_session::TxnState;
 use futures::StreamExt;
@@ -59,15 +57,11 @@ use crate::sessions::QueryAffect;
 use crate::sessions::QueryContext;
 use crate::sessions::Session;
 use crate::sessions::TableContextProgress;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryInfo;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
-use crate::spillers::LiteSpiller;
-use crate::spillers::SpillerConfig;
-use crate::spillers::SpillerDiskConfig;
 
-type Sender = SizedChannelSender<LiteSpiller>;
+type Sender = SizedChannelSender;
 
 pub(crate) const LEGACY_ARROW_RESULT_VERSION: u64 = 1;
 pub(crate) const ARROW_FEATURE_NEGOTIATION_VERSION: u64 = 3;
@@ -662,28 +656,12 @@ impl ExecuteState {
     ) -> Result<()> {
         let settings = ctx.get_settings();
 
-        let spiller = if settings.get_enable_result_set_spilling()? {
-            let temp_dir_manager = TempDirManager::instance();
-            let disk_bytes_limit = GlobalConfig::instance()
-                .spill
-                .result_set_spill_bytes_limit();
-            let enable_dio = settings.get_enable_dio()?;
-            let disk_spill = temp_dir_manager
-                .get_disk_spill_dir(disk_bytes_limit, &ctx.get_id())
-                .map(|temp_dir| SpillerDiskConfig::new(temp_dir, enable_dio))
-                .transpose()?;
-
-            let location_prefix = ctx.query_id_spill_prefix();
-            let config = SpillerConfig {
-                location_prefix,
-                disk_spill,
-                use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-            };
-            let op = DataOperator::instance().spill_operator();
-            Some(LiteSpiller::new(op, config)?)
-        } else {
-            None
-        };
+        let spill_to = settings.get_enable_result_set_spilling()?.then(|| {
+            (
+                DataOperator::instance().spill_operator(),
+                ctx.query_id_spill_prefix(),
+            )
+        });
 
         // set_var may change settings
         let mut format_settings = ctx.get_output_format_settings()?;
@@ -691,7 +669,7 @@ impl ExecuteState {
             arrow_result_version == Some(LEGACY_ARROW_RESULT_VERSION);
         format_settings.http_arrow_use_decimal64 =
             use_decimal64_for_arrow_result(arrow_result_version, arrow_features);
-        block_sender.plan_ready(format_settings, spiller);
+        block_sender.plan_ready(format_settings, spill_to);
         Ok(())
     }
 }

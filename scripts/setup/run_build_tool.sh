@@ -79,6 +79,10 @@ if [[ -f "${WRAPPER_SRC}" ]]; then
 	BOOTSTRAP_WRAPPER="if [[ ! -x ${WRAPPER_CONTAINER_BIN} || /workspace/${WRAPPER_SRC} -nt ${WRAPPER_CONTAINER_BIN} ]]; then /opt/rust/cargo/bin/rustc --edition=2021 -O /workspace/${WRAPPER_SRC} -o ${WRAPPER_CONTAINER_BIN}.\$\$ && mv -f ${WRAPPER_CONTAINER_BIN}.\$\$ ${WRAPPER_CONTAINER_BIN}; fi"
 	if [[ $ENABLE_SCCACHE == "true" ]]; then
 		env | grep -E "^SCCACHE_" >"${CARGO_HOME}/sccache.env"
+		# The cc crate puts C and C++ through sccache by itself only if RUSTC_WRAPPER is named so.
+		for arch in x86_64 aarch64; do
+			printf '%s\n' "CC_${arch}_unknown_linux_gnu=sccache cc" "CXX_${arch}_unknown_linux_gnu=sccache c++" >>"${CARGO_HOME}/sccache.env"
+		done
 		EXTRA_ARGS="${EXTRA_ARGS} --env RUSTC_WRAPPER=${WRAPPER_CONTAINER_BIN} --env DATABEND_INNER_SCCACHE=sccache --env-file ${CARGO_HOME}/sccache.env"
 		if [[ $COMMAND == "cargo" ]]; then
 			COMMAND_ARGS="${COMMAND_ARGS} && sccache --show-adv-stats"

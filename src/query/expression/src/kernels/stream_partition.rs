@@ -373,6 +373,8 @@ impl BlockPartitionStream {
                     }
                 }
                 BlockEntry::Column(column) => {
+                    // Once for all partitions, `copy_column` would decode it for each.
+                    let column = column.decode_owned();
                     for (partition_id, indices) in scatter_indices.iter().enumerate() {
                         if indices.is_empty() {
                             continue;
@@ -833,12 +835,23 @@ fn copy_opaque<I: Index>(indices: &[I], builder: &mut OpaqueColumnBuilder, colum
 }
 
 fn copy_vector<I: Index>(indices: &[I], builder: &mut VectorColumnBuilder, column: &VectorColumn) {
-    match (builder, column) {
-        (VectorColumnBuilder::Int8((builder, _)), VectorColumn::Int8((column, _))) => {
-            copy_primitive_type(builder, column, indices);
+    fn copy<T: Copy, I: Index>(to: &mut Vec<T>, from: &Buffer<T>, dimension: usize, indices: &[I]) {
+        to.reserve(indices.len() * dimension);
+        for index in indices {
+            let start = index.to_usize() * dimension;
+            to.extend_from_slice(&from[start..start + dimension]);
         }
-        (VectorColumnBuilder::Float32((builder, _)), VectorColumn::Float32((column, _))) => {
-            copy_primitive_type(builder, column, indices);
+    }
+
+    match (builder, column) {
+        (VectorColumnBuilder::Int8((builder, _)), VectorColumn::Int8((column, dimension))) => {
+            copy(builder, column, *dimension, indices);
+        }
+        (
+            VectorColumnBuilder::Float32((builder, _)),
+            VectorColumn::Float32((column, dimension)),
+        ) => {
+            copy(builder, column, *dimension, indices);
         }
         _ => unreachable!(),
     }

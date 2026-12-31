@@ -58,6 +58,7 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
 use databend_common_sql::validate_function_arg;
+use databend_common_storages_system::has_global_grant;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::Object;
 use databend_common_users::RoleCacheManager;
@@ -301,7 +302,18 @@ async fn show_role_grantees(ctx: Arc<dyn TableContext>, name: &str) -> Result<Op
             None
         }
     };
-    let users = user_api.get_users(&tenant).await?;
+    // Same visibility as `system.users` and `system.roles`: without a global
+    // GRANT privilege only the current user and its available roles are
+    // listed as grantees.
+    let has_grant_priv = has_global_grant(ctx.as_ref()).await?;
+
+    let mut users = user_api.get_users(&tenant).await?;
+    if !has_grant_priv {
+        let current_user = ctx.get_current_user()?;
+        users.retain(|user| {
+            user.name == current_user.name && user.hostname == current_user.hostname
+        });
+    }
     let user_grantees = users.into_iter().filter_map(|user| {
         f(
             user.grants.roles(),
@@ -312,11 +324,20 @@ async fn show_role_grantees(ctx: Arc<dyn TableContext>, name: &str) -> Result<Op
     });
     collected_grantees.extend(user_grantees);
 
-    let roles = user_api
+    let mut roles = user_api
         .role_api(&tenant)
         .get_meta_roles()
         .await
         .map_err(meta_service_error)?;
+    if !has_grant_priv {
+        let available_roles: HashSet<String> = ctx
+            .get_all_available_roles()
+            .await?
+            .into_iter()
+            .map(|role| role.name)
+            .collect();
+        roles.retain(|role_item| available_roles.contains(&role_item.name));
+    }
     let role_grantees = roles.into_iter().filter_map(|role_item| {
         f(
             role_item.grants.roles(),

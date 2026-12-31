@@ -15,7 +15,7 @@
 use databend_common_license::license::Feature;
 use databend_common_license::license::LicenseInfo;
 use databend_common_license::license_manager::LicenseManager;
-use databend_enterprise_query::license::RealLicenseManager;
+use databend_enterprise_license::RealLicenseManager;
 use databend_query::test_kits::*;
 use jwt_simple::algorithms::ES256KeyPair;
 use jwt_simple::claims::Claims;

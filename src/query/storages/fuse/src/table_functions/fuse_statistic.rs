@@ -40,7 +40,7 @@ use databend_storages_common_table_meta::meta::decode_column_hll;
 use crate::FuseTable;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::authorization::check_raw_table_access;
 use crate::table_functions::string_literal;
 
 pub struct FuseStatsArgs {
@@ -114,7 +114,7 @@ impl SimpleArgFunc for FuseStatistics {
                 args.table_name.as_str(),
             )
             .await?;
-        check_shared_table_select(ctx.as_ref(), catalog, &args.database_name, tbl.as_ref()).await?;
+        check_raw_table_access(ctx.as_ref(), catalog, &args.database_name, tbl.as_ref()).await?;
 
         let tbl = FuseTable::try_from_table(tbl.as_ref())?;
         FuseStatisticImpl::new(tbl).get_statistic().await
@@ -171,7 +171,13 @@ impl<'a> FuseStatisticImpl<'a> {
         let schema = self.table.schema();
         for (i, stats) in col_stats.iter() {
             // Get column name by column id
-            let table_field = schema.field_of_column_id(**i)?;
+            let table_field = match schema.field_of_column_id(**i) {
+                Ok(field) => field,
+                // An ATTACH table with a column list reads the statistics of the columns it
+                // does not show as well.
+                Err(_) if FuseTable::has_attached_column_list(&schema) => continue,
+                Err(err) => return Err(err),
+            };
             col_names.push(table_field.name.clone());
             col_ndvs.push(
                 column_distinct_values

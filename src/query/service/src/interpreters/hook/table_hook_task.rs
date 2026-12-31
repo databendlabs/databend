@@ -147,10 +147,11 @@ impl SchedulerTask for TableHookTask {
     fn merge(&mut self, mut other: Self) {
         other.hook_settings.merge(self.hook_settings);
 
+        let table_id = self.target.table_id;
         other
             .ctx
             .written_segment_locations()
-            .extend(self.ctx.written_segment_locations().list());
+            .extend(table_id, self.ctx.written_segment_locations().get(table_id));
 
         let compaction_num_block_hint = self
             .ctx

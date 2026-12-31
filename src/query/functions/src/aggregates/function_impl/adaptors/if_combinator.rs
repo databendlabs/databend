@@ -23,17 +23,17 @@ use databend_common_expression::utils::column_merge_validity;
 
 use super::*;
 
-pub(crate) struct IfEval<I> {
-    nested: I,
+pub(crate) struct IfEval {
+    nested: Box<dyn AggregateEval>,
     condition_index: usize,
     nested_args_count: usize,
     always_false: bool,
     strip_nullable_input: bool,
 }
 
-impl<I> IfEval<I> {
+impl IfEval {
     pub(crate) fn new(
-        nested: I,
+        nested: Box<dyn AggregateEval>,
         condition_index: usize,
         nested_args_count: usize,
         always_false: bool,
@@ -103,9 +103,7 @@ impl<I> IfEval<I> {
     }
 }
 
-impl<I> AggregateEval for IfEval<I>
-where I: AggregateEval
-{
+impl AggregateEval for IfEval {
     fn init_state(&self, state: AggrState<'_>) {
         self.nested.init_state(state)
     }
@@ -214,8 +212,20 @@ where I: AggregateEval
         self.nested.merge_states(input)
     }
 
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        self.nested.merge_states_keys(states, rhs)
+    }
+
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         self.nested.merge_result(input)
+    }
+
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        self.nested.merge_result_keys(states, builder)
     }
 
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {

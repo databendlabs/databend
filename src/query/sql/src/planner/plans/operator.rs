@@ -48,7 +48,6 @@ use crate::plans::Limit;
 use crate::plans::MaterializedCTE;
 use crate::plans::MaterializedCTERef;
 use crate::plans::Mutation;
-use crate::plans::OptimizeCompactBlock as CompactBlock;
 use crate::plans::PhysicalAggregate;
 use crate::plans::ProjectSet;
 use crate::plans::Scan;
@@ -174,7 +173,6 @@ pub enum RelOp {
     AsyncFunction,
     RecursiveCteScan,
     MergeInto,
-    CompactBlock,
     MutationSource,
     MaterializedCTE,
     MaterializeCTERef,
@@ -211,7 +209,6 @@ pub enum RelOperator {
     RecursiveCteScan(RecursiveCteScan),
     AsyncFunction(AsyncFunction),
     Mutation(Mutation),
-    CompactBlock(CompactBlock),
     MutationSource(MutationSource),
     MaterializedCTE(MaterializedCTE),
     MaterializedCTERef(MaterializedCTERef),
@@ -426,7 +423,6 @@ impl RelOperator {
             | RelOperator::ConstantTableScan(_)
             | RelOperator::CacheScan(_)
             | RelOperator::RecursiveCteScan(_)
-            | RelOperator::CompactBlock(_)
             | RelOperator::MutationSource(_)
             | RelOperator::MaterializedCTERef(_)
             | RelOperator::Sequence(_)
@@ -461,7 +457,6 @@ impl_try_from_rel_operator! {
     RecursiveCteScan,
     AsyncFunction,
     Mutation,
-    CompactBlock,
     MutationSource,
     MaterializedCTE,
     MaterializedCTERef,
@@ -498,7 +493,6 @@ pub enum PhysicalRelOperator {
     RecursiveCteScan(RecursiveCteScan),
     AsyncFunction(AsyncFunction),
     Mutation(Mutation),
-    CompactBlock(CompactBlock),
     MutationSource(MutationSource),
     MaterializedCTE(MaterializedCTE),
     MaterializedCTERef(MaterializedCTERef),
@@ -526,7 +520,6 @@ impl_try_from_rel_operator!(@enum PhysicalRelOperator, Udf, Udf);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, RecursiveCteScan, RecursiveCteScan);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, AsyncFunction, AsyncFunction);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, Mutation, Mutation);
-impl_try_from_rel_operator!(@enum PhysicalRelOperator, CompactBlock, CompactBlock);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, MutationSource, MutationSource);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, MaterializedCTE, MaterializedCTE);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, MaterializedCTERef, MaterializedCTERef);
@@ -781,7 +774,6 @@ impl PhysicalRelOperator {
             | PhysicalRelOperator::ConstantTableScan(_)
             | PhysicalRelOperator::CacheScan(_)
             | PhysicalRelOperator::RecursiveCteScan(_)
-            | PhysicalRelOperator::CompactBlock(_)
             | PhysicalRelOperator::MutationSource(_)
             | PhysicalRelOperator::MaterializedCTERef(_)
             | PhysicalRelOperator::Sequence(_)
