@@ -356,10 +356,10 @@ result   : Uncertain
 | 0         | Date | Column(Date([18600, 18691, 19000])) |
 +-----------+------+-------------------------------------+
 expr     : eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), CAST<String>("2021-03-05 01:01:03" AS Timestamp))
-fold_expr: eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), 1614906063000000)
-filter   : eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), 1614906063000000)
-domains  : {"x": Date(SimpleDomain { min: 18600, max: 19000 })}
-result   : Uncertain
+fold_expr: false
+filter   : false
+domains  : {}
+result   : MustFalse
 
 
 +-----------+------+-------------------------------------+
@@ -368,8 +368,8 @@ result   : Uncertain
 | 0         | Date | Column(Date([18600, 18691, 19000])) |
 +-----------+------+-------------------------------------+
 expr     : eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), CAST<String>("2021-03-05 00:00:00" AS Timestamp))
-fold_expr: eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), 1614902400000000)
-filter   : eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), 1614902400000000)
+fold_expr: eq<Date, Date>(x, 18691)
+filter   : eq<Date, Date>(x, 18691)
 domains  : {"x": Date(SimpleDomain { min: 18600, max: 19000 })}
 result   : Uncertain
 
@@ -380,7 +380,7 @@ result   : Uncertain
 | 0         | Date | Column(Date([18600, 18691, 19000])) |
 +-----------+------+-------------------------------------+
 expr     : eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), CAST<String>("2030-03-05 00:00:00" AS Timestamp))
-fold_expr: eq<Timestamp, Timestamp>(CAST<Date>(x AS Timestamp), 1898899200000000)
+fold_expr: eq<Date, Date>(x, 21978)
 filter   : __bloom_column_x_1
 domains  : {"__bloom_column_x_1": Boolean(BooleanDomain { has_false: true, has_true: false }), "x": Date(SimpleDomain { min: 18600, max: 19000 })}
 result   : MustFalse

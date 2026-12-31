@@ -16,11 +16,13 @@ use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
 use databend_common_expression::SEARCH_SCORE_COL_NAME;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::is_internal_column;
 
+use super::prewhere_order::order_prewhere_predicates;
 use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::IndexType;
@@ -58,6 +60,7 @@ pub struct RulePushDownPrewhere {
     id: RuleID,
     matchers: Vec<Matcher>,
     metadata: MetadataRef,
+    func_ctx: FunctionContext,
 }
 
 enum PrewherePredicateColumns {
@@ -67,11 +70,12 @@ enum PrewherePredicateColumns {
 }
 
 impl RulePushDownPrewhere {
-    pub fn new(metadata: MetadataRef) -> Self {
+    pub fn new(metadata: MetadataRef, func_ctx: FunctionContext) -> Self {
         Self {
             id: RuleID::PushDownPrewhere,
             matchers: vec![match_op!(Filter -> Scan), match_op!(Scan)],
             metadata,
+            func_ctx,
         }
     }
 
@@ -288,16 +292,24 @@ impl RulePushDownPrewhere {
             return Ok(s_expr.clone());
         }
 
-        if let Some(prewhere) = scan.prewhere.as_ref() {
-            prewhere_pred.extend(prewhere.predicates.clone());
+        let ordered_user = order_prewhere_predicates(prewhere_pred, scan, &self.func_ctx);
+        // Keep any existing scan.prewhere predicates (such as Row Access Policy secure
+        // predicates) ahead of user predicates so user expressions never evaluate on
+        // policy-filtered rows.
+        let predicates = if let Some(prewhere) = scan.prewhere.as_ref() {
             prewhere_columns.extend(&prewhere.prewhere_columns);
-        }
+            let mut combined = prewhere.predicates.clone();
+            combined.extend(ordered_user);
+            combined
+        } else {
+            ordered_user
+        };
 
         let mut scan = scan.clone();
         scan.prewhere = Some(Prewhere {
             output_columns: scan.columns.clone(),
             prewhere_columns,
-            predicates: prewhere_pred,
+            predicates,
         });
 
         let scan_expr = SExpr::create_leaf(Arc::new(scan.into()));

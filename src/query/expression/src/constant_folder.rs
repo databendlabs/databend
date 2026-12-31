@@ -39,6 +39,7 @@ use crate::types::NumberType;
 use crate::types::ReturnType;
 use crate::with_integer_mapped_type;
 
+mod date_timestamp;
 mod fold_rules;
 mod monotonicity;
 mod range_constraint;
@@ -716,6 +717,13 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
                 if call.function.signature.name == "contains"
                     && let Some(rewritten) =
                         self.try_rewrite_contains_int_cast_to_string(call, &args_expr)
+                {
+                    let (folded, domain) = self.fold_once(Cow::Owned(rewritten));
+                    return (FoldResult::Changed(folded.into_expr()), domain);
+                }
+
+                if let Some(rewritten) =
+                    self.try_rewrite_date_timestamp_comparison(call, &args_expr)
                 {
                     let (folded, domain) = self.fold_once(Cow::Owned(rewritten));
                     return (FoldResult::Changed(folded.into_expr()), domain);

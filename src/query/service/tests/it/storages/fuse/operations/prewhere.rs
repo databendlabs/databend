@@ -797,3 +797,521 @@ async fn test_sparse_row_selection_compacts_string_view_buffers() -> Result<()> 
     );
     Ok(())
 }
+
+/// Multi-stage column-by-column prewhere covering:
+/// 1) NULLs across filter columns (NULL must never match equality/range predicates),
+/// 2) Empty result early exit (stage 0 rejects all rows; later stages and remain skipped),
+/// 3) Per-stage min/max all-true skipping (both early stage 0 and final pre_reader stage),
+/// 4) Condition cache cold-miss recording and warm-hit reuse across 3+ prewhere stages.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_multistage_prewhere_nulls_empty_all_true_and_condition_cache() -> Result<()> {
+    use databend_common_expression::types::StringType;
+    use databend_common_storages_fuse::operations::read::condition_cache;
+    use databend_query::sessions::TableContextSettings;
+    use databend_storages_common_table_meta::meta::ColumnStatistics;
+
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let i32_t = TableDataType::Number(NumberDataType::Int32);
+    let schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
+        TableField::new("a", TableDataType::Nullable(Box::new(i32_t.clone()))),
+        TableField::new("b", TableDataType::Nullable(Box::new(i32_t.clone()))),
+        TableField::new("c", TableDataType::Nullable(Box::new(i32_t.clone()))),
+        TableField::new("s", TableDataType::String),
+        TableField::new("v", i32_t),
+    ]));
+
+    // 10 rows with NULLs scattered across a, b, c; only rows 2 and 7 pass
+    // `a >= 10 AND b > 20 AND c < 50 AND s = 'keep'`.
+    let col_a = Int32Type::from_opt_data(vec![
+        None,
+        Some(5),
+        Some(10),
+        Some(15),
+        Some(20),
+        Some(25),
+        Some(30),
+        Some(35),
+        Some(40),
+        None,
+    ]);
+    let col_b = Int32Type::from_opt_data(vec![
+        Some(100),
+        Some(100),
+        Some(30),
+        None,
+        Some(10),
+        Some(40),
+        Some(50),
+        Some(60),
+        Some(70),
+        Some(80),
+    ]);
+    let col_c = Int32Type::from_opt_data(vec![
+        Some(1),
+        Some(1),
+        Some(10),
+        Some(10),
+        Some(10),
+        None,
+        Some(90),
+        Some(20),
+        Some(30),
+        Some(1),
+    ]);
+    let col_s = StringType::from_data(vec![
+        "keep", "keep", "keep", "keep", "keep", "keep", "keep", "keep", "drop", "keep",
+    ]);
+    let col_v = Int32Type::from_data(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let num_rows = 10usize;
+
+    let blk = DataBlock::new_from_columns(vec![col_a, col_b, col_c, col_s, col_v]);
+    let ws = WriteSettings::default();
+    let (metas, buf) = serialize_block(&ws, &schema, blk)?;
+    let bytes = buf.to_bytes();
+    let chunks = extract_column_chunks(&bytes, &metas)?;
+
+    let col_ref = |name: &str, dt: DataType| {
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: name.to_string(),
+            data_type: dt,
+            display_name: name.to_string(),
+        })
+    };
+    let i32_const = |v: i32| {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Number(NumberScalar::Int32(v)),
+            data_type: DataType::Number(NumberDataType::Int32),
+        })
+    };
+    let str_const = |v: &str| {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::String(v.to_string()),
+            data_type: DataType::String,
+        })
+    };
+
+    let n_i32 = DataType::Number(NumberDataType::Int32).wrap_nullable();
+    let p_a = check_function(
+        None,
+        "gte",
+        &[],
+        vec![col_ref("a", n_i32.clone()), i32_const(10)],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let p_b = check_function(
+        None,
+        "gt",
+        &[],
+        vec![col_ref("b", n_i32.clone()), i32_const(20)],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let p_c = check_function(
+        None,
+        "lt",
+        &[],
+        vec![col_ref("c", n_i32), i32_const(50)],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let p_s = check_function(
+        None,
+        "eq",
+        &[],
+        vec![col_ref("s", DataType::String), str_const("keep")],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let filter_expr = check_function(
+        None,
+        "and_filters",
+        &[],
+        vec![p_a, p_b, p_c, p_s],
+        &BUILTIN_FUNCTIONS,
+    )?;
+
+    // Output only `b` (retained from stage 1) and `v` (remain column); `a`, `c`, `s` are filter-only.
+    let prewhere_info = PrewhereInfo {
+        output_columns: Projection::Columns(vec![1, 4]),
+        prewhere_columns: Projection::Columns(vec![0, 1, 2, 3]),
+        remain_columns: Projection::Columns(vec![4]),
+        filter: filter_expr.as_remote_expr(),
+        virtual_column_ids: None,
+    };
+
+    let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
+    let reader = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op.clone(),
+        schema.clone(),
+        Projection::Columns(vec![0, 1, 2, 3, 4]),
+        CachePolicy::BYPASS,
+    )?;
+    let part = FuseBlockPartInfo {
+        location: "multistage_nulls_cc.parquet".into(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        create_on: None,
+        nums_rows: num_rows,
+        columns_meta: metas.clone(),
+        columns_stat: None,
+        compression: ws.table_compression.into(),
+        sort_min_max: None,
+        block_meta_index: None,
+        column_groups: vec![],
+    };
+
+    // Case 1 + 4: Multi-stage with NULLs + condition cache enabled (cold miss -> warm hit).
+    let mut state = ReadState::create(ctx.clone(), 0, Some(&prewhere_info), true, reader.clone())?;
+    // `pre_reader` should hold only the final column (`s`), while `a`, `b`, `c` are 3 early stages.
+    assert_eq!(state.pre_reader.data_fields().len(), 1);
+    assert_eq!(state.pre_reader.data_fields()[0].name(), "s");
+
+    let v_idx = state.output_schema.index_of("v")?;
+    let out_cold = state.deserialize_and_filter(chunks.clone(), &part, false, None, false)?;
+    assert_eq!(out_cold.block.num_rows(), 2);
+    let v_vals: Vec<i32> =
+        Int32Type::try_downcast_column(&out_cold.block.get_by_offset(v_idx).to_column())
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+    assert_eq!(v_vals, vec![2, 7]);
+
+    // Warm condition cache hit should reuse exact whole entry and produce identical rows.
+    let keys = condition_cache::condition_keys(
+        &prewhere_info,
+        &schema,
+        &ctx.get_function_context()?,
+    )
+    .unwrap();
+    let cached =
+        condition_cache::lookup_condition(&keys, &part).expect("condition cache must be populated");
+    let out_warm =
+        state.deserialize_and_filter(chunks.clone(), &part, false, Some(&cached), false)?;
+    assert_eq!(out_warm.block.num_rows(), 2);
+    let v_vals_warm: Vec<i32> =
+        Int32Type::try_downcast_column(&out_warm.block.get_by_offset(v_idx).to_column())
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+    assert_eq!(v_vals_warm, vec![2, 7]);
+
+    // Case 2: Empty result early exit — stage 0 rejects every row (`a >= 1000`).
+    let p_impossible = check_function(
+        None,
+        "gte",
+        &[],
+        vec![
+            col_ref("a", DataType::Number(NumberDataType::Int32).wrap_nullable()),
+            i32_const(1000),
+        ],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let empty_filter = check_function(
+        None,
+        "and_filters",
+        &[],
+        vec![
+            p_impossible,
+            check_function(
+                None,
+                "gt",
+                &[],
+                vec![
+                    col_ref("b", DataType::Number(NumberDataType::Int32).wrap_nullable()),
+                    i32_const(0),
+                ],
+                &BUILTIN_FUNCTIONS,
+            )?,
+            check_function(
+                None,
+                "eq",
+                &[],
+                vec![col_ref("s", DataType::String), str_const("keep")],
+                &BUILTIN_FUNCTIONS,
+            )?,
+        ],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let empty_info = PrewhereInfo {
+        output_columns: Projection::Columns(vec![4]),
+        prewhere_columns: Projection::Columns(vec![0, 1, 3]),
+        remain_columns: Projection::Columns(vec![4]),
+        filter: empty_filter.as_remote_expr(),
+        virtual_column_ids: None,
+    };
+    let mut empty_state = ReadState::create(ctx.clone(), 0, Some(&empty_info), false, reader)?;
+    let out_empty =
+        empty_state.deserialize_and_filter(chunks.clone(), &part, false, None, false)?;
+    assert_eq!(out_empty.block.num_rows(), 0);
+    let sel_empty = out_empty.bitmap_selection.unwrap();
+    assert_eq!(sel_empty.len(), num_rows);
+    assert_eq!(sel_empty.null_count(), num_rows);
+
+    // Case 3: Per-stage min/max all-true skipping on BOTH stage 0 (`a`) AND final `pre_reader` (`s`),
+    // while stage 1 (`b`) still filters and retains `b` for output alongside remain column `v`.
+    let non_null_schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
+        TableField::new("a", TableDataType::Number(NumberDataType::Int32)),
+        TableField::new("b", TableDataType::Number(NumberDataType::Int32)),
+        TableField::new("s", TableDataType::String),
+        TableField::new("v", TableDataType::Number(NumberDataType::Int32)),
+    ]));
+    let nn_blk = DataBlock::new_from_columns(vec![
+        Int32Type::from_data(vec![100, 101, 102, 103]),
+        Int32Type::from_data(vec![10, 30, 5, 40]),
+        StringType::from_data(vec!["keep", "keep", "keep", "keep"]),
+        Int32Type::from_data(vec![1000, 2000, 3000, 4000]),
+    ]);
+    let (nn_metas, nn_buf) = serialize_block(&ws, &non_null_schema, nn_blk)?;
+    let nn_bytes = nn_buf.to_bytes();
+    let nn_chunks = extract_column_chunks(&nn_bytes, &nn_metas)?;
+    let mut nn_stats = HashMap::new();
+    nn_stats.insert(0, ColumnStatistics {
+        min: Scalar::Number(NumberScalar::Int32(100)),
+        max: Scalar::Number(NumberScalar::Int32(103)),
+        null_count: 0,
+        in_memory_size: 16,
+        distinct_of_values: None,
+        sum: None,
+    });
+    nn_stats.insert(1, ColumnStatistics {
+        min: Scalar::Number(NumberScalar::Int32(5)),
+        max: Scalar::Number(NumberScalar::Int32(40)),
+        null_count: 0,
+        in_memory_size: 16,
+        distinct_of_values: None,
+        sum: None,
+    });
+    nn_stats.insert(2, ColumnStatistics {
+        min: Scalar::String("keep".to_string()),
+        max: Scalar::String("keep".to_string()),
+        null_count: 0,
+        in_memory_size: 16,
+        distinct_of_values: None,
+        sum: None,
+    });
+    nn_stats.insert(3, ColumnStatistics {
+        min: Scalar::Number(NumberScalar::Int32(1000)),
+        max: Scalar::Number(NumberScalar::Int32(4000)),
+        null_count: 0,
+        in_memory_size: 16,
+        distinct_of_values: None,
+        sum: None,
+    });
+    let nn_part = FuseBlockPartInfo {
+        location: "multistage_all_true.parquet".into(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        create_on: None,
+        nums_rows: 4,
+        columns_meta: nn_metas,
+        columns_stat: Some(nn_stats),
+        compression: ws.table_compression.into(),
+        sort_min_max: None,
+        block_meta_index: None,
+        column_groups: vec![],
+    };
+
+    let i32_dt = DataType::Number(NumberDataType::Int32);
+    let nn_filter = check_function(
+        None,
+        "and_filters",
+        &[],
+        vec![
+            check_function(
+                None,
+                "gte",
+                &[],
+                vec![col_ref("a", i32_dt.clone()), i32_const(50)],
+                &BUILTIN_FUNCTIONS,
+            )?,
+            check_function(
+                None,
+                "gt",
+                &[],
+                vec![col_ref("b", i32_dt), i32_const(20)],
+                &BUILTIN_FUNCTIONS,
+            )?,
+            check_function(
+                None,
+                "eq",
+                &[],
+                vec![col_ref("s", DataType::String), str_const("keep")],
+                &BUILTIN_FUNCTIONS,
+            )?,
+        ],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    // Output `[b, v]`: stage 0 (`a >= 50`) is KeepAll + not retained; stage 1 (`b > 20`) filters
+    // and retains `b`; final pre_reader (`s = 'keep'`) is KeepAll + not in output -> both `a` and
+    // `s` skip decoding completely! Even omitting their raw chunks proves neither was decoded.
+    let nn_info = PrewhereInfo {
+        output_columns: Projection::Columns(vec![1, 3]),
+        prewhere_columns: Projection::Columns(vec![0, 1, 2]),
+        remain_columns: Projection::Columns(vec![3]),
+        filter: nn_filter.as_remote_expr(),
+        virtual_column_ids: None,
+    };
+    let nn_reader = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op,
+        non_null_schema,
+        Projection::Columns(vec![0, 1, 2, 3]),
+        CachePolicy::BYPASS,
+    )?;
+    let mut nn_state = ReadState::create(ctx, 0, Some(&nn_info), false, nn_reader)?;
+    let mut corrupted_unused_chunks = nn_chunks;
+    // Replace chunks for `a` (col 0) and `s` (col 2) with empty buffers: if either stage
+    // attempted Parquet decoding, deserialization would fail!
+    corrupted_unused_chunks.insert(0, DataItem::RawData(Buffer::new()));
+    corrupted_unused_chunks.insert(2, DataItem::RawData(Buffer::new()));
+    let out_skip =
+        nn_state.deserialize_and_filter(corrupted_unused_chunks, &nn_part, false, None, false)?;
+    assert_eq!(out_skip.block.num_rows(), 2);
+    let out_b: Vec<i32> =
+        Int32Type::try_downcast_column(&out_skip.block.get_by_offset(0).to_column())
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+    let out_v: Vec<i32> =
+        Int32Type::try_downcast_column(&out_skip.block.get_by_offset(1).to_column())
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+    assert_eq!(out_b, vec![30, 40]);
+    assert_eq!(out_v, vec![2000, 4000]);
+
+    Ok(())
+}
+
+/// End-to-end batched (>8192 rows) multi-stage prewhere test exercising `ReadState::start_batches`,
+/// single-table predicate ordering (fixed-width before string, fallible guard preservation),
+/// Date + INTERVAL narrowing, NULLs, all-true stage skipping, and condition cache reuse.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_multistage_prewhere_batched_sql_end_to_end() -> Result<()> {
+    use futures::TryStreamExt;
+
+    let fixture = TestFixture::setup().await?;
+    let db = fixture.default_db_name();
+    fixture.execute_command(&format!("CREATE DATABASE {db}")).await?;
+    fixture
+        .execute_command(&format!(
+            "CREATE TABLE {db}.t (
+                id INT,
+                d DATE,
+                b INT NULL,
+                c INT NULL,
+                s STRING,
+                payload INT
+            )"
+        ))
+        .await?;
+    // 20,000 rows in one block (> BATCH_ROWS = 8192) to hit `ReadState::start_batches`.
+    fixture
+        .execute_command(&format!(
+            "INSERT INTO {db}.t
+             SELECT
+                 number::INT,
+                 add_days('1994-01-01'::DATE, (number % 400)::INT),
+                 CASE WHEN number % 17 = 0 THEN NULL WHEN number % 11 = 0 THEN 0 ELSE (number % 100)::INT END,
+                 CASE WHEN number % 13 = 0 THEN NULL ELSE (number % 50)::INT END,
+                 CASE WHEN number % 4 = 0 THEN '123' WHEN number % 4 = 1 THEN 'SHIP' ELSE 'not_a_number' END,
+                 (number * 3)::INT
+             FROM numbers(20000)"
+        ))
+        .await?;
+
+    let query_sum = |sql: String| {
+        let fixture = &fixture;
+        async move {
+            let blocks: Vec<DataBlock> = fixture.execute_query(&sql).await?.try_collect().await?;
+            let block = blocks.iter().find(|b| b.num_rows() > 0).unwrap();
+            let cnt = block.get_by_offset(0).index(0).unwrap().to_string();
+            let sum = block.get_by_offset(1).index(0).unwrap().to_string();
+            Ok::<_, databend_common_exception::ErrorCode>((cnt, sum))
+        }
+    };
+
+    // Query 1: String predicate + guarded fallible modulo written BEFORE nullable Int and
+    // Date+INTERVAL range. Fixed-width predicates (`d`, `c`) are promoted ahead of `s` and
+    // the complex CASE expression, and `d < '1994-01-01' + INTERVAL '1' YEAR` narrows to a
+    // direct `Date` comparison (`t.d < '1995-01-01'`).
+    let predicates = "s IN ('123', 'SHIP')
+                      AND CASE WHEN b <> 0 THEN 100 % b > 2 ELSE false END
+                      AND c < 25
+                      AND d >= '1994-01-01'::DATE
+                      AND d < '1994-01-01'::DATE + INTERVAL '1' YEAR";
+    let base_sql = format!(
+        "SETTINGS (prewhere_selectivity_threshold = 0, enable_condition_cache = 0)
+         SELECT count(*), sum(payload) FROM {db}.t WHERE {predicates}"
+    );
+    let staged_sql = format!(
+        "SETTINGS (prewhere_selectivity_threshold = 50, enable_condition_cache = 0)
+         SELECT count(*), sum(payload) FROM {db}.t WHERE {predicates}"
+    );
+    let cached_sql = format!(
+        "SETTINGS (prewhere_selectivity_threshold = 50, enable_condition_cache = 1)
+         SELECT count(*), sum(payload) FROM {db}.t WHERE {predicates}"
+    );
+
+    // Verify Date + INTERVAL comparison narrowed to a direct Date literal in physical pushdowns.
+    let explain_blocks: Vec<DataBlock> = fixture
+        .execute_query(&format!("EXPLAIN {staged_sql}"))
+        .await?
+        .try_collect()
+        .await?;
+    let explain_text: String = explain_blocks
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows())
+                .map(|r| b.get_by_offset(0).index(r).unwrap().as_string().unwrap().to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        explain_text.contains("< '1995-01-01'") && !explain_text.contains("AS Timestamp"),
+        "expected narrowed Date comparison in EXPLAIN, got:\n{explain_text}"
+    );
+
+    let expected = query_sum(base_sql).await?;
+    assert_eq!(query_sum(staged_sql).await?, expected);
+    // Cold miss + warm hit with condition cache enabled.
+    assert_eq!(query_sum(cached_sql.clone()).await?, expected);
+    assert_eq!(query_sum(cached_sql).await?, expected);
+
+    // Query 2: Stage 0 (`d >= '1990-01-01'`) is all-true on the block while later stages filter.
+    let all_true_base = format!(
+        "SETTINGS (prewhere_selectivity_threshold = 0)
+         SELECT count(*), sum(payload) FROM {db}.t
+         WHERE d >= '1990-01-01'::DATE AND b > 50 AND c < 20 AND s = 'SHIP'"
+    );
+    let all_true_staged = format!(
+        "SETTINGS (prewhere_selectivity_threshold = 50)
+         SELECT count(*), sum(payload) FROM {db}.t
+         WHERE d >= '1990-01-01'::DATE AND b > 50 AND c < 20 AND s = 'SHIP'"
+    );
+    assert_eq!(
+        query_sum(all_true_staged).await?,
+        query_sum(all_true_base).await?
+    );
+
+    // Query 3: Empty result (early stage drops all rows).
+    let empty_sql = format!(
+        "SETTINGS (prewhere_selectivity_threshold = 50)
+         SELECT count(*), coalesce(sum(payload), 0) FROM {db}.t
+         WHERE d >= '2099-01-01'::DATE AND b > 10 AND s = 'MAIL'"
+    );
+    assert_eq!(
+        query_sum(empty_sql).await?,
+        ("0".to_string(), "0".to_string())
+    );
+
+    Ok(())
+}

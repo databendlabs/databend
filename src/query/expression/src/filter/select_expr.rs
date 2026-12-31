@@ -118,6 +118,7 @@ impl SelectExprBuilder {
                         SelectExpr::And((and_args, FilterPermutation::new(num_exprs, can_reorder)));
                     SelectExprBuildResult::new(select_expr)
                         .has_or(has_or)
+                        .can_reorder(can_reorder)
                         .can_push_down_not(can_push_down_not)
                 } else if !not && matches!(func_name, "or" | "or_filters")
                     || not && matches!(func_name, "and" | "and_filters")
@@ -141,6 +142,7 @@ impl SelectExprBuilder {
                         SelectExpr::Or((or_args, FilterPermutation::new(num_exprs, can_reorder)));
                     SelectExprBuildResult::new(select_expr)
                         .has_or(true)
+                        .can_reorder(can_reorder)
                         .can_push_down_not(can_push_down_not)
                 } else {
                     match func_name {

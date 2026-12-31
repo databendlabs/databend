@@ -884,3 +884,187 @@ fn test_fold_if_ignores_malformed_call() {
         expr => panic!("expected malformed if expression to remain a function call, got {expr:?}"),
     }
 }
+
+#[test]
+fn test_date_timestamp_comparison_narrowing() {
+    use chrono_tz::Tz;
+    use databend_common_expression::type_check::check_function;
+
+    let date_col = |id: usize, name: &str, nullable: bool| {
+        let dt = if nullable {
+            DataType::Date.wrap_nullable()
+        } else {
+            DataType::Date
+        };
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id,
+            data_type: dt,
+            display_name: name.to_string(),
+        })
+    };
+    let cast_to_ts = |inner: Expr<usize>, nullable: bool| {
+        let dest_type = if nullable {
+            DataType::Timestamp.wrap_nullable()
+        } else {
+            DataType::Timestamp
+        };
+        Expr::Cast(Cast {
+            span: None,
+            is_try: false,
+            expr: Box::new(inner),
+            dest_type,
+        })
+    };
+    let ts_const = |ts: i64| {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Timestamp(ts),
+            data_type: DataType::Timestamp,
+        })
+    };
+    let fold_tz = |expr: &Expr<usize>, tz: Tz| {
+        let ctx = FunctionContext {
+            tz,
+            ..Default::default()
+        };
+        ConstantFolder::fold(Cow::Borrowed(expr), &ctx, &BUILTIN_FUNCTIONS)
+            .0
+            .into_owned()
+    };
+
+    // 1995-01-01 = 9131 days since 1970-01-01; 1995-01-01 00:00:00 UTC = 9131 * 86_400_000_000.
+    let d1995 = 9131i32;
+    let ts_1995_utc = i64::from(d1995) * 86_400_000_000;
+    let ts_1995_noon_utc = ts_1995_utc + 12 * 3600 * 1_000_000;
+    let d = date_col(0, "d", false);
+
+    // `CAST(d AS Timestamp) < '1995-01-01 00:00:00' UTC` -> `lt(d, Date(1995-01-01))`
+    let lt_midnight = check_function(
+        None,
+        "lt",
+        &[],
+        vec![cast_to_ts(d.clone(), false), ts_const(ts_1995_utc)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    let folded = fold_tz(&lt_midnight, Tz::UTC);
+    assert_eq!(folded.to_string(), format!("lt<Date, Date>(d, {d1995})"));
+
+    // Flipped operand order: `'1995-01-01 00:00:00' > CAST(d AS Timestamp)` -> `lt(d, Date(1995-01-01))`
+    let flipped = check_function(
+        None,
+        "gt",
+        &[],
+        vec![ts_const(ts_1995_utc), cast_to_ts(d.clone(), false)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        fold_tz(&flipped, Tz::UTC).to_string(),
+        format!("lt<Date, Date>(d, {d1995})")
+    );
+
+    // Non-midnight timestamp `1995-01-01 12:00:00` UTC:
+    // `<` narrows to `< 1995-01-02`, `<=` narrows to `<= 1995-01-01`, `=` folds to `false`.
+    let lt_noon = check_function(
+        None,
+        "lt",
+        &[],
+        vec![cast_to_ts(d.clone(), false), ts_const(ts_1995_noon_utc)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        fold_tz(&lt_noon, Tz::UTC).to_string(),
+        format!("lt<Date, Date>(d, {})", d1995 + 1)
+    );
+
+    let lte_noon = check_function(
+        None,
+        "lte",
+        &[],
+        vec![cast_to_ts(d.clone(), false), ts_const(ts_1995_noon_utc)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        fold_tz(&lte_noon, Tz::UTC).to_string(),
+        format!("lte<Date, Date>(d, {d1995})")
+    );
+
+    let eq_noon = check_function(
+        None,
+        "eq",
+        &[],
+        vec![cast_to_ts(d.clone(), false), ts_const(ts_1995_noon_utc)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        fold_tz(&eq_noon, Tz::UTC).as_constant().unwrap().scalar,
+        Scalar::Boolean(false)
+    );
+
+    // Session timezone aware: `1995-01-01 00:00:00 UTC` is `1995-01-01 08:00:00 Asia/Shanghai`,
+    // so `d = 1995-01-01` (local midnight = 1994-12-31 16:00 UTC) satisfies `< ts_1995_utc`!
+    assert_eq!(
+        fold_tz(&lt_midnight, Tz::Asia__Shanghai).to_string(),
+        format!("lt<Date, Date>(d, {})", d1995 + 1)
+    );
+    // And `1994-12-31 16:00:00 UTC` is exact local midnight of `1995-01-01` in Asia/Shanghai.
+    let ts_1995_shanghai = ts_1995_utc - 8 * 3600 * 1_000_000;
+    let lt_shanghai_midnight = check_function(
+        None,
+        "lt",
+        &[],
+        vec![cast_to_ts(d.clone(), false), ts_const(ts_1995_shanghai)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert_eq!(
+        fold_tz(&lt_shanghai_midnight, Tz::Asia__Shanghai).to_string(),
+        format!("lt<Date, Date>(d, {d1995})")
+    );
+
+    // Nullable `Date NULL -> Timestamp NULL`: preserves `Nullable(Boolean)` and does NOT
+    // fold non-midnight `eq` to a constant `false` (NULL rows must still produce NULL).
+    let dn = date_col(1, "dn", true);
+    let lt_nullable = check_function(
+        None,
+        "lt",
+        &[],
+        vec![cast_to_ts(dn.clone(), true), ts_const(ts_1995_utc)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    let folded_nullable = fold_tz(&lt_nullable, Tz::UTC);
+    assert_eq!(folded_nullable.data_type(), &DataType::Boolean.wrap_nullable());
+    assert!(!folded_nullable.to_string().contains("Timestamp"));
+
+    let eq_nullable_noon = check_function(
+        None,
+        "eq",
+        &[],
+        vec![cast_to_ts(dn.clone(), true), ts_const(ts_1995_noon_utc)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    assert!(fold_tz(&eq_nullable_noon, Tz::UTC).as_constant().is_none());
+
+    // `Date NULL -> Timestamp` (non-nullable cast) throws on NULL at runtime and must NOT
+    // be rewritten into a non-throwing `Date NULL` comparison.
+    let throwing_cast = check_function(
+        None,
+        "lt",
+        &[],
+        vec![cast_to_ts(dn, false), ts_const(ts_1995_utc)],
+        &BUILTIN_FUNCTIONS,
+    )
+    .unwrap();
+    let folded_throwing = fold_tz(&throwing_cast, Tz::UTC);
+    assert!(
+        folded_throwing.to_string().contains("CAST"),
+        "FromNullable Date->Timestamp cast must not be dropped: {folded_throwing}"
+    );
+}

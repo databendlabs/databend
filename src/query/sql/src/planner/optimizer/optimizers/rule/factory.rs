@@ -172,7 +172,10 @@ impl RuleFactory {
             }
             RuleID::LeftExchangeJoin => Ok(Box::new(RuleLeftExchangeJoin::new())),
             RuleID::EagerAggregation => Ok(Box::new(RuleEagerAggregation::new(metadata))),
-            RuleID::PushDownPrewhere => Ok(Box::new(RulePushDownPrewhere::new(metadata))),
+            RuleID::PushDownPrewhere => Ok(Box::new(RulePushDownPrewhere::new(
+                metadata,
+                ctx.get_function_context().clone(),
+            ))),
             RuleID::TryApplyMaterializedView => {
                 Ok(Box::new(RuleTryApplyMaterializedView::new(ctx)))
             }
