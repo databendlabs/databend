@@ -1398,7 +1398,13 @@ fn equal_compatibility_cases() -> Vec<EqualCompatibilityCase> {
             true,
         ),
         case("bitmap with bitmap", bitmap.clone(), bitmap.clone(), true),
-        case("binary is not comparable", binary.clone(), binary, false),
+        case("binary with binary", binary.clone(), binary.clone(), true),
+        case(
+            "nullable binary with binary",
+            DataType::Nullable(Box::new(binary.clone())),
+            binary,
+            true,
+        ),
         case(
             "string does not compare as binary",
             string.clone(),
