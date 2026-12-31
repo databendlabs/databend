@@ -131,6 +131,7 @@ impl<'a> VisitorMut<'a> for SetReturningAnalyzer<'a> {
                     params: func.params.clone(),
                     arguments: replaced_args,
                     return_type: func.return_type.clone(),
+                    resolved: func.resolved.clone(),
                 }
                 .into();
 

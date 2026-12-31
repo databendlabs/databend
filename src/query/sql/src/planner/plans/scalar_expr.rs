@@ -23,6 +23,7 @@ use std::hash::Hasher;
 use std::ops::Bound;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_ast::Range;
 use databend_common_ast::Span;
@@ -31,6 +32,8 @@ use databend_common_catalog::catalog::Catalog;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AutoIncrementExpr;
+use databend_common_expression::Function;
+use databend_common_expression::FunctionID;
 use databend_common_expression::FunctionKind;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
@@ -40,6 +43,7 @@ use databend_common_expression::VECTOR_SCORE_COL_NAME;
 use databend_common_expression::aggregate_function::AggregateBoundOrderByItem;
 use databend_common_expression::aggregate_function::AggregateBoundOrderBySource;
 use databend_common_expression::type_check;
+use databend_common_expression::type_check::CallArg;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -1322,6 +1326,93 @@ pub struct FunctionCall {
     pub arguments: Vec<ScalarExpr>,
     #[educe(Debug(ignore))]
     pub return_type: Box<DataType>,
+    #[educe(Debug(ignore), Hash(ignore), PartialEq(ignore))]
+    pub resolved: Arc<OnceLock<ResolvedOverload>>,
+}
+
+pub struct ResolvedOverload {
+    arg_types: Vec<DataType>,
+    selected: (FunctionID, Arc<Function>),
+}
+
+impl ResolvedOverload {
+    fn matches(&self, args: &[impl CallArg]) -> bool {
+        self.arg_types.len() == args.len()
+            && self
+                .arg_types
+                .iter()
+                .zip(args)
+                .all(|(arg_type, arg)| arg_type == arg.data_type())
+    }
+}
+
+struct ScalarArg<'a> {
+    scalar: &'a ScalarExpr,
+    data_type: Cow<'a, DataType>,
+    constant: Option<Cow<'a, Scalar>>,
+    is_cast: bool,
+}
+
+impl<'a> ScalarArg<'a> {
+    fn new(scalar: &'a ScalarExpr) -> Result<Self> {
+        let arg = |data_type, constant| ScalarArg {
+            scalar,
+            data_type,
+            constant,
+            is_cast: false,
+        };
+        Ok(match scalar {
+            ScalarExpr::ConstantExpr(constant) => arg(
+                Cow::Owned(constant.value.as_ref().infer_data_type()),
+                Some(Cow::Borrowed(&constant.value)),
+            ),
+            ScalarExpr::TypedConstantExpr(constant, data_type) => arg(
+                Cow::Borrowed(data_type),
+                Some(Cow::Borrowed(&constant.value)),
+            ),
+            ScalarExpr::CastExpr(cast) => {
+                let argument = Self::new(&cast.argument)?;
+                match type_check::cast_type(
+                    cast.span,
+                    cast.is_try,
+                    &argument.data_type,
+                    &cast.target_type,
+                    &BUILTIN_FUNCTIONS,
+                )? {
+                    Some(data_type) => ScalarArg {
+                        is_cast: true,
+                        ..arg(Cow::Owned(data_type), None)
+                    },
+                    None => argument,
+                }
+            }
+            ScalarExpr::UDFLambdaCall(udf) => Self::new(&udf.scalar)?,
+            _ => arg(scalar.data_type(), None),
+        })
+    }
+}
+
+impl CallArg for ScalarArg<'_> {
+    fn data_type(&self) -> &DataType {
+        &self.data_type
+    }
+
+    fn constant(&self) -> Option<&Scalar> {
+        self.constant.as_deref()
+    }
+
+    fn contains_column(&self) -> bool {
+        !self.scalar.is_column_free()
+    }
+
+    fn is_cast(&self) -> bool {
+        self.is_cast
+    }
+
+    fn replace_constant(&mut self, scalar: Scalar, data_type: DataType) {
+        self.constant = Some(Cow::Owned(scalar));
+        self.data_type = Cow::Owned(data_type);
+    }
 }
 
 impl FunctionCall {
@@ -1333,25 +1424,40 @@ impl FunctionCall {
         arguments: Vec<ScalarExpr>,
     ) -> Result<Self> {
         let func_name = func_name.into();
-        let return_type = resolve_return_type(span, &func_name, &params, &arguments)?;
+        let mut resolved = Arc::default();
+        let return_type =
+            resolve_return_type(span, &func_name, &params, &arguments, &mut resolved)?;
         Ok(FunctionCall {
             span,
             func_name,
             params,
             arguments,
             return_type: Box::new(return_type),
+            resolved,
         })
     }
 
     /// The return type of the call for the current arguments, resolved again, to
     /// validate the stored `return_type`. Read `return_type` for the type of the call.
     pub(crate) fn checked_return_type(&self) -> Result<DataType> {
-        resolve_return_type(self.span, &self.func_name, &self.params, &self.arguments)
+        resolve_return_type(
+            self.span,
+            &self.func_name,
+            &self.params,
+            &self.arguments,
+            &mut self.resolved.clone(),
+        )
     }
 
     /// Resolve the call again after its arguments changed.
     pub fn refresh_return_type(&mut self) -> Result<()> {
-        self.return_type = Box::new(self.checked_return_type()?);
+        self.return_type = Box::new(resolve_return_type(
+            self.span,
+            &self.func_name,
+            &self.params,
+            &self.arguments,
+            &mut self.resolved,
+        )?);
         Ok(())
     }
 }
@@ -1362,14 +1468,53 @@ fn resolve_return_type(
     func_name: &str,
     params: &[Scalar],
     arguments: &[ScalarExpr],
+    resolved: &mut Arc<OnceLock<ResolvedOverload>>,
 ) -> Result<DataType> {
-    type_check::infer_function_return_type(
-        span,
-        func_name,
-        params,
-        arguments.iter().map(ScalarExpr::data_type),
-        &BUILTIN_FUNCTIONS,
-    )
+    let mut args = arguments
+        .iter()
+        .map(ScalarArg::new)
+        .collect::<Result<smallvec::SmallVec<[_; 4]>>>()?;
+    Ok(resolve_call(span, func_name, params, &mut args, resolved)?
+        .signature
+        .return_type)
+}
+
+pub(crate) fn resolve_call<'a>(
+    span: Span,
+    func_name: &str,
+    params: &[Scalar],
+    args: &mut [impl CallArg],
+    resolved: &'a mut Arc<OnceLock<ResolvedOverload>>,
+) -> Result<type_check::ResolvedFunction<'a>> {
+    type_check::cast_integer_literal_to_operand(func_name, args, &BUILTIN_FUNCTIONS);
+    match resolved.get().map(|overload| overload.matches(args)) {
+        Some(true) => {
+            let selected = &resolved.get().unwrap().selected;
+            let name = selected.0.name();
+            let (_, signature) = type_check::resolve_function_with_candidates(
+                span,
+                &name,
+                params,
+                args,
+                std::slice::from_ref(selected),
+                BUILTIN_FUNCTIONS.get_auto_cast_rules(&name),
+                BUILTIN_FUNCTIONS.get_dynamic_cast_rules(&name),
+                &BUILTIN_FUNCTIONS,
+            )?;
+            return Ok(type_check::ResolvedFunction {
+                selected: Cow::Borrowed(selected),
+                signature,
+            });
+        }
+        Some(false) => *resolved = Arc::default(),
+        None => (),
+    }
+    let function = type_check::resolve_function(span, func_name, params, args, &BUILTIN_FUNCTIONS)?;
+    let _ = resolved.set(ResolvedOverload {
+        arg_types: args.iter().map(|arg| arg.data_type().clone()).collect(),
+        selected: function.selected.as_ref().clone(),
+    });
+    Ok(function)
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -2117,6 +2262,56 @@ mod tests {
         );
     }
 
+    fn call(name: &str, arguments: Vec<ScalarExpr>) -> FunctionCall {
+        FunctionCall::new(None, name, vec![], arguments).unwrap()
+    }
+
+    fn constant(value: Scalar) -> ScalarExpr {
+        ScalarExpr::ConstantExpr(ConstantExpr { span: None, value })
+    }
+
+    fn variant_constant() -> ScalarExpr {
+        constant(Scalar::Variant(
+            jsonb::parse_value(b"[1,2,3]").unwrap().to_vec().unwrap(),
+        ))
+    }
+
+    fn nullable_uint8() -> DataType {
+        DataType::Number(NumberDataType::UInt8).wrap_nullable()
+    }
+
+    fn typed_column(index: usize, data_type: DataType) -> ScalarExpr {
+        ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                format!("c{index}"),
+                Symbol::new(index),
+                Box::new(data_type),
+                Visibility::Visible,
+            )
+            .build(),
+        })
+    }
+
+    /// `if(rand() > 0.5, 1::UInt8, NULL)`: no column, not a constant.
+    fn column_free_nullable_uint8() -> ScalarExpr {
+        let condition = call("gt", vec![
+            call("rand", vec![]).into(),
+            constant(Scalar::Number(NumberScalar::Float64(0.5.into()))),
+        ]);
+        let one = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::Number(NumberScalar::UInt8(1)),
+            },
+            DataType::Number(NumberDataType::UInt8),
+        );
+        let expr: ScalarExpr =
+            call("if", vec![condition.into(), one, constant(Scalar::Null)]).into();
+        assert_eq!(expr.data_type().as_ref(), &nullable_uint8());
+        expr
+    }
+
     #[test]
     fn test_typed_constant_expr_hash_map_lookup() {
         let expr = ScalarExpr::TypedConstantExpr(
@@ -2178,6 +2373,68 @@ mod tests {
         function.arguments[0] = tuple_expr(NumberScalar::UInt64(1));
 
         assert_stored_type_matches_inferred(&expr);
+    }
+
+    #[test]
+    fn test_function_call_refresh_after_argument_rewrite() {
+        let mut function = FunctionCall::new(
+            None,
+            "get",
+            vec![Scalar::Number(NumberScalar::Int64(1))],
+            vec![tuple_expr(NumberScalar::Int64(1))],
+        )
+        .unwrap();
+        let original = function.clone();
+        function.refresh_return_type().unwrap();
+        assert!(Arc::ptr_eq(&function.resolved, &original.resolved));
+
+        function.arguments[0] = tuple_expr(NumberScalar::UInt64(1));
+        function.refresh_return_type().unwrap();
+        assert_eq!(
+            *function.return_type,
+            DataType::Number(NumberDataType::UInt64)
+        );
+        assert_eq!(
+            *original.return_type,
+            DataType::Number(NumberDataType::Int64)
+        );
+        assert!(!Arc::ptr_eq(&function.resolved, &original.resolved));
+        assert_stored_type_matches_inferred(&function.into());
+        assert_stored_type_matches_inferred(&original.into());
+    }
+
+    #[test]
+    fn test_function_call_return_type_with_column_free_argument() {
+        let function = call("minus", vec![
+            variant_constant(),
+            column_free_nullable_uint8(),
+        ]);
+        assert_eq!(*function.return_type, DataType::Variant.wrap_nullable());
+        assert_stored_type_matches_inferred(&function.into());
+    }
+
+    #[test]
+    fn test_function_call_keeps_overload_after_argument_shape_change() {
+        let variant_column = typed_column(0, DataType::Variant);
+        let uint8_column = typed_column(1, nullable_uint8());
+        for (bound, rewritten, return_type) in [
+            (variant_column, variant_constant(), DataType::Variant),
+            (
+                variant_constant(),
+                typed_column(0, DataType::Variant),
+                DataType::Number(NumberDataType::Int16),
+            ),
+        ] {
+            let return_type = return_type.wrap_nullable();
+            let mut function = call("minus", vec![bound, uint8_column.clone()]);
+            assert_eq!(*function.return_type, return_type);
+            let bound = function.resolved.clone();
+            function.arguments[0] = rewritten;
+            function.refresh_return_type().unwrap();
+            assert!(Arc::ptr_eq(&function.resolved, &bound));
+            assert_eq!(*function.return_type, return_type);
+            assert_stored_type_matches_inferred(&function.into());
+        }
     }
 
     #[test]

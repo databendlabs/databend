@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+use std::sync::OnceLock;
+
 use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
@@ -56,7 +59,9 @@ use crate::planner::semantic::check_timestamp_ntz_enabled;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
+use crate::plans::ResolvedOverload;
 use crate::plans::ScalarExpr;
+use crate::plans::resolve_call;
 
 impl<'a> CoreExprArena<'a> {
     pub(super) fn cast(
@@ -644,26 +649,31 @@ where A: TypeCheckAdapter
         let mut placeholders = args
             .iter()
             .enumerate()
-            .map(|(index, arg)| Self::placeholder(index, &arg.scalar, &arg.facts))
-            .collect::<Vec<_>>();
-        let raw_expr = match own_type {
-            Some(dest_type) => RawExpr::Cast {
-                span,
-                is_try: false,
-                expr: Box::new(placeholders.pop().unwrap()),
-                dest_type,
-            },
-            None => RawExpr::FunctionCall {
-                span,
-                name: func_name.to_string(),
-                params: params.clone(),
-                args: placeholders,
-            },
+            .map(|(index, arg)| Self::placeholder(index, &arg.scalar, &arg.facts));
+        let mut resolved = Arc::<OnceLock<ResolvedOverload>>::default();
+        let expr = match own_type {
+            Some(dest_type) => type_check::check(
+                RawExpr::Cast {
+                    span,
+                    is_try: false,
+                    expr: Box::new(placeholders.next().unwrap()),
+                    dest_type,
+                },
+                &BUILTIN_FUNCTIONS,
+            )?,
+            None => {
+                let mut args = placeholders
+                    .map(|placeholder| type_check::check(placeholder, &BUILTIN_FUNCTIONS))
+                    .collect::<Result<Vec<_>>>()?;
+                resolve_call(span, func_name, &params, &mut args, &mut resolved)?
+                    .into_expr(span, args)
+            }
         };
-        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         self.check_context_independent(&expr)?;
         match type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS) {
-            EExpr::FunctionCall(call) => self.fold_bound_call(span, func_name, params, call, args),
+            EExpr::FunctionCall(call) => {
+                self.fold_bound_call(span, func_name, params, call, args, resolved)
+            }
             EExpr::Cast(cast) => {
                 let child = args.pop().expect("a cast call has one argument");
                 Ok(self.bind_checked_cast(cast, child))
@@ -676,6 +686,7 @@ where A: TypeCheckAdapter
                     arguments: args.into_iter().map(|arg| arg.scalar).collect(),
                     func_name: func_name.to_string(),
                     return_type: Box::new(return_type.clone()),
+                    resolved: Default::default(),
                 }
                 .into();
                 Ok(self.bind_derived(scalar, return_type))

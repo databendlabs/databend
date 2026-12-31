@@ -43,10 +43,17 @@ fn test_nested_timezone_equality_does_not_transfer_display_predicates() -> anyho
         let mut builder = ExprBuilder::new();
         let left = builder.column("left_value", 0, "left_value", data_type.clone(), "", 0);
         let right = builder.column("right_value", 1, "right_value", data_type, "", 1);
-        let text: ScalarExpr = CastExpr {
+        let json: ScalarExpr = CastExpr {
             span: None,
             is_try: false,
             argument: Box::new(left.clone()),
+            target_type: Box::new(DataType::Variant),
+        }
+        .into();
+        let text: ScalarExpr = CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(json),
             target_type: Box::new(DataType::String),
         }
         .into();

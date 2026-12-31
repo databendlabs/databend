@@ -113,6 +113,7 @@ fn convert_predicate_tree_to_scalar_expr(node: PredicateNode, data_type: &DataTy
                 params: vec![],
                 arguments: and_args,
                 return_type: Box::new(return_type),
+                resolved: Default::default(),
             })
         }
         PredicateNode::Or(children) => {
@@ -132,6 +133,7 @@ fn convert_predicate_tree_to_scalar_expr(node: PredicateNode, data_type: &DataTy
                 params: vec![],
                 arguments: or_args,
                 return_type: Box::new(return_type),
+                resolved: Default::default(),
             })
         }
         PredicateNode::Not(child) => {
@@ -144,6 +146,7 @@ fn convert_predicate_tree_to_scalar_expr(node: PredicateNode, data_type: &DataTy
                 params: vec![],
                 arguments: vec![child_expr],
                 return_type: Box::new(return_type),
+                resolved: Default::default(),
             })
         }
         PredicateNode::Leaf => {
@@ -181,6 +184,7 @@ fn convert_predicate_tree_to_scalar_expr(node: PredicateNode, data_type: &DataTy
                 params: vec![],
                 arguments: vec![scalar_expr.clone(), scalar_expr],
                 return_type: Box::new(return_type),
+                resolved: Default::default(),
             })
         }
     }

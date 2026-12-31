@@ -341,6 +341,7 @@ mod tests {
                 interval_const.clone(),
             ],
             return_type: Box::new(DataType::Boolean),
+            resolved: Default::default(),
         });
         let not_same_pred = ScalarExpr::FunctionCall(FunctionCall {
             span: None,
@@ -352,8 +353,10 @@ mod tests {
                 params: vec![],
                 arguments: vec![ScalarExpr::BoundColumnRef(col.clone()), interval_const],
                 return_type: Box::new(DataType::Boolean),
+                resolved: Default::default(),
             })],
             return_type: Box::new(DataType::Boolean),
+            resolved: Default::default(),
         });
         let mut conj = ScalarExpr::FunctionCall(FunctionCall {
             span: None,
@@ -361,6 +364,7 @@ mod tests {
             params: vec![],
             arguments: vec![eq_pred, not_same_pred],
             return_type: Box::new(DataType::Boolean),
+            resolved: Default::default(),
         });
 
         EquivalentConstantsVisitor::default()

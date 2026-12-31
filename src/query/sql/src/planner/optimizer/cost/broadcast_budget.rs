@@ -297,6 +297,7 @@ mod tests {
                 }),
             ],
             return_type: Box::new(Nullable(Box::new(Variant))),
+            resolved: Default::default(),
         });
         let eval = SExpr::create_unary(
             EvalScalar {
@@ -343,6 +344,7 @@ mod tests {
                         }),
                     ],
                     return_type: Box::new(Variant),
+                    resolved: Default::default(),
                 });
                 let cast = ScalarExpr::CastExpr(CastExpr {
                     span: None,
@@ -453,6 +455,7 @@ mod tests {
                             }),
                         ],
                         return_type: Box::new(Variant),
+                        resolved: Default::default(),
                     }),
                 }],
             },
