@@ -21,7 +21,6 @@
 //! strings share with a probability of 2^-128. The group keys of a row are packed into a `u64`
 //! with [`GroupLayout`].
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -612,8 +611,6 @@ const _: () = assert!(SPILL_PARTITION_BITS <= MIN_BUCKET_BITS);
 /// with one request: smaller spills would cost more requests than the memory they free.
 const MIN_SPILL_BYTES: usize = 1 << 20;
 const MAX_SPILL_BYTES: usize = 256 << 20;
-/// The blocks a build fetches at once while it reads back a partition.
-const SPILL_READS_IN_FLIGHT: usize = 16;
 
 /// How the streams spill their keys under memory pressure: with the memory settings, spiller and
 /// progress of the aggregation.
@@ -1065,61 +1062,51 @@ impl<K: RouteKey> Build<K> {
                 "CountDistinct reads spills it did not write",
             ));
         };
-        let mut blocks = state
+        let blocks = state
             .spilled
             .lock()
             .iter_mut()
             .flat_map(|blocks| std::mem::take(&mut blocks[partition]))
-            .collect::<Vec<_>>()
-            .into_iter();
+            .collect::<Vec<_>>();
 
         let mut restored = vec![vec![]; per_partition];
+        if blocks.is_empty() {
+            return Ok(restored);
+        }
         // A bucket drops its repeated keys once they are twice what a bucket set holds, and again
         // once they doubled, so that the keys read back stay bounded by the distinct keys.
         let limit = (BUCKET_SET_BYTES / size_of::<K>()).max(1024);
         let mut dedup_at = vec![limit; per_partition];
         let first_bucket = partition * per_partition;
-        // One reader per block, which starts to fetch it at once: up to
-        // `SPILL_READS_IN_FLIGHT` requests overlap instead of waiting on each other, as the spill
-        // storage may be remote.
-        let open = |block| spill.spiller.read(vec![block]);
-        let mut readers = VecDeque::with_capacity(SPILL_READS_IN_FLIGHT);
-        for block in blocks.by_ref().take(SPILL_READS_IN_FLIGHT) {
-            readers.push_back(open(block)?);
-        }
-        while let Some(mut reader) = readers.pop_front() {
-            if let Some(block) = blocks.next() {
-                readers.push_back(open(block)?);
+        let mut reader = spill.spiller.read(blocks)?;
+        while let Some(block) = reader.read()? {
+            check_interrupt()?;
+            // The group, if any, then the words of the key hash.
+            let first_word = K::GROUPED as usize;
+            let words = (0..K::Hash::WORDS)
+                .map(|word| uint64_column(&block, first_word + word))
+                .collect::<Result<Vec<_>>>()?;
+            let groups = match K::GROUPED {
+                true => Some(uint64_column(&block, 0)?),
+                false => None,
+            };
+            self.spilled_keys.clear();
+            let mut key_words = [0; 2];
+            for row in 0..block.num_rows() {
+                for (word, column) in words.iter().enumerate() {
+                    key_words[word] = column[row];
+                }
+                let group = groups.map_or(0, |groups| groups[row]);
+                let key_hash = K::Hash::from_words(&key_words[..K::Hash::WORDS]);
+                self.spilled_keys.push(K::new(group, key_hash));
             }
-            while let Some(block) = reader.read()? {
-                check_interrupt()?;
-                // The group, if any, then the words of the key hash.
-                let first_word = K::GROUPED as usize;
-                let words = (0..K::Hash::WORDS)
-                    .map(|word| uint64_column(&block, first_word + word))
-                    .collect::<Result<Vec<_>>>()?;
-                let groups = match K::GROUPED {
-                    true => Some(uint64_column(&block, 0)?),
-                    false => None,
-                };
-                self.spilled_keys.clear();
-                let mut key_words = [0; 2];
-                for row in 0..block.num_rows() {
-                    for (word, column) in words.iter().enumerate() {
-                        key_words[word] = column[row];
-                    }
-                    let group = groups.map_or(0, |groups| groups[row]);
-                    let key_hash = K::Hash::from_words(&key_words[..K::Hash::WORDS]);
-                    self.spilled_keys.push(K::new(group, key_hash));
-                }
-                for key in &self.spilled_keys {
-                    restored[state.bucket_of(key.slot_hash()) - first_bucket].push(*key);
-                }
-                for (keys, dedup_at) in restored.iter_mut().zip(dedup_at.iter_mut()) {
-                    if keys.len() > *dedup_at {
-                        drop_repeated(keys, &mut self.set);
-                        *dedup_at = limit.max(keys.len() * 2);
-                    }
+            for key in &self.spilled_keys {
+                restored[state.bucket_of(key.slot_hash()) - first_bucket].push(*key);
+            }
+            for (keys, dedup_at) in restored.iter_mut().zip(dedup_at.iter_mut()) {
+                if keys.len() > *dedup_at {
+                    drop_repeated(keys, &mut self.set);
+                    *dedup_at = limit.max(keys.len() * 2);
                 }
             }
         }

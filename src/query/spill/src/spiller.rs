@@ -17,8 +17,6 @@ use std::time::Duration;
 use std::time::Instant;
 use std::vec::IntoIter;
 
-use async_channel::Receiver;
-use bytes::Bytes;
 use databend_base::uniq_id::GlobalUniq;
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
@@ -35,8 +33,10 @@ use crate::encoding::decode_block;
 use crate::encoding::decoded_types;
 use crate::encoding::encode_blocks;
 use crate::encoding::encoded_ranges;
+use crate::read_ahead::BlockBytesReader;
 use crate::record_read_profile;
 use crate::record_write_profile;
+use crate::store::BlockRead;
 use crate::store::SpillStore;
 use crate::store::SpilledObject;
 use crate::store::task_lost;
@@ -49,6 +49,9 @@ pub trait SpillQuery: Send + Sync {
     /// Counts objects, `bytes` large together, in the statistics of the query, which deletes them
     /// when it ends.
     fn add_spilled_objects(&self, paths: Vec<String>, bytes: usize);
+
+    /// Whether the memory is so short that operators spill. Then no blocks are read ahead.
+    fn is_memory_short(&self) -> bool;
 }
 
 /// What an operator spills with. The operator decides which blocks to write and when; paths,
@@ -99,7 +102,7 @@ impl Spiller {
 
     /// Reads the blocks back in order. All of them have the same column types.
     pub fn read(&self, blocks: Vec<SpilledBlock>) -> Result<SpilledBlockReader> {
-        SpilledBlockReader::create(&self.store, blocks)
+        SpilledBlockReader::create(self, blocks)
     }
 
     /// Stores `rows` encoded rows, which took `encoding` to encode.
@@ -143,15 +146,15 @@ impl SpilledBlock {
 pub struct SpilledBlockReader {
     /// The blocks left to read.
     blocks: IntoIter<RowGroupMetaData>,
-    /// The bytes of the columns of each block.
-    chunks: Receiver<Result<Vec<Bytes>>>,
+    query: Arc<dyn SpillQuery>,
+    bytes: BlockBytesReader,
     schema: DataSchemaRef,
     types: FieldLevels,
     target: SpillTarget,
 }
 
 impl SpilledBlockReader {
-    fn create(store: &SpillStore, blocks: Vec<SpilledBlock>) -> Result<Self> {
+    fn create(spiller: &Spiller, blocks: Vec<SpilledBlock>) -> Result<Self> {
         let Some(SpilledBlock {
             schema, metadata, ..
         }) = blocks.first()
@@ -164,14 +167,19 @@ impl SpilledBlockReader {
         let (blocks, reads): (Vec<_>, Vec<_>) = blocks
             .into_iter()
             .map(|block| {
-                let ranges = encoded_ranges(&block.metadata);
-                (block.metadata, (block.objects, ranges))
+                let read = BlockRead {
+                    objects: block.objects,
+                    ranges: encoded_ranges(&block.metadata),
+                };
+                (block.metadata, read)
             })
             .unzip();
 
+        let Spiller { query, store, .. } = spiller;
         Ok(SpilledBlockReader {
             blocks: blocks.into_iter(),
-            chunks: store.read(reads),
+            bytes: BlockBytesReader::create(store.clone(), reads, || !query.is_memory_short()),
+            query: query.clone(),
             schema,
             types,
             target: store.target(),
@@ -185,7 +193,12 @@ impl SpilledBlockReader {
         };
 
         let start = Instant::now();
-        let chunks = self.chunks.recv_blocking().map_err(|_| task_lost())??;
+        let query = &self.query;
+        // The bytes of each column.
+        let chunks = self
+            .bytes
+            .next(|| !query.is_memory_short())
+            .ok_or_else(task_lost)??;
         let bytes = chunks.iter().map(|chunk| chunk.len()).sum();
         let block = decode_block(&self.schema, &self.types, metadata, chunks)?;
         record_read_profile(self.target, start.elapsed(), bytes);

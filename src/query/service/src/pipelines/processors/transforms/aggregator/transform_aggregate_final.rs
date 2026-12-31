@@ -661,10 +661,12 @@ impl Processor for TransformFinalAggregate {
             self.ensure_spill_depth(task.spilled_depth);
             self.statistics.reset();
             let need_check_spill = task.spilled_depth < self.max_aggregate_spill_level;
-            for payload in mem::take(&mut task.spilled_payload) {
-                check_interrupt()?;
-                let restored = self.spiller.restore(payload)?;
-                self.handle_serialized(restored, need_check_spill)?;
+            let payloads = mem::take(&mut task.spilled_payload);
+            if !payloads.is_empty() {
+                for restored in self.spiller.restore(payloads)? {
+                    check_interrupt()?;
+                    self.handle_serialized(restored?, need_check_spill)?;
+                }
             }
             self.finish(Some(task.task_id), task.spilled_depth, task.tx)?;
         } else {

@@ -136,16 +136,16 @@ impl<R: Rows> TransformPartialTopN<R> {
     /// so the sorted admission path applies. No spilling happens here: the
     /// in-memory footprint stays bounded by the candidate capacity.
     fn restore_spilled_candidates(&mut self) -> Result<()> {
-        for spilled in std::mem::take(&mut self.spilled) {
+        if self.spilled.is_empty() {
+            return Ok(());
+        }
+        let mut reader = self.spiller.read(std::mem::take(&mut self.spilled))?;
+        while let Some(block) = reader.read()? {
+            check_interrupt()?;
             self.absorb_runtime_top_n_boundary();
-            let mut reader = self.spiller.read(vec![spilled])?;
-
-            while let Some(block) = reader.read()? {
-                check_interrupt()?;
-                let rows = R::from_column(&block.get_by_offset(self.sort_row_offset).to_column())?;
-                self.candidates.sift_sorted(block, rows)?;
-                self.publish_runtime_top_n_boundary();
-            }
+            let rows = R::from_column(&block.get_by_offset(self.sort_row_offset).to_column())?;
+            self.candidates.sift_sorted(block, rows)?;
+            self.publish_runtime_top_n_boundary();
         }
         Ok(())
     }

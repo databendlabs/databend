@@ -37,8 +37,9 @@ use opendal::Operator;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
-type ByteRanges = Vec<Range<u64>>;
+use crate::read_ahead::ReadAheadMemory;
 
 /// Largest size of an object. More bytes are stored as several objects, which are uploaded and
 /// read in parallel: one connection to remote storage is slow. A smaller size costs more requests.
@@ -59,8 +60,9 @@ impl SpillTarget {
     }
 }
 
-/// Memory for the uploads of all queries: enough to keep the network busy.
-fn upload_memory_limit(num_cpus: usize) -> usize {
+/// Memory for the uploads of all queries, and as much for the blocks they read ahead: enough to
+/// keep the network busy.
+fn transfer_memory_limit(num_cpus: usize) -> usize {
     (200 << 20).max(num_cpus * (50 << 20))
 }
 
@@ -70,6 +72,7 @@ pub struct SpillStore {
     operator: Operator,
     target: SpillTarget,
     upload_memory: Arc<UploadMemory>,
+    read_ahead_memory: Arc<ReadAheadMemory>,
 }
 
 impl SpillStore {
@@ -87,13 +90,19 @@ impl SpillStore {
         GlobalInstance::get()
     }
 
-    fn create(operator: Operator, target: SpillTarget, workers: usize) -> Result<Arc<SpillStore>> {
+    pub(crate) fn create(
+        operator: Operator,
+        target: SpillTarget,
+        workers: usize,
+    ) -> Result<Arc<SpillStore>> {
+        let memory_limit = transfer_memory_limit(num_cpus::get());
         let runtime = Runtime::with_worker_threads(workers, Some("spill-worker".to_owned()))?;
         Ok(Arc::new(SpillStore {
             runtime: Arc::new(runtime),
             operator,
             target,
-            upload_memory: UploadMemory::create(upload_memory_limit(num_cpus::get())),
+            upload_memory: UploadMemory::create(memory_limit),
+            read_ahead_memory: ReadAheadMemory::create(memory_limit),
         }))
     }
 
@@ -101,12 +110,20 @@ impl SpillStore {
         self.target
     }
 
+    pub(crate) fn read_ahead_memory(&self) -> &Arc<ReadAheadMemory> {
+        &self.read_ahead_memory
+    }
+
     /// Runs `task` in the background, charging its memory to the query of the current thread.
     ///
     /// The task neither waits nor fails at the memory limit of the query: that would block a
     /// worker shared by all queries, and the task has to go on to free its memory. The query
     /// hits the limit on its own threads.
-    fn spawn(&self, name: &'static str, task: impl Future<Output = ()> + Send + 'static) {
+    fn spawn(
+        &self,
+        name: &'static str,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> JoinHandle<()> {
         let payload = Arc::new(TrackingPayload {
             // Reported as the scan and write bytes of the query, which do not include spills.
             io_stats: None,
@@ -118,7 +135,7 @@ impl SpillStore {
             .spawn(ThreadTracker::tracking_future_with_payload(
                 UnlimitedFuture::create(task),
                 Some(payload),
-            ));
+            ))
     }
 
     /// Stores `data` without waiting for it, as `path` and, if it is too large for one object,
@@ -155,23 +172,29 @@ impl SpillStore {
             .collect()
     }
 
-    /// Reads ranges, which are in order, of the bytes that one [`Self::write`] stored as objects.
-    /// The reads run in the background, one after the other and one ahead of the receiver.
-    pub(crate) fn read(
-        &self,
-        reads: Vec<(Arc<[SpilledObject]>, ByteRanges)>,
-    ) -> Receiver<Result<Vec<Bytes>>> {
+    /// Reads a block in the background.
+    pub(crate) fn read(&self, read: BlockRead) -> (Receiver<Result<Vec<Bytes>>>, JoinHandle<()>) {
         let operator = self.operator.clone();
         let (sender, receiver) = async_channel::bounded(1);
-        self.spawn("spill_read", async move {
-            for (objects, ranges) in reads {
-                let bytes = read_ranges(&operator, &objects, &ranges).await;
-                if sender.send(bytes).await.is_err() {
-                    break;
-                }
-            }
+        let task = self.spawn("spill_read", async move {
+            let bytes = read_ranges(&operator, &read.objects, &read.ranges).await;
+            let _ = sender.send(bytes).await;
         });
-        receiver
+        (receiver, task)
+    }
+}
+
+/// Where the bytes of a block are: ranges, in order, of the bytes that one [`SpillStore::write`]
+/// stored as objects.
+#[derive(Clone)]
+pub(crate) struct BlockRead {
+    pub(crate) objects: Arc<[SpilledObject]>,
+    pub(crate) ranges: Vec<Range<u64>>,
+}
+
+impl BlockRead {
+    pub(crate) fn bytes(&self) -> usize {
+        self.ranges.iter().map(|r| (r.end - r.start) as usize).sum()
     }
 }
 
@@ -371,13 +394,14 @@ mod tests {
             2 * object + 5..size,
         ];
         let read = store
-            .read(vec![(
+            .read(BlockRead {
                 objects,
-                ranges
+                ranges: ranges
                     .clone()
                     .map(|r| r.start as u64..r.end as u64)
                     .to_vec(),
-            )])
+            })
+            .0
             .recv()
             .await
             .unwrap()

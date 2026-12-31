@@ -20,6 +20,7 @@
 
 mod encoding;
 mod profile;
+mod read_ahead;
 mod spiller;
 mod store;
 

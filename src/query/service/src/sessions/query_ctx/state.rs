@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_spill::SpillQuery;
 
 use super::*;
+use crate::pipelines::memory_settings::MemorySettingsExt;
 
 impl TableContextCachePolicy for QueryContext {
     fn cache_policy(&self) -> CachePolicy {
@@ -276,6 +278,11 @@ impl SpillQuery for QueryContext {
     fn add_spilled_objects(&self, paths: Vec<String>, bytes: usize) {
         self.incr_spill_progress(paths.len(), bytes);
         self.shared.spilled_objects.write().extend(paths);
+    }
+
+    fn is_memory_short(&self) -> bool {
+        // By default all operators spill at the same level.
+        MemorySettings::from_aggregate_settings(self).is_ok_and(|memory| memory.check_spill())
     }
 }
 

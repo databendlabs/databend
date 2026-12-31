@@ -100,24 +100,32 @@ impl AggregateSpiller {
         Ok(spilled)
     }
 
-    pub fn restore(&self, payload: SpilledPayload) -> Result<SerializedPayload> {
-        let SpilledPayload { bucket, block } = payload;
-        let (bytes, rows) = (block.bytes(), block.num_rows());
-
-        let start = Instant::now();
-        let data_block = self
-            .spiller
-            .read(vec![block])?
-            .read()?
-            .ok_or_else(|| ErrorCode::Internal("read empty block from final aggregate"))?;
-        info!(
-            "Read aggregate spill finished: (bucket: {}, bytes: {}, rows: {}, elapsed: {:?})",
-            bucket,
-            bytes,
-            rows,
-            start.elapsed()
-        );
-        Ok(SerializedPayload { bucket, data_block })
+    /// Reads back one or more payloads.
+    pub fn restore(
+        &self,
+        payloads: Vec<SpilledPayload>,
+    ) -> Result<impl Iterator<Item = Result<SerializedPayload>> + use<>> {
+        let (payloads, blocks): (Vec<_>, Vec<_>) = payloads
+            .into_iter()
+            .map(|SpilledPayload { bucket, block }| {
+                ((bucket, block.bytes(), block.num_rows()), block)
+            })
+            .unzip();
+        let mut reader = self.spiller.read(blocks)?;
+        Ok(payloads.into_iter().map(move |(bucket, bytes, rows)| {
+            let start = Instant::now();
+            let data_block = reader
+                .read()?
+                .ok_or_else(|| ErrorCode::Internal("read empty block from final aggregate"))?;
+            info!(
+                "Read aggregate spill finished: (bucket: {}, bytes: {}, rows: {}, elapsed: {:?})",
+                bucket,
+                bytes,
+                rows,
+                start.elapsed()
+            );
+            Ok(SerializedPayload { bucket, data_block })
+        }))
     }
 }
 
