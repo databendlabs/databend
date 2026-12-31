@@ -58,6 +58,9 @@ pub struct StreamStatusResponse {
 
 /// Checks that the owner role of a task may read the stream, with the same privilege check as
 /// `SELECT ... FROM <stream>` in a session of the role. The user of the session has no privileges.
+///
+/// When the owner role may not use the stream, the error does not tell a missing stream from one
+/// the role can not read.
 async fn check_owner_role_reads_stream(
     tenant: &Tenant,
     owner: &TaskOwnerRole,
@@ -76,19 +79,35 @@ async fn check_owner_role_reads_stream(
         .create_query_context(GlobalConfig::version())
         .await?;
 
-    PrivilegeAccess::validate_stream_select_access(ctx, db_name, stream_name).await
+    PrivilegeAccess::validate_stream_select_access(ctx, db_name, stream_name)
+        .await
+        .map_err(|e| match e.code() {
+            ErrorCode::PERMISSION_DENIED
+            | ErrorCode::UNKNOWN_DATABASE
+            | ErrorCode::UNKNOWN_DATABASE_ID
+            | ErrorCode::UNKNOWN_TABLE
+            | ErrorCode::ILLEGAL_STREAM => {
+                debug!("check_stream_status: owner role denied: {e}");
+                ErrorCode::PermissionDenied(format!(
+                    "stream '{db_name}.{stream_name}' does not exist or the task owner role '{}' can not read it",
+                    owner.name
+                ))
+            }
+            _ => e,
+        })
 }
 
-/// The owner role may not use the stream: the error does not tell a missing stream from one
-/// the role can not read.
-fn owner_role_denied(owner: &TaskOwnerRole, db_name: &str, stream_name: &str) -> poem::Error {
-    poem::Error::from_string(
-        format!(
-            "stream '{db_name}.{stream_name}' does not exist or the task owner role '{}' can not read it",
-            owner.name
-        ),
-        StatusCode::FORBIDDEN,
-    )
+fn stream_status_error(err: ErrorCode, has_owner: bool) -> poem::Error {
+    if has_owner
+        && matches!(
+            err.code(),
+            ErrorCode::INVALID_ROLE | ErrorCode::PERMISSION_DENIED
+        )
+    {
+        poem::Error::from_string(err.message(), StatusCode::FORBIDDEN)
+    } else {
+        poem::error::InternalServerError(err)
+    }
 }
 
 #[async_backtrace::framed]
@@ -97,52 +116,30 @@ fn owner_role_denied(owner: &TaskOwnerRole, db_name: &str, stream_name: &str) ->
 /// send no owner role.
 async fn check_stream_status(
     tenant: &Tenant,
-    owner: Option<TaskOwnerRole>,
+    owner: Option<&TaskOwnerRole>,
     params: Query<StreamStatusQuery>,
-) -> poem::Result<StreamStatusResponse> {
+) -> Result<StreamStatusResponse> {
+    let catalog = CatalogManager::instance().get_default_catalog(Default::default())?;
     let db_name = params.database.clone().unwrap_or("default".to_string());
-    let catalog = CatalogManager::instance()
-        .get_default_catalog(Default::default())
-        .map_err(poem::error::InternalServerError)?;
-    let tbl = if let Some(owner) = owner {
-        match check_owner_role_reads_stream(tenant, &owner, &db_name, &params.stream_name).await {
-            Ok(stream) => stream,
-            Err(e) if e.code() == ErrorCode::INVALID_ROLE => {
-                return Err(poem::Error::from_string(e.message(), StatusCode::FORBIDDEN));
-            }
-            Err(e)
-                if [
-                    ErrorCode::PERMISSION_DENIED,
-                    ErrorCode::UNKNOWN_DATABASE,
-                    ErrorCode::UNKNOWN_DATABASE_ID,
-                    ErrorCode::UNKNOWN_TABLE,
-                    ErrorCode::ILLEGAL_STREAM,
-                ]
-                .contains(&e.code()) =>
-            {
-                debug!("check_stream_status: owner role denied: {e}");
-                return Err(owner_role_denied(&owner, &db_name, &params.stream_name));
-            }
-            Err(e) => return Err(poem::error::InternalServerError(e)),
+    let tbl = match owner {
+        Some(owner) => {
+            check_owner_role_reads_stream(tenant, owner, &db_name, &params.stream_name).await?
         }
-    } else {
-        catalog
-            .get_table(tenant, &db_name, &params.stream_name)
-            .await
-            .map_err(poem::error::InternalServerError)?
+        None => {
+            catalog
+                .get_table(tenant, &db_name, &params.stream_name)
+                .await?
+        }
     };
-    let stream =
-        StreamTable::try_from_table(tbl.as_ref()).map_err(poem::error::InternalServerError)?;
-    let table_id = stream
-        .source_table_id()
-        .map_err(poem::error::InternalServerError)?;
+    let stream = StreamTable::try_from_table(tbl.as_ref())?;
+
+    let table_id = stream.source_table_id()?;
     let seqv = catalog
         .get_table_meta_by_id(table_id)
-        .await
-        .map_err(poem::error::InternalServerError)?
+        .await?
         .ok_or_else(|| {
             let err = UnknownTableId::new(table_id, "check_stream_status");
-            poem::error::InternalServerError(ErrorCode::from(AppError::from(err)))
+            AppError::from(err)
         })?;
 
     let source_snapshot_loc = seqv
@@ -152,9 +149,7 @@ async fn check_stream_status(
         .or_else(|| seqv.data.options.get(OPT_KEY_LEGACY_SNAPSHOT_LOC))
         .map(String::as_str);
     let has_data = matches!(
-        stream
-            .check_stream_status(seqv.seq, source_snapshot_loc)
-            .map_err(poem::error::InternalServerError)?,
+        stream.check_stream_status(seqv.seq, source_snapshot_loc)?,
         StreamStatus::MayHaveData
     );
 
@@ -180,7 +175,9 @@ pub async fn stream_status_handler(
     let tenant = Tenant::new_or_err(tenant, func_name!()).map_err(poem::error::BadRequest)?;
     let owner = TaskOwnerRole::from_headers(req.headers()).map_err(poem::error::BadRequest)?;
 
-    let resp = check_stream_status(&tenant, owner, params).await?;
+    let resp = check_stream_status(&tenant, owner.as_ref(), params)
+        .await
+        .map_err(|err| stream_status_error(err, owner.is_some()))?;
     Ok(Json(resp))
 }
 
@@ -197,6 +194,8 @@ pub async fn stream_status_local_handler(
     );
 
     let owner = TaskOwnerRole::from_headers(req.headers()).map_err(poem::error::BadRequest)?;
-    let resp = check_stream_status(tenant, owner, params).await?;
+    let resp = check_stream_status(tenant, owner.as_ref(), params)
+        .await
+        .map_err(|err| stream_status_error(err, owner.is_some()))?;
     Ok(Json(resp))
 }
