@@ -245,6 +245,9 @@ impl VectorRegionModel {
                 break;
             }
             for (row, least) in nearest.iter_mut().enumerate() {
+                if row.is_multiple_of(ABORT_CHECK_STRIDE) {
+                    check_abort()?;
+                }
                 *least = least.min(self.distance(self.point(samples, row), center));
             }
             let total: f64 = nearest.iter().map(|distance| f64::from(*distance)).sum();
@@ -419,14 +422,24 @@ mod tests {
         );
         assert_eq!(empty.merge(&[RegionSize::new(4, 40)], ALL), vec![vec![0]]);
 
+        let calls = std::cell::Cell::new(0usize);
         let aborted = VectorRegionModel::train_with_abort(
             [1.0, 0.0, 0.0, 1.0].repeat(4),
             2,
             VectorDistanceType::L2,
             2,
-            || Err(ErrorCode::AbortedQuery("aborted")),
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n >= 1 {
+                    Err(ErrorCode::AbortedQuery("aborted"))
+                } else {
+                    Ok(())
+                }
+            },
         );
         assert!(aborted.is_err());
+        assert_eq!(calls.get(), 2);
         Ok(())
     }
 }

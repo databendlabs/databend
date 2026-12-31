@@ -21,12 +21,14 @@
 //! Rows stay in memory while they fit; otherwise the largest regions go to the spill
 //! storage. Data blocks and indexes are written once.
 
+use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use databend_common_base::runtime::Runtime;
+use databend_common_base::runtime::Thread;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Projection;
@@ -45,9 +47,13 @@ use databend_common_expression::SortColumnDescription;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::UInt64Type;
+use databend_common_pipeline::core::Event;
+use databend_common_pipeline::core::InputPort;
+use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline::core::Processor;
+use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::AccumulatingTransform;
-use databend_common_pipeline_transforms::AsyncTransform;
 use databend_common_pipeline_transforms::BlockMetaTransform;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::Transform;
@@ -66,8 +72,9 @@ use databend_storages_common_table_meta::table::VECTOR_REFINE_PAGE_ROWS;
 use futures_util::StreamExt;
 use futures_util::stream;
 use log::info;
+use tokio::sync::Notify;
 use tokio::sync::OnceCell;
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot;
 
 use super::planner::VectorReclusterBlock;
 use super::transform::layout_training_rows;
@@ -263,9 +270,13 @@ pub(super) fn add_vector_region_stages<S: SortSpiller>(
     if scatter_lanes < pipeline.output_len() {
         pipeline.try_resize(scatter_lanes)?;
     }
-    pipeline.add_async_transformer(|| TransformVectorRegionTrain {
-        shared: shared.clone(),
-    });
+    pipeline.add_transform(|input, output| {
+        Ok(TransformVectorRegionTrain::create(
+            input,
+            output,
+            shared.clone(),
+        ))
+    })?;
     pipeline.add_accumulating_transformer(|| TransformVectorRegionScatter {
         shared: shared.clone(),
         spiller: spiller.clone(),
@@ -309,7 +320,7 @@ pub(super) fn add_vector_region_stages<S: SortSpiller>(
 
 struct RegionShared {
     trainer: RegionTrainer,
-    model: OnceCell<VectorRegionModel>,
+    model: OnceCell<Result<VectorRegionModel>>,
     /// Bytes of the rows all lanes hold in memory.
     buffered: AtomicUsize,
     can_spill: bool,
@@ -322,10 +333,19 @@ struct RegionShared {
 }
 
 impl RegionShared {
+    async fn ensure_model(&self) -> Result<()> {
+        match self.model.get_or_init(|| self.trainer.train()).await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
     fn model(&self) -> Result<&VectorRegionModel> {
-        self.model
-            .get()
-            .ok_or_else(|| ErrorCode::Internal("Vector region model is not trained"))
+        match self.model.get() {
+            Some(Ok(model)) => Ok(model),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(ErrorCode::Internal("Vector region model is not trained")),
+        }
     }
 
     fn needs_spill(&self) -> bool {
@@ -347,12 +367,37 @@ struct RegionTrainer {
     regions: usize,
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
+struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
 
-impl<T> Drop for AbortOnDrop<T> {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
     }
+}
+
+/// Runs `work` on a dedicated OS thread, signalling cancellation immediately if the
+/// caller's future is dropped without blocking the caller's runtime.
+async fn run_cancellable_on_thread<T, F>(name: &str, work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>, Arc<Notify>) -> Result<T> + Send + 'static,
+{
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let _cancel = CancelOnDrop {
+        cancelled: cancelled.clone(),
+        notify: notify.clone(),
+    };
+    let (tx, rx) = oneshot::channel();
+    let _worker = Thread::named_spawn(Some(name.to_owned()), move || {
+        let _ = tx.send(work(cancelled, notify));
+    });
+    rx.await
+        .map_err(|_| ErrorCode::Internal("Vector region training thread exited unexpectedly"))?
 }
 
 impl RegionTrainer {
@@ -396,43 +441,75 @@ impl RegionTrainer {
         let (reader, read_settings) = (self.reader.clone(), self.read_settings);
         let abort = self.abort.clone();
 
-        let runtime = Runtime::with_worker_threads(1, Some("vector-region-train".into()))?;
-        let mut job = AbortOnDrop(runtime.spawn(async move {
-            let mut samples = Vec::with_capacity(training_rows.saturating_mul(dimension));
-            // Each buffered read owns its handles so it can run in the spawned job.
-            let mut columns = stream::iter(0..parts.len())
-                .map(|i| {
-                    let (part, rows) = parts[i].clone();
-                    read_vectors(reader.clone(), read_settings, part, rows)
-                })
-                .buffered(training_reads);
-            while let Some(column) = columns.next().await {
-                abort.try_check_aborting()?;
-                for_each_vector_row(&column?, dimension, |row| {
-                    if let Some(row) = row {
-                        samples.extend(row.iter().map(|value| value.0));
-                    }
-                    true
+        run_cancellable_on_thread("vector-region-train", move |cancelled, notify| {
+            let check_cancelled = || -> Result<()> {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(ErrorCode::AbortedQuery(
+                        "Vector region training was cancelled",
+                    ));
+                }
+                abort.try_check_aborting()
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    ErrorCode::Internal(format!(
+                        "Failed to build vector region training runtime: {error}"
+                    ))
                 })?;
-            }
+            let samples = runtime.block_on(async {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                check_cancelled()?;
+                let mut samples = Vec::with_capacity(training_rows.saturating_mul(dimension));
+                let mut columns = stream::iter(0..parts.len())
+                    .map(|i| {
+                        let (part, rows) = parts[i].clone();
+                        read_vectors(reader.clone(), read_settings, part, rows)
+                    })
+                    .buffered(training_reads);
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = &mut notified => {
+                            return Err(ErrorCode::AbortedQuery(
+                                "Vector region training was cancelled",
+                            ));
+                        }
+                        next = columns.next() => next,
+                    };
+                    let Some(column) = next else {
+                        break;
+                    };
+                    check_cancelled()?;
+                    for_each_vector_row(&column?, dimension, |row| {
+                        if let Some(row) = row {
+                            samples.extend(row.iter().map(|value| value.0));
+                        }
+                        true
+                    })?;
+                }
+                Ok::<_, ErrorCode>(samples)
+            })?;
+            drop(runtime);
             let rows = samples.len() / dimension;
             let model = VectorRegionModel::train_with_abort(
                 samples,
                 dimension,
                 distance,
                 regions,
-                || abort.try_check_aborting(),
+                check_cancelled,
             )?;
             info!(
                 "Vector region model trained: rows={rows}, regions={}, sampled_blocks={}, concurrency={training_reads}",
                 model.region_count(),
                 parts.len()
             );
-            Ok::<_, ErrorCode>(model)
-        }));
-        (&mut job.0).await.map_err(|error| {
-            ErrorCode::Internal(format!("Vector region training failed: {error}"))
-        })?
+            Ok(model)
+        })
+        .await
     }
 }
 
@@ -541,23 +618,67 @@ impl BlockMetaInfo for RegionPieces {}
 #[typetag::serde(name = "vector_block_pieces")]
 impl BlockMetaInfo for BlockPieces {}
 
+/// Trains the shared region model once on startup, then forwards blocks synchronously.
 struct TransformVectorRegionTrain {
+    input: Arc<InputPort>,
+    output: Arc<OutputPort>,
     shared: Arc<RegionShared>,
+    trained: bool,
+}
+
+impl TransformVectorRegionTrain {
+    fn create(
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        shared: Arc<RegionShared>,
+    ) -> ProcessorPtr {
+        ProcessorPtr::create(Box::new(Self {
+            input,
+            output,
+            shared,
+            trained: false,
+        }))
+    }
 }
 
 #[async_trait::async_trait]
-impl AsyncTransform for TransformVectorRegionTrain {
-    const NAME: &'static str = "TransformVectorRegionTrain";
-
-    async fn transform(&mut self, data: DataBlock) -> Result<DataBlock> {
-        Ok(data)
+impl Processor for TransformVectorRegionTrain {
+    fn name(&self) -> String {
+        "TransformVectorRegionTrain".to_string()
     }
 
-    async fn on_start(&mut self) -> Result<()> {
-        self.shared
-            .model
-            .get_or_try_init(|| self.shared.trainer.train())
-            .await?;
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn event(&mut self) -> Result<Event> {
+        if self.output.is_finished() {
+            self.input.finish();
+            return Ok(Event::Finished);
+        }
+        if !self.trained {
+            return Ok(Event::Async);
+        }
+        if !self.output.can_push() {
+            self.input.set_not_need_data();
+            return Ok(Event::NeedConsume);
+        }
+        if self.input.has_data() {
+            self.output.push_data(self.input.pull_data().unwrap());
+            return Ok(Event::NeedConsume);
+        }
+        if self.input.is_finished() {
+            self.output.finish();
+            return Ok(Event::Finished);
+        }
+        self.input.set_need_data();
+        Ok(Event::NeedData)
+    }
+
+    #[async_backtrace::framed]
+    async fn async_process(&mut self) -> Result<()> {
+        self.shared.ensure_model().await?;
+        self.trained = true;
         Ok(())
     }
 }
@@ -967,5 +1088,38 @@ mod tests {
         let huge = vec![(400_000, 1 << 30); 128];
         let (blocks, total, _) = run(&huge, 16_000, 128, 32 << 30);
         assert_eq!((blocks, total), (32, 16_000));
+    }
+
+    #[tokio::test]
+    async fn cancellable_thread_drop_is_non_blocking_and_notifies_worker() {
+        let (started_tx, started_rx) = oneshot::channel();
+        let (exited_tx, exited_rx) = oneshot::channel();
+        let future =
+            run_cancellable_on_thread("vector-region-train-test", move |cancelled, notify| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let _ = started_tx.send(());
+                    if !cancelled.load(Ordering::Acquire) {
+                        notified.await;
+                    }
+                    assert!(cancelled.load(Ordering::Acquire));
+                    let _ = exited_tx.send(());
+                    Err::<(), _>(ErrorCode::AbortedQuery("cancelled"))
+                })
+            });
+        let mut future = Box::pin(future);
+        assert!(futures::poll!(future.as_mut()).is_pending());
+        started_rx.await.unwrap();
+        drop(future);
+        tokio::time::timeout(std::time::Duration::from_secs(5), exited_rx)
+            .await
+            .expect("worker did not observe cancellation")
+            .unwrap();
     }
 }
