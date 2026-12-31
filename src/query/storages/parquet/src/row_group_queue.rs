@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_exception::Result;
 use databend_common_expression::TopKSorter;
@@ -42,6 +43,7 @@ pub(crate) struct RowGroupTask {
     pub part: ParquetRowGroupPart,
     pub deletes: Option<DeleteFilter>,
     pub file_meta: ParquetFileMeta,
+    pub inline_bytes: Option<Bytes>,
 }
 
 /// The row groups of the files opened by the sources of a scan. Any source reads them, so the
@@ -261,10 +263,16 @@ impl RowGroupPrefetcher {
                 part,
                 deletes,
                 file_meta,
+                inline_bytes,
             } = task;
             let (location, start_row) = (part.location.clone(), part.start_row);
-            let Some(read) =
-                reader.start_read(&self.read_settings, part, &self.topk_sorter, deletes)?
+            let Some(read) = reader.start_read(
+                &self.read_settings,
+                part,
+                &self.topk_sorter,
+                deletes,
+                inline_bytes,
+            )?
             else {
                 continue;
             };

@@ -52,7 +52,7 @@ use crate::ParquetPart;
 use crate::ParquetReaderBuilder;
 use crate::file_order::FileOrder;
 use crate::meta::check_parquet_schema;
-use crate::meta::read_metadata_async_cached;
+use crate::meta::read_metadata_and_inline_bytes_cached;
 use crate::parquet_part::DeleteTask;
 use crate::parquet_reader::DataBlockIterator;
 use crate::parquet_reader::ParquetWholeFileReader;
@@ -72,6 +72,21 @@ use crate::row_group_queue::RowGroupTask;
 
 enum State {
     Init,
+    /// Evaluate file-level manifest bounds against range and join runtime filters on the query
+    /// worker pool before fetching the file's Parquet footer from object storage.
+    CheckFile {
+        part: ParquetFilePart,
+        deletes: Option<Vec<DeleteTask>>,
+        runtime_pruner: Option<Arc<RuntimeStatsPruner>>,
+        guard: OpenGuard,
+    },
+    /// Open a file that passed pre-open manifest pruning.
+    OpenCheckedFile {
+        part: ParquetFilePart,
+        deletes: Option<Vec<DeleteTask>>,
+        runtime_pruner: Option<Arc<RuntimeStatsPruner>>,
+        guard: OpenGuard,
+    },
     /// Prune the row groups of an opened file and hand the rest out to all sources.
     PruneFile {
         file: OpenedFile,
@@ -94,6 +109,7 @@ struct OpenedFile {
     file_meta: ParquetFileMeta,
     bucket_option: Option<(usize, usize)>,
     parquet_meta: Arc<ParquetMetaData>,
+    inline_bytes: Option<Bytes>,
     /// The schema of the file with the field IDs of the table.
     schema_desc: SchemaDescPtr,
     reader: Arc<RowGroupReader>,
@@ -314,8 +330,9 @@ impl Processor for ParquetSource {
 
         match self.generated_data.take() {
             None => match &self.state {
-                State::Init => Ok(Event::Async),
-                State::PruneFile { .. }
+                State::Init | State::OpenCheckedFile { .. } => Ok(Event::Async),
+                State::CheckFile { .. }
+                | State::PruneFile { .. }
                 | State::AdvanceRowGroup
                 | State::ReadRowGroup(_)
                 | State::FinishFile
@@ -339,6 +356,27 @@ impl Processor for ParquetSource {
 
     fn process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Init) {
+            State::CheckFile {
+                part,
+                deletes,
+                runtime_pruner,
+                guard,
+            } => {
+                let keep = match (&self.row_group_pruner, &part.file_stats) {
+                    (Some(pruner), Some(stats)) => {
+                        pruner.should_keep_file(stats, runtime_pruner.as_deref())
+                    }
+                    _ => true,
+                };
+                if keep {
+                    self.state = State::OpenCheckedFile {
+                        part,
+                        deletes,
+                        runtime_pruner,
+                        guard,
+                    };
+                }
+            }
             State::PruneFile { file, guard } => guard.push(self.prune_file(file)),
             State::AdvanceRowGroup => {
                 if let Some(row_group) = self.prefetcher.advance()? {
@@ -421,6 +459,20 @@ impl Processor for ParquetSource {
 
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
+        if let State::OpenCheckedFile {
+            part,
+            deletes,
+            runtime_pruner,
+            guard,
+        } = std::mem::replace(&mut self.state, State::Init)
+        {
+            let file = self
+                .open_file(&part, deletes.as_deref(), Some(runtime_pruner))
+                .await?;
+            self.state = State::PruneFile { file, guard };
+            return Ok(());
+        }
+
         while !self.output.is_finished() {
             if self.prefetcher.wait_fetched().await? {
                 self.state = State::AdvanceRowGroup;
@@ -446,6 +498,7 @@ impl Processor for ParquetSource {
                     part: part.clone(),
                     deletes: None,
                     file_meta: ParquetFileMeta::default(),
+                    inline_bytes: None,
                 }]),
                 ParquetPart::SmallFiles(parts) => {
                     // read the small file on parallel
@@ -478,12 +531,36 @@ impl Processor for ParquetSource {
                         });
                         self.file_order_reading = true;
                     }
-                    let file = self.open_file(part, None).await?;
+                    if let Some(pruner) = &self.row_group_pruner
+                        && part.file_stats.is_some()
+                    {
+                        let runtime_pruner = pruner.runtime_stats_pruner().await?;
+                        self.state = State::CheckFile {
+                            part: part.clone(),
+                            deletes: None,
+                            runtime_pruner,
+                            guard,
+                        };
+                        return Ok(());
+                    }
+                    let file = self.open_file(part, None, None).await?;
                     self.state = State::PruneFile { file, guard };
                     return Ok(());
                 }
                 ParquetPart::FileWithDeletes { inner, deletes } => {
-                    let file = self.open_file(inner, Some(deletes)).await?;
+                    if let Some(pruner) = &self.row_group_pruner
+                        && inner.file_stats.is_some()
+                    {
+                        let runtime_pruner = pruner.runtime_stats_pruner().await?;
+                        self.state = State::CheckFile {
+                            part: inner.clone(),
+                            deletes: Some(deletes.clone()),
+                            runtime_pruner,
+                            guard,
+                        };
+                        return Ok(());
+                    }
+                    let file = self.open_file(inner, Some(deletes), None).await?;
                     self.state = State::PruneFile { file, guard };
                     return Ok(());
                 }
@@ -498,13 +575,18 @@ impl ParquetSource {
         &mut self,
         part: &ParquetFilePart,
         delete_files: Option<&[DeleteTask]>,
+        resolved_runtime_pruner: Option<Option<Arc<RuntimeStatsPruner>>>,
     ) -> Result<OpenedFile> {
-        // Let's read the small file directly
         let (op, path) = self.row_group_reader.operator(part.file.as_str())?;
-        // We should read the file with row group reader.
-        let meta =
-            read_metadata_async_cached(path, &op, Some(part.compressed_size), &part.dedup_key)
-                .await?;
+        let inline_small_file = self.source_type != ParquetSourceType::StageTable;
+        let (meta, inline_bytes) = read_metadata_and_inline_bytes_cached(
+            path,
+            &op,
+            Some(part.compressed_size),
+            &part.dedup_key,
+            inline_small_file,
+        )
+        .await?;
 
         let from_stage_table = matches!(self.source_type, ParquetSourceType::StageTable);
         let expected_schema = self.row_group_reader.schema_desc();
@@ -591,9 +673,12 @@ impl ParquetSource {
             ),
             None => None,
         };
-        let runtime_pruner = match &self.row_group_pruner {
-            Some(pruner) => pruner.runtime_stats_pruner().await?,
-            None => None,
+        let runtime_pruner = match resolved_runtime_pruner {
+            Some(pruner) => pruner,
+            None => match &self.row_group_pruner {
+                Some(pruner) => pruner.runtime_stats_pruner().await?,
+                None => None,
+            },
         };
 
         Ok(OpenedFile {
@@ -601,6 +686,7 @@ impl ParquetSource {
             file_meta: part.meta.clone(),
             bucket_option: part.bucket_option,
             parquet_meta: meta,
+            inline_bytes,
             schema_desc,
             reader,
             deletes,
@@ -614,6 +700,7 @@ impl ParquetSource {
             file_meta,
             bucket_option,
             parquet_meta,
+            inline_bytes,
             schema_desc,
             reader,
             mut deletes,
@@ -659,6 +746,7 @@ impl ParquetSource {
                 },
                 deletes,
                 file_meta: file_meta.clone(),
+                inline_bytes: inline_bytes.clone(),
             });
         }
         tasks

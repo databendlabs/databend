@@ -1444,9 +1444,16 @@ impl IcebergFileIO {
 
         let (opendal_scheme, opendal_config) =
             self.opendal_config_from_url(&url, location, &guard.props)?;
-        let raw_op = Operator::via_iter(opendal_scheme, opendal_config)
-            .map_err(|e| Error::other(e.to_string()))?;
-        let op = self.layer_operator(raw_op);
+        let op = crate::operator_cache::get_operator_cache().get_or_create_iceberg(
+            opendal_scheme,
+            self.allow_insecure,
+            opendal_config,
+            |scheme, cfg| {
+                let raw_op =
+                    Operator::via_iter(scheme, cfg).map_err(|e| Error::other(e.to_string()))?;
+                Ok(self.layer_operator(raw_op))
+            },
+        )?;
         guard.operators.insert(cache_key.to_string(), op.clone());
 
         Ok((op, relative_path_pos))

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod file_stats;
 pub(crate) mod pipeline;
 pub(crate) mod plan;
 pub(crate) mod predicate;

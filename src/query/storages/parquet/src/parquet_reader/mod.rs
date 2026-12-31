@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod chunk_cache;
 mod predicate;
 mod read_policy;
 pub(crate) mod reader;

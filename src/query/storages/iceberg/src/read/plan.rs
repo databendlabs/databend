@@ -31,6 +31,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_storages_parquet::DeleteTask;
 use databend_common_storages_parquet::DeleteType;
 use databend_common_storages_parquet::ParquetFilePart;
+use databend_common_storages_parquet::ParquetFileStats;
 use databend_common_storages_parquet::ParquetPart;
 use databend_storages_common_stage::SingleFilePartition;
 use futures::TryStreamExt;
@@ -44,7 +45,9 @@ use iceberg::spec::TableMetadata;
 use iceberg::spec::Transform;
 use iceberg::spec::Type;
 
+use super::file_stats::IcebergDataFileMeta;
 use super::predicate::PredicateBuilder;
+use crate::meta::cache::peek_snapshot_file_index;
 
 #[fastrace::trace]
 #[async_backtrace::framed]
@@ -125,13 +128,25 @@ pub(crate) async fn plan_read_partitions(
         let mut read_rows = 0usize;
         let mut read_bytes = 0usize;
         let total_files = tasks.len();
+        let file_index = peek_snapshot_file_index(&table, snapshot_id);
         let per_task_identity_ids =
-            resolve_tasks_identity_source_ids(&table, snapshot_id, &tasks).await?;
+            resolve_tasks_identity_source_ids(&table, snapshot_id, &tasks, file_index.as_deref())
+                .await?;
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(total_files);
         for (task, non_null_fill_ids) in tasks.into_iter().zip(per_task_identity_ids) {
             read_rows += task.record_count.unwrap_or_default() as usize;
             read_bytes += task.length as usize;
-            convert_file_scan_task(task, rowgroup_hint_bytes, non_null_fill_ids, &mut parts);
+            let file_stats = file_index
+                .as_ref()
+                .and_then(|idx| idx.get(&task.data_file_path))
+                .and_then(IcebergDataFileMeta::to_parquet_file_stats);
+            convert_file_scan_task(
+                task,
+                rowgroup_hint_bytes,
+                non_null_fill_ids,
+                file_stats,
+                &mut parts,
+            );
         }
 
         let total_parts = parts.len().max(total_files);
@@ -229,6 +244,7 @@ async fn resolve_tasks_identity_source_ids(
     table: &iceberg::table::Table,
     snapshot_id: Option<i64>,
     tasks: &[iceberg::scan::FileScanTask],
+    file_index: Option<&HashMap<String, IcebergDataFileMeta>>,
 ) -> Result<Vec<Vec<i32>>> {
     if tasks.is_empty() {
         return Ok(Vec::new());
@@ -248,7 +264,12 @@ async fn resolve_tasks_identity_source_ids(
 
     let mut resolved: Vec<Option<Vec<i32>>> = tasks
         .iter()
-        .map(|task| infer_task_identity_source_ids(metadata, &spec_ids_map, task))
+        .map(|task| {
+            file_index
+                .and_then(|idx| idx.get(&task.data_file_path))
+                .and_then(|meta| spec_ids_map.get(&meta.partition_spec_id).cloned())
+                .or_else(|| infer_task_identity_source_ids(metadata, &spec_ids_map, task))
+        })
         .collect();
 
     if resolved.iter().any(Option::is_none) {
@@ -309,6 +330,7 @@ pub(crate) fn convert_file_scan_task(
     task: iceberg::scan::FileScanTask,
     rowgroup_hint_bytes: u64,
     non_null_fill_ids: Vec<i32>,
+    file_stats: Option<ParquetFileStats>,
     out: &mut Vec<PartInfoPtr>,
 ) {
     match task.data_file_format {
@@ -355,6 +377,7 @@ pub(crate) fn convert_file_scan_task(
                     bucket_option,
                     meta: Default::default(),
                     non_null_fill_ids: non_null_fill_ids.clone(),
+                    file_stats: file_stats.clone(),
                 };
                 let part: Box<dyn PartInfo> = if deletes.is_empty() {
                     Box::new(ParquetPart::File(file_part))
@@ -457,6 +480,7 @@ mod tests {
             parquet_task(64 << 20, false),
             hint,
             vec![],
+            None,
             &mut small_parts,
         );
         assert_eq!(small_parts.len(), 1);
@@ -468,6 +492,7 @@ mod tests {
             parquet_task(400 << 20, true),
             hint,
             vec![2],
+            None,
             &mut large_parts,
         );
         assert_eq!(large_parts.len(), 4);

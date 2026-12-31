@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchemaRef;
@@ -102,6 +103,7 @@ impl RowGroupReader {
         part: ParquetRowGroupPart,
         topk_sorter: &Option<TopKSorter>,
         deletes: Option<DeleteFilter>,
+        inline_bytes: Option<Bytes>,
     ) -> Result<Option<RowGroupRead>> {
         if let Some((sorter, min_max)) = topk_sorter.as_ref().zip(part.sort_min_max.as_ref()) {
             if sorter.never_match(min_max) {
@@ -114,7 +116,8 @@ impl RowGroupReader {
                 .collect::<Vec<Vec<_>>>()
         });
         let (op, path) = self.operator(&part.location)?;
-        let row_group = InMemoryRowGroup::new(path, op, part.meta, page_locations, *read_settings);
+        let row_group = InMemoryRowGroup::new(path, op, part.meta, page_locations, *read_settings)
+            .with_inline_bytes(inline_bytes);
         let mut part_selection = part
             .selectors
             .as_ref()

@@ -100,7 +100,13 @@ use super::builder::ensure_secure_catalog_option;
 use super::database::IcebergDatabase;
 use super::policy::StoragePolicyCatalog;
 use crate::IcebergTable;
+use crate::meta::cache::catalog_cache_scope;
+use crate::meta::cache::evict_database_cache;
 use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::is_namespace_cached;
+use crate::meta::cache::lookup_fresh_cached_table;
+use crate::meta::cache::record_catalog_namespaces;
+use crate::meta::cache::record_namespace_cached;
 
 pub const ICEBERG_CATALOG: &str = "iceberg";
 
@@ -241,6 +247,7 @@ impl Catalog for IcebergMutableCatalog {
                     req.name_ident.name()
                 ))
             })?;
+        record_namespace_cached(&catalog_cache_scope(&self.info), req.name_ident.name());
 
         Ok(CreateDatabaseReply {
             db_id: DatabaseId::new(0),
@@ -250,6 +257,10 @@ impl Catalog for IcebergMutableCatalog {
 
     #[async_backtrace::framed]
     async fn exists_database(&self, _tenant: &Tenant, db_name: &str) -> Result<bool> {
+        let catalog_scope = catalog_cache_scope(&self.info);
+        if is_namespace_cached(&catalog_scope, db_name) {
+            return Ok(true);
+        }
         let db_names = self
             .iceberg_catalog()?
             .list_namespaces(None)
@@ -257,17 +268,21 @@ impl Catalog for IcebergMutableCatalog {
             .map_err(|err| {
                 ErrorCode::Internal(format!("Iceberg catalog load database failed: {err:?}"))
             })?;
-        Ok(db_names.iter().any(|name| name.to_url_string() == db_name))
+        let urls: Vec<String> = db_names.iter().map(|n| n.to_url_string()).collect();
+        record_catalog_namespaces(&catalog_scope, urls.iter().map(String::as_str));
+        Ok(urls.iter().any(|name| name == db_name))
     }
 
     #[async_backtrace::framed]
     async fn drop_database(&self, req: DropDatabaseReq) -> Result<DropDatabaseReply> {
         let ns = NamespaceIdent::new(req.name_ident.name().to_owned());
+        let catalog_scope = catalog_cache_scope(&self.info);
         if req.if_exists
             && !self
                 .exists_database(req.name_ident.tenant(), req.name_ident.name())
                 .await?
         {
+            evict_database_cache(&catalog_scope, req.name_ident.name());
             return Ok(DropDatabaseReply { db_id: 0 });
         }
 
@@ -281,6 +296,7 @@ impl Catalog for IcebergMutableCatalog {
                     req.name_ident.name()
                 ))
             })?;
+        evict_database_cache(&catalog_scope, req.name_ident.name());
         Ok(DropDatabaseReply { db_id: 0 })
     }
 
@@ -373,6 +389,11 @@ impl Catalog for IcebergMutableCatalog {
         db_name: &str,
         table_name: &str,
     ) -> Result<Arc<dyn Table>> {
+        if let Some(cached) =
+            lookup_fresh_cached_table(&catalog_cache_scope(&self.info), db_name, table_name)
+        {
+            return Ok(cached);
+        }
         let db = self.get_database(tenant, db_name).await?;
         db.get_table(table_name).await
     }
@@ -462,12 +483,9 @@ impl Catalog for IcebergMutableCatalog {
             .map_err(|err| {
                 ErrorCode::BadArguments(format!("Iceberg rename table failed: {err:?}"))
             })?;
-        evict_table_cache(self.info.catalog_name(), req.db_name(), req.table_name());
-        evict_table_cache(
-            self.info.catalog_name(),
-            &req.new_db_name,
-            &req.new_table_name,
-        );
+        let catalog_scope = catalog_cache_scope(&self.info);
+        evict_table_cache(&catalog_scope, req.db_name(), req.table_name());
+        evict_table_cache(&catalog_scope, &req.new_db_name, &req.new_table_name);
         Ok(RenameTableReply { table_id: 0 })
     }
 

@@ -31,7 +31,6 @@ use databend_common_expression::types::F32;
 use databend_common_expression::types::F64;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::Number;
-use databend_common_statistics::NdvEstimate;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
@@ -43,7 +42,13 @@ use iceberg::spec::PrimitiveType;
 use log::warn;
 use uuid::Uuid;
 
+use super::ndv::derive_column_ndv;
+use super::ndv::extract_puffin_ndvs;
 use super::schema::get_table_schema;
+use crate::read::file_stats::IcebergDataFileMeta;
+use crate::read::file_stats::MAX_INDEXED_FILES_PER_SNAPSHOT;
+use crate::read::file_stats::collect_prunable_field_types;
+use crate::read::file_stats::extract_data_file_meta;
 
 #[derive(Debug, Clone, Default)]
 pub struct IcebergStatistics {
@@ -63,8 +68,8 @@ pub struct IcebergStatistics {
     pub computed_statistics: HashMap<ColumnId, statistics::BasicColumnStatistics>,
 }
 
-// Only engine-options transport needs serde. Transport the base statistics,
-// ignoring runtime NDV estimates; the reader reconstructs NDV from these facts.
+// Ephemeral intra-cluster engine-options transport wire. Preserves base facts and any derived
+// or Puffin NDV point estimate so workers and coordinators share identical statistics.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct IcebergStatisticsWire {
     record_count: u64,
@@ -82,6 +87,8 @@ struct IcebergColumnStatisticsWire {
     max: Option<databend_common_statistics::Datum>,
     null_count: u64,
     in_memory_size: u64,
+    #[serde(default)]
+    ndv_point: Option<f64>,
 }
 
 impl From<&IcebergStatistics> for IcebergStatisticsWire {
@@ -101,6 +108,7 @@ impl From<&IcebergStatistics> for IcebergStatisticsWire {
                         max: column.max().cloned(),
                         null_count: column.null_count(),
                         in_memory_size: column.in_memory_size(),
+                        ndv_point: column.ndv().expected,
                     })
                 })
                 .collect(),
@@ -120,13 +128,14 @@ impl From<IcebergStatisticsWire> for IcebergStatistics {
                 .computed_statistics
                 .into_iter()
                 .filter_map(|(id, column)| {
-                    column_statistics(
+                    column_statistics_with_ndv(
                         id,
                         column.min,
                         column.max,
                         column.null_count,
                         column.in_memory_size,
                         stats.record_count,
+                        column.ndv_point,
                     )
                     .map(|column| (id, column))
                 })
@@ -152,6 +161,18 @@ impl IcebergStatistics {
         table: &iceberg::table::Table,
         snapshot: &iceberg::spec::Snapshot,
     ) -> Result<IcebergStatistics> {
+        Self::parse_snapshot_with_file_index(table, snapshot)
+            .await
+            .map(|(stats, _)| stats)
+    }
+
+    pub(crate) async fn parse_snapshot_with_file_index(
+        table: &iceberg::table::Table,
+        snapshot: &iceberg::spec::Snapshot,
+    ) -> Result<(
+        IcebergStatistics,
+        Option<HashMap<String, IcebergDataFileMeta>>,
+    )> {
         const MANIFEST_LOAD_CONCURRENCY: usize = 32;
 
         let table = table.clone();
@@ -165,6 +186,9 @@ impl IcebergStatistics {
             let mut upper_bounds: HashMap<i32, Datum> = HashMap::new();
 
             let mut statistics = IcebergStatistics::default();
+            let table_schema = get_table_schema(&table)?;
+            let prunable_fields = collect_prunable_field_types(&table_schema);
+            let mut file_index: Option<HashMap<String, IcebergDataFileMeta>> = Some(HashMap::new());
 
             let manifest_list = snapshot
                 .load_manifest_list(table.file_io(), table.metadata())
@@ -183,16 +207,19 @@ impl IcebergStatistics {
             let mut manifest_stream = stream::iter(manifest_entries)
                 .map(|manifest_file| {
                     let file_io = file_io.clone();
+                    let spec_id = manifest_file.partition_spec_id;
                     async move {
-                        manifest_file.load_manifest(&file_io).await.map_err(|err| {
-                            ErrorCode::Internal(format!("load manifest file error: {err:?}"))
-                        })
+                        let manifest =
+                            manifest_file.load_manifest(&file_io).await.map_err(|err| {
+                                ErrorCode::Internal(format!("load manifest file error: {err:?}"))
+                            })?;
+                        Ok::<_, ErrorCode>((spec_id, manifest))
                     }
                 })
                 .buffer_unordered(concurrency);
 
             // Aggregate each manifest as it arrives instead of retaining all decoded manifests.
-            while let Some(manifest) = manifest_stream.try_next().await? {
+            while let Some((spec_id, manifest)) = manifest_stream.try_next().await? {
                 for entry in manifest.entries() {
                     if entry.status() == ManifestStatus::Deleted {
                         continue;
@@ -206,6 +233,17 @@ impl IcebergStatistics {
                     statistics.record_count += data_file.record_count();
                     statistics.file_size_in_bytes += data_file.file_size_in_bytes();
                     statistics.number_of_data_files += 1;
+
+                    if let Some(index) = file_index.as_mut() {
+                        if index.len() < MAX_INDEXED_FILES_PER_SNAPSHOT {
+                            index.insert(
+                                entry.file_path().to_string(),
+                                extract_data_file_meta(data_file, spec_id, &prunable_fields),
+                            );
+                        } else {
+                            file_index = None;
+                        }
+                    }
 
                     for (col_id, size) in data_file.column_sizes() {
                         *column_sizes.entry(*col_id).or_default() += size;
@@ -244,7 +282,12 @@ impl IcebergStatistics {
                 }
             }
 
-            let table_schema = get_table_schema(&table)?;
+            let puffin_ndvs = extract_puffin_ndvs(
+                table.metadata(),
+                &snapshot,
+                statistics.record_count,
+                statistics.has_delete_files,
+            );
             let mut tuple_leaf_ids = std::collections::HashSet::new();
             for f in table_schema.fields() {
                 if matches!(
@@ -287,6 +330,7 @@ impl IcebergStatistics {
                         &lower_bounds,
                         &upper_bounds,
                         &null_value_counts,
+                        &puffin_ndvs,
                         statistics.record_count,
                     )
                 } else {
@@ -305,7 +349,7 @@ impl IcebergStatistics {
             }
 
             statistics.computed_statistics = computed_statistics;
-            Ok(statistics)
+            Ok((statistics, file_index))
         };
 
         GlobalQueryRuntime::run("IcebergStatistics::parse_snapshot", fut).await
@@ -343,10 +387,11 @@ fn get_column_stats(
     lower: &HashMap<i32, Datum>,
     upper: &HashMap<i32, Datum>,
     null_counts: &HashMap<i32, u64>,
+    puffin_ndvs: &HashMap<i32, u64>,
     num_rows: u64,
 ) -> Option<BasicColumnStatistics> {
     let iceberg_col_id = field.column_id as i32;
-    column_statistics(
+    column_statistics_with_ndv(
         field.column_id,
         lower
             .get(&iceberg_col_id)
@@ -365,14 +410,10 @@ fn get_column_stats(
             .copied()
             .unwrap_or_default(),
         num_rows,
+        puffin_ndvs.get(&iceberg_col_id).map(|&v| v as f64),
     )
 }
 
-/// Iceberg supplies no NDV: only the row count and bounds constrain it. A discrete domain that is
-/// no larger than the rows is taken as densely filled, as surrogate keys, dates and small codes
-/// are, so its size is a point NDV. A sparser domain, such as of timestamps or random IDs, only
-/// leaves an upper.
-/// One-sided bounds are dropped; invalid statistics drop the column.
 fn column_statistics(
     column_id: ColumnId,
     min: Option<databend_common_statistics::Datum>,
@@ -380,6 +421,28 @@ fn column_statistics(
     null_count: u64,
     in_memory_size: u64,
     num_rows: u64,
+) -> Option<BasicColumnStatistics> {
+    column_statistics_with_ndv(
+        column_id,
+        min,
+        max,
+        null_count,
+        in_memory_size,
+        num_rows,
+        None,
+    )
+}
+
+/// Derives [`BasicColumnStatistics`] from Puffin NDV metadata (when present) or manifest bounds
+/// and compressed byte density. One-sided bounds are dropped; invalid statistics drop the column.
+fn column_statistics_with_ndv(
+    column_id: ColumnId,
+    min: Option<databend_common_statistics::Datum>,
+    max: Option<databend_common_statistics::Datum>,
+    null_count: u64,
+    in_memory_size: u64,
+    num_rows: u64,
+    explicit_ndv_point: Option<f64>,
 ) -> Option<BasicColumnStatistics> {
     let (min, max) = match (min, max) {
         (Some(min), Some(max)) => (Some(min), Some(max)),
@@ -390,11 +453,14 @@ fn column_statistics(
     };
     let domain = upper(None);
     let upper = upper(Some(num_rows));
-    let ndv = if domain <= upper {
-        NdvEstimate::exact(domain)
-    } else {
-        NdvEstimate::upper_bound(upper).bound(upper)
-    };
+    let non_null_rows = num_rows.saturating_sub(null_count);
+    let ndv = derive_column_ndv(
+        domain,
+        upper,
+        non_null_rows,
+        in_memory_size,
+        explicit_ndv_point,
+    );
     BasicColumnStatistics::new(min, max, null_count, in_memory_size, ndv, Some(num_rows))
         .inspect_err(|err| warn!("drop invalid iceberg statistics of column {column_id}: {err}"))
         .ok()
@@ -436,6 +502,8 @@ pub fn parse_datum(data: &Datum) -> Option<Scalar> {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_statistics::NdvEstimate;
+
     use super::*;
 
     #[test]
@@ -472,24 +540,25 @@ mod tests {
         assert!(replay.has_delete_files);
         assert_eq!(replay.column_statistics(7), Some(&column));
 
-        // Runtime NDV points are ignored; the reader reconstructs the NDV.
+        // Explicit NDV points (e.g. from Puffin sketches or manifest stride estimates) round-trip
+        // faithfully across engine_options so distributed nodes share identical statistics.
+        let expected_with_ndv = BasicColumnStatistics::new(
+            column.min().cloned(),
+            column.max().cloned(),
+            20,
+            800,
+            NdvEstimate::new(10.0, 50.0),
+            Some(100),
+        )
+        .unwrap();
         let mut with_ndv = stats;
-        with_ndv.computed_statistics.insert(
-            7,
-            BasicColumnStatistics::new(
-                column.min().cloned(),
-                column.max().cloned(),
-                20,
-                800,
-                NdvEstimate::new(10.0, 50.0),
-                Some(100),
-            )
-            .unwrap(),
-        );
+        with_ndv
+            .computed_statistics
+            .insert(7, expected_with_ndv.clone());
         let json = serde_json::to_string(&IcebergStatisticsWire::from(&with_ndv))?;
         let wire: IcebergStatisticsWire = serde_json::from_str(&json)?;
         let replay = IcebergStatistics::from(wire);
-        assert_eq!(replay.column_statistics(7), Some(&column));
+        assert_eq!(replay.column_statistics(7), Some(&expected_with_ndv));
         Ok(())
     }
 

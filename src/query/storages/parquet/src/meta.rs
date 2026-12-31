@@ -16,15 +16,20 @@ use std::borrow::Cow;
 use std::intrinsics::unlikely;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::FullParquetMeta;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableField;
+use databend_common_storage::parquet::decode_metadata_from_bytes;
 use databend_common_storage::read_metadata_async;
+use databend_storages_common_cache::CacheFill;
+use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_cache::kinds;
 use opendal::Operator;
@@ -35,6 +40,8 @@ use parquet::schema::types::SchemaDescriptor;
 use parquet::schema::types::Type as ParquetType;
 use parquet::schema::types::TypePtr;
 
+use crate::parquet_reader::chunk_cache::ParquetChunkCache;
+use crate::parquet_reader::chunk_cache::SMALL_PARQUET_INLINE_BYTES;
 use crate::statistics::collect_row_group_stats;
 
 pub async fn read_metadata_async_cached(
@@ -43,22 +50,68 @@ pub async fn read_metadata_async_cached(
     file_size: Option<u64>,
     dedup_key: &str,
 ) -> Result<Arc<ParquetMetaData>> {
+    let (meta, _) =
+        read_metadata_and_inline_bytes_cached(path, operator, file_size, dedup_key, false).await?;
+    Ok(meta)
+}
+
+/// Loads [`ParquetMetaData`] and, when `inline_small_file` is enabled and `file_size` fits within
+/// [`SMALL_PARQUET_INLINE_BYTES`], fetches the whole small file in a single read so column chunks
+/// do not issue a second serial storage round-trip.
+pub async fn read_metadata_and_inline_bytes_cached(
+    path: &str,
+    operator: &Operator,
+    file_size: Option<u64>,
+    dedup_key: &str,
+    inline_small_file: bool,
+) -> Result<(Arc<ParquetMetaData>, Option<Bytes>)> {
     let info = operator.info();
     // Memory storage supplies no ETag, MD5, or mtime for `dedup_key`, and its bytes are already
     // in memory, so skip footer caching to avoid stale metadata after equal-sized overwrites.
     if info.scheme() == opendal::Scheme::Memory.into_static() {
-        return Ok(Arc::new(
-            read_metadata_async(path, operator, file_size).await?,
+        return Ok((
+            Arc::new(read_metadata_async(path, operator, file_size).await?),
+            None,
         ));
     }
+
     let location = format!("{dedup_key}:{}/{}/{}", info.name(), info.root(), path);
+    let cache = CacheManager::instance().cache::<kinds::parquet::Meta>();
+
+    if inline_small_file
+        && let Some(size) = file_size
+        && size > 0
+        && size <= SMALL_PARQUET_INLINE_BYTES
+    {
+        let disk = DiskCachedStorage::new(operator.clone());
+        let bytes = if disk.uses_disk(CacheKind::of::<kinds::column::Data>(), CacheFill::ReadWrite)
+        {
+            disk.read(
+                CacheKind::of::<kinds::column::Data>(),
+                path,
+                Some(0..size),
+                CacheFill::ReadWrite,
+            )
+            .await?
+        } else {
+            ParquetChunkCache::global()
+                .read_small_file(operator, path, size, true)
+                .await?
+        };
+        if let Some(hit) = cache.lookup(&location) {
+            return Ok((Arc::clone(&hit), Some(bytes)));
+        }
+        let parsed = Arc::new(decode_metadata_from_bytes(path, &bytes)?);
+        let filled = cache.fill(&location, parsed);
+        return Ok((Arc::clone(&filled), Some(bytes)));
+    }
+
     let reader = ParquetMetaReader {
         operator: operator.clone(),
         prefix_len: location.len() - path.len(),
     };
-    let cache = CacheManager::instance().cache::<kinds::parquet::Meta>();
     let meta = cache.get(&reader, (location, file_size)).await?;
-    Ok(Arc::clone(&meta))
+    Ok((Arc::clone(&meta), None))
 }
 
 #[async_backtrace::framed]

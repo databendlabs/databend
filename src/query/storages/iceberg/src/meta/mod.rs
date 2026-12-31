@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod cache;
+pub(crate) mod ndv;
 pub(crate) mod schema;
 pub(crate) mod statistics;
 pub(crate) mod wire;

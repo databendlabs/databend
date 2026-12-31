@@ -41,6 +41,7 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
 
+use crate::parquet_part::ParquetFileStats;
 use crate::read_schema::ParquetReadSchema;
 use crate::read_schema::ParquetSchemaResolver;
 use crate::statistics::convert_column_statistics;
@@ -127,6 +128,51 @@ impl RowGroupPruner {
             Some(runtime_filters) => runtime_filters.runtime_stats_pruner().await,
             None => Ok(None),
         }
+    }
+
+    /// Evaluates pushed-down range filters and join runtime filters against manifest-level
+    /// per-file bounds before fetching the file's Parquet footer from object storage.
+    pub(crate) fn should_keep_file(
+        &self,
+        file_stats: &ParquetFileStats,
+        runtime_pruner: Option<&RuntimeStatsPruner>,
+    ) -> bool {
+        if file_stats.num_rows == 0 {
+            return false;
+        }
+        let mut stats = StatisticsOfColumns::new();
+        for column in &self.columns {
+            let Some(bound) = file_stats
+                .columns
+                .iter()
+                .find(|b| b.field_id == column.field_id)
+            else {
+                continue;
+            };
+            let expected = DataType::from(&column.data_type);
+            if bound.min.as_ref().infer_data_type() != expected
+                || bound.max.as_ref().infer_data_type() != expected
+            {
+                continue;
+            }
+            stats.insert(
+                column.column_id,
+                ColumnStatistics::new(
+                    bound.min.clone(),
+                    bound.max.clone(),
+                    bound.null_count,
+                    0,
+                    None,
+                ),
+            );
+        }
+        self.filter.as_ref().is_none_or(|filter| {
+            filter.should_keep(
+                &RangeIndexInput::new(&stats, file_stats.num_rows, None),
+                None,
+            )
+        }) && !runtime_pruner
+            .is_some_and(|pruner| pruner.should_prune(Some(&stats), file_stats.num_rows as usize))
     }
 
     /// Whether each row group may have rows to read.
@@ -256,14 +302,21 @@ fn column_statistics(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
+    use databend_common_expression::Expr;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::DecimalSize;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::number::NumberScalar;
     use parquet::basic::Type as PhysicalType;
     use parquet::data_type::ByteArray;
     use parquet::file::statistics::ValueStatistics;
     use parquet::schema::parser::parse_message_type;
 
     use super::*;
+    use crate::parquet_part::ParquetFileColumnBounds;
 
     fn file_schema(message: &str) -> SchemaDescriptor {
         SchemaDescriptor::new(Arc::new(parse_message_type(message).unwrap()))
@@ -376,5 +429,92 @@ mod tests {
             fields_name: vec!["x".to_string()],
             fields_type: vec![number(NumberDataType::Int32)],
         }));
+    }
+
+    #[test]
+    fn test_should_keep_file_prunes_by_manifest_bounds() {
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "k",
+            TableDataType::Number(NumberDataType::Int64).wrap_nullable(),
+        )]));
+        let col_id = schema.field(0).column_id();
+        let i64_ty = DataType::Number(NumberDataType::Int64);
+        let expr = check_function(
+            None,
+            "gte",
+            &[],
+            vec![
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: "k".to_string(),
+                    data_type: DataType::Nullable(Box::new(i64_ty.clone())),
+                    display_name: "k".to_string(),
+                }),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int64(100)),
+                    data_type: i64_ty,
+                }),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let filter =
+            RangePrunerCreator::try_create(FunctionContext::default(), &schema, Some(&expr))
+                .unwrap();
+        let pruner = RowGroupPruner {
+            filter: Some(filter),
+            runtime_filters: None,
+            columns: vec![PruneColumn {
+                column_id: col_id,
+                field_id: 7,
+                data_type: TableDataType::Number(NumberDataType::Int64),
+            }],
+        };
+
+        let disjoint = ParquetFileStats {
+            num_rows: 1000,
+            columns: vec![ParquetFileColumnBounds {
+                field_id: 7,
+                min: Scalar::Number(NumberScalar::Int64(10)),
+                max: Scalar::Number(NumberScalar::Int64(80)),
+                null_count: 0,
+            }],
+        };
+        assert!(!pruner.should_keep_file(&disjoint, None));
+
+        let overlapping = ParquetFileStats {
+            num_rows: 1000,
+            columns: vec![ParquetFileColumnBounds {
+                field_id: 7,
+                min: Scalar::Number(NumberScalar::Int64(50)),
+                max: Scalar::Number(NumberScalar::Int64(150)),
+                null_count: 0,
+            }],
+        };
+        assert!(pruner.should_keep_file(&overlapping, None));
+
+        let empty = ParquetFileStats {
+            num_rows: 0,
+            columns: overlapping.columns.clone(),
+        };
+        assert!(!pruner.should_keep_file(&empty, None));
+
+        let missing_bounds = ParquetFileStats {
+            num_rows: 1000,
+            columns: vec![],
+        };
+        assert!(pruner.should_keep_file(&missing_bounds, None));
+
+        let mismatched_type = ParquetFileStats {
+            num_rows: 1000,
+            columns: vec![ParquetFileColumnBounds {
+                field_id: 7,
+                min: Scalar::String("10".into()),
+                max: Scalar::String("80".into()),
+                null_count: 0,
+            }],
+        };
+        assert!(pruner.should_keep_file(&mismatched_type, None));
     }
 }

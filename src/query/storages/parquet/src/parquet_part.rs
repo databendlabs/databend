@@ -28,6 +28,7 @@ use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
 
 use crate::partition::ParquetRowGroupPart;
 
@@ -90,6 +91,20 @@ impl ParquetPart {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug, Clone)]
+pub struct ParquetFileColumnBounds {
+    pub field_id: i32,
+    pub min: Scalar,
+    pub max: Scalar,
+    pub null_count: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug, Clone)]
+pub struct ParquetFileStats {
+    pub num_rows: u64,
+    pub columns: Vec<ParquetFileColumnBounds>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug, Clone)]
 pub struct ParquetFilePart {
     pub file: String,
     pub compressed_size: u64,
@@ -111,6 +126,11 @@ pub struct ParquetFilePart {
     // silently NULL-filled (e.g. identity-partition source columns in this file's partition spec).
     #[serde(default)]
     pub non_null_fill_ids: Vec<i32>,
+
+    // Optional file-level min/max/null bounds (e.g. from Iceberg manifests) enabling range and
+    // join runtime-filter pruning before fetching the Parquet footer from object storage.
+    #[serde(default)]
+    pub file_stats: Option<ParquetFileStats>,
 }
 
 impl ParquetFilePart {
@@ -224,6 +244,7 @@ fn collect_small_file_parts(
                     bucket_option: None,
                     meta,
                     non_null_fill_ids: Vec::new(),
+                    file_stats: None,
                 })
                 .collect::<Vec<_>>();
 
@@ -266,6 +287,7 @@ fn collect_file_parts(
                     bucket_option: Some((bucket, bucket_num)),
                     meta: meta.clone(),
                     non_null_fill_ids: Vec::new(),
+                    file_stats: None,
                 })) as Box<dyn PartInfo>));
 
             stats.partitions_scanned += 1;
@@ -309,6 +331,7 @@ fn collect_whole_file_parts(
                 bucket_option: None,
                 meta,
                 non_null_fill_ids: Vec::new(),
+                file_stats: None,
             })) as Box<dyn PartInfo>));
     }
     stats.is_exact = false;
@@ -390,6 +413,7 @@ mod tests {
             bucket_option,
             meta: ParquetFileMeta::default(),
             non_null_fill_ids: Vec::new(),
+            file_stats: None,
         }
     }
 
