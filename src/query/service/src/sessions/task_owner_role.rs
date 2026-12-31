@@ -176,6 +176,20 @@ fn decode_role_name(encoded: &str) -> Result<String> {
         })
 }
 
+/// Only a configured user may carry a task owner role context: it has all privileges, so running
+/// as the owner role only takes privileges away.
+pub fn check_task_owner_role_caller(user_name: &str) -> Result<()> {
+    if UserApiProvider::instance()
+        .get_configured_user(user_name)
+        .is_none()
+    {
+        return Err(ErrorCode::PermissionDenied(format!(
+            "User '{user_name}' is not allowed to run tasks with the privileges of their owner role"
+        )));
+    }
+    Ok(())
+}
+
 /// Runs the session with the privileges of the owner role of a cloud task, for the service that
 /// runs cloud tasks. Only a configured user may send an owner role: it has all privileges, so
 /// running as the owner role only takes privileges away.
@@ -186,15 +200,7 @@ fn decode_role_name(encoded: &str) -> Result<String> {
 /// roles available to the session, and the current role.
 pub async fn run_as_task_owner_role(session: &Session, owner: &TaskOwnerRole) -> Result<()> {
     let user = session.get_current_user()?;
-    if UserApiProvider::instance()
-        .get_configured_user(&user.name)
-        .is_none()
-    {
-        return Err(ErrorCode::PermissionDenied(format!(
-            "User '{}' is not allowed to run tasks with the privileges of their owner role",
-            user.name
-        )));
-    }
+    check_task_owner_role_caller(&user.name)?;
     owner
         .apply_to_session(session, task_owner_role_user(&user))
         .await?;

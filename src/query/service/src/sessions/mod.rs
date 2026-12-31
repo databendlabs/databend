@@ -52,6 +52,7 @@ pub use session_mgr_status::SessionManagerStatus;
 pub use session_privilege_mgr::SessionPrivilegeManager;
 pub use session_status::SessionStatus;
 pub use task_owner_role::TaskOwnerRole;
+pub use task_owner_role::check_task_owner_role_caller;
 pub use task_owner_role::run_as_task_owner_role;
 
 /// Prefix for server-generated internal session ids exposed by `system.processes.id`.

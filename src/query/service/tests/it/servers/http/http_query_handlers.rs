@@ -2819,16 +2819,79 @@ async fn test_task_owner_role_execution() -> anyhow::Result<()> {
         assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
     }
 
-    // An obsolete binding is still well formed: follow-ups do not authorize a new statement.
+    // An obsolete binding is still well formed: follow-ups and session maintenance do not
+    // authorize a new statement for a configured user.
     let stale = Some(("r1", Some("2001-01-01T00:00:00Z".to_string())));
     let page = request(sql(""), stale.clone())
         .do_request_raw(Method::GET, page_uri)
         .await?;
     assert_eq!(page.status(), StatusCode::OK);
-    let resp = request(sql(""), stale)
+    let resp = request(sql(""), stale.clone())
         .do_request_raw(Method::POST, kill_uri)
         .await?;
     assert_eq!(resp.status(), StatusCode::OK);
+    let heartbeat = request(serde_json::json!({ "node_to_queries": {} }), stale.clone())
+        .do_request_raw(Method::POST, "/v1/session/heartbeat")
+        .await?;
+    assert_eq!(heartbeat.status(), StatusCode::OK);
+    let logout = request(serde_json::json!({}), stale)
+        .do_request_raw(Method::POST, "/v1/session/logout")
+        .await?;
+    assert_eq!(logout.status(), StatusCode::OK);
+
+    // Non-configured users are rejected with 403 on polling and session maintenance too.
+    let mut u1_req = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select sleep(1) from numbers(10)",
+        "pagination": { "wait_time_secs": 0 },
+    }))
+    .with_basic_auth("u1", "p1");
+    let (u1_status, u1_resp, _) = u1_req.fetch_begin().await?;
+    assert_eq!(u1_status, StatusCode::OK);
+    let u1_page_uri = u1_resp.next_uri.as_deref().expect("u1 next page");
+    let u1_kill_uri = u1_resp.kill_uri.as_deref().expect("u1 kill uri");
+    let u1_final_uri = u1_resp.final_uri.as_deref().expect("u1 final uri");
+
+    for (method, uri, body) in [
+        (Method::GET, u1_page_uri, serde_json::json!({})),
+        (Method::POST, u1_kill_uri, serde_json::json!({})),
+        (Method::POST, u1_final_uri, serde_json::json!({})),
+        (
+            Method::GET,
+            "/v1/query/no_such_query_id",
+            serde_json::json!({}),
+        ),
+        (
+            Method::POST,
+            "/v1/session/heartbeat",
+            serde_json::json!({ "node_to_queries": {} }),
+        ),
+        (Method::POST, "/v1/session/logout", serde_json::json!({})),
+    ] {
+        let resp = request(body, owner_r1.clone())
+            .with_basic_auth("u1", "p1")
+            .do_request_raw(method, uri)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        let resp_body = resp.into_body().into_string().await?;
+        let resp_body: serde_json::Value = serde_json::from_str(&resp_body)?;
+        assert_eq!(
+            resp_body["error"]["code"],
+            ErrorCode::PERMISSION_DENIED,
+            "{uri}: {resp_body}"
+        );
+    }
+
+    // Without owner headers, u1 can still clean up its own query.
+    let u1_killed = TestHttpQueryRequest::new(serde_json::json!({}))
+        .with_basic_auth("u1", "p1")
+        .do_request_raw(Method::POST, u1_kill_uri)
+        .await?;
+    assert_eq!(u1_killed.status(), StatusCode::OK);
+    let u1_final = TestHttpQueryRequest::new(serde_json::json!({}))
+        .with_basic_auth("u1", "p1")
+        .do_request_raw(Method::POST, u1_final_uri)
+        .await?;
+    assert_eq!(u1_final.status(), StatusCode::OK);
 
     Ok(())
 }

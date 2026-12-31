@@ -89,6 +89,7 @@ use crate::servers::login_history::LoginHistory;
 use crate::sessions::Session;
 use crate::sessions::SessionManager;
 use crate::sessions::TaskOwnerRole;
+use crate::sessions::check_task_owner_role_caller;
 use crate::sessions::run_as_task_owner_role;
 const USER_AGENT: &str = "User-Agent";
 const TRACE_PARENT: &str = "traceparent";
@@ -420,22 +421,28 @@ impl<E> HTTPSessionEndpoint<E> {
         };
         let is_bound_query = bound_query.is_some();
         let (user_name, authenticated_query) = if let Some(query) = bound_query {
-            // Check header syntax only. Polling must not reauthorize the task owner.
-            TaskOwnerRole::from_headers(req.headers())?;
+            login_history.user_name = query.user_name.clone();
+            // Check header syntax and caller eligibility only. Polling must not reauthorize
+            // the task owner.
+            if TaskOwnerRole::from_headers(req.headers())?.is_some() {
+                check_task_owner_role_caller(&query.user_name)?;
+            }
             // Repeating the submission credential grants access to this query
             // even if the credential has since expired or changed.
             session.set_current_tenant(query.owner_tenant.clone())?;
-            login_history.user_name = query.user_name.clone();
             (query.user_name.clone(), Some(query))
         } else {
             let user_name = self.auth_manager.auth(&mut session, &credential).await?;
             login_history.user_name = user_name.clone();
             if let Some(owner) = TaskOwnerRole::from_headers(req.headers())? {
-                // Polling reads the result of a submitted query and runs no new statement.
-                if !matches!(
+                // Polling and session maintenance run no new statement, so skip owner-role
+                // authorization while still rejecting non-configured callers.
+                if matches!(
                     self.endpoint_kind,
                     EndpointKind::PollQuery | EndpointKind::HeartBeat | EndpointKind::Logout
                 ) {
+                    check_task_owner_role_caller(&user_name)?;
+                } else {
                     run_as_task_owner_role(&session, &owner).await?;
                 }
             }
