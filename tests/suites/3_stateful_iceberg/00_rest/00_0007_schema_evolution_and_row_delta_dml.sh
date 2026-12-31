@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validate Apache Iceberg schema evolution (ALTER TABLE ADD / RENAME / DROP COLUMN),
 # full-table atomic replacement (INSERT OVERWRITE, TRUNCATE TABLE), and v2 Merge-on-Read
-# RowDelta mutations (DELETE, UPDATE, MERGE INTO) including chained MOR position deletes,
+# RowDelta mutations (DELETE, UPDATE, MERGE INTO) including chained Merge-on-Read position deletes,
 # cross-catalog FUSE -> Iceberg MERGE, and historical snapshot time-travel isolation.
 
 set -euo pipefail
@@ -104,7 +104,7 @@ EOF
 snap_before_dml=$(printf "USE CATALOG iceberg_rest;\nSELECT snapshot_id FROM iceberg_snapshot('%s', 't_dml') ORDER BY committed_at DESC, snapshot_id DESC LIMIT 1;\n" "$db" | bendsql_connect_root)
 
 # Chained DELETEs on the SAME Parquet file verify physical 0-based file position tracking
-# across pre-existing MOR DeleteFilter selections + Prewhere pushdown.
+# across pre-existing Merge-on-Read DeleteFilter selections + Prewhere pushdown.
 run "DELETE FROM ${db}.t_dml WHERE region = 'BR' AND id IN (1, 4);"
 run "DELETE FROM ${db}.t_dml WHERE region = 'BR' AND id = 7;"
 run "DELETE FROM ${db}.t_dml WHERE id = 999999;"

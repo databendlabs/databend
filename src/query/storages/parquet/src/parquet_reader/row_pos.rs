@@ -14,7 +14,8 @@
 
 //! Streaming 0-based file-global row-offset tracker for Parquet `_row_id` generation.
 //!
-//! Tracks exact row offsets across row groups, MOR position/equality delete selections, and
+//! Tracks exact row offsets across row groups, Merge-on-Read position/equality delete selections,
+//! and
 //! Prewhere predicate selections in `O(selected_runs)` time via `RoaringTreemap::insert_range`.
 
 use parquet::arrow::arrow_reader::RowSelection;

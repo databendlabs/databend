@@ -363,7 +363,7 @@ SELECT id, region, note, amount FROM t_dml_evolve;
 5 AR NULL 500
 6 BR new 600
 
-# Chained MOR DELETE + UPDATE + MERGE INTO
+# Chained Merge-on-Read DELETE + UPDATE + MERGE INTO
 query I
 DELETE FROM t_dml_evolve WHERE id = 1;
 ----
