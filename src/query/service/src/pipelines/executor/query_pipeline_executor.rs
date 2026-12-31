@@ -27,6 +27,7 @@ use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::LimitMemGuard;
 use databend_common_base::runtime::PerfEvent;
 use databend_common_base::runtime::Runtime;
+use databend_common_base::runtime::Thread;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_base::runtime::defer;
@@ -235,6 +236,12 @@ impl QueryPipelineExecutor {
                         graph: executor.graph.clone(),
                     },
                 );
+
+                // The caller may hold a channel lock that the graph's pending futures take
+                // when they are dropped, so the last reference must go to another thread.
+                if let Some(executor) = Arc::into_inner(executor) {
+                    Thread::named_spawn(Some("DropExecutor".to_string()), move || drop(executor));
+                }
 
                 Ok(())
             }
@@ -565,6 +572,7 @@ impl Drop for QueryPipelineExecutor {
 mod tests {
     use std::any::Any;
     use std::sync::Arc;
+    use std::sync::mpsc;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -573,12 +581,17 @@ mod tests {
     use databend_common_exception::ErrorCode;
     use databend_common_exception::Result;
     use databend_common_pipeline::core::Event;
+    use databend_common_pipeline::core::ExecutionInfo;
     use databend_common_pipeline::core::Pipe;
     use databend_common_pipeline::core::PipeItem;
     use databend_common_pipeline::core::Pipeline;
     use databend_common_pipeline::core::Processor;
     use databend_common_pipeline::core::ProcessorPtr;
+    use databend_common_pipeline::core::SyncTaskHandle;
+    use databend_common_pipeline::core::SyncTaskSet;
+    use databend_common_pipeline::core::basic_callback;
     use databend_common_pipeline::core::check_interrupt;
+    use parking_lot::Mutex;
     use petgraph::graph::NodeIndex;
 
     use super::QueryPipelineExecutor;
@@ -681,6 +694,78 @@ mod tests {
         Ok(())
     }
 
+    /// `try_send` wakes the receiver while it holds the channel's listener lock, and the
+    /// pending `recv` future takes the same lock when it is dropped. The waker must not
+    /// destroy the graph on that thread, even if it holds the last executor reference.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_waker_with_last_reference_does_not_drop_graph_inline() -> anyhow::Result<()> {
+        let _fixture = TestFixture::setup().await?;
+        let timeout = Duration::from_secs(10);
+
+        let (data_tx, data_rx) = async_channel::unbounded::<()>();
+        let (drop_started_tx, drop_started_rx) = mpsc::channel();
+        let (resume_drop_tx, resume_drop_rx) = mpsc::channel::<()>();
+        let resume_drop_rx = Mutex::new(resume_drop_rx);
+
+        let mut pipeline = Pipeline::create();
+        let tasks = SyncTaskSet::new(0, pipeline.get_waker());
+        pipeline.add_pipe(Pipe::create(0, 0, vec![PipeItem::create(
+            ProcessorPtr::create(Box::new(PendingRecvProcessor {
+                tasks,
+                receiver: data_rx,
+                handle: None,
+            })),
+            vec![],
+            vec![],
+        )]));
+        pipeline.set_max_threads(1);
+        pipeline.set_on_finished(basic_callback(move |_: &ExecutionInfo| {
+            let _ = drop_started_tx.send(std::thread::current().id());
+            let _ = resume_drop_rx.lock().recv_timeout(timeout);
+            Ok(())
+        }));
+        let executor =
+            QueryPipelineExecutor::create(pipeline, test_settings("test-waker-last-reference"))?;
+        executor.init(executor.graph.clone())?;
+
+        // Pause the waker after it upgrades its weak reference, then release ours.
+        let tasks_queue = executor.global_tasks_queue.clone();
+        let tasks_guard = tasks_queue.lock_workers_tasks_for_test();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let sender = data_tx.clone();
+        Thread::spawn(move || {
+            let sent = sender.try_send(()).is_ok();
+            let _ = sent_tx.send((std::thread::current().id(), sent));
+        });
+        let deadline = Instant::now() + timeout;
+        while Arc::strong_count(&executor) != 2 {
+            assert!(Instant::now() < deadline, "waker did not run");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(executor);
+        drop(tasks_guard);
+
+        // The queued wake-up owns the graph, so the queue must be released before the
+        // executor drops its fields. The on_finished callback holds the drop until then.
+        let drop_thread = drop_started_rx.recv_timeout(timeout)?;
+        drop(tasks_queue);
+        resume_drop_tx.send(())?;
+
+        let (send_thread, sent) = sent_rx
+            .recv_timeout(timeout)
+            .expect("sender deadlocked while dropping the executor in its waker");
+        assert!(sent);
+        assert_ne!(send_thread, drop_thread);
+
+        // The graph owns the only receiver, so its drop closes the channel.
+        let deadline = Instant::now() + timeout;
+        while !data_tx.is_closed() {
+            assert!(Instant::now() < deadline, "graph was not dropped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
     fn create_test_executor(
         query_id: &str,
         fail_in_process: bool,
@@ -695,14 +780,42 @@ mod tests {
             vec![],
         )]));
         pipeline.set_max_threads(1);
-        let settings = ExecutorSettings {
+        QueryPipelineExecutor::create(pipeline, test_settings(query_id))
+    }
+
+    fn test_settings(query_id: &str) -> ExecutorSettings {
+        ExecutorSettings {
             query_id: Arc::new(query_id.to_string()),
             max_threads: 1,
             max_execute_time_in_seconds: Default::default(),
             executor_node_id: String::new(),
             perf_event_groups: vec![],
-        };
-        QueryPipelineExecutor::create(pipeline, settings)
+        }
+    }
+
+    struct PendingRecvProcessor {
+        tasks: SyncTaskSet,
+        receiver: async_channel::Receiver<()>,
+        handle: Option<SyncTaskHandle<'static, bool>>,
+    }
+
+    impl Processor for PendingRecvProcessor {
+        fn name(&self) -> String {
+            "PendingRecvProcessor".to_string()
+        }
+
+        fn as_any(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn event(&mut self) -> Result<Event> {
+            let receiver = self.receiver.clone();
+            self.handle = Some(self.tasks.spawn(
+                NodeIndex::new(0),
+                Box::pin(async move { receiver.recv().await.is_ok() }),
+            ));
+            Ok(Event::NeedData)
+        }
     }
 
     struct FailingProcessor {
