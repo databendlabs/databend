@@ -47,7 +47,9 @@ use iceberg::spec::Type;
 
 use super::file_stats::IcebergDataFileMeta;
 use super::predicate::PredicateBuilder;
-use crate::meta::cache::peek_snapshot_file_index;
+use crate::meta::cache::load_snapshot_statistics;
+use crate::meta::cache::peek_snapshot_manifest_index;
+use crate::meta::manifest_index::SnapshotManifestIndex;
 
 #[fastrace::trace]
 #[async_backtrace::framed]
@@ -77,6 +79,37 @@ pub(crate) async fn plan_read_partitions(
             ErrorCode::TableSchemaMismatch(format!("Iceberg snapshot schema: {error}"))
         })?
         .unwrap_or_else(|| current_schema.clone());
+
+    if snapshot.is_none() && snapshot_id.is_none() {
+        return Ok((
+            PartStatistics::new_exact(0, 0, 0, 0),
+            Partitions::create(PartitionsShuffleKind::Mod, Vec::new()),
+        ));
+    }
+
+    if snapshot_schema.schema_id() == current_schema.schema_id() {
+        let cached_index = match peek_snapshot_manifest_index(table, snapshot_id) {
+            Some(idx) => Some(idx),
+            None => {
+                // Ensure the 32-way concurrent single-flight snapshot statistics & manifest index
+                // loader has populated the cache once instead of re-downloading Avro manifests via
+                // uncached `table.scan().plan_files()`.
+                let _ = load_snapshot_statistics(table, snapshot_id).await;
+                peek_snapshot_manifest_index(table, snapshot_id)
+            }
+        };
+        if let Some(manifest_index) = cached_index
+            && manifest_index.can_direct_plan()
+        {
+            return manifest_index.plan_partitions(
+                metadata,
+                table_schema,
+                ctx.get_function_context()?,
+                push_downs.as_ref(),
+                rowgroup_hint_bytes,
+            );
+        }
+    }
 
     let mut select_fields_opt = None;
     let mut filter_predicate_opt = None;
@@ -128,17 +161,21 @@ pub(crate) async fn plan_read_partitions(
         let mut read_rows = 0usize;
         let mut read_bytes = 0usize;
         let total_files = tasks.len();
-        let file_index = peek_snapshot_file_index(&table, snapshot_id);
-        let per_task_identity_ids =
-            resolve_tasks_identity_source_ids(&table, snapshot_id, &tasks, file_index.as_deref())
-                .await?;
+        let manifest_index = peek_snapshot_manifest_index(&table, snapshot_id);
+        let per_task_identity_ids = resolve_tasks_identity_source_ids(
+            &table,
+            snapshot_id,
+            &tasks,
+            manifest_index.as_deref(),
+        )
+        .await?;
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(total_files);
         for (task, non_null_fill_ids) in tasks.into_iter().zip(per_task_identity_ids) {
             read_rows += task.record_count.unwrap_or_default() as usize;
             read_bytes += task.length as usize;
-            let file_stats = file_index
+            let file_stats = manifest_index
                 .as_ref()
-                .and_then(|idx| idx.get(&task.data_file_path))
+                .and_then(|idx| idx.get_meta(&task.data_file_path))
                 .and_then(IcebergDataFileMeta::to_parquet_file_stats);
             convert_file_scan_task(
                 task,
@@ -159,7 +196,7 @@ pub(crate) async fn plan_read_partitions(
     GlobalQueryRuntime::run("IcebergTable::plan_read_partitions", plan_fut).await
 }
 
-fn spec_identity_source_ids(spec: &PartitionSpec) -> Vec<i32> {
+pub(crate) fn spec_identity_source_ids(spec: &PartitionSpec) -> Vec<i32> {
     let mut ids: Vec<i32> = spec
         .fields()
         .iter()
@@ -244,7 +281,7 @@ async fn resolve_tasks_identity_source_ids(
     table: &iceberg::table::Table,
     snapshot_id: Option<i64>,
     tasks: &[iceberg::scan::FileScanTask],
-    file_index: Option<&HashMap<String, IcebergDataFileMeta>>,
+    manifest_index: Option<&SnapshotManifestIndex>,
 ) -> Result<Vec<Vec<i32>>> {
     if tasks.is_empty() {
         return Ok(Vec::new());
@@ -265,8 +302,8 @@ async fn resolve_tasks_identity_source_ids(
     let mut resolved: Vec<Option<Vec<i32>>> = tasks
         .iter()
         .map(|task| {
-            file_index
-                .and_then(|idx| idx.get(&task.data_file_path))
+            manifest_index
+                .and_then(|idx| idx.get_meta(&task.data_file_path))
                 .and_then(|meta| spec_ids_map.get(&meta.partition_spec_id).cloned())
                 .or_else(|| infer_task_identity_source_ids(metadata, &spec_ids_map, task))
         })
@@ -326,6 +363,46 @@ async fn resolve_tasks_identity_source_ids(
         .collect())
 }
 
+pub(crate) fn append_parquet_file_parts(
+    path: &str,
+    length: u64,
+    rowgroup_hint_bytes: u64,
+    non_null_fill_ids: Vec<i32>,
+    file_stats: Option<ParquetFileStats>,
+    deletes: Vec<DeleteTask>,
+    out: &mut Vec<PartInfoPtr>,
+) {
+    let bucket_num = if length > rowgroup_hint_bytes {
+        length.div_ceil(rowgroup_hint_bytes) as usize
+    } else {
+        1
+    };
+    let dedup_key = format!("{path}_{length}");
+
+    for bucket in 0..bucket_num {
+        let bucket_option = (bucket_num > 1).then_some((bucket, bucket_num));
+        let file_part = ParquetFilePart {
+            file: path.to_string(),
+            compressed_size: length,
+            estimated_uncompressed_size: length.saturating_mul(5),
+            dedup_key: dedup_key.clone(),
+            bucket_option,
+            meta: Default::default(),
+            non_null_fill_ids: non_null_fill_ids.clone(),
+            file_stats: file_stats.clone(),
+        };
+        let part: Box<dyn PartInfo> = if deletes.is_empty() {
+            Box::new(ParquetPart::File(file_part))
+        } else {
+            Box::new(ParquetPart::FileWithDeletes {
+                inner: file_part,
+                deletes: deletes.clone(),
+            })
+        };
+        out.push(Arc::new(part));
+    }
+}
+
 pub(crate) fn convert_file_scan_task(
     task: iceberg::scan::FileScanTask,
     rowgroup_hint_bytes: u64,
@@ -333,8 +410,8 @@ pub(crate) fn convert_file_scan_task(
     file_stats: Option<ParquetFileStats>,
     out: &mut Vec<PartInfoPtr>,
 ) {
-    match task.data_file_format {
-        DataFileFormat::Orc => {
+    match task.data_file_path.as_str() {
+        _ if task.data_file_format == DataFileFormat::Orc => {
             let part = SingleFilePartition {
                 path: task.data_file_path,
                 size: task.length as usize,
@@ -343,13 +420,7 @@ pub(crate) fn convert_file_scan_task(
             };
             out.push(Arc::new(Box::new(part) as Box<dyn PartInfo>));
         }
-        DataFileFormat::Parquet => {
-            let bucket_num = if task.length > rowgroup_hint_bytes {
-                task.length.div_ceil(rowgroup_hint_bytes) as usize
-            } else {
-                1
-            };
-            let dedup_key = format!("{}_{}", task.data_file_path, task.length);
+        _ if task.data_file_format == DataFileFormat::Parquet => {
             let deletes: Vec<DeleteTask> = task
                 .deletes
                 .iter()
@@ -366,31 +437,20 @@ pub(crate) fn convert_file_scan_task(
                     })
                 })
                 .collect();
-
-            for bucket in 0..bucket_num {
-                let bucket_option = (bucket_num > 1).then_some((bucket, bucket_num));
-                let file_part = ParquetFilePart {
-                    file: task.data_file_path.clone(),
-                    compressed_size: task.length,
-                    estimated_uncompressed_size: task.length.saturating_mul(5),
-                    dedup_key: dedup_key.clone(),
-                    bucket_option,
-                    meta: Default::default(),
-                    non_null_fill_ids: non_null_fill_ids.clone(),
-                    file_stats: file_stats.clone(),
-                };
-                let part: Box<dyn PartInfo> = if deletes.is_empty() {
-                    Box::new(ParquetPart::File(file_part))
-                } else {
-                    Box::new(ParquetPart::FileWithDeletes {
-                        inner: file_part,
-                        deletes: deletes.clone(),
-                    })
-                };
-                out.push(Arc::new(part));
-            }
+            append_parquet_file_parts(
+                &task.data_file_path,
+                task.length,
+                rowgroup_hint_bytes,
+                non_null_fill_ids,
+                file_stats,
+                deletes,
+                out,
+            );
         }
-        other => unimplemented!("Unsupported Iceberg data file format: {other:?}"),
+        _ => unimplemented!(
+            "Unsupported Iceberg data file format: {:?}",
+            task.data_file_format
+        ),
     }
 }
 

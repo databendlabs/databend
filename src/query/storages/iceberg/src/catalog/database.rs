@@ -42,7 +42,6 @@ use super::mutable_catalog::IcebergMutableCatalog;
 use crate::IcebergTable;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
-use crate::meta::cache::record_cached_table;
 use crate::meta::cache::table_cache_key;
 use crate::meta::cache::try_iceberg_table_cache_reader;
 use crate::meta::schema::build_table_creation_option;
@@ -93,7 +92,6 @@ impl Database for IcebergDatabase {
         if let Some(reader) = try_iceberg_table_cache_reader(catalog.clone(), info.clone()) {
             let cache_key = table_cache_key(&info, self.name(), table_name);
             let table = reader.read(&cache_key).await.map(|v| v.table())?;
-            record_cached_table(&info, self.name(), table_name);
             return Ok(table);
         }
         let table =

@@ -25,9 +25,31 @@ use crate::plans::MaterializedCTE;
 use crate::plans::MaterializedCTERef;
 use crate::plans::RelOperator;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CseMode {
+    /// Materialize any eligible duplicate scan / cross-join subtree (`>= 2` occurrences).
+    Full,
+    /// Out-of-the-box adaptive mode: materialize only when `>= 3` occurrences each feed a
+    /// directly filtered `Aggregate` branch (`Filter` -> `EvalScalar`* -> `Aggregate`), so
+    /// multi-bucket KPI/TPC-DS fact scans share one union-filtered scan without buffering
+    /// unfiltered self-joins.
+    AdaptiveMultiAggregate,
+}
+
+const ADAPTIVE_MIN_OCCURRENCES: usize = 3;
+
+#[cfg(test)]
 pub fn analyze_common_subexpression(
     s_expr: &SExpr,
     metadata: &mut Metadata,
+) -> Result<(Vec<SExprReplacement>, Vec<SExpr>)> {
+    analyze_common_subexpression_with_mode(s_expr, metadata, CseMode::Full)
+}
+
+pub fn analyze_common_subexpression_with_mode(
+    s_expr: &SExpr,
+    metadata: &mut Metadata,
+    mode: CseMode,
 ) -> Result<(Vec<SExprReplacement>, Vec<SExpr>)> {
     // Skip CSE optimization if the expression contains recursive CTE
     if contains_recursive_cte(s_expr) {
@@ -44,7 +66,9 @@ pub fn analyze_common_subexpression(
     let mut selected_paths = vec![];
     for exprs in &expr_groups {
         process_candidate_expressions(
+            s_expr,
             exprs,
+            mode,
             metadata,
             &mut replacements,
             &mut materialized_ctes,
@@ -55,22 +79,29 @@ pub fn analyze_common_subexpression(
 }
 
 fn process_candidate_expressions(
+    root: &SExpr,
     candidates: &[(Vec<usize>, SExpr)],
+    mode: CseMode,
     metadata: &mut Metadata,
     replacements: &mut Vec<SExprReplacement>,
     materialized_ctes: &mut Vec<SExpr>,
     selected_paths: &mut Vec<Vec<usize>>,
 ) -> Result<()> {
+    let min_occurrences = match mode {
+        CseMode::Full => 2,
+        CseMode::AdaptiveMultiAggregate => ADAPTIVE_MIN_OCCURRENCES,
+    };
     let candidates = candidates
         .iter()
         .filter(|(path, _)| {
             !selected_paths
                 .iter()
                 .any(|selected| paths_overlap(path, selected))
+                && (mode == CseMode::Full || is_filtered_aggregate_branch(root, path))
         })
         .cloned()
         .collect::<Vec<_>>();
-    if candidates.len() < 2 {
+    if candidates.len() < min_occurrences {
         return Ok(());
     }
 
@@ -138,6 +169,42 @@ fn refresh_scan_ids(s_expr: &SExpr, metadata: &mut Metadata) -> Result<SExpr> {
 
 fn paths_overlap(lhs: &[usize], rhs: &[usize]) -> bool {
     lhs.starts_with(rhs) || rhs.starts_with(lhs)
+}
+
+/// Returns true iff `path` sits beneath an `Aggregate` ancestor via unary `Filter` /
+/// `EvalScalar` operators only, with at least one `Filter` between the candidate and
+/// `Aggregate` so `CTEFilterPushdownOptimizer` can push the union of branch filters into
+/// the shared scan.
+fn is_filtered_aggregate_branch(root: &SExpr, path: &[usize]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut ancestors = Vec::with_capacity(path.len());
+    let mut cur = root;
+    for &idx in path {
+        ancestors.push(cur);
+        let Ok(child) = cur.child(idx) else {
+            return false;
+        };
+        cur = child;
+    }
+
+    let mut saw_filter = false;
+    for ancestor in ancestors.into_iter().rev() {
+        match ancestor.plan() {
+            RelOperator::Filter(_) => {
+                saw_filter = true;
+            }
+            RelOperator::EvalScalar(_) => {}
+            RelOperator::Aggregate(_) => {
+                return saw_filter;
+            }
+            _ => {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn contains_recursive_cte(expr: &SExpr) -> bool {
@@ -306,5 +373,131 @@ mod tests {
                 .iter()
                 .all(|cte| matches!(cte.child(0).unwrap().plan(), RelOperator::Scan(_)))
         );
+    }
+
+    fn fake_iceberg_table(table_name: &str, snapshot_id: Option<&str>) -> Arc<dyn Table> {
+        let mut engine_options = std::collections::BTreeMap::new();
+        if let Some(snap) = snapshot_id {
+            engine_options.insert("iceberg.snapshot_id".to_string(), snap.to_string());
+        }
+        Arc::new(FakeTable {
+            table_info: TableInfo {
+                ident: TableIdent::new(0, 0),
+                desc: format!("demo.{table_name}"),
+                name: table_name.to_string(),
+                meta: TableMeta {
+                    schema: Arc::new(TableSchema::new(vec![TableField::new(
+                        "a",
+                        TableDataType::Number(NumberDataType::UInt64),
+                    )])),
+                    engine: "ICEBERG".to_string(),
+                    engine_options,
+                    ..Default::default()
+                },
+                catalog_info: Arc::new(CatalogInfo::default()),
+                db_type: DatabaseType::NormalDB,
+            },
+        })
+    }
+
+    #[test]
+    fn test_analyze_cse_supports_external_iceberg_and_isolates_time_travel_snapshots() {
+        let mut metadata = Metadata::default();
+        let ice_cur_a = add_table(&mut metadata, fake_iceberg_table("store_sales", None));
+        let ice_cur_b = add_table(&mut metadata, fake_iceberg_table("store_sales", None));
+        let same_snap_root = cross_join_expr(
+            scan_expr(&metadata, ice_cur_a),
+            scan_expr(&metadata, ice_cur_b),
+        );
+        let (replacements, ctes) =
+            analyze_common_subexpression(&same_snap_root, &mut metadata).unwrap();
+        assert_eq!(replacements.len(), 2);
+        assert_eq!(ctes.len(), 1);
+
+        // Distinct `iceberg.snapshot_id` time-travel targets must NEVER merge into one CTE.
+        let mut tt_metadata = Metadata::default();
+        let ice_s1 = add_table(
+            &mut tt_metadata,
+            fake_iceberg_table("store_sales", Some("101")),
+        );
+        let ice_s2 = add_table(
+            &mut tt_metadata,
+            fake_iceberg_table("store_sales", Some("102")),
+        );
+        let diff_snap_root = cross_join_expr(
+            scan_expr(&tt_metadata, ice_s1),
+            scan_expr(&tt_metadata, ice_s2),
+        );
+        let (tt_replacements, tt_ctes) =
+            analyze_common_subexpression(&diff_snap_root, &mut tt_metadata).unwrap();
+        assert!(tt_replacements.is_empty());
+        assert!(tt_ctes.is_empty());
+    }
+
+    #[test]
+    fn test_adaptive_multi_aggregate_cse_fuses_three_filtered_aggregates_and_skips_self_joins() {
+        use crate::plans::Aggregate;
+        use crate::plans::Filter;
+
+        let filtered_agg_branch = |metadata: &Metadata, table_idx: usize| -> SExpr {
+            let scan = scan_expr(metadata, table_idx);
+            let filtered = SExpr::create_unary(
+                Arc::new(RelOperator::Filter(Filter { predicates: vec![] })),
+                Arc::new(scan),
+            );
+            SExpr::create_unary(
+                Arc::new(RelOperator::Aggregate(Aggregate::default())),
+                Arc::new(filtered),
+            )
+        };
+
+        // 3 filtered aggregate branches on an Iceberg fact table fuse under AdaptiveMultiAggregate.
+        let mut metadata = Metadata::default();
+        let b1 = add_table(&mut metadata, fake_iceberg_table("fact_sales", None));
+        let b2 = add_table(&mut metadata, fake_iceberg_table("fact_sales", None));
+        let b3 = add_table(&mut metadata, fake_iceberg_table("fact_sales", None));
+        let tree_3way = cross_join_expr(
+            cross_join_expr(
+                filtered_agg_branch(&metadata, b1),
+                filtered_agg_branch(&metadata, b2),
+            ),
+            filtered_agg_branch(&metadata, b3),
+        );
+        let (replacements, ctes) = analyze_common_subexpression_with_mode(
+            &tree_3way,
+            &mut metadata,
+            CseMode::AdaptiveMultiAggregate,
+        )
+        .unwrap();
+        assert_eq!(replacements.len(), 3);
+        assert_eq!(ctes.len(), 1);
+
+        // 3-way unaggregated self-join (e.g. TPC-H Q21 shape) must NOT materialize a CTE in adaptive mode.
+        let mut sj_metadata = Metadata::default();
+        let l1 = add_table(&mut sj_metadata, fake_fuse_table(7, "lineitem"));
+        let l2 = add_table(&mut sj_metadata, fake_fuse_table(7, "lineitem"));
+        let l3 = add_table(&mut sj_metadata, fake_fuse_table(7, "lineitem"));
+        let inner_join = |lhs: SExpr, rhs: SExpr| {
+            SExpr::create_binary(
+                Arc::new(RelOperator::Join(Join {
+                    join_type: JoinType::Inner,
+                    ..Default::default()
+                })),
+                Arc::new(lhs),
+                Arc::new(rhs),
+            )
+        };
+        let self_join_root = inner_join(
+            inner_join(scan_expr(&sj_metadata, l1), scan_expr(&sj_metadata, l2)),
+            scan_expr(&sj_metadata, l3),
+        );
+        let (sj_replacements, sj_ctes) = analyze_common_subexpression_with_mode(
+            &self_join_root,
+            &mut sj_metadata,
+            CseMode::AdaptiveMultiAggregate,
+        )
+        .unwrap();
+        assert!(sj_replacements.is_empty());
+        assert!(sj_ctes.is_empty());
     }
 }

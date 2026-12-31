@@ -33,10 +33,16 @@ use databend_common_expression::Column;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::Expr;
+use databend_common_expression::FunctionCall;
+use databend_common_expression::FunctionID;
 use databend_common_expression::Scalar;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::decimal::DecimalDataType;
+use databend_common_expression::types::decimal::DecimalSize;
 use databend_common_functions::local::LocalFunction;
 use databend_common_functions::local_fn;
 use databend_common_storage::read_metadata_async;
@@ -358,9 +364,7 @@ impl RowGroupReader {
             });
 
             let mut positional_deletes = Vec::new();
-            let mut equality_predicates = Vec::new();
-            let mut equality_fields: BTreeMap<i32, (TableField, arrow_schema::Field)> =
-                BTreeMap::new();
+            let mut equality_clauses = Vec::new();
 
             for result in try_join_all(futures).await? {
                 match result {
@@ -368,18 +372,15 @@ impl RowGroupReader {
                         positional_deletes.extend_from_slice(&positions);
                     }
                     DeleteResult::Equality(Some(clause)) => {
-                        equality_predicates.push(clause.predicate);
-                        for field in clause.fields {
-                            equality_fields
-                                .entry(field.id)
-                                .or_insert((field.table_field, field.arrow_field));
-                        }
+                        equality_clauses.push(clause);
                     }
                     DeleteResult::Equality(None) => {}
                 }
             }
 
             let row_selection = build_deletes_row_selection(num_rows, positional_deletes);
+            let (equality_predicates, equality_fields) =
+                unify_equality_delete_clauses(equality_clauses)?;
             let Some(equality_expr) = balanced_bool_tree(equality_predicates, local_fn!("and"))?
             else {
                 return Ok(DeleteFilter {
@@ -903,6 +904,175 @@ fn equality_delete_column_match(
     local_fn!("is_true").call(vec![eq])
 }
 
+/// Widens two Iceberg primitive equality-delete column types when a column underwent schema
+/// promotion (`Int32 -> Int64`, `Float32 -> Float64`, `Decimal(p1, s) -> Decimal(p2, s)`) and
+/// was later dropped from `table_schema`, so multiple delete files referencing the same dropped
+/// `field_id` agree on a single lossless synthetic read field and expression type.
+fn widen_equality_delete_type(lhs: &TableDataType, rhs: &TableDataType) -> Option<TableDataType> {
+    let lhs_inner = lhs.remove_nullable();
+    let rhs_inner = rhs.remove_nullable();
+    if lhs_inner == rhs_inner {
+        return Some(lhs_inner.wrap_nullable());
+    }
+    let widened = match (&lhs_inner, &rhs_inner) {
+        (TableDataType::Number(a), TableDataType::Number(b)) => {
+            let signed_rank = |n: &NumberDataType| match n {
+                NumberDataType::Int8 => Some(1u8),
+                NumberDataType::Int16 => Some(2),
+                NumberDataType::Int32 => Some(3),
+                NumberDataType::Int64 => Some(4),
+                _ => None,
+            };
+            let unsigned_rank = |n: &NumberDataType| match n {
+                NumberDataType::UInt8 => Some(1u8),
+                NumberDataType::UInt16 => Some(2),
+                NumberDataType::UInt32 => Some(3),
+                NumberDataType::UInt64 => Some(4),
+                _ => None,
+            };
+            let float_rank = |n: &NumberDataType| match n {
+                NumberDataType::Float32 => Some(1u8),
+                NumberDataType::Float64 => Some(2),
+                _ => None,
+            };
+            if let (Some(ra), Some(rb)) = (signed_rank(a), signed_rank(b)) {
+                TableDataType::Number(if ra >= rb { *a } else { *b })
+            } else if let (Some(ra), Some(rb)) = (unsigned_rank(a), unsigned_rank(b)) {
+                TableDataType::Number(if ra >= rb { *a } else { *b })
+            } else if let (Some(ra), Some(rb)) = (float_rank(a), float_rank(b)) {
+                TableDataType::Number(if ra >= rb { *a } else { *b })
+            } else {
+                return None;
+            }
+        }
+        (TableDataType::Decimal(da), TableDataType::Decimal(db))
+            if da.size().scale() == db.size().scale() =>
+        {
+            let precision = da.size().precision().max(db.size().precision());
+            let size = DecimalSize::new(precision, da.size().scale()).ok()?;
+            TableDataType::Decimal(DecimalDataType::from(size))
+        }
+        _ => return None,
+    };
+    Some(widened.wrap_nullable())
+}
+
+fn rewrite_equality_predicate_types(
+    expr: Expr<String>,
+    widened_types: &HashMap<String, DataType>,
+) -> Result<Expr<String>> {
+    match expr {
+        Expr::ColumnRef(mut col) => {
+            if let Some(target_ty) = widened_types.get(&col.id)
+                && &col.data_type != target_ty
+            {
+                col.data_type = target_ty.clone();
+            }
+            Ok(Expr::ColumnRef(col))
+        }
+        Expr::FunctionCall(call) => {
+            let had_narrow_col = call.args.iter().any(|arg| {
+                matches!(
+                    arg,
+                    Expr::ColumnRef(col)
+                        if widened_types
+                            .get(&col.id)
+                            .is_some_and(|target| target != &col.data_type)
+                )
+            });
+            let args = call
+                .args
+                .into_iter()
+                .map(|arg| rewrite_equality_predicate_types(arg, widened_types))
+                .collect::<Result<Vec<_>>>()?;
+            let func_name = match call.id.as_ref() {
+                FunctionID::Builtin { name, .. } | FunctionID::Factory { name, .. } => {
+                    name.as_str()
+                }
+            };
+            if had_narrow_col && func_name == "eq" && args.len() == 2 {
+                local_fn!("eq").call(args)
+            } else if had_narrow_col && func_name == "is_not_null" && args.len() == 1 {
+                local_fn!("is_not_null").call(args)
+            } else {
+                Ok(Expr::FunctionCall(FunctionCall { args, ..call }))
+            }
+        }
+        Expr::Cast(mut cast_expr) => {
+            cast_expr.expr = Box::new(rewrite_equality_predicate_types(
+                *cast_expr.expr,
+                widened_types,
+            )?);
+            Ok(Expr::Cast(cast_expr))
+        }
+        other => Ok(other),
+    }
+}
+
+fn unify_equality_delete_clauses(
+    clauses: Vec<EqualityDeleteClause>,
+) -> Result<(
+    Vec<Expr<String>>,
+    BTreeMap<i32, (TableField, arrow_schema::Field)>,
+)> {
+    let mut equality_fields: BTreeMap<i32, (TableField, arrow_schema::Field)> = BTreeMap::new();
+    let mut widened_expr_types: HashMap<String, DataType> = HashMap::new();
+    let mut needs_rewrite = false;
+
+    for clause in &clauses {
+        for field in &clause.fields {
+            match equality_fields.get_mut(&field.id) {
+                None => {
+                    equality_fields.insert(
+                        field.id,
+                        (field.table_field.clone(), field.arrow_field.clone()),
+                    );
+                }
+                Some((existing_table_field, existing_arrow_field)) => {
+                    if existing_table_field.data_type() != field.table_field.data_type() {
+                        let widened = widen_equality_delete_type(
+                            existing_table_field.data_type(),
+                            field.table_field.data_type(),
+                        )
+                        .ok_or_else(|| {
+                            ErrorCode::StorageOther(format!(
+                                "Incompatible Iceberg equality delete types for field id {}: {:?} vs {:?}",
+                                field.id,
+                                existing_table_field.data_type(),
+                                field.table_field.data_type()
+                            ))
+                        })?;
+                        needs_rewrite = true;
+                        let col_name = eq_delete_col_name(field.id);
+                        let new_table_field =
+                            TableField::new_from_column_id(&col_name, widened, field.id as u32);
+                        let new_arrow_field = arrow_schema::Field::from(&new_table_field)
+                            .with_metadata(HashMap::from([(
+                                PARQUET_FIELD_ID_META_KEY.to_string(),
+                                field.id.to_string(),
+                            )]));
+                        widened_expr_types
+                            .insert(col_name, DataType::from(new_table_field.data_type()));
+                        *existing_table_field = new_table_field;
+                        *existing_arrow_field = new_arrow_field;
+                    }
+                }
+            }
+        }
+    }
+
+    let predicates = if needs_rewrite {
+        clauses
+            .into_iter()
+            .map(|clause| rewrite_equality_predicate_types(clause.predicate, &widened_expr_types))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        clauses.into_iter().map(|c| c.predicate).collect()
+    };
+
+    Ok((predicates, equality_fields))
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::Int32Array;
@@ -1401,5 +1571,105 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_unify_equality_delete_clauses_widens_promoted_dropped_field() {
+        // Column 1 (`k`) is currently Int64; column 2 was promoted Int32 -> Int64 and then
+        // dropped from `table_schema`. Two equality-delete files (pre-promotion Int32 and
+        // post-promotion Int64) apply to the same data file.
+        let current_schema = TableSchema::new_from_column_ids(
+            vec![TableField::new_from_column_id(
+                "k",
+                TableDataType::Number(NumberDataType::Int64),
+                1,
+            )],
+            Default::default(),
+            3,
+        );
+
+        let mk_field = |name: &str, dt: arrow_schema::DataType, id: i32| {
+            arrow_schema::Field::new(name, dt, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+
+        let batch_old = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                mk_field("k", arrow_schema::DataType::Int32, 1),
+                mk_field("dropped", arrow_schema::DataType::Int32, 2),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(10)])),
+                Arc::new(Int32Array::from(vec![Some(20)])),
+            ],
+        )
+        .unwrap();
+        let mut rows_old = Vec::new();
+        let fields_old = collect_equality_delete_rows(
+            &current_schema,
+            &[1, 2],
+            "del_old.parquet",
+            &batch_old,
+            &mut rows_old,
+        )
+        .unwrap();
+        let clause_old = EqualityDeleteClause {
+            predicate: build_equality_delete_filter(rows_old).unwrap(),
+            fields: fields_old,
+        };
+
+        let big_val = 3_000_000_000_i64;
+        let batch_new = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                mk_field("k", arrow_schema::DataType::Int64, 1),
+                mk_field("dropped", arrow_schema::DataType::Int64, 2),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(10), Some(11)])),
+                Arc::new(Int64Array::from(vec![Some(big_val), None])),
+            ],
+        )
+        .unwrap();
+        let mut rows_new = Vec::new();
+        let fields_new = collect_equality_delete_rows(
+            &current_schema,
+            &[1, 2],
+            "del_new.parquet",
+            &batch_new,
+            &mut rows_new,
+        )
+        .unwrap();
+        let clause_new = EqualityDeleteClause {
+            predicate: build_equality_delete_filter(rows_new).unwrap(),
+            fields: fields_new,
+        };
+
+        let (predicates, unified_map) =
+            unify_equality_delete_clauses(vec![clause_old, clause_new]).unwrap();
+        let unified_fields: Vec<EqualityDeleteField> = unified_map
+            .into_iter()
+            .map(|(id, (table_field, arrow_field))| EqualityDeleteField {
+                id,
+                table_field,
+                arrow_field,
+            })
+            .collect();
+        assert_eq!(
+            unified_fields[1].table_field.data_type(),
+            &TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int64)))
+        );
+
+        let combined = balanced_bool_tree(predicates, local_fn!("and"))
+            .unwrap()
+            .unwrap();
+        let block = DataBlock::new_from_columns(vec![
+            Int64Type::from_opt_data(vec![Some(10), Some(10), Some(11), Some(10)]),
+            Int64Type::from_opt_data(vec![Some(20), Some(big_val), None, Some(99)]),
+        ]);
+        assert_eq!(eval_filter(&unified_fields, &combined, &block), vec![
+            false, false, false, true
+        ]);
     }
 }

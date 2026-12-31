@@ -67,7 +67,16 @@ impl RowGroupRead {
         let builder = &self.reader.policy_builders[self.policy as usize];
         let projection = match &self.stage {
             ReadStage::Delete(predicate) => Some(predicate.projection()),
-            ReadStage::Filter => builder.filter_projection(),
+            ReadStage::Filter => {
+                if self
+                    .reader
+                    .should_coalesce_filter_and_output_fetch(self.row_group.has_page_locations())
+                {
+                    Some(&self.reader.all_read_projection)
+                } else {
+                    builder.filter_projection()
+                }
+            }
             ReadStage::Output(_) => Some(builder.output_projection()),
         };
         match projection {
@@ -96,8 +105,14 @@ impl RowGroupRead {
             }
             ReadStage::Filter => {
                 match builder.filter(&self.row_group, &mut self.selection, sorter)? {
-                    Some(prefetched) => ReadStage::Output(Some(prefetched)),
-                    None => return Ok(ReadTurn::Skip),
+                    Some(prefetched) => {
+                        self.reader.record_filter_row_group_outcome(false);
+                        ReadStage::Output(Some(prefetched))
+                    }
+                    None => {
+                        self.reader.record_filter_row_group_outcome(true);
+                        return Ok(ReadTurn::Skip);
+                    }
                 }
             }
             ReadStage::Output(prefetched) => {

@@ -37,8 +37,10 @@ use iceberg::transaction::Transaction;
 
 use super::rolling_writer::IcebergDataFileMeta;
 use crate::IcebergTable;
+use crate::catalog::credential::with_refreshing_credentials;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
+use crate::meta::cache::refresh_cached_table;
 
 /// Coordinator commit sink that gathers serialized [`DataFile`] descriptors from all writer
 /// lanes/nodes and commits a single atomic `FastAppend` Iceberg snapshot.
@@ -93,9 +95,9 @@ pub(crate) async fn commit_fast_append(
     table: iceberg::table::Table,
     catalog: Arc<dyn iceberg::Catalog>,
     data_files: Vec<DataFile>,
-) -> Result<u64> {
+) -> Result<(u64, iceberg::table::Table)> {
     if data_files.is_empty() {
-        return Ok(0);
+        return Ok((0, table));
     }
     let insert_rows: u64 = data_files.iter().map(DataFile::record_count).sum();
     let table_uuid = table.metadata().uuid();
@@ -106,7 +108,7 @@ pub(crate) async fn commit_fast_append(
         .with_check_duplicate(false)
         .add_data_files(data_files);
 
-    action
+    let committed = action
         .apply(tx)
         .map_err(|e| ErrorCode::Internal(format!("Failed to apply transaction: {e:?}")))?
         .commit(catalog.as_ref())
@@ -114,7 +116,7 @@ pub(crate) async fn commit_fast_append(
         .map_err(|e| ErrorCode::Internal(format!("Failed to commit transaction: {e:?}")))?;
 
     invalidate_table_statistics(table_uuid);
-    Ok(insert_rows)
+    Ok((insert_rows, committed))
 }
 
 #[async_trait]
@@ -150,9 +152,30 @@ impl AsyncSink for IcebergCommitSink {
         // `GlobalQueryRuntime::run` aborts the spawned commit task if the awaiting future is
         // dropped (e.g. on query cancellation), preventing detached post-cancel snapshot commits.
         let insert_rows = GlobalQueryRuntime::run("IcebergCommitSink", async move {
-            let data_files = deserialize_data_files(&table, &data_files_json)?;
-            let rows = commit_fast_append(table, catalog, data_files).await?;
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            // Reload the latest authoritative snapshot from the catalog right before building
+            // the FastAppend transaction so sequential or concurrent INSERT statements never
+            // commit against a stale bind-time cached snapshot.
+            let latest_table =
+                IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
+            let data_files = deserialize_data_files(&latest_table, &data_files_json)?;
+            let (rows, committed) =
+                commit_fast_append(latest_table, catalog.clone(), data_files).await?;
+            match with_refreshing_credentials(catalog.clone(), committed).and_then(|tbl| {
+                IcebergTable::from_iceberg_table(
+                    catalog,
+                    catalog_info.clone(),
+                    &db_name,
+                    &table_name,
+                    tbl,
+                )
+            }) {
+                Ok(fresh_iceberg) => {
+                    refresh_cached_table(&catalog_info, &db_name, &table_name, fresh_iceberg);
+                }
+                Err(_) => {
+                    evict_table_cache(&catalog_info, &db_name, &table_name);
+                }
+            }
             Ok::<u64, ErrorCode>(rows)
         })
         .await?;
@@ -316,7 +339,8 @@ mod tests {
         assert_eq!(
             commit_fast_append(table.clone(), catalog, Vec::new())
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             0
         );
 

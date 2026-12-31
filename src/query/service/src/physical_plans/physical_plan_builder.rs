@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::PartStatistics;
@@ -58,6 +59,11 @@ pub struct PhysicalPlanBuilder {
     /// Scan IDs that can use the post-pruning block metadata exchange if their finalized
     /// physical-plan fragment runs on all executors.
     pub distributed_fuse_pruning_scans: HashSet<usize>,
+    /// Pre-fetched `(pruned_columns, Result<(PartStatistics, Partitions)>)` queues keyed by
+    /// `scan_id` so multi-table star/snowflake joins load and prune snapshots/manifests in
+    /// parallel while `build_table_scan` consumes them in deterministic tree-walk order.
+    pub(crate) prefetched_scans:
+        HashMap<usize, VecDeque<(ColumnSet, Result<(PartStatistics, Partitions)>)>>,
 }
 
 impl PhysicalPlanBuilder {
@@ -75,6 +81,7 @@ impl PhysicalPlanBuilder {
             build_depth: 0,
             in_recursive_cte: false,
             distributed_fuse_pruning_scans: HashSet::new(),
+            prefetched_scans: HashMap::new(),
         }
     }
 
@@ -102,6 +109,7 @@ impl PhysicalPlanBuilder {
         if is_root_build {
             self.ctx.clear_pruned_partitions_stats();
             self.distributed_fuse_pruning_scans.clear();
+            self.prefetched_scans.clear();
         }
 
         if !self.is_cte_required_columns_collected {
@@ -111,9 +119,16 @@ impl PhysicalPlanBuilder {
             self.is_cte_required_columns_collected = true;
         }
 
+        if is_root_build {
+            self.prefetch_multi_table_scans(s_expr, &required).await;
+        }
+
         self.build_depth += 1;
         let build_result = self.build_physical_plan(s_expr, required).await;
         self.build_depth -= 1;
+        if is_root_build {
+            self.prefetched_scans.clear();
+        }
 
         let mut plan = build_result?;
         if is_root_build {

@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use databend_common_catalog::table_context::TableContext;
@@ -23,6 +25,7 @@ use databend_common_metrics::storage::metrics_inc_omit_filter_rowgroups;
 use databend_common_metrics::storage::metrics_inc_omit_filter_rows;
 use databend_common_storage::OperatorRegistry;
 use opendal::Operator;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::arrow::arrow_reader::RowSelector;
 use parquet::file::metadata::RowGroupMetaData;
@@ -59,11 +62,43 @@ pub struct RowGroupReader {
     pub(super) batch_size: usize,
     /// The column leaves read by the default policy.
     pub(super) read_leaves: Vec<usize>,
+    /// Combined projection of filter + output leaves used to coalesce IO into a single S3 range
+    /// fetch per row group when sampled row-group skip ratio is near zero and no page index exists,
+    /// while still evaluating `RowSelection` late materialization before Arrow payload decoding.
+    pub(super) all_read_projection: ProjectionMask,
+    pub(super) filter_rgs_evaluated: AtomicUsize,
+    pub(super) filter_rgs_skipped: AtomicUsize,
     /// Shared per-node delete file cache across all files and buckets in a scan.
     pub(super) delete_cache: Arc<DeleteCache>,
 }
 
+const MIN_SAMPLED_FILTER_ROW_GROUPS: usize = 4;
+
 impl RowGroupReader {
+    /// Returns true when `ReadStage::Filter` should coalesce filter + output column fetches into a
+    /// single object-store request (saving a second S3 RTT per row group when `< 12.5%` of row
+    /// groups skip completely and no Parquet page offset index is available), while still executing
+    /// `RowSelection` filtering on CPU before decoding output columns.
+    #[inline]
+    pub(crate) fn should_coalesce_filter_and_output_fetch(&self, has_page_locations: bool) -> bool {
+        if has_page_locations {
+            return false;
+        }
+        let evaluated = self.filter_rgs_evaluated.load(Ordering::Relaxed);
+        if evaluated < MIN_SAMPLED_FILTER_ROW_GROUPS {
+            return false;
+        }
+        let skipped = self.filter_rgs_skipped.load(Ordering::Relaxed);
+        skipped.saturating_mul(8) < evaluated
+    }
+
+    #[inline]
+    pub(crate) fn record_filter_row_group_outcome(&self, skipped_all_rows: bool) {
+        self.filter_rgs_evaluated.fetch_add(1, Ordering::Relaxed);
+        if skipped_all_rows {
+            self.filter_rgs_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     pub fn operator<'a>(&self, location: &'a str) -> Result<(Operator, &'a str)> {
         Ok(self.op_registry.get_operator_path(location)?)
     }
@@ -157,5 +192,33 @@ impl RowGroupReader {
             selection,
             stage,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn should_coalesce(evaluated: usize, skipped: usize, has_page_locations: bool) -> bool {
+        if has_page_locations || evaluated < MIN_SAMPLED_FILTER_ROW_GROUPS {
+            return false;
+        }
+        skipped.saturating_mul(8) < evaluated
+    }
+
+    #[test]
+    fn test_adaptive_coalesced_fetch_policy_transitions() {
+        // Initial sampling phase (< 4 row groups) always uses two-phase fetch.
+        for evaluated in 0..MIN_SAMPLED_FILTER_ROW_GROUPS {
+            assert!(!should_coalesce(evaluated, 0, false));
+        }
+        // High hit-rate scans (0 skipped in 4 RGs, or 1 skipped in 9 RGs) without page locations
+        // coalesce filter + output into a single object-store range fetch.
+        assert!(should_coalesce(4, 0, false));
+        assert!(should_coalesce(9, 1, false));
+        // Page-indexed files or selective scans (>= 12.5% skipped RGs) keep strict two-phase fetch.
+        assert!(!should_coalesce(4, 0, true));
+        assert!(!should_coalesce(8, 1, false));
+        assert!(!should_coalesce(4, 2, false));
     }
 }

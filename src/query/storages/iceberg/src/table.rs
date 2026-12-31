@@ -169,14 +169,13 @@ impl IcebergTable {
         })
     }
 
-    #[async_backtrace::framed]
-    pub async fn try_create_from_iceberg_catalog(
+    pub(crate) fn from_iceberg_table(
         ctl: Arc<dyn iceberg::Catalog>,
         catalog_info: Arc<CatalogInfo>,
         database_name: &str,
         table_name: &str,
+        table: iceberg::table::Table,
     ) -> Result<IcebergTable> {
-        let table = Self::load_iceberg_table(ctl.clone(), database_name, table_name).await?;
         let table_schema = get_table_schema(&table)?;
         let engine_options = build_engine_options(&table, None)?;
 
@@ -203,6 +202,17 @@ impl IcebergTable {
         })
     }
 
+    #[async_backtrace::framed]
+    pub async fn try_create_from_iceberg_catalog(
+        ctl: Arc<dyn iceberg::Catalog>,
+        catalog_info: Arc<CatalogInfo>,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<IcebergTable> {
+        let table = Self::load_iceberg_table(ctl.clone(), database_name, table_name).await?;
+        Self::from_iceberg_table(ctl, catalog_info, database_name, table_name, table)
+    }
+
     fn target_snapshot(&self) -> Option<&iceberg::spec::Snapshot> {
         match self.snapshot_id {
             Some(id) => self.table.metadata().snapshot_by_id(id).map(Arc::as_ref),
@@ -219,6 +229,10 @@ impl Table for IcebergTable {
 
     fn distribution_level(&self) -> DistributionLevel {
         DistributionLevel::Cluster
+    }
+
+    fn support_prewhere(&self) -> bool {
+        !crate::read::pipeline::is_orc_table(&self.table)
     }
 
     fn get_table_info(&self) -> &TableInfo {
@@ -350,13 +364,6 @@ impl Table for IcebergTable {
 
     fn support_column_projection(&self) -> bool {
         true
-    }
-
-    // Iceberg manifests lack Parquet page-offset indexes; `ParquetReadOptions` couples
-    // `do_prewhere` with `prune_pages: true`, which splits single-pass `RowGroupPruner`
-    // coalesced S3 range reads into two serial round-trips.
-    fn support_prewhere(&self) -> bool {
-        false
     }
 
     fn support_distributed_insert(&self) -> bool {

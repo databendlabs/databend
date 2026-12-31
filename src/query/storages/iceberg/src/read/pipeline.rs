@@ -44,7 +44,7 @@ use crate::catalog::credential::build_iceberg_file_io;
 const ICEBERG_TABLE_FORMAT_OPT: &str = "write.format.default";
 const ICEBERG_TABLE_FORMAT_OPT_ORC: &str = "orc";
 
-fn is_orc_table(table: &iceberg::table::Table) -> bool {
+pub(crate) fn is_orc_table(table: &iceberg::table::Table) -> bool {
     table
         .metadata()
         .properties()

@@ -100,12 +100,8 @@ use super::builder::ensure_secure_catalog_option;
 use super::database::IcebergDatabase;
 use super::policy::StoragePolicyCatalog;
 use crate::IcebergTable;
-use crate::meta::cache::evict_database_cache;
 use crate::meta::cache::evict_table_cache;
-use crate::meta::cache::is_namespace_cached;
 use crate::meta::cache::lookup_fresh_cached_table;
-use crate::meta::cache::record_catalog_namespaces;
-use crate::meta::cache::record_namespace_cached;
 
 pub const ICEBERG_CATALOG: &str = "iceberg";
 
@@ -246,7 +242,6 @@ impl Catalog for IcebergMutableCatalog {
                     req.name_ident.name()
                 ))
             })?;
-        record_namespace_cached(&self.info, req.name_ident.name());
 
         Ok(CreateDatabaseReply {
             db_id: DatabaseId::new(0),
@@ -256,9 +251,6 @@ impl Catalog for IcebergMutableCatalog {
 
     #[async_backtrace::framed]
     async fn exists_database(&self, _tenant: &Tenant, db_name: &str) -> Result<bool> {
-        if is_namespace_cached(&self.info, db_name) {
-            return Ok(true);
-        }
         let db_names = self
             .iceberg_catalog()?
             .list_namespaces(None)
@@ -266,9 +258,7 @@ impl Catalog for IcebergMutableCatalog {
             .map_err(|err| {
                 ErrorCode::Internal(format!("Iceberg catalog load database failed: {err:?}"))
             })?;
-        let urls: Vec<String> = db_names.iter().map(|n| n.to_url_string()).collect();
-        record_catalog_namespaces(&self.info, urls.iter().map(String::as_str));
-        Ok(urls.iter().any(|name| name == db_name))
+        Ok(db_names.iter().any(|n| n.to_url_string() == db_name))
     }
 
     #[async_backtrace::framed]
@@ -279,7 +269,6 @@ impl Catalog for IcebergMutableCatalog {
                 .exists_database(req.name_ident.tenant(), req.name_ident.name())
                 .await?
         {
-            evict_database_cache(&self.info, req.name_ident.name());
             return Ok(DropDatabaseReply { db_id: 0 });
         }
 
@@ -293,7 +282,6 @@ impl Catalog for IcebergMutableCatalog {
                     req.name_ident.name()
                 ))
             })?;
-        evict_database_cache(&self.info, req.name_ident.name());
         Ok(DropDatabaseReply { db_id: 0 })
     }
 

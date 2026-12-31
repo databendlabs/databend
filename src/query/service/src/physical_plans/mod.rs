@@ -66,6 +66,7 @@ mod physical_window;
 mod physical_window_partition;
 mod runtime_filter;
 mod runtime_scan_filter;
+mod scan_prefetch;
 mod scan_read_hints;
 
 pub use databend_common_sql::executor::physical_plans::window::*;

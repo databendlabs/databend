@@ -369,9 +369,14 @@ impl<'a> ParquetReaderBuilder<'a> {
         read_leaves.extend(self.built_topk.iter().filter_map(|topk| topk.leaf_id));
         read_leaves.sort_unstable();
         read_leaves.dedup();
+        let all_read_projection =
+            ProjectionMask::leaves(&self.schema_desc, read_leaves.iter().copied());
 
         Ok(RowGroupReader {
             read_leaves,
+            all_read_projection,
+            filter_rgs_evaluated: std::sync::atomic::AtomicUsize::new(0),
+            filter_rgs_skipped: std::sync::atomic::AtomicUsize::new(0),
             ctx: self.ctx.clone(),
             op_registry: self.op_registry.clone(),
             batch_size,

@@ -30,6 +30,7 @@ databend-common-storages-parquet = { workspace = true }
 databend-common-users = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-storages-common-cache = { workspace = true }
+databend-storages-common-pruner = { workspace = true }
 databend-storages-common-stage = { workspace = true }
 databend-storages-common-table-meta = { workspace = true }
 educe = { workspace = true }

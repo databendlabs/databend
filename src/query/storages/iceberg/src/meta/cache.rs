@@ -24,18 +24,18 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
-use std::time::Instant;
 
 use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::CatalogInfo;
+use databend_common_meta_app::schema::CatalogOption;
+use databend_common_meta_app::schema::IcebergCatalogOption;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::IcebergTableCacheValue;
@@ -48,10 +48,10 @@ use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+use super::manifest_index::SnapshotManifestIndex;
 use super::statistics::IcebergStatistics;
 use crate::IcebergTable;
 use crate::catalog::credential::vended_credential_refresh_at;
-use crate::read::file_stats::IcebergDataFileMeta;
 use crate::read::file_stats::MAX_GLOBAL_FILE_INDEX_BYTES;
 
 const SNAPSHOT_STATS_CACHE_CAPACITY: usize = 4096;
@@ -66,38 +66,54 @@ pub struct IcebergTableLoader {
 
 pub type IcebergTableReader = TTLReader<IcebergTableLoader>;
 
-fn hash_json_canonical(val: &serde_json::Value, hasher: &mut impl std::hash::Hasher) {
+fn hash_sorted_props(props: &HashMap<String, String>, hasher: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
-    match val {
-        serde_json::Value::Null => 0u8.hash(hasher),
-        serde_json::Value::Bool(b) => {
+
+    props.len().hash(hasher);
+    let mut entries: Vec<_> = props.iter().collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+    for (k, v) in entries {
+        k.hash(hasher);
+        v.hash(hasher);
+    }
+}
+
+fn hash_catalog_option(option: &CatalogOption, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+
+    match option {
+        CatalogOption::Iceberg(iceberg_opt) => {
             1u8.hash(hasher);
-            b.hash(hasher);
-        }
-        serde_json::Value::Number(n) => {
-            2u8.hash(hasher);
-            n.to_string().hash(hasher);
-        }
-        serde_json::Value::String(s) => {
-            3u8.hash(hasher);
-            s.hash(hasher);
-        }
-        serde_json::Value::Array(arr) => {
-            4u8.hash(hasher);
-            arr.len().hash(hasher);
-            for item in arr {
-                hash_json_canonical(item, hasher);
+            match iceberg_opt {
+                IcebergCatalogOption::Rest(rest) => {
+                    1u8.hash(hasher);
+                    rest.uri.hash(hasher);
+                    rest.warehouse.hash(hasher);
+                    hash_sorted_props(&rest.props, hasher);
+                }
+                IcebergCatalogOption::Hms(hms) => {
+                    2u8.hash(hasher);
+                    hms.address.hash(hasher);
+                    hms.warehouse.hash(hasher);
+                    hash_sorted_props(&hms.props, hasher);
+                }
+                IcebergCatalogOption::Glue(glue) => {
+                    3u8.hash(hasher);
+                    glue.address.hash(hasher);
+                    glue.warehouse.hash(hasher);
+                    hash_sorted_props(&glue.props, hasher);
+                }
+                IcebergCatalogOption::Storage(storage) => {
+                    4u8.hash(hasher);
+                    storage.address.hash(hasher);
+                    storage.table_bucket_arn.hash(hasher);
+                    hash_sorted_props(&storage.props, hasher);
+                }
             }
         }
-        serde_json::Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_unstable_by_key(|(k, _)| *k);
-            for (k, v) in entries {
-                k.hash(hasher);
-                hash_json_canonical(v, hasher);
-            }
+        other => {
+            0u8.hash(hasher);
+            format!("{other:?}").hash(hasher);
         }
     }
 }
@@ -115,9 +131,7 @@ pub(crate) fn catalog_cache_scope(info: &CatalogInfo) -> String {
     info.name_ident.tenant.hash(&mut hasher);
     info.name_ident.catalog_name.hash(&mut hasher);
     info.meta.created_on.timestamp_nanos_opt().hash(&mut hasher);
-    if let Ok(opt_val) = serde_json::to_value(&info.meta.catalog_option) {
-        hash_json_canonical(&opt_val, &mut hasher);
-    }
+    hash_catalog_option(&info.meta.catalog_option, &mut hasher);
     format!(
         "{}:{}:{:016x}",
         info.name_ident.tenant,
@@ -197,6 +211,28 @@ pub(crate) fn evict_table_cache(info: &CatalogInfo, database_name: &str, table_n
     cache.evict(&key);
 }
 
+/// Atomically installs a freshly committed [`IcebergTable`] into `memory_cache_iceberg_table`
+/// and invalidates any cached snapshot statistics for its table UUID so subsequent `SELECT`
+/// and `INSERT` statements immediately observe the new snapshot without extra catalog RPCs.
+pub(crate) fn refresh_cached_table(
+    info: &CatalogInfo,
+    database_name: &str,
+    table_name: &str,
+    iceberg_table: IcebergTable,
+) {
+    invalidate_table_statistics(iceberg_table.iceberg_table().metadata().uuid());
+    let Some(manager) = GlobalInstance::try_get::<Arc<CacheManager>>() else {
+        return;
+    };
+    let cache = manager.cache::<kinds::iceberg::Table>();
+    let key = table_cache_key(info, database_name, table_name);
+    let credential_refresh_at = vended_credential_refresh_at(iceberg_table.iceberg_table());
+    cache.put(
+        &key,
+        IcebergTableCacheValue::new(Arc::new(iceberg_table), credential_refresh_at),
+    );
+}
+
 /// Fast non-network lookup for a non-expired cached [`IcebergTable`] in `memory_cache_iceberg_table`,
 /// avoiding per-table `list_namespaces` catalog RPCs on warm queries.
 pub(crate) fn lookup_fresh_cached_table(
@@ -211,81 +247,7 @@ pub(crate) fn lookup_fresh_cached_table(
     if entry.is_expired(&TABLE_CACHE_TTL) {
         return None;
     }
-    record_cached_table(info, database_name, table_name);
     Some(entry.table())
-}
-
-#[derive(Default)]
-struct NamespaceCacheState {
-    live_namespaces: HashMap<(String, String), Instant>,
-    cached_tables: HashMap<(String, String), HashSet<String>>,
-}
-
-static GLOBAL_NAMESPACE_CACHE: LazyLock<Mutex<NamespaceCacheState>> =
-    LazyLock::new(|| Mutex::new(NamespaceCacheState::default()));
-
-pub(crate) fn is_namespace_cached(info: &CatalogInfo, database_name: &str) -> bool {
-    let key = (catalog_cache_scope(info), database_name.to_string());
-    let mut guard = GLOBAL_NAMESPACE_CACHE.lock();
-    let Some(&loaded_at) = guard.live_namespaces.get(&key) else {
-        return false;
-    };
-    if Instant::now() <= loaded_at + TABLE_CACHE_TTL {
-        true
-    } else {
-        guard.live_namespaces.remove(&key);
-        false
-    }
-}
-
-pub(crate) fn record_namespace_cached(info: &CatalogInfo, database_name: &str) {
-    GLOBAL_NAMESPACE_CACHE.lock().live_namespaces.insert(
-        (catalog_cache_scope(info), database_name.to_string()),
-        Instant::now(),
-    );
-}
-
-pub(crate) fn record_catalog_namespaces<'a>(
-    info: &CatalogInfo,
-    databases: impl IntoIterator<Item = &'a str>,
-) {
-    let scope = catalog_cache_scope(info);
-    let now = Instant::now();
-    let mut guard = GLOBAL_NAMESPACE_CACHE.lock();
-    guard.live_namespaces.retain(|(cat, _), _| cat != &scope);
-    for db in databases {
-        guard
-            .live_namespaces
-            .insert((scope.clone(), db.to_string()), now);
-    }
-}
-
-pub(crate) fn record_cached_table(info: &CatalogInfo, database_name: &str, table_name: &str) {
-    let scope = catalog_cache_scope(info);
-    let mut guard = GLOBAL_NAMESPACE_CACHE.lock();
-    guard
-        .live_namespaces
-        .insert((scope.clone(), database_name.to_string()), Instant::now());
-    guard
-        .cached_tables
-        .entry((scope, database_name.to_string()))
-        .or_default()
-        .insert(table_name.to_string());
-}
-
-pub(crate) fn evict_database_cache(info: &CatalogInfo, database_name: &str) {
-    let scope = catalog_cache_scope(info);
-    let tables = {
-        let mut guard = GLOBAL_NAMESPACE_CACHE.lock();
-        let key = (scope, database_name.to_string());
-        guard.live_namespaces.remove(&key);
-        guard.cached_tables.remove(&key)
-    };
-    if let Some(tables) = tables {
-        for table_name in tables {
-            evict_table_cache(info, database_name, &table_name);
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -299,7 +261,7 @@ type StatsCell = Arc<OnceCell<Arc<IcebergStatistics>>>;
 
 struct SnapshotCacheInner {
     entries: LruCache<SnapshotStatsKey, StatsCell>,
-    file_indexes: LruCache<SnapshotStatsKey, (usize, Arc<HashMap<String, IcebergDataFileMeta>>)>,
+    manifest_indexes: LruCache<SnapshotStatsKey, (usize, Arc<SnapshotManifestIndex>)>,
     total_file_index_bytes: usize,
     max_file_index_bytes: usize,
 }
@@ -318,7 +280,7 @@ impl SnapshotStatisticsCache {
         Self {
             inner: Mutex::new(SnapshotCacheInner {
                 entries: LruCache::new(cap),
-                file_indexes: LruCache::unbounded(),
+                manifest_indexes: LruCache::unbounded(),
                 total_file_index_bytes: 0,
                 max_file_index_bytes,
             }),
@@ -332,22 +294,20 @@ impl SnapshotStatisticsCache {
         }
         let cell = Arc::new(OnceCell::new());
         if let Some((evicted_key, _)) = guard.entries.push(key, cell.clone())
-            && let Some((bytes, _)) = guard.file_indexes.pop(&evicted_key)
+            && let Some((bytes, _)) = guard.manifest_indexes.pop(&evicted_key)
         {
             guard.total_file_index_bytes = guard.total_file_index_bytes.saturating_sub(bytes);
         }
         cell
     }
 
-    fn record_file_index(
+    fn record_manifest_index(
         &self,
         key: SnapshotStatsKey,
-        index: Arc<HashMap<String, IcebergDataFileMeta>>,
+        index: Arc<SnapshotManifestIndex>,
         bytes: usize,
     ) {
-        if bytes == 0 {
-            return;
-        }
+        let bytes = bytes.max(1);
         let mut guard = self.inner.lock();
         if bytes > guard.max_file_index_bytes {
             return;
@@ -355,11 +315,11 @@ impl SnapshotStatisticsCache {
         if !guard.entries.contains(&key) {
             return;
         }
-        if let Some((prev_bytes, _)) = guard.file_indexes.pop(&key) {
+        if let Some((prev_bytes, _)) = guard.manifest_indexes.pop(&key) {
             guard.total_file_index_bytes = guard.total_file_index_bytes.saturating_sub(prev_bytes);
         }
         while guard.total_file_index_bytes + bytes > guard.max_file_index_bytes {
-            let Some((_, (evicted_bytes, _))) = guard.file_indexes.pop_lru() else {
+            let Some((_, (evicted_bytes, _))) = guard.manifest_indexes.pop_lru() else {
                 guard.total_file_index_bytes = 0;
                 break;
             };
@@ -367,16 +327,13 @@ impl SnapshotStatisticsCache {
                 guard.total_file_index_bytes.saturating_sub(evicted_bytes);
         }
         guard.total_file_index_bytes += bytes;
-        guard.file_indexes.put(key, (bytes, index));
+        guard.manifest_indexes.put(key, (bytes, index));
     }
 
-    fn peek_file_index(
-        &self,
-        key: SnapshotStatsKey,
-    ) -> Option<Arc<HashMap<String, IcebergDataFileMeta>>> {
+    fn peek_manifest_index(&self, key: SnapshotStatsKey) -> Option<Arc<SnapshotManifestIndex>> {
         self.inner
             .lock()
-            .file_indexes
+            .manifest_indexes
             .get(&key)
             .map(|(_, idx)| idx.clone())
     }
@@ -391,7 +348,7 @@ impl SnapshotStatisticsCache {
         let cell = Arc::new(OnceCell::new());
         let _ = cell.set(stats);
         if let Some((evicted_key, _)) = guard.entries.push(key, cell)
-            && let Some((bytes, _)) = guard.file_indexes.pop(&evicted_key)
+            && let Some((bytes, _)) = guard.manifest_indexes.pop(&evicted_key)
         {
             guard.total_file_index_bytes = guard.total_file_index_bytes.saturating_sub(bytes);
         }
@@ -406,7 +363,7 @@ impl SnapshotStatisticsCache {
             .collect();
         for key in keys {
             guard.entries.pop(&key);
-            if let Some((bytes, _)) = guard.file_indexes.pop(&key) {
+            if let Some((bytes, _)) = guard.manifest_indexes.pop(&key) {
                 guard.total_file_index_bytes = guard.total_file_index_bytes.saturating_sub(bytes);
             }
         }
@@ -452,11 +409,11 @@ pub(crate) async fn load_snapshot_statistics(
     let cell = GLOBAL_SNAPSHOT_STATS_CACHE.cell_for(key);
     let stats = cell
         .get_or_try_init(|| async {
-            let (parsed, file_index) =
-                IcebergStatistics::parse_snapshot_with_file_index(table, snapshot).await?;
+            let (parsed, manifest_index) =
+                IcebergStatistics::parse_snapshot_with_manifest_index(table, snapshot).await?;
             let stats = Arc::new(parsed);
-            if let Some((bytes, index)) = file_index {
-                GLOBAL_SNAPSHOT_STATS_CACHE.record_file_index(key, Arc::new(index), bytes);
+            if let Some((bytes, index)) = manifest_index {
+                GLOBAL_SNAPSHOT_STATS_CACHE.record_manifest_index(key, Arc::new(index), bytes);
             }
             Ok::<_, ErrorCode>(stats)
         })
@@ -464,18 +421,19 @@ pub(crate) async fn load_snapshot_statistics(
     Ok(stats.clone())
 }
 
-/// Non-blocking lookup of cached per-file manifest bounds populated during snapshot statistics loading.
-pub(crate) fn peek_snapshot_file_index(
+/// Non-blocking lookup of the cached [`SnapshotManifestIndex`] populated during snapshot
+/// statistics loading.
+pub(crate) fn peek_snapshot_manifest_index(
     table: &iceberg::table::Table,
     snapshot_id: Option<i64>,
-) -> Option<Arc<HashMap<String, IcebergDataFileMeta>>> {
+) -> Option<Arc<SnapshotManifestIndex>> {
     let snapshot = resolve_snapshot(table, snapshot_id).ok()??;
     let key = SnapshotStatsKey {
         table_uuid: table.metadata().uuid(),
         snapshot_id: snapshot.snapshot_id(),
         schema_id: table.metadata().current_schema_id(),
     };
-    GLOBAL_SNAPSHOT_STATS_CACHE.peek_file_index(key)
+    GLOBAL_SNAPSHOT_STATS_CACHE.peek_manifest_index(key)
 }
 
 /// Seeds the node-local snapshot statistics cache when statistics were already transported
@@ -615,10 +573,18 @@ mod tests {
         let budget_cache = SnapshotStatisticsCache::with_budgets(16, 100);
         budget_cache.seed(key_a1, Arc::new(IcebergStatistics::default()));
         budget_cache.seed(key_a2, Arc::new(IcebergStatistics::default()));
-        budget_cache.record_file_index(key_a1, Arc::new(HashMap::new()), 60);
-        budget_cache.record_file_index(key_a2, Arc::new(HashMap::new()), 60);
-        assert!(budget_cache.peek_file_index(key_a1).is_none());
-        assert!(budget_cache.peek_file_index(key_a2).is_some());
+        budget_cache.record_manifest_index(
+            key_a1,
+            Arc::new(SnapshotManifestIndex::new(Vec::new(), true)),
+            60,
+        );
+        budget_cache.record_manifest_index(
+            key_a2,
+            Arc::new(SnapshotManifestIndex::new(Vec::new(), true)),
+            60,
+        );
+        assert!(budget_cache.peek_manifest_index(key_a1).is_none());
+        assert!(budget_cache.peek_manifest_index(key_a2).is_some());
 
         cache.seed(
             key_a2,

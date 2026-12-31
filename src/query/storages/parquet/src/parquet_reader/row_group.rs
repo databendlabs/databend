@@ -139,6 +139,10 @@ impl InMemoryRowGroup {
         self.core.num_rows()
     }
 
+    pub fn has_page_locations(&self) -> bool {
+        self.core.page_locations.is_some()
+    }
+
     /// Fetches the necessary column data into memory
     ///
     /// If call `fetch` multiple times, it will only fetch the data that has not been fetched.

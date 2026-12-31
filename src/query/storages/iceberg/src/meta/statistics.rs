@@ -35,6 +35,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
 use iceberg::spec::DataContentType;
+use iceberg::spec::DataFileFormat;
 use iceberg::spec::Datum;
 use iceberg::spec::ManifestStatus;
 use iceberg::spec::PrimitiveLiteral;
@@ -42,10 +43,11 @@ use iceberg::spec::PrimitiveType;
 use log::warn;
 use uuid::Uuid;
 
+use super::manifest_index::SnapshotManifestEntry;
+use super::manifest_index::SnapshotManifestIndex;
 use super::ndv::derive_column_ndv;
 use super::ndv::extract_puffin_ndvs;
 use super::schema::get_table_schema;
-use crate::read::file_stats::IcebergDataFileMeta;
 use crate::read::file_stats::MAX_INDEXED_BYTES_PER_SNAPSHOT;
 use crate::read::file_stats::MAX_INDEXED_FILES_PER_SNAPSHOT;
 use crate::read::file_stats::collect_prunable_field_types;
@@ -162,18 +164,15 @@ impl IcebergStatistics {
         table: &iceberg::table::Table,
         snapshot: &iceberg::spec::Snapshot,
     ) -> Result<IcebergStatistics> {
-        Self::parse_snapshot_with_file_index(table, snapshot)
+        Self::parse_snapshot_with_manifest_index(table, snapshot)
             .await
             .map(|(stats, _)| stats)
     }
 
-    pub(crate) async fn parse_snapshot_with_file_index(
+    pub(crate) async fn parse_snapshot_with_manifest_index(
         table: &iceberg::table::Table,
         snapshot: &iceberg::spec::Snapshot,
-    ) -> Result<(
-        IcebergStatistics,
-        Option<(usize, HashMap<String, IcebergDataFileMeta>)>,
-    )> {
+    ) -> Result<(IcebergStatistics, Option<(usize, SnapshotManifestIndex)>)> {
         const MANIFEST_LOAD_CONCURRENCY: usize = 32;
 
         let table = table.clone();
@@ -189,8 +188,9 @@ impl IcebergStatistics {
             let mut statistics = IcebergStatistics::default();
             let table_schema = get_table_schema(&table)?;
             let prunable_fields = collect_prunable_field_types(&table_schema);
-            let mut file_index: Option<HashMap<String, IcebergDataFileMeta>> = Some(HashMap::new());
+            let mut index_entries: Option<Vec<SnapshotManifestEntry>> = Some(Vec::new());
             let mut file_index_bytes: usize = 0;
+            let mut all_parquet_files = true;
 
             let manifest_list = snapshot
                 .load_manifest_list(table.file_io(), table.metadata())
@@ -235,22 +235,28 @@ impl IcebergStatistics {
                     statistics.record_count += data_file.record_count();
                     statistics.file_size_in_bytes += data_file.file_size_in_bytes();
                     statistics.number_of_data_files += 1;
+                    if data_file.file_format() != DataFileFormat::Parquet {
+                        all_parquet_files = false;
+                    }
 
-                    if let Some(index) = file_index.as_mut() {
-                        if index.len() < MAX_INDEXED_FILES_PER_SNAPSHOT {
-                            let path = entry.file_path();
-                            let meta = extract_data_file_meta(data_file, spec_id, &prunable_fields);
-                            let added_bytes = meta.approx_mem_bytes(path.len());
+                    if let Some(entries) = index_entries.as_mut() {
+                        if entries.len() < MAX_INDEXED_FILES_PER_SNAPSHOT {
+                            let manifest_entry = SnapshotManifestEntry {
+                                path: entry.file_path().to_string(),
+                                file_size_in_bytes: data_file.file_size_in_bytes(),
+                                meta: extract_data_file_meta(data_file, spec_id, &prunable_fields),
+                            };
+                            let added_bytes = manifest_entry.approx_mem_bytes();
                             if file_index_bytes.saturating_add(added_bytes)
                                 <= MAX_INDEXED_BYTES_PER_SNAPSHOT
                             {
                                 file_index_bytes += added_bytes;
-                                index.insert(path.to_string(), meta);
+                                entries.push(manifest_entry);
                             } else {
-                                file_index = None;
+                                index_entries = None;
                             }
                         } else {
-                            file_index = None;
+                            index_entries = None;
                         }
                     }
 
@@ -357,8 +363,15 @@ impl IcebergStatistics {
                 }
             }
 
+            let can_direct_plan = !statistics.has_delete_files && all_parquet_files;
+            let manifest_index = index_entries.map(|entries| {
+                (
+                    file_index_bytes,
+                    SnapshotManifestIndex::new(entries, can_direct_plan),
+                )
+            });
             statistics.computed_statistics = computed_statistics;
-            Ok((statistics, file_index.map(|idx| (file_index_bytes, idx))))
+            Ok((statistics, manifest_index))
         };
 
         GlobalQueryRuntime::run("IcebergStatistics::parse_snapshot", fut).await
