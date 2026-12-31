@@ -35,7 +35,6 @@ use databend_common_expression::FunctionSignature;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
-use databend_common_expression::SimpleDomainCmp;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::Value;
 use databend_common_expression::aggregate::AggrState;
@@ -50,8 +49,6 @@ use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::try_vectorize_with_builder_3_arg;
 use databend_common_expression::try_vectorize_with_row_builder_1_arg;
-use databend_common_expression::types::ALL_NUMERICS_TYPES;
-use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::ArrayColumn;
@@ -59,20 +56,15 @@ use databend_common_expression::types::ArrayType;
 use databend_common_expression::types::BinaryColumn;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::DateType;
 use databend_common_expression::types::EmptyArrayType;
 use databend_common_expression::types::GenericType;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NullType;
 use databend_common_expression::types::NullableType;
-use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
-use databend_common_expression::types::ReturnType;
 use databend_common_expression::types::StringType;
-use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::VariantType;
 use databend_common_expression::types::array::ArrayColumnBuilder;
-use databend_common_expression::types::boolean::BooleanDomain;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::types::number::SimpleDomain;
 use databend_common_expression::types::number::UInt64Type;
@@ -82,12 +74,8 @@ use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_expression::vectorize_with_builder_2_arg_with_policy;
 use databend_common_expression::vectorize_with_builder_3_arg;
-use databend_common_expression::with_number_mapped_type;
-use databend_common_hashtable::HashtableKeyable;
-use databend_common_hashtable::KeysRef;
 use databend_common_hashtable::StackHashMap;
 use databend_common_hashtable::StackHashSet;
-use itertools::Itertools;
 use jsonb::OwnedJsonb;
 use jsonb::RawJsonb;
 use siphasher::sip128::Hasher128;
@@ -120,11 +108,6 @@ const ARRAY_SORT_FUNCTIONS: &[(&str, (bool, bool)); 4] = &[
 ];
 
 pub fn register(registry: &mut FunctionRegistry) {
-    // Numeric and generic overloads can differ in comparison domain and nullability.
-    registry.register_preserve_column("contains");
-    registry.register_aliases("contains", &["array_contains"]);
-    // A NULL container can match both an indexed lookup and a generic lookup.
-    registry.register_preserve_column("get");
     registry.register_aliases("get", &["array_get"]);
     registry.register_aliases("length", &["array_length", "array_size"]);
     registry.register_aliases("slice", &["array_slice"]);
@@ -752,195 +735,6 @@ pub fn register(registry: &mut FunctionRegistry) {
                 output.put_item(val);
                 output.commit_row()
         })
-    );
-
-    fn eval_contains<T: ArgType>(lhs: Value<ArrayType<T>>, rhs: Value<T>) -> Value<BooleanType>
-    where T::Scalar: HashtableKeyable {
-        match lhs {
-            Value::Scalar(array) => {
-                let mut set = StackHashSet::<_, 128>::with_capacity(T::column_len(&array));
-                for val in T::iter_column(&array) {
-                    let _ = set.set_insert(T::to_owned_scalar(val));
-                }
-                match rhs {
-                    Value::Scalar(c) => Value::Scalar(set.contains(&c)),
-                    Value::Column(col) => {
-                        let result = BooleanType::column_from_iter(
-                            T::iter_column(&col).map(|c| set.contains(&T::to_owned_scalar(c))),
-                            &[],
-                        );
-                        Value::Column(result)
-                    }
-                }
-            }
-            Value::Column(array_column) => {
-                let result = match rhs {
-                    Value::Scalar(c) => BooleanType::column_from_iter(
-                        array_column
-                            .iter()
-                            .map(|array| T::iter_column(&array).contains(&T::to_scalar_ref(&c))),
-                        &[],
-                    ),
-                    Value::Column(col) => BooleanType::column_from_iter(
-                        array_column
-                            .iter()
-                            .zip(T::iter_column(&col))
-                            .map(|(array, c)| {
-                                T::iter_column(&array).any(|v| T::equal(v, c.clone()))
-                            }),
-                        &[],
-                    ),
-                };
-                Value::Column(result)
-            }
-        }
-    }
-
-    for left in ALL_NUMERICS_TYPES {
-        with_number_mapped_type!(|NUM_TYPE| match left {
-            NumberDataType::NUM_TYPE => {
-                registry.register_passthrough_nullable_2_arg::<ArrayType<NumberType<NUM_TYPE>>, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                    "contains",
-                    |_, lhs, rhs| {
-                        lhs.as_ref().map(|lhs| {
-                            lhs.domain_contains(rhs)
-                        }).unwrap_or(FunctionDomain::Full)
-                    },
-                    |lhs, rhs, _| eval_contains::<NumberType<NUM_TYPE>>(lhs, rhs)
-                );
-            }
-        });
-    }
-
-    registry.register_passthrough_nullable_2_arg::<ArrayType<StringType>, StringType, BooleanType, _, _>(
-        "contains",
-        |_, lhs, rhs| {
-            lhs.as_ref().map(|lhs| {
-                lhs.domain_contains(rhs)
-            }).unwrap_or(FunctionDomain::Full)
-        },
-        |lhs, rhs, _| {
-            match lhs {
-                Value::Scalar(array) => {
-                    let mut set = StackHashSet::<_, 128>::with_capacity(StringType::column_len(&array));
-                    for val in array.iter() {
-                        let key_ref = KeysRef::create(val.as_ptr() as usize, val.len());
-                        let _ = set.set_insert(key_ref);
-                    }
-                    match rhs {
-                        Value::Scalar(val) =>  {
-                            let key_ref = KeysRef::create(val.as_ptr() as usize, val.len());
-                            Value::Scalar(set.contains( &key_ref))
-                        },
-                        Value::Column(col) => {
-                            let result = BooleanType::column_from_iter(StringType::iter_column(&col).map(|val| {
-                                let key_ref = KeysRef::create(val.as_ptr() as usize, val.len());
-                                set.contains(&key_ref)
-                            }), &[]);
-                            Value::Column(result)
-                        }
-                    }
-                },
-                Value::Column(array_column) => {
-                    let result = match rhs {
-                        Value::Scalar(c) => BooleanType::column_from_iter(array_column
-                            .iter()
-                            .map(|array| StringType::iter_column(&array).contains(&c.as_str())), &[]),
-                        Value::Column(col) => BooleanType::column_from_iter(array_column
-                            .iter()
-                            .zip(StringType::iter_column(&col))
-                            .map(|(array, c)| StringType::iter_column(&array).contains(&c)), &[]),
-                    };
-                    Value::Column(result)
-                }
-            }
-        }
-    );
-
-    registry
-        .register_passthrough_nullable_2_arg::<ArrayType<DateType>, DateType, BooleanType, _, _>(
-            "contains",
-            |_, lhs, rhs| {
-                let has_true = lhs.is_some_and(|lhs| !(lhs.min > rhs.max || lhs.max < rhs.min));
-                FunctionDomain::Domain(BooleanDomain {
-                    has_false: true,
-                    has_true,
-                })
-            },
-            |lhs, rhs, _| eval_contains::<DateType>(lhs, rhs),
-        );
-
-    registry.register_passthrough_nullable_2_arg::<ArrayType<TimestampType>, TimestampType, BooleanType, _, _>(
-        "contains",
-        |_, lhs, rhs| {
-            let has_true = lhs.is_some_and(|lhs| !(lhs.min > rhs.max || lhs.max < rhs.min));
-            FunctionDomain::Domain(BooleanDomain {
-                has_false: true,
-                has_true,
-            })
-        },
-        |lhs, rhs, _| eval_contains::<TimestampType>(lhs, rhs)
-    );
-
-    registry.register_passthrough_nullable_2_arg::<ArrayType<BooleanType>, BooleanType, BooleanType, _, _>(
-        "contains",
-        |_, lhs, rhs| {
-            match lhs {
-                Some(lhs) => {
-                    FunctionDomain::Domain(BooleanDomain {
-                        has_false: (lhs.has_false && rhs.has_true) || (lhs.has_true && rhs.has_false),
-                        has_true: (lhs.has_false && rhs.has_false) || (lhs.has_true && rhs.has_true),
-                    })
-                },
-                None => FunctionDomain::Domain(BooleanDomain {
-                    has_false: false,
-                    has_true: false,
-                }),
-            }
-        },
-        |lhs, rhs, _| {
-            match lhs {
-                Value::Scalar(array) => {
-                    let mut set = StackHashSet::<_, 128>::with_capacity(BooleanType::column_len(&array));
-                    for val in array.iter() {
-                        let _ = set.set_insert(val as u8);
-                    }
-                    match rhs {
-                        Value::Scalar(val) =>  {
-                            Value::Scalar(set.contains(&(val as u8)))
-                        },
-                        Value::Column(col) => {
-                            let result = BooleanType::column_from_iter(BooleanType::iter_column(&col).map(|val| {
-                                set.contains(&(val as u8))
-                            }), &[]);
-                            Value::Column(result)
-                        }
-                    }
-                },
-                Value::Column(array_column) => {
-                    let result = match rhs {
-                        Value::Scalar(c) => BooleanType::column_from_iter(array_column
-                            .iter()
-                            .map(|array| BooleanType::iter_column(&array).contains(&c)), &[]),
-                        Value::Column(col) => BooleanType::column_from_iter(array_column
-                            .iter()
-                            .zip(BooleanType::iter_column(&col))
-                            .map(|(array, c)| BooleanType::iter_column(&array).contains(&c)), &[]),
-                    };
-                    Value::Column(result)
-                }
-            }
-        }
-    );
-
-    registry.register_2_arg_core::<NullableType<ArrayType<GenericType<0>>>, GenericType<0>, BooleanType, _, _>(
-        "contains",
-        |_, _, _| FunctionDomain::Full,
-        vectorize_2_arg::<NullableType<ArrayType<GenericType<0>>>, GenericType<0>, BooleanType>(
-            |lhs, rhs, _| {
-                lhs.map(|col| col.iter().contains(&rhs)).unwrap_or(false)
-            }
-        )
     );
 
     registry

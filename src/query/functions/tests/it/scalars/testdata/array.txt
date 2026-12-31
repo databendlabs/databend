@@ -562,8 +562,8 @@ evaluation (internal):
 
 ast            : contains([1,2,null], nullable_col)
 raw expr       : contains(array(1, 2, NULL), nullable_col::Int64 NULL)
-checked expr   : contains<T0=Int64 NULL><Array(T0) NULL, T0>(CAST<Array(UInt8 NULL)>(array<T0=UInt8 NULL><T0, T0, T0>(CAST<UInt8>(1_u8 AS UInt8 NULL), CAST<UInt8>(2_u8 AS UInt8 NULL), CAST<NULL>(NULL AS UInt8 NULL)) AS Array(Int64 NULL) NULL), nullable_col)
-optimized expr : contains<T0=Int64 NULL><Array(T0) NULL, T0>([1, 2, NULL], nullable_col)
+checked expr   : contains<Array(Int64 NULL), Int64 NULL>(CAST<Array(UInt8 NULL)>(array<T0=UInt8 NULL><T0, T0, T0>(CAST<UInt8>(1_u8 AS UInt8 NULL), CAST<UInt8>(2_u8 AS UInt8 NULL), CAST<NULL>(NULL AS UInt8 NULL)) AS Array(Int64 NULL)), nullable_col)
+optimized expr : contains<Array(Int64 NULL), Int64 NULL>([1, 2, NULL], nullable_col)
 evaluation:
 +--------+-------------------+---------------+
 |        | nullable_col      | Output        |
@@ -586,7 +586,7 @@ evaluation (internal):
 
 ast            : contains([(1,'2', 3, false), (1,'2', 4, true), null], (1,'2', 3, false))
 raw expr       : contains(array(tuple(1, '2', 3, false), tuple(1, '2', 4, true), NULL), tuple(1, '2', 3, false))
-checked expr   : contains<T0=Tuple(UInt8, String, UInt8, Boolean) NULL><Array(T0) NULL, T0>(CAST<Array(Tuple(UInt8, String, UInt8, Boolean) NULL)>(array<T0=Tuple(UInt8, String, UInt8, Boolean) NULL><T0, T0, T0>(CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 4_u8, true) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<NULL>(NULL AS Tuple(UInt8, String, UInt8, Boolean) NULL)) AS Array(Tuple(UInt8, String, UInt8, Boolean) NULL) NULL), CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false) AS Tuple(UInt8, String, UInt8, Boolean) NULL))
+checked expr   : contains<Array(Tuple(UInt8, String, UInt8, Boolean) NULL), Tuple(UInt8, String, UInt8, Boolean)>(array<T0=Tuple(UInt8, String, UInt8, Boolean) NULL><T0, T0, T0>(CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 4_u8, true) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<NULL>(NULL AS Tuple(UInt8, String, UInt8, Boolean) NULL)), tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false))
 optimized expr : true
 output type    : Boolean
 output domain  : {TRUE}

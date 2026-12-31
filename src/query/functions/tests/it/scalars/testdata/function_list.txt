@@ -1369,35 +1369,7 @@ Functions overloads:
 1 concat_ws FACTORY
 0 contains(Variant, T0) :: Boolean
 1 contains(Variant NULL, T0 NULL) :: Boolean NULL
-2 contains(Array(UInt8), UInt8) :: Boolean
-3 contains(Array(UInt8) NULL, UInt8 NULL) :: Boolean NULL
-4 contains(Array(UInt16), UInt16) :: Boolean
-5 contains(Array(UInt16) NULL, UInt16 NULL) :: Boolean NULL
-6 contains(Array(UInt32), UInt32) :: Boolean
-7 contains(Array(UInt32) NULL, UInt32 NULL) :: Boolean NULL
-8 contains(Array(UInt64), UInt64) :: Boolean
-9 contains(Array(UInt64) NULL, UInt64 NULL) :: Boolean NULL
-10 contains(Array(Int8), Int8) :: Boolean
-11 contains(Array(Int8) NULL, Int8 NULL) :: Boolean NULL
-12 contains(Array(Int16), Int16) :: Boolean
-13 contains(Array(Int16) NULL, Int16 NULL) :: Boolean NULL
-14 contains(Array(Int32), Int32) :: Boolean
-15 contains(Array(Int32) NULL, Int32 NULL) :: Boolean NULL
-16 contains(Array(Int64), Int64) :: Boolean
-17 contains(Array(Int64) NULL, Int64 NULL) :: Boolean NULL
-18 contains(Array(Float32), Float32) :: Boolean
-19 contains(Array(Float32) NULL, Float32 NULL) :: Boolean NULL
-20 contains(Array(Float64), Float64) :: Boolean
-21 contains(Array(Float64) NULL, Float64 NULL) :: Boolean NULL
-22 contains(Array(String), String) :: Boolean
-23 contains(Array(String) NULL, String NULL) :: Boolean NULL
-24 contains(Array(Date), Date) :: Boolean
-25 contains(Array(Date) NULL, Date NULL) :: Boolean NULL
-26 contains(Array(Timestamp), Timestamp) :: Boolean
-27 contains(Array(Timestamp) NULL, Timestamp NULL) :: Boolean NULL
-28 contains(Array(Boolean), Boolean) :: Boolean
-29 contains(Array(Boolean) NULL, Boolean NULL) :: Boolean NULL
-30 contains(Array(T0) NULL, T0) :: Boolean
+2 contains FACTORY
 0 conv(String, Int64, Int64) :: String
 1 conv(String NULL, Int64 NULL, Int64 NULL) :: String NULL
 2 conv(Int64, Int64, Int64) :: String
