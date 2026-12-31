@@ -68,13 +68,19 @@ select t.id, t.c, t.ts = o.ts from t join observed o on t.id = o.id
 ----
 2 1 1
 
-# STRING to BINARY must not require a rewrite even after the table is emptied.
-# Reading the standard stream after this change is blocked by #21517.
+# STRING to BINARY must not require a rewrite even after the table is emptied,
+# and reading the standard stream must convert the initial default 'a' to 0x61.
 statement ok
 delete from t
 
 statement ok
 alter table t modify column v binary
+
+query ITT
+select id, to_hex(v), change$action from s order by id
+----
+1 61 DELETE
+2 61 DELETE
 
 statement ok
 drop stream s

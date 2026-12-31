@@ -88,6 +88,7 @@ pub fn has_exact_equality(data_type: &DataType) -> bool {
     match data_type.remove_nullable() {
         DataType::Boolean
         | DataType::String
+        | DataType::Binary
         | DataType::Decimal(_)
         | DataType::Date
         | DataType::Timestamp

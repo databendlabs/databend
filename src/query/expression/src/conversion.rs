@@ -346,7 +346,6 @@ fn is_type_safe_for_equality_inference(ty: &DataType) -> bool {
         ty.remove_nullable(),
         DataType::Map(_)
             | DataType::EmptyMap
-            | DataType::Binary
             | DataType::Geometry
             | DataType::Geography
             | DataType::Vector(_)

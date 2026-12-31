@@ -59,6 +59,7 @@ use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::ArrayType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::BitmapType;
 use databend_common_expression::types::BooleanType;
@@ -114,6 +115,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_like(registry);
     register_interval_cmp(registry);
     register_bitmap_cmp(registry);
+    register_binary_cmp(registry);
 }
 
 pub const ALL_COMP_FUNC_NAMES: &[&str] = &["eq", "noteq", "lt", "lte", "gt", "gte"];
@@ -2647,6 +2649,39 @@ fn compare_bitmap_bytes(lhs: &[u8], rhs: &[u8]) -> std::result::Result<bool, Str
     let left = deserialize_bitmap(lhs).map_err(|e| e.to_string())?;
     let right = deserialize_bitmap(rhs).map_err(|e| e.to_string())?;
     Ok(left.iter().eq(right.iter()))
+}
+
+fn register_binary_cmp(registry: &mut FunctionRegistry) {
+    registry.register_comparison_2_arg::<BinaryType, BinaryType, _, _>(
+        "eq",
+        |_, _, _| FunctionDomain::Full,
+        |lhs, rhs, _| lhs == rhs,
+    );
+    registry.register_comparison_2_arg::<BinaryType, BinaryType, _, _>(
+        "noteq",
+        |_, _, _| FunctionDomain::Full,
+        |lhs, rhs, _| lhs != rhs,
+    );
+    registry.register_comparison_2_arg::<BinaryType, BinaryType, _, _>(
+        "gt",
+        |_, _, _| FunctionDomain::Full,
+        |lhs, rhs, _| lhs > rhs,
+    );
+    registry.register_comparison_2_arg::<BinaryType, BinaryType, _, _>(
+        "gte",
+        |_, _, _| FunctionDomain::Full,
+        |lhs, rhs, _| lhs >= rhs,
+    );
+    registry.register_comparison_2_arg::<BinaryType, BinaryType, _, _>(
+        "lt",
+        |_, _, _| FunctionDomain::Full,
+        |lhs, rhs, _| lhs < rhs,
+    );
+    registry.register_comparison_2_arg::<BinaryType, BinaryType, _, _>(
+        "lte",
+        |_, _, _| FunctionDomain::Full,
+        |lhs, rhs, _| lhs <= rhs,
+    );
 }
 
 #[cfg(test)]

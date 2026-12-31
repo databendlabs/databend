@@ -58,7 +58,7 @@ candidate functions:
   eq(Variant, Variant) :: Boolean
   eq(Variant NULL, Variant NULL) :: Boolean NULL
   eq(String, String) :: Boolean
-... and 79 more
+... and 81 more
 
 === nested_srf_keeps_argument_context ===
 description: Set-returning argument traversal still rejects nested SRFs before node construction.
