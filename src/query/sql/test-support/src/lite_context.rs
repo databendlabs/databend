@@ -414,6 +414,9 @@ impl Table for FakeTable {
     // for test MERGE INTO, DELETE with `_block_name`, `_segment_name` or `_snapshot_name`,
     // and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
+        if self.table_info.engine().eq_ignore_ascii_case("ICEBERG") {
+            return column_id == ROW_ID_COLUMN_ID;
+        }
         matches!(
             column_id,
             ROW_ID_COLUMN_ID
@@ -1138,6 +1141,11 @@ impl LiteTableContext {
 
     pub fn set_table_warehouse_distribution(&self, enabled: bool) {
         *self.warehouse_distribution.write().unwrap() = enabled;
+    }
+
+    pub fn set_table_engine(&self, database: &str, table_name: &str, engine: &str) {
+        self.default_catalog
+            .set_table_engine(database, table_name, engine);
     }
 
     pub fn set_cluster_node_num(&self, nodes: u64) {

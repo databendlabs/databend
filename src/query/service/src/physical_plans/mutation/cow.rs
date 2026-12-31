@@ -38,6 +38,7 @@ use databend_common_storages_fuse::operations::TransformMatchedBlockPrefetch;
 use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
 use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
 use databend_common_storages_fuse::operations::compute_matched_upload_width;
+use databend_common_storages_iceberg::IcebergTable;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
@@ -352,6 +353,17 @@ impl PhysicalPlanBuilder {
                 mutation,
                 in_place,
                 table.as_ref(),
+                mutation_build_info,
+                all_matched_guarded,
+                &active_source_lazy_tables,
+            );
+        }
+
+        if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
+            return self.build_iceberg_mutation(
+                plan,
+                mutation,
+                iceberg_table,
                 mutation_build_info,
                 all_matched_guarded,
                 &active_source_lazy_tables,

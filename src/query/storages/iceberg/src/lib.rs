@@ -24,9 +24,13 @@ pub mod table;
 mod write;
 
 pub use catalog::ICEBERG_CATALOG;
+pub use catalog::IcebergAddColumnPosition;
 pub use catalog::IcebergMutableCatalog;
 pub use catalog::IcebergMutableCreator;
 pub use system::IcebergInspectTable;
 pub use table::ICEBERG_ENGINE;
 pub use table::IcebergTable;
+pub use write::IcebergRowDeleteMeta;
+pub use write::IcebergRowDeltaSink;
+pub use write::TransformIcebergRowIdPack;
 pub use write::TransformIcebergWriteRoute;

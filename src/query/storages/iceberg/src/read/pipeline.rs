@@ -150,10 +150,14 @@ pub(crate) fn build_read_pipeline(
                 collect_initial_default_field_ids(table.metadata()),
             )?);
         let need_row_number = internal_columns.contains(&InternalColumnType::FileRowNumber);
-        let topk = plan
-            .push_downs
-            .as_ref()
-            .and_then(|p| p.top_k(&table_schema));
+        let disable_topk = need_row_number || internal_columns.contains(&InternalColumnType::RowId);
+        let topk = (!disable_topk)
+            .then(|| {
+                plan.push_downs
+                    .as_ref()
+                    .and_then(|p| p.top_k(&table_schema))
+            })
+            .flatten();
         let row_group_pruner = RowGroupPruner::try_create(
             ctx.clone(),
             plan.scan_id,
@@ -172,7 +176,7 @@ pub(crate) fn build_read_pipeline(
         .with_schema_resolver(schema_resolver)
         .with_push_downs(plan.push_downs.as_ref());
 
-        if !need_row_number {
+        if !disable_topk {
             builder = builder.with_topk(topk.as_ref());
         }
 

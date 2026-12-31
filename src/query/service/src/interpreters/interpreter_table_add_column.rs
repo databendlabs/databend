@@ -38,7 +38,8 @@ use databend_common_sql::plans::AddTableColumnPlan;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
-use databend_common_storages_iceberg::table::ICEBERG_ENGINE;
+use databend_common_storages_iceberg::IcebergAddColumnPosition;
+use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -183,12 +184,32 @@ impl AddTableColumnInterpreter {
         // check mutability
         tbl.check_mutable()?;
 
+        if let Ok(iceberg_table) = IcebergTable::try_from_table(tbl.as_ref()) {
+            if !matches!(existing_rows, ExistingRows::ReadDefault)
+                || self.plan.field.computed_expr().is_some()
+                || self.plan.is_autoincrement
+                || self.plan.is_nextval
+            {
+                return Err(ErrorCode::TableEngineNotSupported(
+                    "Iceberg ADD COLUMN does not support DEFAULT, AUTOINCREMENT, or computed columns"
+                        .to_string(),
+                ));
+            }
+            is_valid_column(self.plan.field.name())?;
+            let pos = match &self.plan.option {
+                AddColumnOption::First => IcebergAddColumnPosition::First,
+                AddColumnOption::After(name) => IcebergAddColumnPosition::After(name.clone()),
+                AddColumnOption::End => IcebergAddColumnPosition::End,
+            };
+            iceberg_table
+                .add_column(&self.plan.field, pos, self.plan.if_not_exists)
+                .await?;
+            return Ok(PipelineBuildResult::create());
+        }
+
         let mut table_info = tbl.get_table_info().clone();
         let engine = table_info.engine();
-        if matches!(
-            engine.to_uppercase().as_str(),
-            VIEW_ENGINE | STREAM_ENGINE | ICEBERG_ENGINE
-        ) {
+        if matches!(engine.to_uppercase().as_str(), VIEW_ENGINE | STREAM_ENGINE) {
             return Err(ErrorCode::TableEngineNotSupported(format!(
                 "{}.{} engine is {} that doesn't support alter",
                 self.plan.database, self.plan.table, engine

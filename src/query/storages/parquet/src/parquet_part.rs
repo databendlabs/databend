@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -131,6 +132,11 @@ pub struct ParquetFilePart {
     // join runtime-filter pruning before fetching the Parquet footer from object storage.
     #[serde(default)]
     pub file_stats: Option<ParquetFileStats>,
+
+    // Dense 0-based file index within a scan plan used to encode `InternalColumnType::RowId`
+    // (`(file_id << 32) | row_pos_in_file`). Multiple bucket splits of the same file share one ID.
+    #[serde(default)]
+    pub row_id_file_index: Option<u32>,
 }
 
 impl ParquetFilePart {
@@ -195,6 +201,92 @@ impl ParquetPart {
     }
 }
 
+/// Assigns dense 0-based `row_id_file_index` IDs to every `ParquetFilePart` in `parts`, grouping
+/// multi-bucket splits of the same file path under one shared ID.
+pub fn assign_row_id_file_indices(parts: &mut [PartInfoPtr]) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut index_by_path: HashMap<String, u32> = HashMap::new();
+    for part_ptr in parts.iter_mut() {
+        let Some(pq_part) = part_ptr.as_any().downcast_ref::<ParquetPart>() else {
+            continue;
+        };
+        let mut updated = pq_part.clone();
+        let assign = |fp: &mut ParquetFilePart,
+                      paths: &mut Vec<String>,
+                      map: &mut HashMap<String, u32>|
+         -> Result<()> {
+            let id = if let Some(&existing) = map.get(&fp.file) {
+                existing
+            } else {
+                let next = u32::try_from(paths.len()).map_err(|_| {
+                    ErrorCode::Internal("Parquet scan exceeds u32 row_id file index limit")
+                })?;
+                paths.push(fp.file.clone());
+                map.insert(fp.file.clone(), next);
+                next
+            };
+            fp.row_id_file_index = Some(id);
+            Ok(())
+        };
+        match &mut updated {
+            ParquetPart::File(fp) | ParquetPart::FileWithDeletes { inner: fp, .. } => {
+                assign(fp, &mut paths, &mut index_by_path)?;
+            }
+            ParquetPart::SmallFiles(files) => {
+                for fp in files {
+                    assign(fp, &mut paths, &mut index_by_path)?;
+                }
+            }
+            ParquetPart::RowGroup(_) => continue,
+        }
+        *part_ptr = Arc::new(Box::new(updated) as Box<dyn PartInfo>);
+    }
+    Ok(paths)
+}
+
+/// Reconstructs the `file_id -> file_path` lookup table from `ParquetFilePart::row_id_file_index`.
+pub fn extract_row_id_file_paths(parts: &[PartInfoPtr]) -> Result<Vec<String>> {
+    let mut max_id: Option<u32> = None;
+    let mut entries: Vec<(u32, &str)> = Vec::with_capacity(parts.len());
+    for part_ptr in parts {
+        let Some(pq_part) = part_ptr.as_any().downcast_ref::<ParquetPart>() else {
+            continue;
+        };
+        match pq_part {
+            ParquetPart::File(fp) | ParquetPart::FileWithDeletes { inner: fp, .. } => {
+                if let Some(id) = fp.row_id_file_index {
+                    max_id = Some(max_id.map_or(id, |m| m.max(id)));
+                    entries.push((id, fp.file.as_str()));
+                }
+            }
+            ParquetPart::SmallFiles(files) => {
+                for fp in files {
+                    if let Some(id) = fp.row_id_file_index {
+                        max_id = Some(max_id.map_or(id, |m| m.max(id)));
+                        entries.push((id, fp.file.as_str()));
+                    }
+                }
+            }
+            ParquetPart::RowGroup(_) => {}
+        }
+    }
+    let Some(max_id) = max_id else {
+        return Ok(Vec::new());
+    };
+    let len = usize::try_from(max_id)
+        .ok()
+        .and_then(|m| m.checked_add(1))
+        .ok_or_else(|| ErrorCode::Internal("Parquet row_id_file_index overflow"))?;
+    let mut paths = vec![String::new(); len];
+    for (id, path) in entries {
+        let slot = &mut paths[id as usize];
+        if slot.is_empty() {
+            *slot = path.to_string();
+        }
+    }
+    Ok(paths)
+}
+
 /// files smaller than setting fast_read_part_bytes is small file,
 /// which is load in one read, without reading its meta in advance.
 /// some considerations:
@@ -245,6 +337,7 @@ fn collect_small_file_parts(
                     meta,
                     non_null_fill_ids: Vec::new(),
                     file_stats: None,
+                    row_id_file_index: None,
                 })
                 .collect::<Vec<_>>();
 
@@ -288,6 +381,7 @@ fn collect_file_parts(
                     meta: meta.clone(),
                     non_null_fill_ids: Vec::new(),
                     file_stats: None,
+                    row_id_file_index: None,
                 })) as Box<dyn PartInfo>));
 
             stats.partitions_scanned += 1;
@@ -332,6 +426,7 @@ fn collect_whole_file_parts(
                 meta,
                 non_null_fill_ids: Vec::new(),
                 file_stats: None,
+                row_id_file_index: None,
             })) as Box<dyn PartInfo>));
     }
     stats.is_exact = false;
@@ -414,7 +509,32 @@ mod tests {
             meta: ParquetFileMeta::default(),
             non_null_fill_ids: Vec::new(),
             file_stats: None,
+            row_id_file_index: None,
         }
+    }
+
+    #[test]
+    fn test_assign_and_extract_row_id_file_indices_groups_bucket_splits() {
+        let mut parts: Vec<PartInfoPtr> = vec![
+            Arc::new(Box::new(ParquetPart::File(file_part(
+                "s3://b/f0.parquet",
+                Some((0, 2)),
+            )))),
+            Arc::new(Box::new(ParquetPart::File(file_part(
+                "s3://b/f0.parquet",
+                Some((1, 2)),
+            )))),
+            Arc::new(Box::new(ParquetPart::FileWithDeletes {
+                inner: file_part("s3://b/f1.parquet", None),
+                deletes: vec![],
+            })),
+        ];
+        let assigned = assign_row_id_file_indices(&mut parts).unwrap();
+        assert_eq!(assigned, vec!["s3://b/f0.parquet", "s3://b/f1.parquet"]);
+        let extracted = extract_row_id_file_paths(&parts).unwrap();
+        assert_eq!(extracted, assigned);
+        let pruned_extract = extract_row_id_file_paths(&parts[2..]).unwrap();
+        assert_eq!(pruned_extract, vec!["", "s3://b/f1.parquet"]);
     }
 
     #[test]

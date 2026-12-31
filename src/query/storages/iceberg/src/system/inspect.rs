@@ -13,13 +13,19 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use chrono::DateTime;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::PartInfo;
+use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_args::TableArgs;
@@ -44,9 +50,44 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_pipeline::sources::EmptySource;
 use futures::StreamExt;
 
 use crate::IcebergTable;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+struct IcebergInspectPart {
+    catalog: String,
+}
+
+impl IcebergInspectPart {
+    fn create(catalog: String) -> PartInfoPtr {
+        Arc::new(Box::new(Self { catalog }))
+    }
+
+    fn from_part(info: &PartInfoPtr) -> Option<&Self> {
+        info.as_any().downcast_ref::<Self>()
+    }
+}
+
+#[typetag::serde(name = "iceberg_inspect")]
+impl PartInfo for IcebergInspectPart {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn equals(&self, info: &Box<dyn PartInfo>) -> bool {
+        info.as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other)
+    }
+
+    fn hash(&self) -> u64 {
+        let mut s = DefaultHasher::new();
+        self.catalog.hash(&mut s);
+        s.finish()
+    }
+}
 
 pub struct IcebergInspectTable {
     table_info: TableInfo,
@@ -89,11 +130,13 @@ impl IcebergInspectTable {
         &self,
         ctx: Arc<dyn TableContext>,
         output: Arc<OutputPort>,
+        catalog: String,
         _push_downs: Option<PushDownInfo>,
     ) -> Result<ProcessorPtr> {
         IcebergInspectSource::create(
             ctx,
             output,
+            catalog,
             self.args_parsed.database.clone(),
             self.args_parsed.table.clone(),
             self.inspect_type,
@@ -114,11 +157,15 @@ impl Table for IcebergInspectTable {
     #[async_backtrace::framed]
     async fn read_partitions(
         &self,
-        _ctx: Arc<dyn TableContext>,
+        ctx: Arc<dyn TableContext>,
         _push_downs: Option<PushDownInfo>,
         _dry_run: bool,
     ) -> databend_common_exception::Result<(PartStatistics, Partitions)> {
-        Ok((PartStatistics::new_exact(1, 1, 1, 1), Partitions::default()))
+        let part = IcebergInspectPart::create(ctx.get_current_catalog());
+        Ok((
+            PartStatistics::new_exact(1, 1, 1, 1),
+            Partitions::create(PartitionsShuffleKind::Seq, vec![part]),
+        ))
     }
 
     fn table_args(&self) -> Option<TableArgs> {
@@ -128,17 +175,28 @@ impl Table for IcebergInspectTable {
     fn read_data(
         &self,
         ctx: Arc<dyn TableContext>,
-        _plan: &DataSourcePlan,
+        plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
         _cache_policy: CachePolicy,
     ) -> databend_common_exception::Result<()> {
-        pipeline.add_source(|output| self.create_source(ctx.clone(), output, None), 1)?;
+        let Some(first_part) = plan.parts.partitions.first() else {
+            pipeline.add_source(EmptySource::create, 1)?;
+            return Ok(());
+        };
+        let catalog = IcebergInspectPart::from_part(first_part)
+            .map(|p| p.catalog.clone())
+            .unwrap_or_else(|| ctx.get_current_catalog());
+        pipeline.add_source(
+            |output| self.create_source(ctx.clone(), output, catalog.clone(), None),
+            1,
+        )?;
         Ok(())
     }
 }
 
 struct IcebergInspectSource {
     is_finished: bool,
+    catalog: String,
     database: String,
     table: String,
     iceberg_table: Option<IcebergTable>,
@@ -150,12 +208,14 @@ impl IcebergInspectSource {
     pub fn create(
         ctx: Arc<dyn TableContext>,
         output: Arc<OutputPort>,
+        catalog: String,
         database: String,
         table: String,
         inspect_type: InspectType,
     ) -> databend_common_exception::Result<ProcessorPtr> {
         AsyncSourcer::create(ctx.get_scan_progress(), output, IcebergInspectSource {
             ctx,
+            catalog,
             database,
             table,
             iceberg_table: None,
@@ -179,7 +239,7 @@ impl AsyncSource for IcebergInspectSource {
             let table = self
                 .ctx
                 .get_table(
-                    &self.ctx.get_current_catalog(),
+                    self.catalog.as_str(),
                     self.database.as_str(),
                     self.table.as_str(),
                 )

@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use chrono::Duration;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -36,6 +37,8 @@ use databend_common_sql::plans;
 use databend_common_sql::plans::Mutation;
 use databend_common_storages_factory::Table;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_iceberg::IcebergTable;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::info;
 
@@ -233,6 +236,23 @@ pub async fn build_mutation_info(
     // Check if the table supports mutation.
     if materialized_view_refresh_target != Some(table.get_id()) {
         table.check_mutable()?;
+    }
+    if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
+        if iceberg_table.snapshot_id.is_some() {
+            return Err(ErrorCode::TableEngineNotSupported(format!(
+                "{} is not supported on a time-travel Iceberg table snapshot",
+                mutation.mutation_type
+            )));
+        }
+        return Ok(MutationBuildInfo {
+            table_info: iceberg_table.get_table_info().clone(),
+            table_snapshot: None,
+            update_stream_meta: vec![],
+            partitions: Partitions::default(),
+            statistics: PartStatistics::default(),
+            table_meta_timestamps: TableMetaTimestamps::new(None, Duration::hours(1)),
+            partial_update: false,
+        });
     }
     let fuse_table = table.as_any().downcast_ref::<FuseTable>().ok_or_else(|| {
         ErrorCode::Unimplemented(format!(

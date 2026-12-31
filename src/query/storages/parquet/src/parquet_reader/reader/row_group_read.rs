@@ -51,8 +51,8 @@ pub(super) enum ReadStage {
 pub(crate) enum ReadTurn {
     /// Fetch the columns of the next stage.
     Fetch(RowGroupRead),
-    /// Decode the rows to output.
-    Output(ReadPolicyImpl),
+    /// Decode the rows to output, optionally carrying the final row selection for `_row_id`.
+    Output(ReadPolicyImpl, Option<RowSelection>),
     /// No row is left.
     Skip,
 }
@@ -89,7 +89,11 @@ impl RowGroupRead {
         }
     }
 
-    pub(crate) fn advance(mut self, sorter: &mut Option<TopKSorter>) -> Result<ReadTurn> {
+    pub(crate) fn advance(
+        mut self,
+        sorter: &mut Option<TopKSorter>,
+        keep_selection: bool,
+    ) -> Result<ReadTurn> {
         GlobalIORuntime::debug_assert_not_on_io_runtime("decode parquet row group");
 
         let builder = &self.reader.policy_builders[self.policy as usize];
@@ -116,13 +120,14 @@ impl RowGroupRead {
                 }
             }
             ReadStage::Output(prefetched) => {
+                let cursor_selection = keep_selection.then(|| self.selection.clone()).flatten();
                 let policy = builder.build(
                     &self.row_group,
                     self.selection,
                     prefetched,
                     self.reader.batch_size,
                 )?;
-                return Ok(ReadTurn::Output(policy));
+                return Ok(ReadTurn::Output(policy, cursor_selection));
             }
         };
         Ok(ReadTurn::Fetch(self))

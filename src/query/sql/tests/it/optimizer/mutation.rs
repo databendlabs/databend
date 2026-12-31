@@ -934,3 +934,73 @@ async fn test_distributed_mutation_row_id_shuffle_locality() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_iceberg_mutation_routes_delete_update_merge_to_row_delta() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(2);
+    ctx.set_table_warehouse_distribution(true);
+    ctx.register_table_sql_with_stats(
+        "CREATE TABLE target(k INT, v INT)",
+        Some(super::table_statistics(100_000)),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+    ctx.register_table_sql_with_stats(
+        "CREATE TABLE source(k INT, v INT)",
+        Some(super::table_statistics(1_000)),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+    ctx.set_table_engine("default", "target", "ICEBERG");
+
+    for (sql, expected_strategy) in [
+        ("DELETE FROM target", MutationStrategy::MatchedOnly),
+        (
+            "DELETE FROM target WHERE k > 10",
+            MutationStrategy::MatchedOnly,
+        ),
+        (
+            "UPDATE target SET v = v + 1 WHERE k > 10",
+            MutationStrategy::MatchedOnly,
+        ),
+        (
+            "UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k",
+            MutationStrategy::MatchedOnly,
+        ),
+        (
+            "MERGE INTO target t USING source s ON t.k = s.k \
+             WHEN MATCHED AND s.v < 0 THEN DELETE \
+             WHEN MATCHED THEN UPDATE SET v = s.v \
+             WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)",
+            MutationStrategy::MixedMatched,
+        ),
+    ] {
+        let raw = ctx.bind_sql(sql).await?;
+        let opt_metadata = match &raw {
+            Plan::DataMutation { metadata, .. } => metadata.clone(),
+            _ => panic!("expected DataMutation for {sql}"),
+        };
+        let opt_ctx = OptimizerContext::new(ctx.clone(), opt_metadata, ctx.get_function_context()?)
+            .with_settings(&ctx.get_settings())?;
+        opt_ctx.set_enable_distributed_optimization(true);
+        let optimized = optimize(opt_ctx, raw).await?;
+        let Plan::DataMutation {
+            s_expr, metadata, ..
+        } = &optimized
+        else {
+            unreachable!()
+        };
+        let planned = s_expr.planned()?;
+        let mutation = planned.plan().as_mutation().unwrap();
+        assert_eq!(mutation.strategy, expected_strategy, "sql: {sql}");
+        assert!(mutation.in_place.is_none(), "sql: {sql}");
+        assert!(!mutation.truncate_table, "sql: {sql}");
+        assert!(mutation.distributed, "sql: {sql}");
+        planned.child(0)?.validate_types(metadata)?;
+        planned.child(0)?.validate_column_scope(metadata)?;
+    }
+    Ok(())
+}

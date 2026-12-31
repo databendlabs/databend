@@ -61,6 +61,7 @@ use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_common_storages_fuse::io::read_segment_stats;
 use databend_common_storages_fuse::operations::count_unmaterialized_blocks;
+use databend_common_storages_iceberg::ICEBERG_ENGINE;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::UserApiProvider;
 use databend_enterprise_features::data_mask::get_datamask_handler;
@@ -1086,7 +1087,10 @@ impl Interpreter for ModifyTableColumnInterpreter {
 
             let table_info = table.get_table_info();
             let engine = table.engine();
-            if matches!(engine, VIEW_ENGINE | STREAM_ENGINE) {
+            if matches!(
+                engine.to_uppercase().as_str(),
+                VIEW_ENGINE | STREAM_ENGINE | ICEBERG_ENGINE
+            ) {
                 return Err(ErrorCode::TableEngineNotSupported(format!(
                     "{}.{} engine is {} that doesn't support alter",
                     db_name, tbl_name, engine

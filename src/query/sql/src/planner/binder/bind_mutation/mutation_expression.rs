@@ -318,7 +318,10 @@ impl MutationExpression {
         let needs_scan = target_internal_columns.iter().any(|(column_id, _)| {
             !is_delete || !matches!(*column_id, BLOCK_NAME_COLUMN_ID | SEGMENT_NAME_COLUMN_ID)
         });
-        if source.is_some() || needs_scan {
+        if source.is_some()
+            || needs_scan
+            || !target_table.supported_internal_column(BLOCK_NAME_COLUMN_ID)
+        {
             result.mutation_strategy = MutationStrategy::MatchedOnly;
         }
 
@@ -383,10 +386,12 @@ impl MutationExpression {
             );
         }
 
-        result.input = SExpr::create_unary(
-            Arc::new(Filter { predicates }.into()),
-            Arc::new(result.input),
-        );
+        if !predicates.is_empty() {
+            result.input = SExpr::create_unary(
+                Arc::new(Filter { predicates }.into()),
+                Arc::new(result.input),
+            );
+        }
 
         let opt_ctx = OptimizerContext::new(
             binder.ctx.clone(),

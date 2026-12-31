@@ -33,6 +33,7 @@ use databend_common_storages_parquet::DeleteType;
 use databend_common_storages_parquet::ParquetFilePart;
 use databend_common_storages_parquet::ParquetFileStats;
 use databend_common_storages_parquet::ParquetPart;
+use databend_common_storages_parquet::assign_row_id_file_indices;
 use databend_storages_common_stage::SingleFilePartition;
 use futures::TryStreamExt;
 use iceberg::spec::DataContentType;
@@ -191,6 +192,7 @@ pub(crate) async fn plan_read_partitions(
             );
         }
 
+        assign_row_id_file_indices(&mut parts)?;
         let total_parts = parts.len().max(total_files);
         Ok((
             PartStatistics::new_exact(read_rows, read_bytes, parts.len(), total_parts),
@@ -395,6 +397,7 @@ pub(crate) fn append_parquet_file_parts(
             meta: Default::default(),
             non_null_fill_ids: non_null_fill_ids.clone(),
             file_stats: file_stats.clone(),
+            row_id_file_index: None,
         };
         let part: Box<dyn PartInfo> = if deletes.is_empty() {
             Box::new(ParquetPart::File(file_part))

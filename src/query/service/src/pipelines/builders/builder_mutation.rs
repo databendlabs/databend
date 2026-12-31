@@ -64,7 +64,12 @@ impl PipelineBuilder {
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
         let ctx = self.ctx.clone();
-        let table = FuseTable::try_from_table(tbl.as_ref())?;
+        let Ok(table) = FuseTable::try_from_table(tbl.as_ref()) else {
+            return self.main_pipeline.build_on_outputs(outputs, |pipeline| {
+                fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched)?;
+                tbl.append_data(ctx.clone(), pipeline, table_meta_timestamps)
+            });
+        };
         self.main_pipeline.build_on_outputs(outputs, |pipeline| {
             fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched)?;
 
@@ -124,9 +129,9 @@ fn fill_mutation_append_columns(
     tbl: &Arc<dyn Table>,
     unmatched: &UnMatchedExprs,
 ) -> Result<()> {
-    let table = FuseTable::try_from_table(tbl.as_ref())?;
+    let schema_with_stream = tbl.schema_with_stream();
     let default_schema: DataSchemaRef =
-        Arc::new((&table.schema_with_stream().remove_computed_fields()).into());
+        Arc::new((&schema_with_stream.remove_computed_fields()).into());
 
     let mut expression_transforms = Vec::with_capacity(unmatched.len());
     let mut data_schemas = HashMap::with_capacity(unmatched.len());
@@ -210,7 +215,7 @@ fn fill_mutation_append_columns(
     })?;
 
     let computed_schema: DataSchemaRef =
-        Arc::new((&table.schema_with_stream().remove_virtual_computed_fields()).into());
+        Arc::new((&schema_with_stream.remove_virtual_computed_fields()).into());
     if default_schema != computed_schema {
         pipeline.try_add_transformer(|| {
             TransformAddComputedColumns::try_new(

@@ -21,7 +21,9 @@ use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
+use databend_common_catalog::plan::InternalColumnMeta;
 use databend_common_catalog::plan::InternalColumnType;
+use databend_common_catalog::plan::NUM_ROW_ID_PREFIX_BITS;
 use databend_common_catalog::plan::ParquetReadOptions;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::TopK;
@@ -42,9 +44,11 @@ use databend_common_storage::FileStatus;
 use databend_common_storage::OperatorRegistry;
 use databend_storages_common_pruner::RuntimeStatsPruner;
 use databend_storages_common_stage::add_internal_columns_with_meta;
+use databend_storages_common_table_meta::meta::NUM_BLOCK_ID_BITS;
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescPtr;
+use roaring::RoaringTreemap;
 
 use crate::ParquetFileMeta;
 use crate::ParquetFilePart;
@@ -99,7 +103,7 @@ enum State {
     FinishFile,
     ReadFiles {
         // Compressed files are fetched concurrently, then decoded one at a time.
-        buffers: VecDeque<(Bytes, String, ParquetFileMeta)>,
+        buffers: VecDeque<(Bytes, String, ParquetFileMeta, Option<u32>)>,
         reader: Option<SmallFileReader>,
     },
 }
@@ -108,6 +112,7 @@ struct OpenedFile {
     location: String,
     file_meta: ParquetFileMeta,
     bucket_option: Option<(usize, usize)>,
+    row_id_file_index: Option<u32>,
     parquet_meta: Arc<ParquetMetaData>,
     inline_bytes: Option<Bytes>,
     /// The schema of the file with the field IDs of the table.
@@ -121,14 +126,39 @@ struct SmallFileReader {
     blocks: DataBlockIterator,
     path: String,
     meta: ParquetFileMeta,
+    row_id_file_index: Option<u32>,
     rows_start: u64,
+    row_id_rows_start: u64,
     copy_status_registered: bool,
+}
+
+const MAX_ROW_ID_OFFSET: u64 = (1u64 << (64 - NUM_ROW_ID_PREFIX_BITS)) - 1;
+
+fn attach_row_id_meta(
+    block: DataBlock,
+    file_id: u32,
+    offsets: RoaringTreemap,
+) -> Result<DataBlock> {
+    if let Some(max_pos) = offsets.max()
+        && max_pos > MAX_ROW_ID_OFFSET
+    {
+        return Err(ErrorCode::Internal(format!(
+            "Parquet file physical row position {max_pos} exceeds _row_id 31-bit offset limit ({MAX_ROW_ID_OFFSET})"
+        )));
+    }
+    let meta = InternalColumnMeta {
+        segment_idx: (file_id as usize) >> NUM_BLOCK_ID_BITS,
+        block_id: (file_id as usize) & ((1 << NUM_BLOCK_ID_BITS) - 1),
+        offsets: Some(offsets),
+        ..Default::default()
+    };
+    block.add_meta(Some(Box::new(meta)))
 }
 
 impl SmallFileReader {
     fn next_block(
         &mut self,
-        internal_columns: &[InternalColumnType],
+        stage_internal_columns: &[InternalColumnType],
         is_copy: bool,
         copy_status: &CopyStatus,
     ) -> Result<Option<DataBlock>> {
@@ -144,13 +174,22 @@ impl SmallFileReader {
         };
 
         add_internal_columns_with_meta(
-            internal_columns,
+            stage_internal_columns,
             self.path.clone(),
             &mut block,
             &mut self.rows_start,
             self.meta.content_key.as_deref(),
             self.meta.last_modified,
         );
+        if let Some(file_id) = self.row_id_file_index {
+            let mut offsets = RoaringTreemap::new();
+            let end = self.row_id_rows_start + block.num_rows() as u64;
+            if block.num_rows() > 0 {
+                offsets.insert_range(self.row_id_rows_start..end);
+            }
+            self.row_id_rows_start = end;
+            block = attach_row_id_meta(block, file_id, offsets)?;
+        }
 
         if is_copy {
             copy_status.add_chunk(self.path.as_str(), FileStatus {
@@ -202,7 +241,8 @@ pub struct ParquetSource {
     row_group_pruner: Option<Arc<RowGroupPruner>>,
     prefetcher: RowGroupPrefetcher,
 
-    internal_columns: Vec<InternalColumnType>,
+    stage_internal_columns: Vec<InternalColumnType>,
+    has_row_id: bool,
     table_schema: TableSchemaRef,
 
     push_downs: Option<PushDownInfo>,
@@ -273,6 +313,12 @@ impl ParquetSource {
             max_fetches.max(1) as usize,
         );
 
+        let has_row_id = internal_columns.contains(&InternalColumnType::RowId);
+        let stage_internal_columns = internal_columns
+            .into_iter()
+            .filter(|c| *c != InternalColumnType::RowId)
+            .collect();
+
         Ok(ProcessorPtr::create(Box::new(Self {
             source_type,
             output,
@@ -289,7 +335,8 @@ impl ParquetSource {
             row_group_queue,
             row_group_pruner,
             prefetcher,
-            internal_columns,
+            stage_internal_columns,
+            has_row_id,
             table_schema,
             push_downs,
             topk,
@@ -387,13 +434,20 @@ impl Processor for ParquetSource {
                 if let Some(mut block) = row_group.policy.read_block()? {
                     let location = row_group.location.as_str();
                     add_internal_columns_with_meta(
-                        &self.internal_columns,
+                        &self.stage_internal_columns,
                         location.to_string(),
                         &mut block,
                         &mut row_group.start_row,
                         row_group.file_meta.content_key.as_deref(),
                         row_group.file_meta.last_modified,
                     );
+                    if let (Some(file_id), Some(cursor)) = (
+                        row_group.row_id_file_index,
+                        row_group.row_pos_cursor.as_mut(),
+                    ) {
+                        let offsets = cursor.next_batch(block.num_rows());
+                        block = attach_row_id_meta(block, file_id, offsets)?;
+                    }
 
                     if self.is_copy {
                         self.copy_status.add_chunk(location, FileStatus {
@@ -421,7 +475,7 @@ impl Processor for ParquetSource {
                 loop {
                     if let Some(current) = reader.as_mut() {
                         if let Some(block) = current.next_block(
-                            &self.internal_columns,
+                            &self.stage_internal_columns,
                             self.is_copy,
                             &self.copy_status,
                         )? {
@@ -431,7 +485,7 @@ impl Processor for ParquetSource {
                         reader = None;
                     }
 
-                    let Some((buffer, path, meta)) = buffers.pop_front() else {
+                    let Some((buffer, path, meta, row_id_file_index)) = buffers.pop_front() else {
                         break;
                     };
                     let blocks = self
@@ -443,7 +497,9 @@ impl Processor for ParquetSource {
                         blocks,
                         path,
                         meta,
+                        row_id_file_index,
                         rows_start: 0,
+                        row_id_rows_start: 0,
                         copy_status_registered: false,
                     });
                 }
@@ -499,19 +555,23 @@ impl Processor for ParquetSource {
                     deletes: None,
                     file_meta: ParquetFileMeta::default(),
                     inline_bytes: None,
+                    row_id_file_index: None,
                 }]),
                 ParquetPart::SmallFiles(parts) => {
                     // read the small file on parallel
+                    let has_row_id = self.has_row_id;
                     let mut handlers = Vec::with_capacity(parts.len());
                     for part in parts {
                         let (op, path) = self.row_group_reader.operator(part.file.as_str())?;
                         let meta = part.meta.clone();
+                        let row_id_file_index =
+                            has_row_id.then_some(part.row_id_file_index).flatten();
 
                         handlers.push(async move {
                             let bs =
                                 cached_range_full_read(&op, path, part.compressed_size as _, false)
                                     .await?;
-                            Ok::<_, ErrorCode>((bs, path.to_owned(), meta))
+                            Ok::<_, ErrorCode>((bs, path.to_owned(), meta, row_id_file_index))
                         });
                     }
                     let results = futures::future::try_join_all(handlers).await?;
@@ -627,8 +687,9 @@ impl ParquetSource {
 
             let arrow_schema = parquet_to_arrow_schema(&schema_desc, None)?;
             let need_row_number = self
-                .internal_columns
+                .stage_internal_columns
                 .contains(&InternalColumnType::FileRowNumber);
+            let disable_topk = need_row_number || self.has_row_id;
             // ArrowSchemaConverter chooses the writer's physical types (e.g. INT64 for
             // decimal(15,2)), which may differ from this file's physical types.
             // Keep the actual file descriptor when rebuilding the reader.
@@ -650,7 +711,7 @@ impl ParquetSource {
                     .with_schema_resolver(resolver.clone())
                     .with_file_non_null_fill_ids(&part.non_null_fill_ids);
             }
-            if !need_row_number {
+            if !disable_topk {
                 builder = builder.with_topk(self.topk.as_ref().as_ref());
             }
 
@@ -685,6 +746,7 @@ impl ParquetSource {
             location: part.file.clone(),
             file_meta: part.meta.clone(),
             bucket_option: part.bucket_option,
+            row_id_file_index: self.has_row_id.then_some(part.row_id_file_index).flatten(),
             parquet_meta: meta,
             inline_bytes,
             schema_desc,
@@ -699,6 +761,7 @@ impl ParquetSource {
             location,
             file_meta,
             bucket_option,
+            row_id_file_index,
             parquet_meta,
             inline_bytes,
             schema_desc,
@@ -747,8 +810,30 @@ impl ParquetSource {
                 deletes,
                 file_meta: file_meta.clone(),
                 inline_bytes: inline_bytes.clone(),
+                row_id_file_index,
             });
         }
         tasks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_attach_row_id_meta_enforces_31_bit_offset_bound() {
+        let mut valid = RoaringTreemap::new();
+        valid.insert(0);
+        valid.insert(MAX_ROW_ID_OFFSET);
+        assert!(attach_row_id_meta(DataBlock::new(vec![], 2), 7, valid).is_ok());
+
+        let mut overflow = RoaringTreemap::new();
+        overflow.insert(MAX_ROW_ID_OFFSET + 1);
+        let err = attach_row_id_meta(DataBlock::new(vec![], 1), 7, overflow).unwrap_err();
+        assert!(
+            err.message().contains("31-bit offset limit"),
+            "unexpected error: {err}"
+        );
     }
 }

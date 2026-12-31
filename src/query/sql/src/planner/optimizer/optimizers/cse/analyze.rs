@@ -189,15 +189,32 @@ fn is_filtered_aggregate_branch(root: &SExpr, path: &[usize]) -> bool {
         cur = child;
     }
 
-    let mut saw_filter = false;
+    let mut saw_deterministic_filter = false;
     for ancestor in ancestors.into_iter().rev() {
         match ancestor.plan() {
-            RelOperator::Filter(_) => {
-                saw_filter = true;
+            RelOperator::Filter(filter) => {
+                if filter
+                    .predicates
+                    .iter()
+                    .any(|pred| !pred.is_deterministic())
+                {
+                    return false;
+                }
+                if !filter.predicates.is_empty() {
+                    saw_deterministic_filter = true;
+                }
             }
-            RelOperator::EvalScalar(_) => {}
+            RelOperator::EvalScalar(eval_scalar) => {
+                if eval_scalar
+                    .items
+                    .iter()
+                    .any(|item| !item.scalar.is_deterministic())
+                {
+                    return false;
+                }
+            }
             RelOperator::Aggregate(_) => {
-                return saw_filter;
+                return saw_deterministic_filter;
             }
             _ => {
                 return false;
@@ -436,32 +453,50 @@ mod tests {
 
     #[test]
     fn test_adaptive_multi_aggregate_cse_fuses_three_filtered_aggregates_and_skips_self_joins() {
+        use databend_common_ast::Span;
+        use databend_common_expression::Scalar;
+
         use crate::plans::Aggregate;
+        use crate::plans::ConstantExpr;
         use crate::plans::Filter;
+        use crate::plans::FunctionCall;
+        use crate::plans::ScalarExpr;
 
-        let filtered_agg_branch = |metadata: &Metadata, table_idx: usize| -> SExpr {
-            let scan = scan_expr(metadata, table_idx);
-            let filtered = SExpr::create_unary(
-                Arc::new(RelOperator::Filter(Filter { predicates: vec![] })),
-                Arc::new(scan),
-            );
-            SExpr::create_unary(
-                Arc::new(RelOperator::Aggregate(Aggregate::default())),
-                Arc::new(filtered),
-            )
-        };
+        let det_pred: ScalarExpr = ConstantExpr {
+            span: None,
+            value: Scalar::Boolean(true),
+        }
+        .into();
+        let volatile_pred: ScalarExpr = FunctionCall::new(Span::None, "rand", vec![], vec![])
+            .unwrap()
+            .into();
 
-        // 3 filtered aggregate branches on an Iceberg fact table fuse under AdaptiveMultiAggregate.
+        let filtered_agg_branch =
+            |metadata: &Metadata, table_idx: usize, predicate: ScalarExpr| -> SExpr {
+                let scan = scan_expr(metadata, table_idx);
+                let filtered = SExpr::create_unary(
+                    Arc::new(RelOperator::Filter(Filter {
+                        predicates: vec![predicate],
+                    })),
+                    Arc::new(scan),
+                );
+                SExpr::create_unary(
+                    Arc::new(RelOperator::Aggregate(Aggregate::default())),
+                    Arc::new(filtered),
+                )
+            };
+
+        // 3 deterministic filtered aggregate branches on an Iceberg fact table fuse under AdaptiveMultiAggregate.
         let mut metadata = Metadata::default();
         let b1 = add_table(&mut metadata, fake_iceberg_table("fact_sales", None));
         let b2 = add_table(&mut metadata, fake_iceberg_table("fact_sales", None));
         let b3 = add_table(&mut metadata, fake_iceberg_table("fact_sales", None));
         let tree_3way = cross_join_expr(
             cross_join_expr(
-                filtered_agg_branch(&metadata, b1),
-                filtered_agg_branch(&metadata, b2),
+                filtered_agg_branch(&metadata, b1, det_pred.clone()),
+                filtered_agg_branch(&metadata, b2, det_pred.clone()),
             ),
-            filtered_agg_branch(&metadata, b3),
+            filtered_agg_branch(&metadata, b3, det_pred),
         );
         let (replacements, ctes) = analyze_common_subexpression_with_mode(
             &tree_3way,
@@ -471,6 +506,27 @@ mod tests {
         .unwrap();
         assert_eq!(replacements.len(), 3);
         assert_eq!(ctes.len(), 1);
+
+        // Volatile branch filters (e.g. `rand() < 0.5`) must NOT fuse under AdaptiveMultiAggregate.
+        let mut vol_metadata = Metadata::default();
+        let v1 = add_table(&mut vol_metadata, fake_fuse_table(9, "t_vol"));
+        let v2 = add_table(&mut vol_metadata, fake_fuse_table(9, "t_vol"));
+        let v3 = add_table(&mut vol_metadata, fake_fuse_table(9, "t_vol"));
+        let vol_tree = cross_join_expr(
+            cross_join_expr(
+                filtered_agg_branch(&vol_metadata, v1, volatile_pred.clone()),
+                filtered_agg_branch(&vol_metadata, v2, volatile_pred.clone()),
+            ),
+            filtered_agg_branch(&vol_metadata, v3, volatile_pred),
+        );
+        let (vol_replacements, vol_ctes) = analyze_common_subexpression_with_mode(
+            &vol_tree,
+            &mut vol_metadata,
+            CseMode::AdaptiveMultiAggregate,
+        )
+        .unwrap();
+        assert!(vol_replacements.is_empty());
+        assert!(vol_ctes.is_empty());
 
         // 3-way unaggregated self-join (e.g. TPC-H Q21 shape) must NOT materialize a CTE in adaptive mode.
         let mut sj_metadata = Metadata::default();

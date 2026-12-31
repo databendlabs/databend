@@ -41,6 +41,7 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_storages_parquet::assign_row_id_file_indices;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
@@ -175,6 +176,7 @@ impl SnapshotManifestIndex {
             );
         }
 
+        assign_row_id_file_indices(&mut parts)?;
         let partitions_total = parts.len();
         Ok((
             PartStatistics::new_exact(read_rows, read_bytes, parts.len(), partitions_total),

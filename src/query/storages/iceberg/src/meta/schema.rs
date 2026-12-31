@@ -126,6 +126,30 @@ pub(crate) fn convert_table_schema(
     })
 }
 
+pub(crate) fn build_added_iceberg_field(
+    name: &str,
+    ty: &TableDataType,
+    start_field_id: i32,
+) -> Result<iceberg::spec::NestedFieldRef> {
+    let mut next_field_id = start_field_id.checked_add(1).ok_or_else(|| {
+        ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+    })?;
+    let arrow_field =
+        databend_field_to_arrow(name, ty, start_field_id, &mut next_field_id)?.with_nullable(true);
+    let arrow_schema = Schema::new(vec![arrow_field]);
+    let converted = arrow_schema_to_schema(&arrow_schema).map_err(|err| {
+        ErrorCode::AlterTableError(format!(
+            "Failed to convert added Iceberg column `{name}`: {err:?}"
+        ))
+    })?;
+    converted
+        .as_struct()
+        .fields()
+        .first()
+        .cloned()
+        .ok_or_else(|| ErrorCode::Internal("Converted Iceberg field list is empty".to_string()))
+}
+
 pub(crate) fn build_table_creation_option(
     req: &CreateTableReq,
     properties: HashMap<String, String>,

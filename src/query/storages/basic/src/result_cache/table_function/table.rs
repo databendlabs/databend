@@ -132,6 +132,7 @@ impl Table for ResultScan {
             meta: Default::default(),
             non_null_fill_ids: Vec::new(),
             file_stats: None,
+            row_id_file_index: None,
         });
 
         let part_info: Box<dyn PartInfo> = Box::new(part);

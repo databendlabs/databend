@@ -32,11 +32,14 @@ use databend_common_pipeline::sinks::AsyncSink;
 use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_storage::MutationStatus;
 use iceberg::spec::DataFile;
+use iceberg::spec::Operation;
 use iceberg::transaction::ApplyTransactionAction;
 use iceberg::transaction::Transaction;
 
 use super::rolling_writer::IcebergDataFileMeta;
+use super::snapshot_commit::commit_replace_all;
 use crate::IcebergTable;
+use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
 
@@ -47,6 +50,7 @@ pub(crate) struct IcebergCommitSink {
     catalog_info: Arc<databend_common_meta_app::schema::CatalogInfo>,
     iceberg_table: iceberg::table::Table,
     catalog: Arc<dyn iceberg::Catalog>,
+    overwrite: bool,
     data_files_json: Vec<String>,
 }
 
@@ -55,12 +59,14 @@ impl IcebergCommitSink {
         input: Arc<InputPort>,
         ctx: Arc<dyn TableContext>,
         table: &IcebergTable,
+        overwrite: bool,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncSinker::create(input, Self {
             ctx,
             catalog_info: table.get_table_info().catalog_info.clone(),
             iceberg_table: table.iceberg_table().clone(),
             catalog: table.catalog().clone(),
+            overwrite,
             data_files_json: Vec::new(),
         })))
     }
@@ -89,16 +95,38 @@ pub(crate) fn deserialize_data_files(
     Ok(data_files)
 }
 
-pub(crate) fn verify_same_table_uuid(
+pub(crate) fn verify_compatible_write_metadata(
     bound: &iceberg::table::Table,
     latest: &iceberg::table::Table,
 ) -> Result<()> {
-    let bound_uuid = bound.metadata().uuid();
-    let latest_uuid = latest.metadata().uuid();
-    if bound_uuid != latest_uuid {
+    let bound_meta = bound.metadata();
+    let latest_meta = latest.metadata();
+    if bound_meta.uuid() != latest_meta.uuid() {
         return Err(ErrorCode::UnknownTable(format!(
-            "Iceberg table '{}' was dropped and recreated during insert (expected UUID {bound_uuid}, found {latest_uuid})",
-            bound.identifier()
+            "Iceberg table '{}' was dropped and recreated during insert (expected UUID {}, found {})",
+            bound.identifier(),
+            bound_meta.uuid(),
+            latest_meta.uuid()
+        )));
+    }
+    if bound_meta.current_schema_id() != latest_meta.current_schema_id()
+        || bound_meta.current_schema() != latest_meta.current_schema()
+    {
+        return Err(ErrorCode::Internal(format!(
+            "Iceberg table '{}' schema changed concurrently during insert (expected schema id {}, found {})",
+            bound.identifier(),
+            bound_meta.current_schema_id(),
+            latest_meta.current_schema_id()
+        )));
+    }
+    if bound_meta.default_partition_spec_id() != latest_meta.default_partition_spec_id()
+        || bound_meta.default_partition_spec() != latest_meta.default_partition_spec()
+    {
+        return Err(ErrorCode::Internal(format!(
+            "Iceberg table '{}' default partition spec changed concurrently during insert (expected spec id {}, found {})",
+            bound.identifier(),
+            bound_meta.default_partition_spec_id(),
+            latest_meta.default_partition_spec_id()
         )));
     }
     Ok(())
@@ -151,11 +179,12 @@ impl AsyncSink for IcebergCommitSink {
     }
 
     async fn on_finish(&mut self) -> Result<()> {
-        if self.data_files_json.is_empty() {
+        if !self.overwrite && self.data_files_json.is_empty() {
             return Ok(());
         }
 
         let data_files_json = std::mem::take(&mut self.data_files_json);
+        let overwrite = self.overwrite;
         let table = self.iceberg_table.clone();
         let catalog = self.catalog.clone();
         let catalog_info = self.catalog_info.clone();
@@ -166,13 +195,19 @@ impl AsyncSink for IcebergCommitSink {
         // dropped (e.g. on query cancellation), preventing detached post-cancel snapshot commits.
         let insert_rows = GlobalQueryRuntime::run("IcebergCommitSink", async move {
             // Reload the latest authoritative snapshot from the catalog right before building
-            // the FastAppend transaction so sequential or concurrent INSERT statements never
-            // commit against a stale bind-time cached snapshot.
+            // the transaction so sequential or concurrent INSERT statements never commit against
+            // a stale bind-time cached snapshot.
             let latest_table =
                 IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
-            verify_same_table_uuid(&table, &latest_table)?;
-            let data_files = deserialize_data_files(&latest_table, &data_files_json)?;
-            let (rows, _) = commit_fast_append(latest_table, catalog.clone(), data_files).await?;
+            verify_compatible_write_metadata(&table, &latest_table)?;
+            let data_files = deserialize_data_files(&table, &data_files_json)?;
+            let (rows, _) = if overwrite {
+                let committer = CatalogInfoCommitBackend(catalog_info.clone());
+                commit_replace_all(latest_table, &committer, data_files, Operation::Overwrite)
+                    .await?
+            } else {
+                commit_fast_append(latest_table, catalog.clone(), data_files).await?
+            };
             // Evict the cached table rather than installing `update_table`'s return value directly:
             // `RestCatalog::update_table` builds `FileIO` without `LoadTableResult.config` vended
             // storage credentials, whereas evicting lets the next access reload via `load_table`.
@@ -351,9 +386,41 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        assert!(verify_same_table_uuid(&table, &table).is_ok());
+        assert!(verify_compatible_write_metadata(&table, &table).is_ok());
         let recreated = isolated_table();
-        let uuid_err = verify_same_table_uuid(&table, &recreated).unwrap_err();
+        let uuid_err = verify_compatible_write_metadata(&table, &recreated).unwrap_err();
         assert_eq!(uuid_err.code(), ErrorCode::UNKNOWN_TABLE);
+
+        // Concurrent default partition-spec evolution on the same table UUID must fail closed.
+        let evolved_spec = PartitionSpec::builder(table.metadata().current_schema().clone())
+            .with_spec_id(1)
+            .add_partition_field("id", "id_ident", iceberg::spec::Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let spec_evolved_meta = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_partition_spec(evolved_spec.into())
+            .unwrap()
+            .set_default_partition_spec(1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let spec_evolved_table = iceberg::table::Table::builder()
+            .identifier(table.identifier().clone())
+            .metadata(Arc::new(spec_evolved_meta))
+            .file_io(table.file_io().clone())
+            .build()
+            .unwrap();
+        let spec_err = verify_compatible_write_metadata(&table, &spec_evolved_table).unwrap_err();
+        assert!(
+            spec_err
+                .message()
+                .contains("default partition spec changed concurrently"),
+            "unexpected error: {spec_err}"
+        );
     }
 }

@@ -16,6 +16,7 @@ use databend_common_ast::ast::FormatTreeNode;
 use databend_common_exception::Result;
 
 use crate::physical_plans::IPhysicalPlan;
+use crate::physical_plans::IcebergMutation;
 use crate::physical_plans::Mutation;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::physical_plans::format::FormatContext;
@@ -32,6 +33,49 @@ impl<'a> MutationFormatter<'a> {
 }
 
 impl<'a> PhysicalFormat for MutationFormatter<'a> {
+    fn get_meta(&self) -> &PhysicalPlanMeta {
+        self.inner.get_meta()
+    }
+
+    #[recursive::recursive]
+    fn format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        let table_entry = ctx.metadata.table(self.inner.target_table_index).clone();
+        let mut node_children = vec![FormatTreeNode::new(format!(
+            "target table: {}",
+            table_entry.qualified_name()
+        ))];
+
+        let input_formatter = self.inner.input.formatter()?;
+        node_children.push(input_formatter.dispatch(ctx)?);
+
+        Ok(FormatTreeNode::with_children(
+            "DataMutation".to_string(),
+            node_children,
+        ))
+    }
+
+    #[recursive::recursive]
+    fn format_join(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        self.inner.input.formatter()?.format_join(ctx)
+    }
+
+    #[recursive::recursive]
+    fn partial_format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        self.inner.input.formatter()?.partial_format(ctx)
+    }
+}
+
+pub struct IcebergMutationFormatter<'a> {
+    inner: &'a IcebergMutation,
+}
+
+impl<'a> IcebergMutationFormatter<'a> {
+    pub fn create(inner: &'a IcebergMutation) -> Box<dyn PhysicalFormat + 'a> {
+        Box::new(IcebergMutationFormatter { inner })
+    }
+}
+
+impl<'a> PhysicalFormat for IcebergMutationFormatter<'a> {
     fn get_meta(&self) -> &PhysicalPlanMeta {
         self.inner.get_meta()
     }

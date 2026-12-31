@@ -14,7 +14,13 @@
 
 pub(crate) mod commit;
 pub(crate) mod partition_batch;
+pub(crate) mod position_delete;
 pub(crate) mod rolling_writer;
 pub(crate) mod route;
+pub(crate) mod row_delta_sink;
+pub(crate) mod snapshot_commit;
 
 pub use route::TransformIcebergWriteRoute;
+pub use row_delta_sink::IcebergRowDeleteMeta;
+pub use row_delta_sink::IcebergRowDeltaSink;
+pub use row_delta_sink::TransformIcebergRowIdPack;

@@ -17,6 +17,7 @@ mod predicate;
 mod read_policy;
 pub(crate) mod reader;
 pub mod row_group;
+pub(crate) mod row_pos;
 mod topk;
 pub(crate) mod utils;
 

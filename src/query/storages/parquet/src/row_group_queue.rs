@@ -30,6 +30,7 @@ use crate::parquet_reader::policy::ReadPolicyImpl;
 use crate::parquet_reader::reader::DeleteFilter;
 use crate::parquet_reader::reader::ReadTurn;
 use crate::parquet_reader::reader::RowGroupRead;
+use crate::parquet_reader::row_pos::RowPositionCursor;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_settings::ReadSettings;
 
@@ -44,6 +45,7 @@ pub(crate) struct RowGroupTask {
     pub deletes: Option<DeleteFilter>,
     pub file_meta: ParquetFileMeta,
     pub inline_bytes: Option<Bytes>,
+    pub row_id_file_index: Option<u32>,
 }
 
 /// The row groups of the files opened by the sources of a scan. Any source reads them, so the
@@ -123,6 +125,8 @@ pub(crate) struct FetchedRowGroup {
     pub location: String,
     pub start_row: u64,
     pub file_meta: ParquetFileMeta,
+    pub row_id_file_index: Option<u32>,
+    pub row_pos_cursor: Option<RowPositionCursor>,
 }
 
 /// Fetches the row groups a source takes from the queue ahead of decoding them. Tasks spawned on
@@ -147,6 +151,7 @@ struct PrefetchRead {
     location: String,
     start_row: u64,
     file_meta: ParquetFileMeta,
+    row_id_file_index: Option<u32>,
 }
 
 /// Aborts the fetch when it is dropped, as a dropped [`JoinHandle`] would detach it.
@@ -219,14 +224,15 @@ impl RowGroupPrefetcher {
         let Some((index, read)) = self.fetched.take() else {
             return Ok(None);
         };
-        let policy = match read.advance(&mut self.topk_sorter)? {
+        let keep_selection = self.reads[index].row_id_file_index.is_some();
+        let output = match read.advance(&mut self.topk_sorter, keep_selection)? {
             ReadTurn::Fetch(read) => {
                 let slot = &mut self.reads[index];
                 slot.is_output = read.is_output();
                 slot.fetch = FetchTask::spawn(read);
                 return Ok(None);
             }
-            ReadTurn::Output(policy) => Some(policy),
+            ReadTurn::Output(policy, selection) => Some((policy, selection)),
             ReadTurn::Skip => None,
         };
         let Some(read) = self.reads.remove(index) else {
@@ -235,11 +241,18 @@ impl RowGroupPrefetcher {
         self.prefetch_bytes -= read.bytes;
         // Keep fetching while the caller decodes.
         self.fill()?;
-        Ok(policy.map(|policy| FetchedRowGroup {
-            policy,
-            location: read.location,
-            start_row: read.start_row,
-            file_meta: read.file_meta,
+        Ok(output.map(|(policy, selection)| {
+            let row_pos_cursor = read
+                .row_id_file_index
+                .map(|_| RowPositionCursor::new(read.start_row, selection));
+            FetchedRowGroup {
+                policy,
+                location: read.location,
+                start_row: read.start_row,
+                file_meta: read.file_meta,
+                row_id_file_index: read.row_id_file_index,
+                row_pos_cursor,
+            }
         }))
     }
 
@@ -264,6 +277,7 @@ impl RowGroupPrefetcher {
                 deletes,
                 file_meta,
                 inline_bytes,
+                row_id_file_index,
             } = task;
             let (location, start_row) = (part.location.clone(), part.start_row);
             let Some(read) = reader.start_read(
@@ -284,6 +298,7 @@ impl RowGroupPrefetcher {
                 location,
                 start_row,
                 file_meta,
+                row_id_file_index,
             });
         }
         Ok(())

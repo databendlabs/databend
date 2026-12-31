@@ -149,6 +149,23 @@ impl InternalColumnMeta {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum RowIdKind {
+    Update,
+    Delete,
+}
+
+#[typetag::serde(name = "row_id_kind")]
+impl BlockMetaInfo for RowIdKind {
+    fn equals(&self, info: &Box<dyn BlockMetaInfo>) -> bool {
+        RowIdKind::downcast_ref_from(info).is_some_and(|other| self == other)
+    }
+
+    fn clone_self(&self) -> Box<dyn BlockMetaInfo> {
+        Box::new(self.clone())
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum InternalColumnType {
     RowId,
     BlockName,

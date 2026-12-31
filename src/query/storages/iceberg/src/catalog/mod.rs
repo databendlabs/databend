@@ -13,11 +13,14 @@
 // limitations under the License.
 
 mod builder;
+pub(crate) mod commit_client;
 pub(crate) mod credential;
 mod database;
 mod mutable_catalog;
 mod policy;
+mod schema_evolution;
 
 pub use mutable_catalog::ICEBERG_CATALOG;
 pub use mutable_catalog::IcebergMutableCatalog;
 pub use mutable_catalog::IcebergMutableCreator;
+pub use schema_evolution::IcebergAddColumnPosition;

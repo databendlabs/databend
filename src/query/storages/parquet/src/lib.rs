@@ -59,6 +59,8 @@ pub use parquet_part::ParquetFileMeta;
 pub use parquet_part::ParquetFilePart;
 pub use parquet_part::ParquetFileStats;
 pub use parquet_part::ParquetPart;
+pub use parquet_part::assign_row_id_file_indices;
+pub use parquet_part::extract_row_id_file_paths;
 pub use parquet_reader::InMemoryRowGroup;
 pub use parquet_reader::InmMemoryFile;
 pub use parquet_reader::ParquetFileReader;

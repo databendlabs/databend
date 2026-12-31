@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::plan::DataSourcePlan;
@@ -34,6 +35,8 @@ use databend_common_catalog::table_args::TableArgs;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::TableIdent;
@@ -45,10 +48,13 @@ use databend_common_pipeline::core::Pipeline;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::ChangeType;
+use iceberg::spec::Operation;
 use iceberg::spec::Transform;
 
 use crate::IcebergMutableCatalog;
+use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::catalog::credential::with_refreshing_credentials;
+use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::seed_snapshot_statistics;
 use crate::meta::schema::get_table_schema;
@@ -60,8 +66,10 @@ use crate::meta::wire::parse_snapshot_id;
 use crate::read::pipeline::build_read_pipeline;
 use crate::read::plan::plan_read_partitions;
 use crate::write::commit::IcebergCommitSink;
+use crate::write::commit::verify_compatible_write_metadata;
 use crate::write::rolling_writer::IcebergDataFileWriter;
 use crate::write::route::IcebergPartitionExchange;
+use crate::write::snapshot_commit::commit_replace_all;
 
 pub const ICEBERG_ENGINE: &str = "ICEBERG";
 
@@ -231,6 +239,10 @@ impl Table for IcebergTable {
         DistributionLevel::Cluster
     }
 
+    fn supported_internal_column(&self, column_id: ColumnId) -> bool {
+        column_id == ROW_ID_COLUMN_ID && !crate::read::pipeline::is_orc_table(&self.table)
+    }
+
     fn support_prewhere(&self) -> bool {
         !crate::read::pipeline::is_orc_table(&self.table)
     }
@@ -337,25 +349,40 @@ impl Table for IcebergTable {
         _prev_snapshot_id: Option<SnapshotId>,
         _table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
-        if overwrite {
-            return Err(ErrorCode::TableEngineNotSupported(format!(
-                "INSERT OVERWRITE is not supported for the table '{}' which uses the '{}' engine",
-                self.get_table_info().desc,
-                self.get_table_info().engine(),
-            )));
+        if self.snapshot_id.is_some() {
+            return Err(ErrorCode::TableEngineNotSupported(
+                "INSERT is not supported on a time-travel Iceberg table snapshot".to_string(),
+            ));
         }
         pipeline.try_resize(1)?;
-        pipeline.add_sink(|input| IcebergCommitSink::try_create(input, ctx.clone(), self))?;
+        pipeline
+            .add_sink(|input| IcebergCommitSink::try_create(input, ctx.clone(), self, overwrite))?;
         Ok(())
     }
 
     #[async_backtrace::framed]
     async fn truncate(&self, _ctx: Arc<dyn TableContext>, _pipeline: &mut Pipeline) -> Result<()> {
-        Err(ErrorCode::TableEngineNotSupported(format!(
-            "TRUNCATE TABLE is not supported for the table '{}' which uses the '{}' engine",
-            self.get_table_info().desc,
-            self.get_table_info().engine(),
-        )))
+        if self.snapshot_id.is_some() {
+            return Err(ErrorCode::TableEngineNotSupported(
+                "TRUNCATE TABLE is not supported on a time-travel Iceberg table snapshot"
+                    .to_string(),
+            ));
+        }
+        let table = self.table.clone();
+        let catalog = self.catalog.clone();
+        let catalog_info = self.info.catalog_info.clone();
+        let db_name = table.identifier().namespace().to_url_string();
+        let table_name = table.identifier().name().to_string();
+
+        GlobalQueryRuntime::run("IcebergTable::truncate", async move {
+            let latest_table = Self::load_iceberg_table(catalog, &db_name, &table_name).await?;
+            verify_compatible_write_metadata(&table, &latest_table)?;
+            let committer = CatalogInfoCommitBackend(catalog_info.clone());
+            commit_replace_all(latest_table, &committer, Vec::new(), Operation::Delete).await?;
+            evict_table_cache(&catalog_info, &db_name, &table_name);
+            Ok(())
+        })
+        .await
     }
 
     fn table_args(&self) -> Option<TableArgs> {
