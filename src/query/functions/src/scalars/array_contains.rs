@@ -12,22 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use databend_common_column::types::timestamp_tz;
 use databend_common_expression::AutoCastRules;
 use databend_common_expression::Column;
 use databend_common_expression::Domain;
-use databend_common_expression::EvalContext;
 use databend_common_expression::Function;
-use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
+use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
 use databend_common_expression::Scalar;
-use databend_common_expression::ScalarFunction;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::SimpleDomainCmp;
 use databend_common_expression::Value;
@@ -39,6 +36,7 @@ use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::boolean::BooleanDomain;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::types::*;
+use databend_common_expression::utils::arrow::and_validities;
 use databend_common_expression::with_decimal_type;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_expression::with_number_type;
@@ -116,26 +114,66 @@ fn create_array_contains(
             let generic = target == DataType::Generic(0);
             let nullable = right_ty.is_nullable_or_null() || target.is_nullable();
             let target = target.remove_nullable();
-            let passthrough =
-                !elem_ty.is_nullable_or_null() && supports_passthrough_nullable(&target);
-            let element = maybe_nullable(target.clone(), !generic && elem_ty.is_nullable());
-            let array = DataType::Array(Box::new(element));
-            let args_type = vec![
-                maybe_nullable(array, !passthrough && left_outer_nullable),
-                maybe_nullable(target.clone(), !generic && !passthrough && nullable),
-            ];
+            // Only the declared element type determines whether NULL is searchable.
+            // Generic unification can make T0 nullable even for a non-nullable element.
+            let search_null = elem_ty.is_nullable_or_null();
+            let nullable_result = left_outer_nullable || (!search_null && nullable);
+            let element = maybe_nullable(target.clone(), !generic && search_null);
             let signature = FunctionSignature {
                 name: "contains".to_string(),
-                args_type,
-                return_type: DataType::Boolean,
+                args_type: vec![
+                    maybe_nullable(DataType::Array(Box::new(element)), left_outer_nullable),
+                    maybe_nullable(target.clone(), !generic && nullable),
+                ],
+                return_type: maybe_nullable(DataType::Boolean, nullable_result),
             };
-            Some(Arc::new(Function::with_passthrough_nullable(
+            let kernel = typed_kernel(&target).unwrap_or(eval_generic);
+            let eval = scalar_evaluator(move |args, ctx| {
+                let (lhs, mut validity) = match &args[0] {
+                    Value::Scalar(Scalar::Null) => return Value::Scalar(Scalar::Null),
+                    Value::Scalar(Scalar::Array(col)) => (LhsArray::Scalar(col), None),
+                    Value::Column(col) => {
+                        let (Column::Array(arr), mask) = unwrap_nullable_col(col) else {
+                            unreachable!("contains expects an array")
+                        };
+                        (LhsArray::Column(arr), mask.cloned())
+                    }
+                    _ => unreachable!("contains expects an array"),
+                };
+                if !search_null {
+                    match &args[1] {
+                        Value::Scalar(Scalar::Null) => return Value::Scalar(Scalar::Null),
+                        Value::Column(col) => {
+                            let (all_null, mask) = col.validity();
+                            if all_null {
+                                return Value::Scalar(Scalar::Null);
+                            }
+                            validity = and_validities(validity, mask.cloned());
+                        }
+                        _ => {}
+                    }
+                }
+                if validity.as_ref().is_some_and(|mask| mask.true_count() == 0) {
+                    return Value::Scalar(Scalar::Null);
+                }
+                let active = and_validities(ctx.validity.clone(), validity.clone());
+                let result = kernel(lhs, &args[1], active.as_ref());
+                if nullable_result {
+                    result.wrap_nullable(validity)
+                } else {
+                    result
+                }
+            });
+            Some(Arc::new(Function {
                 signature,
-                domain_evaluator(calc_contains_domain),
-                build_eval(&target),
-                None,
-                passthrough && (left_outer_nullable || nullable),
-            )))
+                eval: FunctionEval::Scalar {
+                    calc_domain: domain_evaluator(move |_, domains| {
+                        calc_contains_domain(domains, search_null, nullable_result)
+                    }),
+                    eval,
+                    derive_stat: None,
+                },
+            }))
         }
         _ => None,
     }
@@ -148,7 +186,7 @@ fn comparison_type(
     needle: &DataType,
     rules: AutoCastRules<'_>,
 ) -> Option<DataType> {
-    if !supports_passthrough_nullable(elem) && *elem != DataType::Binary {
+    if typed_kernel(elem).is_none() {
         return Some(DataType::Generic(0));
     }
     if elem == needle || *needle == DataType::Null {
@@ -183,50 +221,37 @@ fn comparison_type(
     }
 }
 
-fn supports_passthrough_nullable(ty: &DataType) -> bool {
-    matches!(
-        ty,
-        DataType::Number(_)
-            | DataType::Decimal(_)
-            | DataType::String
-            | DataType::Date
-            | DataType::Timestamp
-            | DataType::TimestampTz
-            | DataType::TimestampNtz
-            | DataType::Boolean
-    )
-}
-
-fn calc_contains_domain(_: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
-    let [lhs_dom, rhs_dom] = domains else {
-        return FunctionDomain::Full;
-    };
-    let arr_dom = match lhs_dom {
-        Domain::Nullable(NullableDomain { value: None, .. }) => {
-            return FunctionDomain::Domain(ALL_FALSE_DOMAIN);
+fn calc_contains_domain(
+    domains: &[Domain],
+    search_null: bool,
+    nullable_result: bool,
+) -> FunctionDomain<AnyType> {
+    let (array_null, array) = split_nullable_domain(&domains[0]);
+    let (needle_null, needle) = split_nullable_domain(&domains[1]);
+    let has_null = array_null || (!search_null && needle_null);
+    let value = match array {
+        None => None,
+        _ if !search_null && needle.is_none() => None,
+        Some(Domain::Array(None)) => Some(ALL_FALSE_DOMAIN),
+        Some(Domain::Array(Some(element))) => {
+            let (elem_null, elem) = split_nullable_domain(element);
+            let can_match = (search_null && elem_null && needle_null)
+                || matches!((elem, needle), (Some(l), Some(r)) if domain_can_match_non_null(l, r));
+            Some(if can_match {
+                Domain::full(&DataType::Boolean)
+            } else {
+                ALL_FALSE_DOMAIN
+            })
         }
-        Domain::Nullable(NullableDomain {
-            value: Some(inner), ..
-        }) => inner.as_ref(),
-        other => other,
-    };
-    let elem_dom = match arr_dom {
-        Domain::Array(None) => return FunctionDomain::Domain(ALL_FALSE_DOMAIN),
-        Domain::Array(Some(elem)) => elem.as_ref(),
         _ => return FunctionDomain::Full,
     };
-    let (elem_has_null, elem_val_dom) = split_nullable_domain(elem_dom);
-    let (rhs_has_null, rhs_val_dom) = split_nullable_domain(rhs_dom);
-
-    let null_can_match = elem_has_null && rhs_has_null;
-    let val_can_match = matches!(
-        (elem_val_dom, rhs_val_dom),
-        (Some(ev), Some(rv)) if domain_can_match_non_null(ev, rv)
-    );
-    if !null_can_match && !val_can_match {
-        FunctionDomain::Domain(ALL_FALSE_DOMAIN)
+    if nullable_result {
+        FunctionDomain::Domain(Domain::Nullable(NullableDomain {
+            has_null,
+            value: value.map(Box::new),
+        }))
     } else {
-        FunctionDomain::Full
+        FunctionDomain::Domain(value.unwrap_or(ALL_FALSE_DOMAIN))
     }
 }
 
@@ -323,55 +348,32 @@ impl_contains_elem! {
     BinaryType => |v: &[u8]| -> KeysRef { KeysRef::create(v.as_ptr() as usize, v.len()) },
 }
 
-fn build_eval(target_base: &DataType) -> Box<dyn ScalarFunction> {
-    match target_base {
+type Kernel = fn(LhsArray<'_>, &Value<AnyType>, Option<&Bitmap>) -> Value<AnyType>;
+
+fn typed_kernel(target: &DataType) -> Option<Kernel> {
+    Some(match target {
         DataType::Number(num_ty) => with_number_mapped_type!(|NUM| match num_ty {
-            NumberDataType::NUM => scalar_evaluator(|a, c| eval_typed::<NumberType<NUM>>(a, c)),
+            NumberDataType::NUM => eval_typed::<NumberType<NUM>>,
         }),
-        DataType::Decimal(size) => match DecimalDataKind::from(*size) {
-            DecimalDataKind::Decimal64 => {
-                scalar_evaluator(|a, c| eval_typed::<Decimal64Type>(a, c))
-            }
-            DecimalDataKind::Decimal128 => {
-                scalar_evaluator(|a, c| eval_typed::<Decimal128Type>(a, c))
-            }
-            DecimalDataKind::Decimal256 => {
-                scalar_evaluator(|a, c| eval_typed::<Decimal256Type>(a, c))
-            }
+        DataType::Decimal(size) => match size.data_kind() {
+            DecimalDataKind::Decimal64 => eval_typed::<Decimal64Type>,
+            DecimalDataKind::Decimal128 => eval_typed::<Decimal128Type>,
+            DecimalDataKind::Decimal256 => eval_typed::<Decimal256Type>,
         },
-        DataType::String => scalar_evaluator(|a, c| eval_typed::<StringType>(a, c)),
-        DataType::Binary => scalar_evaluator(|a, c| eval_typed::<BinaryType>(a, c)),
-        DataType::Date => scalar_evaluator(|a, c| eval_typed::<DateType>(a, c)),
-        DataType::Timestamp => scalar_evaluator(|a, c| eval_typed::<TimestampType>(a, c)),
-        DataType::TimestampNtz => scalar_evaluator(|a, c| eval_typed::<TimestampNtzType>(a, c)),
-        DataType::TimestampTz => scalar_evaluator(|a, c| eval_typed::<TimestampTzType>(a, c)),
-        DataType::Boolean => scalar_evaluator(|a, c| eval_typed::<BooleanType>(a, c)),
-        _ => scalar_evaluator(|a, c| eval_generic(a, c)),
-    }
+        DataType::String => eval_typed::<StringType>,
+        DataType::Binary => eval_typed::<BinaryType>,
+        DataType::Date => eval_typed::<DateType>,
+        DataType::Timestamp => eval_typed::<TimestampType>,
+        DataType::TimestampNtz => eval_typed::<TimestampNtzType>,
+        DataType::TimestampTz => eval_typed::<TimestampTzType>,
+        DataType::Boolean => eval_typed::<BooleanType>,
+        _ => return None,
+    })
 }
 
 enum LhsArray<'a> {
     Scalar(&'a Column),
     Column(&'a ArrayColumn<AnyType>),
-}
-
-fn unwrap_outer_nullable(arg: &Value<AnyType>) -> Option<(Option<&Bitmap>, LhsArray<'_>)> {
-    match arg {
-        Value::Scalar(Scalar::Null) => None,
-        Value::Scalar(Scalar::Array(col)) => Some((None, LhsArray::Scalar(col))),
-        Value::Column(Column::Nullable(nc)) => {
-            if nc.validity().true_count() == 0 {
-                return None;
-            }
-            let Column::Array(arr) = nc.column() else {
-                unreachable!("nullable array argument expects an inner array column");
-            };
-            let outer_val = (nc.validity().null_count() > 0).then_some(nc.validity());
-            Some((outer_val, LhsArray::Column(arr)))
-        }
-        Value::Column(Column::Array(arr)) => Some((None, LhsArray::Column(arr))),
-        _ => unreachable!("contains expects an array first argument"),
-    }
 }
 
 fn unwrap_nullable_col(col: &Column) -> (&Column, Option<&Bitmap>) {
@@ -384,55 +386,26 @@ fn unwrap_nullable_col(col: &Column) -> (&Column, Option<&Bitmap>) {
     }
 }
 
-/// Active-row filter combining `ctx.validity` and optional outer-array validity.
-/// Returns `Err(())` when every row is inactive/null so callers can return `false` early.
-fn effective_active_rows<'a>(
-    ctx: &'a EvalContext<'_>,
-    outer_validity: Option<&'a Bitmap>,
-) -> Result<Option<Cow<'a, Bitmap>>, ()> {
-    let active = match (ctx.validity.as_ref(), outer_validity) {
-        (Some(cv), Some(ov)) => {
-            if cv.true_count() == 0 || ov.true_count() == 0 {
-                return Err(());
-            }
-            let merged = cv & ov;
-            if merged.true_count() == 0 {
-                return Err(());
-            }
-            (merged.null_count() > 0).then_some(Cow::Owned(merged))
-        }
-        (Some(v), None) | (None, Some(v)) => {
-            if v.true_count() == 0 {
-                return Err(());
-            }
-            (v.null_count() > 0).then_some(Cow::Borrowed(v))
-        }
-        (None, None) => None,
-    };
-    Ok(active)
-}
-
 #[inline(always)]
 fn is_active(validity: Option<&Bitmap>, row: usize) -> bool {
     validity.is_none_or(|v| v.get_bit(row))
 }
 
-fn eval_typed<T: ContainsElem>(args: &[Value<AnyType>], ctx: &EvalContext<'_>) -> Value<AnyType> {
-    let Some((outer_validity, lhs)) = unwrap_outer_nullable(&args[0]) else {
-        return Value::Scalar(Scalar::Boolean(false));
-    };
+fn eval_typed<T: ContainsElem>(
+    lhs: LhsArray<'_>,
+    rhs: &Value<AnyType>,
+    active: Option<&Bitmap>,
+) -> Value<AnyType> {
     match lhs {
-        LhsArray::Scalar(raw_elems) => eval_typed_scalar_lhs::<T>(raw_elems, &args[1], ctx),
-        LhsArray::Column(arr_col) => {
-            eval_typed_column_lhs::<T>(arr_col, outer_validity, &args[1], ctx)
-        }
+        LhsArray::Scalar(elems) => eval_typed_scalar_lhs::<T>(elems, rhs, active),
+        LhsArray::Column(arr) => eval_typed_column_lhs::<T>(arr, rhs, active),
     }
 }
 
 fn eval_typed_scalar_lhs<T: ContainsElem>(
     raw_elems: &Column,
     rhs: &Value<AnyType>,
-    ctx: &EvalContext<'_>,
+    active: Option<&Bitmap>,
 ) -> Value<AnyType> {
     let (inner_elems, elem_val) = unwrap_nullable_col(raw_elems);
     let elems = T::try_downcast_column(inner_elems).unwrap();
@@ -473,10 +446,6 @@ fn eval_typed_scalar_lhs<T: ContainsElem>(
                     _ => Value::Scalar(Scalar::Boolean(false)),
                 };
             }
-            let Ok(active) = effective_active_rows(ctx, None) else {
-                return Value::Scalar(Scalar::Boolean(false));
-            };
-            let active = active.as_deref();
             let at_most_one_probe = col_len <= 1
                 || active.is_some_and(|av| av.true_count() <= 1)
                 || rhs_val.is_some_and(|rv| rv.true_count() <= 1);
@@ -528,17 +497,12 @@ fn eval_rhs_column<T: AccessType>(
 
 fn eval_typed_column_lhs<T: ContainsElem>(
     arr_col: &ArrayColumn<AnyType>,
-    outer_validity: Option<&Bitmap>,
     rhs: &Value<AnyType>,
-    ctx: &EvalContext<'_>,
+    active: Option<&Bitmap>,
 ) -> Value<AnyType> {
     if arr_col.len() == 0 || arr_col.values().len() == 0 {
         return Value::Scalar(Scalar::Boolean(false));
     }
-    let Ok(active) = effective_active_rows(ctx, outer_validity) else {
-        return Value::Scalar(Scalar::Boolean(false));
-    };
-    let active = active.as_deref();
     let (inner_vals, elem_val) = unwrap_nullable_col(arr_col.values());
     if matches!(rhs, Value::Scalar(Scalar::Null)) && elem_val.is_none() {
         return Value::Scalar(Scalar::Boolean(false));
@@ -586,11 +550,12 @@ fn eval_typed_column_lhs<T: ContainsElem>(
     Value::Column(Column::Boolean(bitmap))
 }
 
-fn eval_generic(args: &[Value<AnyType>], ctx: &EvalContext<'_>) -> Value<AnyType> {
-    let Some((outer_validity, lhs)) = unwrap_outer_nullable(&args[0]) else {
-        return Value::Scalar(Scalar::Boolean(false));
-    };
-    match (lhs, &args[1]) {
+fn eval_generic(
+    lhs: LhsArray<'_>,
+    rhs: &Value<AnyType>,
+    active: Option<&Bitmap>,
+) -> Value<AnyType> {
+    match (lhs, rhs) {
         (LhsArray::Scalar(elems), Value::Scalar(s)) => {
             let target = s.as_ref();
             Value::Scalar(Scalar::Boolean(elems.iter().any(|v| v == target)))
@@ -599,10 +564,6 @@ fn eval_generic(args: &[Value<AnyType>], ctx: &EvalContext<'_>) -> Value<AnyType
             if elems.len() == 0 || col.len() == 0 {
                 return Value::Scalar(Scalar::Boolean(false));
             }
-            let Ok(active) = effective_active_rows(ctx, None) else {
-                return Value::Scalar(Scalar::Boolean(false));
-            };
-            let active = active.as_deref();
             let bitmap = BooleanType::column_from_iter(
                 col.iter()
                     .enumerate()
@@ -615,10 +576,6 @@ fn eval_generic(args: &[Value<AnyType>], ctx: &EvalContext<'_>) -> Value<AnyType
             if arr_col.len() == 0 || arr_col.values().len() == 0 {
                 return Value::Scalar(Scalar::Boolean(false));
             }
-            let Ok(active) = effective_active_rows(ctx, outer_validity) else {
-                return Value::Scalar(Scalar::Boolean(false));
-            };
-            let active = active.as_deref();
             let offsets = arr_col.offsets().as_slice();
             let vals = arr_col.values();
             assert!(offsets.last().copied().unwrap_or(0) as usize <= vals.len());

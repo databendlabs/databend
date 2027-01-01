@@ -1197,38 +1197,31 @@ fn test_contains_overload_stability_and_domains() {
         }
     }
 
-    // 2. `check_nullable_arguments` must adapt both 3VL and nullable-element 2VL calls.
-    for (arr_ty, elem_ty, expected_nullable_ret) in [
-        (
-            DataType::Array(Box::new(dec_ty.clone())),
-            dec_ty.clone(),
-            DataType::Boolean.wrap_nullable(),
-        ),
-        (
-            DataType::Array(Box::new(dec_ty.clone().wrap_nullable())),
-            dec_ty.clone(),
-            DataType::Boolean,
-        ),
-    ] {
+    // 2. A NULL array always propagates. A NULL needle only propagates when
+    // the declared array element cannot be NULL.
+    for elem_ty in [dec_ty.clone(), dec_ty.wrap_nullable()] {
+        let arr_ty = DataType::Array(Box::new(elem_ty.clone()));
         let base_expr = type_check::check_function(
             None,
             "contains",
             &[],
-            vec![col_expr(0, &arr_ty), col_expr(1, &elem_ty)],
+            vec![col_expr(0, &arr_ty), col_expr(1, &dec_ty)],
             registry,
         )
         .unwrap();
         let call = base_expr.as_function_call().unwrap();
-        let widened = type_check::check_nullable_arguments(
-            call,
-            vec![
-                col_expr(0, &arr_ty.clone().wrap_nullable()),
-                col_expr(1, &elem_ty.wrap_nullable()),
-            ],
-            registry,
-        )
-        .unwrap();
-        assert_eq!(widened.data_type(), &expected_nullable_ret);
+        for array in [arr_ty.clone(), arr_ty.wrap_nullable()] {
+            let widened = type_check::check_nullable_arguments(
+                call,
+                vec![col_expr(0, &array), col_expr(1, &dec_ty.wrap_nullable())],
+                registry,
+            )
+            .unwrap();
+            assert_eq!(
+                widened.data_type().is_nullable(),
+                array.is_nullable() || !elem_ty.is_nullable()
+            );
+        }
     }
 
     // 3. Domain pruning (`ConstantFolder::fold_with_domain`) must fold disjoint Decimal,

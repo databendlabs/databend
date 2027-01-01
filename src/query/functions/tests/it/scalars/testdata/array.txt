@@ -522,7 +522,7 @@ ast            : contains([parse_json('1')], try_to_int64('1'))
 raw expr       : contains(array(parse_json('1')), try_to_int64('1'))
 checked expr   : contains<T0=Int64 NULL><Array(T0), T0>(CAST<Array(Variant)>(array<T0=Variant><T0>(CAST<String>("1" AS Variant)) AS Array(Int64 NULL)), try_to_int64<String>("1"))
 optimized expr : true
-output type    : Boolean
+output type    : Boolean NULL
 output domain  : {TRUE}
 output         : true
 
@@ -531,7 +531,7 @@ ast            : contains([parse_json('1')], try_to_int64('2'))
 raw expr       : contains(array(parse_json('1')), try_to_int64('2'))
 checked expr   : contains<T0=Int64 NULL><Array(T0), T0>(CAST<Array(Variant)>(array<T0=Variant><T0>(CAST<String>("1" AS Variant)) AS Array(Int64 NULL)), try_to_int64<String>("2"))
 optimized expr : false
-output type    : Boolean
+output type    : Boolean NULL
 output domain  : {FALSE}
 output         : false
 

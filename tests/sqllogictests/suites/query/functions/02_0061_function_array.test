@@ -978,6 +978,57 @@ ORDER BY id
 1 1
 0 0
 
+# A NULL array always propagates. Only arrays with nullable elements search for NULL.
+statement ok
+CREATE TABLE contains_nulls (id INT, a ARRAY(INT NULL) NULL, b ARRAY(INT NOT NULL) NULL, x INT NULL)
+
+statement ok
+INSERT INTO contains_nulls VALUES
+    (1, [1, 2], [1, 2], 1),
+    (2, [1, 2], [1, 2], 3),
+    (3, [1, 2], [1, 2], NULL),
+    (4, [1, NULL], [1], NULL),
+    (5, [], [], NULL),
+    (6, NULL, NULL, 1),
+    (7, NULL, NULL, NULL),
+    (8, [1, NULL], [1], 3)
+
+query IBBBB
+SELECT id, contains(a, x), NOT contains(a, x), array_contains(b, x), NOT contains(b, x)
+FROM contains_nulls ORDER BY id
+----
+1 1 0 1 0
+2 0 1 0 1
+3 0 1 NULL NULL
+4 1 0 NULL NULL
+5 0 1 NULL NULL
+6 NULL NULL NULL NULL
+7 NULL NULL NULL NULL
+8 0 1 0 1
+
+query IBB
+SELECT id, contains(a, NULL), contains(b, NULL) FROM contains_nulls ORDER BY id
+----
+1 0 NULL
+2 0 NULL
+3 0 NULL
+4 1 NULL
+5 0 NULL
+6 NULL NULL
+7 NULL NULL
+8 1 NULL
+
+statement ok
+DROP TABLE contains_nulls
+
+# Generic comparisons and implicit casts follow the original element nullability.
+query BBBBBB
+SELECT contains([[1]], NULL), contains([(1, 2)], NULL), contains([to_binary('a')], NULL),
+       contains([1], NULL::STRING NULL), contains([1.5::FLOAT64], NULL::STRING NULL),
+       contains([1, NULL], NULL::STRING NULL)
+----
+NULL NULL NULL NULL NULL 1
+
 statement ok
 DROP TABLE lambda_jsonb_capture_t
 
