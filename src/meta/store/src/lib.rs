@@ -33,6 +33,7 @@ use databend_meta_client::Streamed;
 use databend_meta_client::errors::CreationError;
 use databend_meta_client::kvapi;
 use databend_meta_client::kvapi::KVStream;
+use databend_meta_client::kvapi::KvApiExt;
 use databend_meta_client::kvapi::ListOptions;
 use databend_meta_client::kvapi::fail_fast;
 use databend_meta_client::kvapi::limit_stream;
@@ -121,6 +122,12 @@ impl MetaStore {
         let strm = self.inner().watch(watch).await?;
         let strm = strm.map_err(MetaError::from);
         Ok(Box::pin(strm))
+    }
+
+    /// Update or insert a key-value record.
+    #[fastrace::trace]
+    pub async fn upsert_kv(&self, req: UpsertKV) -> Result<Change<Vec<u8>>, MetaError> {
+        self.inner().upsert_kv(req).await
     }
 
     pub async fn new_acquired(
@@ -234,24 +241,19 @@ impl MetaStoreProvider {
 
     pub async fn create_meta_store<RT: RuntimeApi>(&self) -> Result<MetaStore, CreationError> {
         if self.rpc_conf.local_mode() {
-            let local = match &self.rpc_conf.embedded_dir {
-                Some(dir) => {
-                    info!(conf :? =(&self.rpc_conf), path = dir; "use persistent embedded meta");
-                    LocalMetaService::new_with_fixed_dir::<RT>(
-                        dir.clone(),
-                        "MetaStoreProvider-created",
-                    )
-                    .await
-                }
-                None => {
-                    info!(
-                        conf :? =(&self.rpc_conf);
-                        "use temporary embedded meta; data will be removed when the service exits"
-                    );
-                    LocalMetaService::new_testing::<RT>("MetaStoreProvider-created").await
-                }
-            };
-            Ok(MetaStore::L(Arc::new(local.unwrap())))
+            if self.rpc_conf.embedded_dir.is_some() {
+                return Err(CreationError::new_config_error(
+                    "Embedded meta is a deployment method and will not be supported since March 2023.",
+                ));
+            }
+            info!(
+                conf :? =(&self.rpc_conf);
+                "use temporary embedded meta; data will be removed when the service exits"
+            );
+            let local = LocalMetaService::new_testing::<RT>("MetaStoreProvider-created")
+                .await
+                .map_err(|e| CreationError::new_runtime_error(e.to_string()))?;
+            Ok(MetaStore::L(Arc::new(local)))
         } else {
             info!(conf :? =(&self.rpc_conf); "use remote meta");
             let client = MetaGrpcClient::try_new(&self.rpc_conf)?;
@@ -263,11 +265,6 @@ impl MetaStoreProvider {
 #[tonic::async_trait]
 impl kvapi::KVApi for MetaStore {
     type Error = MetaError;
-
-    #[fastrace::trace]
-    async fn upsert_kv(&self, req: UpsertKV) -> Result<Change<Vec<u8>>, Self::Error> {
-        self.inner().upsert_kv(req).await
-    }
 
     #[fastrace::trace]
     async fn list_kv(

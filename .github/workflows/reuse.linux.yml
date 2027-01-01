@@ -100,7 +100,7 @@ jobs:
         with:
           sha: ${{ github.sha }}
           target: ${{ needs.info.outputs.target }}
-          features: python-udf,storage-hdfs
+          features: python-udf
           category: full
           artifacts: all
       - name: upload sccache log
@@ -118,6 +118,10 @@ jobs:
       - Linux
       - 16c
       - "${{ inputs.runner_provider }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -127,6 +131,8 @@ jobs:
         timeout-minutes: 60
         with:
           target: ${{ needs.info.outputs.target }}
+          shard: ${{ matrix.shard }}
+          shards: 2
 
   test_metactl:
     needs: [info, build, check]
@@ -270,7 +276,7 @@ jobs:
       - self-hosted
       - "${{ inputs.runner_arch }}"
       - Linux
-      - 8c
+      - 4c
       - "${{ inputs.runner_provider }}"
     steps:
       - uses: actions/checkout@v6

@@ -166,7 +166,11 @@ impl BlockIndexWriter for InvertedIndexBlockWriter {
         self.writer.add_block(&self.source_schema, block)
     }
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn finish(
+        self: Box<Self>,
+        _block_size: usize,
+        _file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
         let start = Instant::now();
         let sizes = self.writer.finalize()?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -193,14 +197,17 @@ impl BlockIndexWriter for InvertedIndexBlockWriter {
     }
 }
 
-pub fn create_inverted_index_builders(table: &FuseTable) -> Result<Vec<InvertedIndexBuilder>> {
+pub fn create_inverted_index_builders(
+    table: &FuseTable,
+    sync_only: bool,
+) -> Result<Vec<InvertedIndexBuilder>> {
     let table_meta = &table.table_info.meta;
     let mut inverted_index_builders = Vec::with_capacity(table_meta.indexes.len());
     for index in table_meta.indexes.values() {
         if !matches!(index.index_type, TableIndexType::Inverted) {
             continue;
         }
-        if !index.sync_creation {
+        if sync_only && !index.sync_creation {
             continue;
         }
         let mut index_fields = Vec::with_capacity(index.column_ids.len());
@@ -408,30 +415,37 @@ impl InvertedIndexWriter {
     }
 }
 
-// Create tokenizers for English, Chinese, and Japanese.
-//
-// `user_dictionary` is the dictionary referenced by `index_options`,
-// it only affects the Japanese tokenizer.
 pub(crate) fn create_tokenizer_manager(
     index_options: &BTreeMap<String, String>,
     user_dictionary: Option<Arc<UserDictionary>>,
 ) -> TokenizerManager {
-    let tokenizer_manager = TokenizerManager::new();
-    let filters = index_options
-        .get(INVERTED_INDEX_OPT_FILTERS)
-        .map(|filters| filters.split(',').collect::<HashSet<_>>())
-        .unwrap_or_default();
-
     let tokenizer = index_options
         .get(INVERTED_INDEX_OPT_TOKENIZER)
         .map(String::as_str)
         .unwrap_or("english");
+    let manager = TokenizerManager::new();
+    manager.register(
+        tokenizer,
+        create_text_analyzer(tokenizer, index_options, user_dictionary),
+    );
+    manager
+}
+
+/// Build the same analyzer for indexing and raw text matching. Construct it
+/// directly for the latter: `TokenizerManager::get` clones the user dictionary.
+pub(crate) fn create_text_analyzer(
+    tokenizer: &str,
+    index_options: &BTreeMap<String, String>,
+    user_dictionary: Option<Arc<UserDictionary>>,
+) -> TextAnalyzer {
+    let filters = index_options
+        .get(INVERTED_INDEX_OPT_FILTERS)
+        .map(|filters| filters.split(',').collect::<HashSet<_>>())
+        .unwrap_or_default();
     match tokenizer {
-        "english" => tokenizer_manager.register("english", create_english_analyzer(&filters)),
-        "chinese" => tokenizer_manager.register("chinese", create_chinese_analyzer(&filters)),
-        "whitespace" => {
-            tokenizer_manager.register("whitespace", create_whitespace_analyzer(&filters))
-        }
+        "english" => create_english_analyzer(&filters),
+        "chinese" => create_chinese_analyzer(&filters),
+        "whitespace" => create_whitespace_analyzer(&filters),
         "japanese" => {
             // Validated by the binder; anything else falls back to the default.
             let mode = match index_options
@@ -441,15 +455,10 @@ pub(crate) fn create_tokenizer_manager(
                 Some("decompose") => Mode::Decompose(Penalty::default()),
                 _ => Mode::Normal,
             };
-            tokenizer_manager.register(
-                "japanese",
-                create_japanese_analyzer(&filters, mode, user_dictionary),
-            )
+            create_japanese_analyzer(&filters, mode, user_dictionary)
         }
         _ => unreachable!("Invalid tokenizer {}", tokenizer),
     }
-
-    tokenizer_manager
 }
 
 fn create_english_analyzer(filters: &HashSet<&str>) -> TextAnalyzer {
@@ -860,10 +869,11 @@ mod merge_tests {
     use databend_common_expression::types::VariantType;
     use databend_storages_common_cache::CachePolicy;
     use databend_storages_common_index::BundleSizes;
-    use databend_storages_common_index::InvertedIndexMerger;
+    use databend_storages_common_index::MergeOptions;
     use databend_storages_common_index::MergeOutput;
     use databend_storages_common_index::MergeSource;
     use databend_storages_common_index::SourceRows;
+    use databend_storages_common_index::merge_in_process;
     use opendal::services::Memory;
     use tantivy::query::QueryParser;
     use tantivy::query_grammar::parse_query;
@@ -986,7 +996,7 @@ mod merge_tests {
         let outputs = vec![
             MergeOutput {
                 location: "o/0.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 0..700,
@@ -999,11 +1009,11 @@ mod merge_tests {
                         source: 2,
                         rows: 0..100,
                     },
-                ],
+                ]),
             },
             MergeOutput {
                 location: "o/1.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 700..1500,
@@ -1016,17 +1026,27 @@ mod merge_tests {
                         source: 2,
                         rows: 100..400,
                     },
-                ],
+                ]),
             },
         ];
-        let sizes: Vec<BundleSizes> = InvertedIndexMerger::try_create_with_stream_threshold(
+        let (schema, _) = schemas();
+        let (index_schema, _) = create_index_schema(schema, &index_options()).unwrap();
+        let sizes: Vec<BundleSizes> = merge_in_process(
             operator.clone(),
-            sources,
+            &sources,
             outputs,
-            4096,
+            &index_schema,
+            IndexSettings {
+                docstore_compress_dedicated_thread: false,
+                ..Default::default()
+            },
+            MergeOptions {
+                window_bytes: 4096,
+                stream_threshold: 4096,
+                ..Default::default()
+            },
+            Arc::new(|| Ok(())),
         )
-        .unwrap()
-        .finish()
         .unwrap();
 
         // Output rows in order, as data set ids.

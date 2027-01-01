@@ -154,8 +154,32 @@ impl Filter for BloomFilter {
         let hashes = read_u64(buf, &mut offset)?;
         let seed = read_u64(buf, &mut offset)?;
         let words = read_u64(buf, &mut offset)?;
-        let filter_len = read_u64(buf, &mut offset)? as usize;
+        let filter_len = read_u64(buf, &mut offset)?;
 
+        // The bytes come from an index file, which may be corrupted. `find` loops `hashes` times
+        // and indexes the bitmap by positions below `8 * size`, so bound both before using them.
+        let max_filter_len = ((buf.len() - offset) / std::mem::size_of::<UnderType>()) as u64;
+        if filter_len > max_filter_len {
+            return Err(BloomCodecError {
+                msg: format!(
+                    "bloom filter has {filter_len} words, but only {max_filter_len} words of data"
+                ),
+            });
+        }
+        let max_size = filter_len * std::mem::size_of::<UnderType>() as u64;
+        if size == 0 || size > max_size {
+            return Err(BloomCodecError {
+                msg: format!("bloom filter size {size} is not in [1, {max_size}]"),
+            });
+        }
+        let max_hashes = 8 * size;
+        if !(1..=max_hashes).contains(&hashes) {
+            return Err(BloomCodecError {
+                msg: format!("bloom filter hash count {hashes} is not in [1, {max_hashes}]"),
+            });
+        }
+
+        let filter_len = filter_len as usize;
         let mut filter = Vec::with_capacity(filter_len);
         for _ in 0..filter_len {
             filter.push(read_u64(buf, &mut offset)?);
@@ -383,6 +407,47 @@ mod tests {
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded.size, 1000);
         assert!(digests.iter().all(|digest| decoded.find(*digest)));
+    }
+
+    #[test]
+    fn test_decode_legacy_filter_with_many_hashes() {
+        let mut legacy_filter = BloomFilter::with_params(1 << 20, 726818, 7);
+        legacy_filter.add(11);
+
+        let bytes = legacy_filter.to_bytes().unwrap();
+        let (decoded, consumed) = BloomFilter::from_bytes(&bytes).unwrap();
+
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, legacy_filter);
+        assert!(decoded.find(11));
+    }
+
+    fn encode(size: u64, hashes: u64, filter_len: u64, words: &[u64]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for value in [size, hashes, 7, words.len() as u64, filter_len] {
+            bytes.extend(value.to_le_bytes());
+        }
+        for word in words {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn test_decode_rejects_corrupted_header() {
+        let words = [u64::MAX; 2];
+        assert!(BloomFilter::from_bytes(&encode(16, 8 * 16, 2, &words)).is_ok());
+
+        // An unbounded hash count makes `find` loop over an all-ones bitmap without end.
+        for hashes in [0, 8 * 16 + 1, u64::MAX] {
+            assert!(BloomFilter::from_bytes(&encode(16, hashes, 2, &words)).is_err());
+        }
+        // A size beyond the bitmap makes `find` index past it.
+        for size in [0, 17, u64::MAX] {
+            assert!(BloomFilter::from_bytes(&encode(size, 3, 2, &words)).is_err());
+        }
+        // A word count beyond the data would allocate before reading it.
+        assert!(BloomFilter::from_bytes(&encode(16, 3, u64::MAX, &words)).is_err());
     }
 
     #[test]

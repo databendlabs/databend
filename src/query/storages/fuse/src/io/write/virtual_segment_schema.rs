@@ -21,6 +21,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::BlockVirtualState;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
@@ -204,13 +205,27 @@ pub fn build_virtual_segment_schema(
         builder.add_draft_block(draft);
     }
 
-    let Some(output_schema) = builder.build() else {
-        return Ok(None);
-    };
+    let output_schema = builder.build();
+    let output_column_ids = output_schema.as_ref().map(build_output_column_id_map);
 
-    // 3. Build the canonical path -> new segment-local id lookup, then
-    // materialize draft blocks directly with their final ids.
-    let output_column_ids = output_schema
+    // 3. Materialize draft blocks and rewrite surviving existing blocks to use
+    // newly assigned segment-local ids while preserving authoritative empty-path
+    // markers (`Some({})`).
+    for ((block, draft), input_schema) in blocks.iter_mut().zip(drafts).zip(input_schemas) {
+        if let Some(draft) = draft {
+            apply_draft_to_block(block, draft, output_column_ids.as_ref());
+        } else {
+            rewrite_existing_block(block, input_schema.as_deref(), output_column_ids.as_ref());
+        }
+    }
+
+    Ok(output_schema)
+}
+
+fn build_output_column_id_map(
+    output_schema: &VirtualSegmentSchema,
+) -> HashMap<(ColumnId, String), ColumnId> {
+    output_schema
         .column_paths
         .iter()
         .flat_map(|source| {
@@ -219,15 +234,19 @@ pub fn build_virtual_segment_schema(
                 .iter()
                 .map(move |path| ((source.source_column_id, path.path.clone()), path.column_id))
         })
-        .collect::<HashMap<_, _>>();
+        .collect()
+}
 
-    let draft_blocks = drafts.iter().map(Option::is_some).collect::<Vec<_>>();
-    for (block, draft) in blocks.iter_mut().zip(&mut drafts) {
-        let Some(draft) = draft.take() else {
-            continue;
-        };
-        let mut path_statistics = HashMap::new();
-        for (source_column_id, source) in draft.path_statistics.unwrap_or_default() {
+fn apply_draft_to_block(
+    block: &mut Arc<BlockMeta>,
+    draft: DraftVirtualBlockMeta,
+    output_column_ids: Option<&HashMap<(ColumnId, String), ColumnId>>,
+) {
+    let had_path_statistics = draft.path_statistics.is_some();
+    let mut path_statistics = HashMap::new();
+    if let (Some(draft_stats), Some(output_column_ids)) = (draft.path_statistics, output_column_ids)
+    {
+        for (source_column_id, source) in draft_stats {
             let mut path_counts = source
                 .path_counts
                 .into_iter()
@@ -246,10 +265,12 @@ pub fn build_virtual_segment_schema(
                 });
             }
         }
+    }
 
+    let block = Arc::make_mut(block);
+    if let Some(virtual_columns) = draft.virtual_columns {
         let mut virtual_column_metas = HashMap::new();
-        let block = Arc::make_mut(block);
-        if let Some(virtual_columns) = draft.virtual_columns {
+        if let Some(output_column_ids) = output_column_ids {
             for column in virtual_columns.virtual_column_metas {
                 if let Some(column_id) = output_column_ids
                     .get(&(column.source_column_id, column.name))
@@ -258,91 +279,99 @@ pub fn build_virtual_segment_schema(
                     virtual_column_metas.insert(column_id, column.column_meta);
                 }
             }
-            block.virtual_block_meta = Some(VirtualBlockMeta {
-                virtual_column_metas,
-                virtual_column_size: virtual_columns.virtual_column_size,
-                virtual_location: virtual_columns.virtual_location,
-                virtual_columns_complete: virtual_columns.virtual_columns_complete,
-            });
         }
+        block.virtual_block_meta = Some(VirtualBlockMeta {
+            virtual_column_metas,
+            virtual_column_size: virtual_columns.virtual_column_size,
+            virtual_location: virtual_columns.virtual_location,
+            virtual_columns_complete: output_column_ids.is_some()
+                && virtual_columns.virtual_columns_complete,
+        });
         block.virtual_path_statistics = (!path_statistics.is_empty()).then_some(path_statistics);
+    } else {
+        block.virtual_block_meta = None;
+        block.virtual_path_statistics = had_path_statistics.then_some(path_statistics);
+    }
+}
+
+fn rewrite_existing_block(
+    block: &mut Arc<BlockMeta>,
+    input_schema: Option<&VirtualSegmentSchema>,
+    output_column_ids: Option<&HashMap<(ColumnId, String), ColumnId>>,
+) {
+    // Uninspected (`S0`) and authoritative 0-path (`S1`) blocks reference no
+    // segment-local ids and survive regardless of input/output segment schemas.
+    match block.virtual_state() {
+        BlockVirtualState::Uninspected | BlockVirtualState::EmptyPaths => return,
+        BlockVirtualState::PathStatsOnly(_) | BlockVirtualState::Sidecar { .. } => {}
     }
 
-    // 4. Rewrite surviving existing blocks from old segment-local ids to the
-    // newly assigned ids. Metadata without an input schema stays incomplete.
-    for ((block, input_schema), is_draft) in blocks.iter_mut().zip(input_schemas).zip(draft_blocks)
-    {
+    let (Some(input_schema), Some(output_column_ids)) = (input_schema, output_column_ids) else {
+        // Without both original and output segment schemas, persisted ids cannot
+        // be mapped to canonical paths or reassigned safely. Drop id-based
+        // metadata and force footer-based sidecar reads.
         let block = Arc::make_mut(block);
-        let Some(input_schema) = input_schema else {
-            if !is_draft {
-                // Without the original segment schema, persisted ids cannot be
-                // mapped to canonical paths or reassigned safely. Drop all
-                // id-based metadata and force footer-based sidecar reads.
-                block.virtual_path_statistics = None;
-                if let Some(meta) = &mut block.virtual_block_meta {
-                    meta.virtual_column_metas.clear();
-                    meta.virtual_columns_complete = false;
-                }
-            }
-            continue;
-        };
-
-        if let Some(old_statistics) = std::mem::take(&mut block.virtual_path_statistics) {
-            let mut new_statistics = HashMap::with_capacity(old_statistics.len());
-            for (source_column_id, source) in old_statistics {
-                let mut path_statistics_complete = source.path_statistics_complete;
-                let mut path_counts = Vec::with_capacity(source.path_counts.len());
-                for (old_column_id, value_count) in source.path_counts {
-                    let Some((path_source_column_id, path)) =
-                        input_schema.field_of_column_id(old_column_id)
-                    else {
-                        path_statistics_complete = false;
-                        continue;
-                    };
-                    if path_source_column_id != source_column_id {
-                        path_statistics_complete = false;
-                        continue;
-                    }
-                    let Some(new_column_id) = output_column_ids
-                        .get(&(source_column_id, path.path.clone()))
-                        .copied()
-                    else {
-                        path_statistics_complete = false;
-                        continue;
-                    };
-                    path_counts.push((new_column_id, value_count));
-                }
-                path_counts.sort_by_key(|(column_id, _)| *column_id);
-                if !path_counts.is_empty() || !path_statistics_complete {
-                    new_statistics.insert(source_column_id, VirtualColumnPathStatistics {
-                        path_statistics_complete,
-                        path_counts,
-                    });
-                }
-            }
-            block.virtual_path_statistics = (!new_statistics.is_empty()).then_some(new_statistics);
+        block.virtual_path_statistics = None;
+        if let Some(meta) = &mut block.virtual_block_meta {
+            meta.virtual_column_metas.clear();
+            meta.virtual_columns_complete = false;
         }
+        return;
+    };
 
-        let Some(meta) = block.virtual_block_meta.as_mut() else {
-            continue;
-        };
-        let old_columns = std::mem::take(&mut meta.virtual_column_metas);
-        let mut new_columns = HashMap::<ColumnId, VirtualColumnMeta>::new();
-        for (old_column_id, column_meta) in old_columns {
-            let path = input_schema
-                .field_of_column_id(old_column_id)
-                .map(|(source_column_id, path)| (source_column_id, path.path.clone()));
-            let Some(new_column_id) = path.and_then(|key| output_column_ids.get(&key).copied())
-            else {
-                meta.virtual_columns_complete = false;
-                continue;
-            };
-            new_columns.insert(new_column_id, column_meta);
+    let block = Arc::make_mut(block);
+    if let Some(old_statistics) = std::mem::take(&mut block.virtual_path_statistics) {
+        let mut new_statistics = HashMap::with_capacity(old_statistics.len());
+        for (source_column_id, source) in old_statistics {
+            let mut path_statistics_complete = source.path_statistics_complete;
+            let mut path_counts = Vec::with_capacity(source.path_counts.len());
+            for (old_column_id, value_count) in source.path_counts {
+                let Some((path_source_column_id, path)) =
+                    input_schema.field_of_column_id(old_column_id)
+                else {
+                    path_statistics_complete = false;
+                    continue;
+                };
+                if path_source_column_id != source_column_id {
+                    path_statistics_complete = false;
+                    continue;
+                }
+                let Some(new_column_id) = output_column_ids
+                    .get(&(source_column_id, path.path.clone()))
+                    .copied()
+                else {
+                    path_statistics_complete = false;
+                    continue;
+                };
+                path_counts.push((new_column_id, value_count));
+            }
+            path_counts.sort_by_key(|(column_id, _)| *column_id);
+            if !path_counts.is_empty() || !path_statistics_complete {
+                new_statistics.insert(source_column_id, VirtualColumnPathStatistics {
+                    path_statistics_complete,
+                    path_counts,
+                });
+            }
         }
-        meta.virtual_column_metas = new_columns;
+        block.virtual_path_statistics = (!new_statistics.is_empty()).then_some(new_statistics);
     }
 
-    Ok(Some(output_schema))
+    let Some(meta) = block.virtual_block_meta.as_mut() else {
+        return;
+    };
+    let old_columns = std::mem::take(&mut meta.virtual_column_metas);
+    let mut new_columns = HashMap::<ColumnId, VirtualColumnMeta>::new();
+    for (old_column_id, column_meta) in old_columns {
+        let path = input_schema
+            .field_of_column_id(old_column_id)
+            .map(|(source_column_id, path)| (source_column_id, path.path.clone()));
+        let Some(new_column_id) = path.and_then(|key| output_column_ids.get(&key).copied()) else {
+            meta.virtual_columns_complete = false;
+            continue;
+        };
+        new_columns.insert(new_column_id, column_meta);
+    }
+    meta.virtual_column_metas = new_columns;
 }
 
 #[cfg(test)]
@@ -416,6 +445,7 @@ mod tests {
             spatial_index_location: None,
             spatial_stats: None,
             vector_stats: None,
+            packed_vector_stats: None,
             virtual_path_statistics: None,
             column_groups: Vec::new(),
             virtual_block_meta: Some(meta),
@@ -801,5 +831,93 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn authoritative_empty_paths_survive_rewrites_and_clear_stale_sidecars() {
+        // 1. Whole-segment pathless assembly (`output_schema == None`) stamps new empty
+        //    drafts with `Some({})`, clears stale v1/corrupt sidecars, preserves existing
+        //    `S1` blocks, and drops non-empty stale id-based stats.
+        let mut stale_sidecar = block_with_virtual(VirtualBlockMeta {
+            virtual_column_metas: HashMap::new(),
+            virtual_column_size: 128,
+            virtual_location: ("1/_vb/legacy.parquet".to_string(), 0),
+            virtual_columns_complete: true,
+        });
+        let mut existing_s1 = empty_block();
+        Arc::make_mut(&mut existing_s1).virtual_path_statistics = Some(HashMap::new());
+        let mut existing_corrupt_ids = empty_block();
+        Arc::make_mut(&mut existing_corrupt_ids).virtual_path_statistics =
+            Some(path_stats(1, &[(999, 3)]));
+
+        let old_schema = Arc::new(schema_from_paths(1, vec![VirtualSegmentPath {
+            path: "gone".to_string(),
+            column_id: 0,
+        }]));
+        let mut blocks = vec![
+            empty_block(),
+            stale_sidecar.clone(),
+            existing_s1.clone(),
+            existing_corrupt_ids,
+        ];
+        let mut inputs = vec![
+            VirtualBlockInput::Draft(DraftVirtualBlockMeta::empty_paths()),
+            VirtualBlockInput::Draft(DraftVirtualBlockMeta::empty_paths()),
+            VirtualBlockInput::Existing { schema: None },
+            VirtualBlockInput::Existing {
+                schema: Some(old_schema.clone()),
+            },
+        ];
+        assert!(
+            build_virtual_segment_schema(&mut blocks, &mut inputs)
+                .unwrap()
+                .is_none()
+        );
+        assert!(blocks[0].has_authoritative_empty_virtual_paths());
+        assert!(blocks[1].has_authoritative_empty_virtual_paths());
+        assert!(blocks[2].has_authoritative_empty_virtual_paths());
+        assert!(blocks[3].virtual_path_statistics.is_none());
+
+        // 2. Mixed-segment assembly (`output_schema == Some(...)`) preserves `S1` across
+        //    both `input_schema == None` (compacted from a pathless segment) and
+        //    `input_schema == Some(...)`, and clears stale sidecars on empty drafts.
+        let active_draft = DraftVirtualBlockMeta {
+            virtual_columns: Some(DraftVirtualColumnBlockMeta {
+                virtual_column_metas: vec![DraftVirtualColumnMeta {
+                    source_column_id: 1,
+                    name: "k".to_string(),
+                    data_type: VirtualColumnPhysicalType::String,
+                    column_meta: dummy_column_meta(),
+                }],
+                virtual_columns_complete: true,
+                virtual_column_size: 64,
+                virtual_location: ("1/_vb_v2/k.parquet".to_string(), 0),
+            }),
+            path_statistics: None,
+        };
+        Arc::make_mut(&mut stale_sidecar).virtual_path_statistics = Some(path_stats(1, &[(0, 2)]));
+        let mut mixed_blocks = vec![
+            empty_block(),
+            stale_sidecar,
+            existing_s1.clone(),
+            existing_s1,
+        ];
+        let mut mixed_inputs = vec![
+            VirtualBlockInput::Draft(active_draft),
+            VirtualBlockInput::Draft(DraftVirtualBlockMeta::empty_paths()),
+            VirtualBlockInput::Existing { schema: None },
+            VirtualBlockInput::Existing {
+                schema: Some(old_schema),
+            },
+        ];
+        let schema = build_virtual_segment_schema(&mut mixed_blocks, &mut mixed_inputs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(schema.column_paths[0].paths[0].path, "k");
+        assert!(mixed_blocks[0].virtual_block_meta.is_some());
+        assert!(mixed_blocks[0].virtual_path_statistics.is_none());
+        assert!(mixed_blocks[1].has_authoritative_empty_virtual_paths());
+        assert!(mixed_blocks[2].has_authoritative_empty_virtual_paths());
+        assert!(mixed_blocks[3].has_authoritative_empty_virtual_paths());
     }
 }

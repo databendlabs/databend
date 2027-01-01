@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use databend_common_users::UserApiProvider;
-use jwt_simple::prelude::Serialize;
 use poem::IntoResponse;
 use poem::error::Result as PoemResult;
 use poem::web::Json;
+use serde::Serialize;
 
 use crate::servers::http::error::HttpErrorCode;
 use crate::servers::http::v1::HttpQueryContext;

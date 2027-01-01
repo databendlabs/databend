@@ -46,6 +46,14 @@ pub type ColumnId = u32;
 // Index of TableSchema.fields array
 pub type FieldIndex = usize;
 
+/// The prefix of the keys of `TableSchema::metadata` that keep initial defaults, see
+/// `TableSchema::initial_default`.
+const INITIAL_DEFAULT_KEY_PREFIX: &str = "initial_default.";
+
+fn initial_default_key(column_id: ColumnId) -> String {
+    format!("{INITIAL_DEFAULT_KEY_PREFIX}{column_id}")
+}
+
 // internal column id.
 pub const ROW_ID_COLUMN_ID: u32 = u32::MAX;
 pub const BLOCK_NAME_COLUMN_ID: u32 = u32::MAX - 1;
@@ -509,6 +517,28 @@ impl DataSchema {
     }
 }
 
+/// A column of a schema found by [`TableSchema::inner_column`].
+pub struct InnerColumn<'a> {
+    data_type: &'a TableDataType,
+    first_column_id: ColumnId,
+    nullable_ancestor: bool,
+}
+
+impl InnerColumn<'_> {
+    /// The ids of its leaf columns, including itself.
+    pub fn leaf_column_ids(&self) -> Vec<ColumnId> {
+        (0..self.data_type.num_leaf_columns() as u32)
+            .map(|i| self.first_column_id + i)
+            .collect()
+    }
+
+    /// Whether it is a field of a nullable tuple, at any depth. Its statistics do not count
+    /// the rows where such a tuple is NULL in blocks written before they read as NULL.
+    pub fn has_nullable_ancestor(&self) -> bool {
+        self.nullable_ancestor
+    }
+}
+
 impl TableSchema {
     pub fn empty() -> Self {
         Self {
@@ -670,17 +700,41 @@ impl TableSchema {
                 "cannot drop table column to empty",
             ));
         }
-        let i = self.index_of(column)?;
-        self.fields.remove(i);
-
-        Ok(i)
+        self.drop_column_unchecked(column)
     }
 
     pub fn drop_column_unchecked(&mut self, column: &str) -> Result<FieldIndex> {
         let i = self.index_of(column)?;
-        self.fields.remove(i);
+        let field = self.fields.remove(i);
+        self.remove_initial_default(field.column_id);
 
         Ok(i)
+    }
+
+    /// Rows missing this column read its initial default, or the current default if absent.
+    /// ALTER may freeze a value such as `now()` or preserve the previous default here.
+    /// Only creation is gated: readers must honor existing values even after disabling it.
+    /// Older versions ignore this metadata and may materialize the wrong value.
+    pub fn initial_default(&self, column_id: ColumnId) -> Option<&str> {
+        self.metadata
+            .get(&initial_default_key(column_id))
+            .map(String::as_str)
+    }
+
+    pub fn set_initial_default(&mut self, column_id: ColumnId, literal: String) {
+        self.metadata
+            .insert(initial_default_key(column_id), literal);
+    }
+
+    pub fn remove_initial_default(&mut self, column_id: ColumnId) {
+        self.metadata.remove(&initial_default_key(column_id));
+    }
+
+    /// Removes the initial defaults, e.g. for a table that copies the definition of
+    /// another but none of its data.
+    pub fn clear_initial_defaults(&mut self) {
+        self.metadata
+            .retain(|key, _| !key.starts_with(INITIAL_DEFAULT_KEY_PREFIX));
     }
 
     pub fn to_leaf_column_id_set(&self) -> HashSet<ColumnId> {
@@ -906,76 +960,85 @@ impl TableSchema {
     // Returns all inner column ids of the given column, including itself,
     // only tuple columns may have inner fields, like `a.1`, `a:b`.
     pub fn leaf_columns_of(&self, col_name: &String) -> Vec<ColumnId> {
-        fn collect_inner_column_ids(
-            col_name: &String,
-            field_name: &String,
-            data_type: &TableDataType,
-            column_ids: &mut Vec<ColumnId>,
-            next_column_id: &mut ColumnId,
-        ) -> bool {
-            if col_name == field_name {
-                let n = data_type.num_leaf_columns();
-                for i in 0..n {
-                    column_ids.push(*next_column_id + i as u32);
-                }
-                return true;
-            }
+        self.inner_column(col_name)
+            .map_or_else(Vec::new, |column| column.leaf_column_ids())
+    }
 
-            if let TableDataType::Tuple {
-                fields_name,
-                fields_type,
-            } = data_type.remove_nullable()
-            {
-                if col_name.starts_with(field_name) {
-                    for ((i, inner_field_name), inner_field_type) in
-                        fields_name.iter().enumerate().zip(fields_type.iter())
-                    {
-                        let inner_name = format!(
-                            "{}:{}",
-                            field_name,
-                            display_tuple_field_name(inner_field_name)
-                        );
-                        if col_name.starts_with(&inner_name) {
-                            return collect_inner_column_ids(
-                                col_name,
-                                &inner_name,
-                                inner_field_type,
-                                column_ids,
-                                next_column_id,
-                            );
-                        }
-                        let inner_name = format!("{}:{}", field_name, i + 1);
-                        if col_name.starts_with(&inner_name) {
-                            return collect_inner_column_ids(
-                                col_name,
-                                &inner_name,
-                                inner_field_type,
-                                column_ids,
-                                next_column_id,
-                            );
-                        }
-                        *next_column_id += inner_field_type.num_leaf_columns() as u32;
-                    }
-                }
-            }
-            false
+    /// The column of `col_name`, a field of the schema or of its tuples, like `a:b` or `a:1`.
+    pub fn inner_column<'a>(&'a self, col_name: &String) -> Option<InnerColumn<'a>> {
+        /// Whether `col_name` names a field below `name`: a name is a whole path segment, so
+        /// `a:bc` is not below `a:b`. A segment that needs quoting has its quotes.
+        fn below(col_name: &str, name: &str) -> bool {
+            col_name
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(':'))
         }
 
-        let mut column_ids = Vec::new();
-        for field in self.fields() {
-            let mut next_column_id = field.column_id;
-            if collect_inner_column_ids(
+        fn find<'a>(
+            col_name: &String,
+            field_name: &String,
+            data_type: &'a TableDataType,
+            first_column_id: ColumnId,
+            nullable_ancestor: bool,
+        ) -> Option<InnerColumn<'a>> {
+            if col_name == field_name {
+                return Some(InnerColumn {
+                    data_type,
+                    first_column_id,
+                    nullable_ancestor,
+                });
+            }
+            let tuple = match data_type {
+                TableDataType::Nullable(inner) => inner.as_ref(),
+                data_type => data_type,
+            };
+            let TableDataType::Tuple {
+                fields_name,
+                fields_type,
+            } = tuple
+            else {
+                return None;
+            };
+            if !below(col_name, field_name) {
+                return None;
+            }
+            let nullable_ancestor = nullable_ancestor || data_type.is_nullable();
+            let mut next_column_id = first_column_id;
+            for ((i, inner_field_name), inner_field_type) in
+                fields_name.iter().enumerate().zip(fields_type)
+            {
+                for inner_name in [
+                    format!(
+                        "{}:{}",
+                        field_name,
+                        display_tuple_field_name(inner_field_name)
+                    ),
+                    format!("{}:{}", field_name, i + 1),
+                ] {
+                    if *col_name == inner_name || below(col_name, &inner_name) {
+                        return find(
+                            col_name,
+                            &inner_name,
+                            inner_field_type,
+                            next_column_id,
+                            nullable_ancestor,
+                        );
+                    }
+                }
+                next_column_id += inner_field_type.num_leaf_columns() as u32;
+            }
+            None
+        }
+
+        self.fields().iter().find_map(|field| {
+            find(
                 col_name,
                 &field.name,
                 &field.data_type,
-                &mut column_ids,
-                &mut next_column_id,
-            ) {
-                break;
-            }
-        }
-
-        column_ids
+                field.column_id,
+                false,
+            )
+        })
     }
 
     fn traverse_paths(fields: &[TableField], path: &[FieldIndex]) -> Result<TableField> {
@@ -1002,18 +1065,26 @@ impl TableSchema {
         // Although `inner_project` and `traverse_paths` methods will not be called for complex types like Array(Tuple),
         // when constructing column leaves (for reading parquet) for these types, we still need to dfs the inner fields.
         // See comments in `common_storage::ColumnNodes::traverse_fields_dfs` for more details.
+        //
+        // A field of a NULL tuple is NULL, so the fields of a nullable tuple are nullable.
         if let TableDataType::Tuple {
             fields_name,
             fields_type,
         } = &field.data_type.remove_nullable()
         {
+            let nullable = field.data_type.is_nullable();
             let mut next_column_id = field.column_id;
             let fields = fields_name
                 .iter()
                 .zip(fields_type)
                 .map(|(name, ty)| {
                     let inner_name = format!("{}:{}", field.name(), display_tuple_field_name(name));
-                    let field = TableField::new(&inner_name, ty.clone());
+                    let ty = if nullable {
+                        ty.wrap_nullable()
+                    } else {
+                        ty.clone()
+                    };
+                    let field = TableField::new(&inner_name, ty);
                     field.build_column_id(&mut next_column_id)
                 })
                 .collect::<Vec<_>>();

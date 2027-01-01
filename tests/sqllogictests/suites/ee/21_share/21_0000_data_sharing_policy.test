@@ -20,7 +20,7 @@ statement ok
 DROP MASKING POLICY IF EXISTS share_mask_policy_e2e
 
 statement ok
-CREATE CONNECTION share_policy_conn_e2e STORAGE_TYPE = 'fs'
+CREATE CONNECTION share_policy_conn_e2e STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE SHARE share_policy_e2e CONNECTION = share_policy_conn_e2e

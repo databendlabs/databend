@@ -34,7 +34,6 @@ use databend_common_storages_system::ContributorsTable;
 use databend_common_storages_system::CreditsTable;
 use databend_common_storages_system::DatabasesTableWithHistory;
 use databend_common_storages_system::DatabasesTableWithoutHistory;
-use databend_common_storages_system::DictionariesTable;
 use databend_common_storages_system::EnginesTable;
 use databend_common_storages_system::FullStreamsTable;
 use databend_common_storages_system::FunctionsTable;
@@ -105,7 +104,6 @@ impl SystemDatabase {
     fn disable_system_tables() -> HashMap<String, bool> {
         let mut map = HashMap::new();
         map.insert("configs".to_string(), true);
-        map.insert("tracing".to_string(), true);
         map.insert("clusters".to_string(), true);
         map.insert("malloc_stats".to_string(), true);
         map.insert("build_options".to_string(), true);
@@ -180,7 +178,6 @@ impl SystemDatabase {
                 LocksTable::create(sys_db_meta.next_table_id(), ctl_name),
                 ViewsTableWithHistory::create(sys_db_meta.next_table_id(), ctl_name),
                 TemporaryTablesTable::create(sys_db_meta.next_table_id()),
-                DictionariesTable::create(sys_db_meta.next_table_id()),
                 Arc::new(ClusteringHistoryTable::create(
                     sys_db_meta.next_table_id(),
                     config.query.common.max_query_log_size,

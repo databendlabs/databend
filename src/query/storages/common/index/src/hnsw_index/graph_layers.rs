@@ -26,20 +26,16 @@ use serde::Serialize;
 
 use super::entry_points::EntryPoint;
 use super::graph_links::GraphLinks;
-use super::graph_links::GraphLinksFormat;
 use crate::hnsw_index::common::fixed_length_priority_queue::FixedLengthPriorityQueue;
 use crate::hnsw_index::common::types::PointOffsetType;
 use crate::hnsw_index::common::types::ScoredPointOffset;
 use crate::hnsw_index::common::utils::check_process_stopped;
 use crate::hnsw_index::common::utils::rev_range;
 use crate::hnsw_index::entry_points::EntryPoints;
-use crate::hnsw_index::graph_links::GraphLinksSerializer;
 use crate::hnsw_index::point_scorer::FilteredScorer;
 use crate::hnsw_index::search_context::SearchContext;
 use crate::hnsw_index::visited_pool::VisitedListHandle;
 use crate::hnsw_index::visited_pool::VisitedPool;
-
-pub type LinkContainer = Vec<PointOffsetType>;
 
 /// Should return up to `n` points that match the filter.
 /// Used when the graph has no entry point matching the filter.
@@ -62,8 +58,6 @@ pub enum SearchEntry {
     /// Start level 0 from all of these points at once.
     Seeds(Vec<ScoredPointOffset>),
 }
-#[allow(dead_code)]
-pub type LayersContainer = Vec<LinkContainer>;
 
 /// Contents of the `graph.bin` file.
 #[derive(Deserialize, Serialize, Debug)]
@@ -465,11 +459,6 @@ impl GraphLayers {
         }?;
         Ok(nearest.into_iter_sorted().take(top).collect_vec())
     }
-
-    #[allow(dead_code)]
-    pub fn num_points(&self) -> usize {
-        self.links.num_points()
-    }
 }
 
 impl GraphLayers {
@@ -487,21 +476,6 @@ impl GraphLayers {
             entry_points: graph_data.entry_points.into_owned(),
             visited_pool: VisitedPool::new(),
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn compress_ram(&mut self) {
-        assert_eq!(self.links.format(), GraphLinksFormat::Plain);
-        let dummy = GraphLinksSerializer::new(Vec::new(), GraphLinksFormat::Plain, 0, 0)
-            .to_graph_links_ram();
-        let links = std::mem::replace(&mut self.links, dummy);
-        self.links = GraphLinksSerializer::new(
-            links.into_edges(),
-            GraphLinksFormat::Compressed,
-            self.m,
-            self.m0,
-        )
-        .to_graph_links_ram();
     }
 }
 

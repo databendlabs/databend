@@ -55,7 +55,7 @@ impl UnbranchedReplaceIntoProcessor {
     #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn create(
-        ctx: &dyn TableContext,
+        ctx: Arc<dyn TableContext>,
         on_conflict_fields: Vec<OnConflictField>,
         cluster_keys: Vec<RemoteExpr<String>>,
         bloom_filter_column_indexes: Vec<FieldIndex>,

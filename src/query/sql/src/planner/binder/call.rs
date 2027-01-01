@@ -14,6 +14,7 @@
 
 use databend_common_ast::ast::CallStmt;
 use databend_common_ast::ast::quote::QuotedString;
+use databend_common_ast::parser::token::is_ident_or_keyword_token;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
@@ -29,8 +30,16 @@ impl Binder {
         bind_context: &mut BindContext,
         stmt: &CallStmt,
     ) -> Result<Plan> {
-        let function_name = stmt.name.to_string();
+        let function_name = &stmt.name.name;
         let table_function_name = function_name.split('$').next_back().unwrap();
+        // The name is written into the query below: it must be read back as one token.
+        if !is_ident_or_keyword_token(table_function_name) {
+            return Err(ErrorCode::SemanticError(format!(
+                "invalid table function name {}",
+                QuotedString(table_function_name, '\'')
+            ))
+            .set_span(stmt.name.span));
+        }
 
         let query = if table_function_name.eq_ignore_ascii_case("search_tables") {
             if stmt.args.len() != 1 {

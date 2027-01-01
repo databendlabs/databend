@@ -21,8 +21,8 @@ use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_management::SelectedNode;
 use databend_common_sql::plans::UnassignWarehouseNodesPlan;
-use databend_enterprise_resources_management::ResourcesManagement;
 
+use crate::ee_features::ResourcesManagement;
 use crate::interpreters::Interpreter;
 use crate::interpreters::util::AuditElement;
 use crate::pipelines::PipelineBuildResult;

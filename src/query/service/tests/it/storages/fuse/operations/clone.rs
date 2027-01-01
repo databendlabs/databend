@@ -535,7 +535,9 @@ async fn test_clone_rejects_legacy_policies_without_changing_flashback() -> anyh
     );
 
     // Unlike same-schema FLASHBACK above, changing the schema must clear unversioned virtual
-    // columns and legacy policies, just as it did before CLONE introduced stricter validation.
+    // columns and the legacy masking policies, just as it did before CLONE introduced stricter
+    // validation. A legacy row access policy stays, so the table stays unreadable until it is
+    // migrated instead of losing its protection.
     fixture
         .execute_command(&format!(
             "ALTER TABLE {database}.{name} ADD COLUMN extra VARIANT"
@@ -571,7 +573,10 @@ async fn test_clone_rejects_legacy_policies_without_changing_flashback() -> anyh
     assert!(restored.schema().field_with_name("extra").is_err());
     assert!(restored.get_table_info().meta.virtual_schema.is_none());
     assert!(restored.get_table_info().meta.column_mask_policy.is_none());
-    assert!(restored.get_table_info().meta.row_access_policy.is_none());
+    assert_eq!(
+        restored.get_table_info().meta.row_access_policy.as_deref(),
+        Some("legacy_row_policy")
+    );
     Ok(())
 }
 

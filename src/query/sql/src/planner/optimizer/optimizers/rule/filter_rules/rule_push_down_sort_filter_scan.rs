@@ -23,11 +23,8 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Filter;
 use crate::plans::RelOperator;
-use crate::plans::Scan;
 use crate::plans::SortItem;
-use crate::plans::TopN;
 
 /// Matches: (Sort | TopN) -> [EvalScalar ->] Filter -> Scan
 ///
@@ -70,30 +67,23 @@ impl Rule for RulePushDownSortFilterScan {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let (sort_items, sort_limit): (Vec<SortItem>, Option<usize>) = match s_expr.plan() {
-            RelOperator::Sort(sort) => (sort.items.clone(), sort.limit),
-            RelOperator::TopN(top_n) => {
-                let top_n: TopN = top_n.clone();
-                (top_n.items.clone(), Some(top_n.candidate_count()))
-            }
+        let (sort_items, sort_limit): (&[SortItem], Option<usize>) = match s_expr.plan() {
+            RelOperator::Sort(sort) => (&sort.items, sort.limit),
+            RelOperator::TopN(top_n) => (&top_n.items, Some(top_n.candidate_count())),
             _ => unreachable!(),
         };
 
         let child = s_expr.child(0)?;
-        let (eval_scalar, filter, mut scan) = match child.plan() {
-            RelOperator::Filter(filter) => {
-                let scan_expr = child.child(0)?;
-                let scan: Scan = scan_expr.plan().clone().try_into()?;
-                (None, filter.clone(), scan)
-            }
-            RelOperator::EvalScalar(eval_scalar) => {
-                let filter_expr = child.child(0)?;
-                let filter: Filter = filter_expr.plan().clone().try_into()?;
-                let scan_expr = filter_expr.child(0)?;
-                let scan: Scan = scan_expr.plan().clone().try_into()?;
-                (Some(eval_scalar.clone()), filter, scan)
-            }
+        let (filter_expr, has_eval_scalar) = match child.plan() {
+            RelOperator::Filter(_) => (child, false),
+            RelOperator::EvalScalar(_) => (child.child(0)?, true),
             _ => unreachable!(),
+        };
+        let RelOperator::Filter(filter) = filter_expr.plan() else {
+            return Ok(());
+        };
+        let RelOperator::Scan(scan) = filter_expr.child(0)?.plan() else {
+            return Ok(());
         };
 
         // The following conditions must be met to push down filter and sort for index:
@@ -109,14 +99,14 @@ impl Rule for RulePushDownSortFilterScan {
         //    index pruner evaluates per block before the search
         //    (`filter_evaluated_by_index_pruners`).
         // 5. RAP must already participate in row selection if present.
-        let push_down_predicates = scan.push_down_predicates.clone().unwrap_or_default();
+        let push_down_predicates_count = scan.push_down_predicates.as_ref().map_or(0, Vec::len);
         let has_inverted_index = scan.inverted_index.is_some();
         let has_vector_index = scan.vector_index.is_some();
         if (!has_inverted_index && !has_vector_index)
-            || push_down_predicates.len() != filter.predicates.len()
+            || push_down_predicates_count != filter.predicates.len()
             || sort_limit.is_none()
             || !filter_evaluated_by_index_pruners(
-                &filter,
+                filter,
                 has_inverted_index,
                 has_vector_index,
                 true,
@@ -126,18 +116,17 @@ impl Rule for RulePushDownSortFilterScan {
             return Ok(());
         }
 
-        scan.order_by = Some(sort_items);
+        let mut scan = scan.clone();
+        scan.order_by = Some(sort_items.to_vec());
         scan.limit = sort_limit;
 
         let new_scan = SExpr::create_leaf(Arc::new(RelOperator::Scan(scan)));
-        let mut result = if eval_scalar.is_some() {
-            let filter_expr = child.child(0)?;
-            let new_filter = filter_expr.replace_children(vec![Arc::new(new_scan)]);
-            let new_eval_scalar = child.replace_children(vec![Arc::new(new_filter)]);
-            s_expr.replace_children(vec![Arc::new(new_eval_scalar)])
+        let new_filter = filter_expr.replace_children([Arc::new(new_scan)]);
+        let mut result = if has_eval_scalar {
+            let new_eval_scalar = child.replace_children([Arc::new(new_filter)]);
+            s_expr.replace_children([Arc::new(new_eval_scalar)])
         } else {
-            let new_filter = child.replace_children(vec![Arc::new(new_scan)]);
-            s_expr.replace_children(vec![Arc::new(new_filter)])
+            s_expr.replace_children([Arc::new(new_filter)])
         };
 
         result.set_applied_rule(&self.id);

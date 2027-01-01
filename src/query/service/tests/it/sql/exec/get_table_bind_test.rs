@@ -31,7 +31,6 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
@@ -48,7 +47,6 @@ use databend_common_catalog::table_function::TableFunction;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
@@ -70,8 +68,6 @@ use databend_common_meta_app::schema::CommitTableMetaReply;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
-use databend_common_meta_app::schema::CreateDictionaryReply;
-use databend_common_meta_app::schema::CreateDictionaryReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -80,7 +76,6 @@ use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::DeleteLockRevReq;
-use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::DropSequenceReply;
@@ -91,14 +86,12 @@ use databend_common_meta_app::schema::DropTableReply;
 use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
-use databend_common_meta_app::schema::GetDictionaryReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
 use databend_common_meta_app::schema::GetSequenceReply;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
-use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
@@ -108,7 +101,6 @@ use databend_common_meta_app::schema::LockMeta;
 use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
-use databend_common_meta_app::schema::RenameDictionaryReq;
 use databend_common_meta_app::schema::RenameTableReply;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
@@ -127,7 +119,6 @@ use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_pipeline::core::LockGuard;
 use databend_common_pipeline::core::PlanProfile;
@@ -423,32 +414,6 @@ impl Catalog for FakedCatalog {
         mv_id: u64,
     ) -> Result<Option<SeqV<MVDefinition>>> {
         self.cat.get_mv_definition(tenant, mv_id).await
-    }
-
-    async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        todo!()
-    }
-
-    async fn drop_dictionary(
-        &self,
-        _dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        todo!()
-    }
-
-    async fn get_dictionary(&self, req: DictionaryNameIdent) -> Result<Option<GetDictionaryReply>> {
-        self.cat.get_dictionary(req).await
-    }
-
-    async fn list_dictionaries(
-        &self,
-        _req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        todo!()
-    }
-
-    async fn rename_dictionary(&self, _req: RenameDictionaryReq) -> Result<()> {
-        todo!()
     }
 
     async fn get_autoincrement_next_value(
@@ -1033,21 +998,6 @@ impl TableContextRuntimeFilter for CtxDelegation {
         HashMap::new()
     }
 
-    fn get_bloom_runtime_filter_with_id(
-        &self,
-        _id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
-        todo!()
-    }
-
-    fn get_inlist_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
-    }
-
-    fn get_min_max_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
-    }
-
     fn has_bloom_runtime_filters(&self, _id: usize) -> bool {
         todo!()
     }
@@ -1442,83 +1392,6 @@ async fn test_materialize_ttl_requires_alter_not_delete() -> Result<()> {
     }
     let blocks = fixture
         .execute_query("SELECT count(*) FROM ttl_privilege_db.ttl_privilege")
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    assert!(matches!(
-        blocks[0].get_by_offset(0).index(0),
-        Some(ScalarRef::Number(NumberScalar::UInt64(0)))
-    ));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_materialize_ttl_rejects_changed_definition() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture
-        .execute_command("CREATE TABLE ttl_changed (ts TIMESTAMP) TTL ts")
-        .await?;
-    fixture
-        .execute_command("INSERT INTO ttl_changed VALUES ('2000-01-01 00:00:00')")
-        .await?;
-
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings()
-        .set_setting("enable_table_lock".to_string(), "0".to_string())?;
-    let (plan, _) = Planner::new(ctx.clone())
-        .plan_sql("ALTER TABLE ttl_changed MATERIALIZE TTL")
-        .await?;
-    fixture
-        .execute_command("ALTER TABLE ttl_changed SET TTL ts + INTERVAL 1 DAY")
-        .await?;
-    let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
-    let err = match interpreter.execute(ctx).await {
-        Ok(stream) => match stream.try_collect::<Vec<_>>().await {
-            Ok(_) => panic!("stale TTL cleanup succeeded"),
-            Err(err) => err,
-        },
-        Err(err) => err,
-    };
-    assert!(err.message().contains("TTL definition changed"), "{err}");
-    // The aborted cleanup must not have removed the expired row.
-    let blocks = fixture
-        .execute_query("SELECT count(*) FROM ttl_changed")
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    assert!(matches!(
-        blocks[0].get_by_offset(0).index(0),
-        Some(ScalarRef::Number(NumberScalar::UInt64(1)))
-    ));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_materialize_ttl_allows_unchanged_definition() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture
-        .execute_command("CREATE TABLE ttl_unrelated (ts TIMESTAMP) TTL ts")
-        .await?;
-    fixture
-        .execute_command("INSERT INTO ttl_unrelated VALUES ('2000-01-01 00:00:00')")
-        .await?;
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings()
-        .set_setting("enable_table_lock".to_string(), "0".to_string())?;
-    let (plan, _) = Planner::new(ctx.clone())
-        .plan_sql("ALTER TABLE ttl_unrelated MATERIALIZE TTL")
-        .await?;
-    fixture
-        .execute_command("ALTER TABLE ttl_unrelated COMMENT = 'unrelated metadata update'")
-        .await?;
-    let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
-    interpreter
-        .execute(ctx)
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    let blocks = fixture
-        .execute_query("SELECT count(*) FROM ttl_unrelated")
         .await?
         .try_collect::<Vec<_>>()
         .await?;

@@ -35,6 +35,13 @@ message DatamaskMeta {
 
   // New field that preserves argument order
   repeated DataMaskArg args_v2 = 7;
+
+  // Whether the policy was created with the strict syntax: its body was
+  // checked to read only its parameters. False for a policy created with
+  // the compatible syntax, or before the check existed. A reader that does
+  // not know the field applies the policy as before, which a strict body
+  // allows.
+  bool strict = 8;
 }
 
 message MaskpolicyTableIdList {

@@ -117,22 +117,29 @@ impl SortAndLimitPushDownOptimizer {
         }
     }
 
-    #[recursive::recursive]
-    pub fn optimize(&self, s_expr: &PExpr) -> Result<PExpr> {
-        let mut replaced_children = Vec::with_capacity(s_expr.arity());
-        for child in s_expr.children.iter() {
-            let new_child = self.optimize(child)?;
-            replaced_children.push(Arc::new(new_child));
-        }
-        let new_sexpr = s_expr.replace_children(replaced_children);
-        let apply_topn_res = self.apply_sort(&new_sexpr)?;
-        let apply_topn_res = self.apply_topn(&apply_topn_res)?;
-        self.apply_limit(&apply_topn_res)
+    pub fn optimize(&self, s_expr: PExpr) -> Result<PExpr> {
+        Ok(self.rewrite(&s_expr)?.unwrap_or(s_expr))
     }
 
-    fn apply_sort(&self, s_expr: &PExpr) -> Result<PExpr> {
+    /// Returns `None` if `s_expr` is unchanged.
+    #[recursive::recursive]
+    fn rewrite(&self, s_expr: &PExpr) -> Result<Option<PExpr>> {
+        let mut rewritten = s_expr.map_children(|child| self.rewrite(child))?;
+        if let Some(new_expr) = self.apply_sort(rewritten.as_ref().unwrap_or(s_expr))? {
+            rewritten = Some(new_expr);
+        }
+        if let Some(new_expr) = self.apply_topn(rewritten.as_ref().unwrap_or(s_expr))? {
+            rewritten = Some(new_expr);
+        }
+        if let Some(new_expr) = self.apply_limit(rewritten.as_ref().unwrap_or(s_expr))? {
+            rewritten = Some(new_expr);
+        }
+        Ok(rewritten)
+    }
+
+    fn apply_sort(&self, s_expr: &PExpr) -> Result<Option<PExpr>> {
         if !self.sort_matcher.matches(s_expr) {
-            return Ok(s_expr.clone());
+            return Ok(None);
         }
 
         let exchange_sexpr = s_expr.unary_child();
@@ -140,7 +147,7 @@ impl SortAndLimitPushDownOptimizer {
         match exchange_sexpr.plan() {
             PhysicalRelOperator::Exchange(exchange) => match exchange {
                 // this is window shuffle sort or global hash join shuffle
-                Exchange::NodeToNodeHash(_) | Exchange::GlobalHash(_) => return Ok(s_expr.clone()),
+                Exchange::NodeToNodeHash(_) | Exchange::GlobalHash(_) => return Ok(None),
                 Exchange::Merge | Exchange::MergeSort => {}
                 Exchange::Broadcast => unreachable!(),
             },
@@ -162,7 +169,7 @@ impl SortAndLimitPushDownOptimizer {
                 exchange_sexpr.unary_child_arc(),
             ),
         );
-        Ok(PExpr::create_unary(
+        Ok(Some(PExpr::create_unary(
             Arc::new(
                 Sort {
                     after_exchange: Some(true),
@@ -171,19 +178,19 @@ impl SortAndLimitPushDownOptimizer {
                 .into(),
             ),
             Arc::new(new_exchange),
-        ))
+        )))
     }
 
-    fn apply_topn(&self, s_expr: &PExpr) -> Result<PExpr> {
+    fn apply_topn(&self, s_expr: &PExpr) -> Result<Option<PExpr>> {
         if !self.topn_matcher.matches(s_expr) {
-            return Ok(s_expr.clone());
+            return Ok(None);
         }
 
         let exchange_sexpr = s_expr.unary_child();
 
         match exchange_sexpr.plan() {
             PhysicalRelOperator::Exchange(exchange) => match exchange {
-                Exchange::NodeToNodeHash(_) | Exchange::GlobalHash(_) => return Ok(s_expr.clone()),
+                Exchange::NodeToNodeHash(_) | Exchange::GlobalHash(_) => return Ok(None),
                 Exchange::Merge | Exchange::MergeSort => {}
                 Exchange::Broadcast => unreachable!(),
             },
@@ -205,7 +212,7 @@ impl SortAndLimitPushDownOptimizer {
                 exchange_sexpr.unary_child_arc(),
             ),
         );
-        Ok(PExpr::create_unary(
+        Ok(Some(PExpr::create_unary(
             Arc::new(
                 TopN {
                     after_exchange: Some(true),
@@ -214,39 +221,43 @@ impl SortAndLimitPushDownOptimizer {
                 .into(),
             ),
             Arc::new(new_exchange),
-        ))
+        )))
     }
 
-    fn apply_limit(&self, s_expr: &PExpr) -> Result<PExpr> {
+    fn apply_limit(&self, s_expr: &PExpr) -> Result<Option<PExpr>> {
         if !self.limit_matcher.matches(s_expr) {
-            return Ok(s_expr.clone());
+            return Ok(None);
         }
 
         let exchange_sexpr = s_expr.child(0)?;
-        let mut limit: Limit = s_expr.plan().clone().try_into()?;
+        let PhysicalRelOperator::Limit(limit) = s_expr.plan() else {
+            unreachable!()
+        };
 
         if limit.limit.is_none() {
             if limit.offset != 0 {
                 // Only offset: SELECT number from numbers(1000) offset 100;
-                return Ok(s_expr.clone());
+                return Ok(None);
             }
 
             // Dummy limit: remove limit.
-            return Ok(s_expr.child(0)?.clone());
+            return Ok(Some(exchange_sexpr.clone()));
         }
-
-        limit.limit = limit.limit.map(|v| v.saturating_add(limit.offset));
-        limit.offset = 0;
-        limit.before_exchange = true;
 
         debug_assert!(exchange_sexpr.children.len() == 1);
         if Self::fragment_has_broadcast_right_or_anti_join(exchange_sexpr.child(0)?)? {
-            return Ok(s_expr.clone());
+            return Ok(None);
         }
-        let child = exchange_sexpr.child(0)?.clone();
-        let new_child = PExpr::create_unary(Arc::new(limit.into()), Arc::new(child));
-        let new_exchange = exchange_sexpr.replace_children(vec![Arc::new(new_child)]);
-        Ok(s_expr.replace_children(vec![Arc::new(new_exchange)]))
+        let limit = Limit {
+            limit: limit.limit.map(|v| v.saturating_add(limit.offset)),
+            offset: 0,
+            before_exchange: true,
+            ..limit.clone()
+        };
+        let new_child =
+            PExpr::create_unary(Arc::new(limit.into()), exchange_sexpr.unary_child_arc());
+        let new_exchange = exchange_sexpr.replace_children([Arc::new(new_child)]);
+        Ok(Some(s_expr.replace_children([Arc::new(new_exchange)])))
     }
 
     /// Returns true if the fragment rooted at `expr` (stopping at nested `Exchange` /
@@ -324,7 +335,7 @@ mod tests {
 
         for jt in [JoinType::Right, JoinType::RightAnti] {
             let plan = mk_join_limit_plan(jt, Exchange::Broadcast);
-            let out = opt.optimize(&plan)?;
+            let out = opt.optimize(plan)?;
             assert!(matches!(
                 out.child(0)?.child(0)?.plan(),
                 PhysicalRelOperator::Join(_)
@@ -334,7 +345,7 @@ mod tests {
         // RightSemi and Inner broadcast joins remain monotonic / safe for local limit pushdown.
         for jt in [JoinType::RightSemi, JoinType::Inner] {
             let plan = mk_join_limit_plan(jt, Exchange::Broadcast);
-            let out = opt.optimize(&plan)?;
+            let out = opt.optimize(plan)?;
             let PhysicalRelOperator::Limit(pushed) = out.child(0)?.child(0)?.plan() else {
                 panic!("expected before_exchange Limit for {jt:?}");
             };
@@ -344,7 +355,7 @@ mod tests {
 
         // Shuffle Right join still allows local limit pushdown.
         let shuffle_right = mk_join_limit_plan(JoinType::Right, Exchange::NodeToNodeHash(vec![]));
-        let out = opt.optimize(&shuffle_right)?;
+        let out = opt.optimize(shuffle_right)?;
         assert!(matches!(
             out.child(0)?.child(0)?.plan(),
             PhysicalRelOperator::Limit(_)

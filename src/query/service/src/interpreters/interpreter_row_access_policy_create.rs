@@ -23,7 +23,7 @@ use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_sql::plans::CreateRowAccessPolicyPlan;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 
 use crate::interpreters::Interpreter;
 use crate::meta_service_error;

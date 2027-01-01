@@ -28,7 +28,7 @@ use databend_common_storage::AdaptiveConcurrencyConfig;
 use databend_common_storage::AdaptiveDeleter;
 use databend_common_storage::RetryStats;
 use databend_common_storages_fuse::FuseTable;
-use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
+use databend_enterprise_features::vacuum::VacuumDropTablesResult;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use log::error;
 use log::info;

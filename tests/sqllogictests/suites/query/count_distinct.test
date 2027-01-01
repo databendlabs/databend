@@ -1,0 +1,719 @@
+# COUNT(DISTINCT k) of one integer, Date, Timestamp or string column on one node, in total or
+# GROUP BY integer, Date or Timestamp columns, routes each key and group by their hash to buckets and adds up the counts of the
+# hash sets of the buckets. Every result here must equal the aggregation pipeline it replaces,
+# run at the end with the setting off.
+
+statement ok
+create or replace database count_distinct
+
+statement ok
+use count_distinct
+
+statement ok
+create table t(
+    tiny tinyint not null,
+    i32 int null,
+    i64 bigint not null,
+    u64 bigint unsigned not null,
+    d date null,
+    ts timestamp not null,
+    s string not null,
+    k3 smallint null
+)
+
+# Three blocks, so that several threads scatter keys.
+statement ok
+insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string, if(number % 11 = 0, null, number % 3) from numbers(40000)
+
+statement ok
+insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string, if(number % 11 = 0, null, number % 3) from (select number + 40000 as number from numbers(60000))
+
+statement ok
+insert into t select number % 200 - 100, null, number % 30011, number % 50 + 18446744073709551566, null, to_timestamp(number % 1000), (number % 300)::string, number % 3 from (select number + 100000 as number from numbers(20000))
+
+query I
+select count(distinct i64) from t
+----
+30011
+
+query I
+select count(distinct tiny) from t
+----
+200
+
+# NULL is not a value.
+query I
+select count(distinct i32) from t
+----
+1000
+
+# 0 and the largest UInt64 values.
+query I
+select count(distinct u64) from t
+----
+51
+
+query I
+select count(distinct d) from t
+----
+365
+
+query I
+select count_distinct(ts) from t
+----
+1000
+
+query I
+select count(distinct i64) from t where i64 < 100 or i64 >= 30000
+----
+111
+
+# Next to COUNT(DISTINCT), COUNT(*) and COUNT(x) count the rows that the streams route.
+query II
+select count(), count(distinct i64) from t
+----
+120000 30011
+
+query IIIII
+select count(distinct i32), count(*), count(i32), count(d), count(k3) from t
+----
+1000 120000 85714 66666 110909
+
+query III
+select count(distinct s), count(), count(distinct s) from t
+----
+300 120000 300
+
+query III
+select count(), count(distinct i64), count(i32) from t where i64 < 0
+----
+0 0 0
+
+# Other aggregates next to COUNT(DISTINCT) keep the aggregation pipeline.
+query III
+select count(distinct i64), min(i64 + 1), count() from t
+----
+30011 1 120000
+
+# A count of all groups counts the NULL group, a count of the keys does not.
+query I
+select count() from (select i32 from t group by i32)
+----
+1001
+
+query I
+select count(i32) from (select i32 from t group by i32)
+----
+1000
+
+query I
+select count() from (select distinct d from t)
+----
+366
+
+query I
+select count(distinct i64) c from t having c > 30000
+----
+30011
+
+query I
+select count(distinct i64) c from t having c > 40000
+----
+
+query I
+settings (max_threads = 1) select count(distinct i64) from t
+----
+30011
+
+query I
+settings (max_threads = 3) select count(distinct i32) from t
+----
+1000
+
+query I
+select count(distinct i32) from t where i32 is null
+----
+0
+
+query I
+select count() from (select i32 from t where i32 is null group by i32)
+----
+1
+
+query I
+select count(distinct i64) from t where i64 < 0
+----
+0
+
+query I
+select count() from (select i64 from t where i64 < 0 group by i64)
+----
+0
+
+statement ok
+create table empty_t(k bigint null)
+
+query I
+select count(distinct k) from empty_t
+----
+0
+
+query I
+select count() from (select k from empty_t group by k)
+----
+0
+
+# Strings and binaries are counted by their 128-bit hash, also nullable, empty and long ones.
+query I
+select count(distinct s) from t
+----
+300
+
+query I
+select count(distinct if(i32 is null, null, s)) from t
+----
+300
+
+query I
+select count() from (select if(i32 is null, null, s) x from t group by x)
+----
+301
+
+query I
+select count(distinct if(tiny < 0, '', repeat(s, 40))) from t
+----
+301
+
+query I
+select count(distinct to_binary(s)) from t
+----
+300
+
+query I
+select count(distinct s) from (select unnest(['шарах', 'шарарах', 'шарари', 'шарарари', 'мадада в', 'мада в', 'шарах']) s)
+----
+6
+
+query II
+select tiny, count(distinct s) from t group by tiny order by tiny limit 3
+----
+-100 3
+-99 3
+-98 3
+
+query II
+select sum(c), count() from (select k3, tiny, count(distinct s) c from t group by k3, tiny)
+----
+1200 800
+
+query II
+select k3, count(distinct if(i32 is null, null, s)) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
+
+# GROUP BY keys that pack into 64 bits, with NULL groups and NULL keys.
+query II
+select tiny, count(distinct i64) from t group by tiny order by tiny limit 3
+----
+-100 600
+-99 600
+-98 600
+
+query II
+select sum(c), count() from (select tiny, count(distinct i32) c from t group by tiny)
+----
+1000 200
+
+query TI
+select d, count(distinct i64) from t group by d order by d nulls first limit 3
+----
+NULL 30011
+1970-01-01 182
+1970-01-02 183
+
+query III
+select k3, tiny, count(distinct d) from t group by k3, tiny order by k3 nulls first, tiny limit 4
+----
+NULL -100 30
+NULL -99 30
+NULL -98 30
+NULL -97 31
+
+query III
+select sum(c), count(), count(k3) from (select k3, tiny, count(distinct ts) c from t group by k3, tiny)
+----
+4000 800 600
+
+query II
+select k3, count(distinct i64) c from t group by k3 order by c desc, k3 limit 2
+----
+0 28191
+1 28191
+
+query II
+settings (max_threads = 1) select k3, count(distinct u64) from t group by k3 order by k3
+----
+0 51
+1 51
+2 51
+NULL 51
+
+# Group keys of 72 bits and strings keep the GROUP BY plan.
+query II
+select sum(c), count() from (select tiny, u64, count(distinct i64) c from t group by tiny, u64)
+----
+120000 250
+
+query TI
+select s, count(distinct i64) from t group by s order by s limit 2
+----
+0 400
+1 400
+
+query II
+select tiny, count(distinct i64) from t where i64 < 0 group by tiny
+----
+
+# A group whose keys are all NULL counts 0.
+query II
+select k3, count(distinct i32) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
+
+# Enough keys for each stream to route them out of its own set, and to drop the repeated keys of
+# its buffers: number % 300001 repeats each key 13 times, never in a row.
+statement ok
+create table big as select (number % 3)::int g, number % 300001 k, number n from numbers(4000000)
+
+query I
+settings (max_threads = 2) select count(distinct n) from big
+----
+4000000
+
+query I
+settings (max_threads = 2) select count(distinct k) from big
+----
+300001
+
+query II
+settings (max_threads = 2) select sum(c), count() from (select g, count(distinct k) c from big group by g)
+----
+900003 3
+
+# Forced spills: a stream writes its buffers once they hold 1 MiB of distinct keys, and each
+# build reads back the keys of a partition of buckets from the files of all streams. The keys of
+# k and the pairs of g and k repeat across the spills of a stream.
+statement ok
+create table spill as select (number % 3)::int g, number % 300001 k, number n from numbers(1000000)
+
+statement ok
+set force_aggregate_data_spill = 1
+
+query I
+settings (max_threads = 2) select count(distinct n) from spill
+----
+1000000
+
+query I
+settings (max_threads = 2) select count(distinct k) from spill
+----
+300001
+
+query II
+settings (max_threads = 2) select sum(c), count() from (select g, count(distinct k) c from spill group by g)
+----
+900003 3
+
+# k and n % 300001 have identical integer bits, including across spills.
+query II
+settings (max_threads = 2) select sum(c), count() from (select k, count(distinct n % 300001) c from spill group by k)
+----
+300001 300001
+
+query I
+settings (max_threads = 2) select count(distinct n::string) from spill
+----
+1000000
+
+query II
+settings (max_threads = 2) select sum(c), count() from (select g, count(distinct k::string) c from spill group by g)
+----
+900003 3
+
+query I
+settings (max_threads = 2) select count(distinct if(n % 5 = 0, null, n)) from spill
+----
+800000
+
+query I
+settings (max_threads = 2) select count() from (select if(n % 5 = 0, null, n) x from spill group by x)
+----
+800001
+
+query II
+settings (max_threads = 2) select count(), count(distinct n) from spill
+----
+1000000 1000000
+
+# The keys stay in memory when the aggregation does not spill.
+query I
+settings (max_threads = 2, max_aggregate_spill_level = 0) select count(distinct n) from spill
+----
+1000000
+
+statement ok
+unset force_aggregate_data_spill
+
+# As many groups as rows: the tables of the groups grow as the groups arrive, and must not meet
+# them in the order of their slots.
+query II
+select count(), sum(c) from (select g, count() c from (select number g, number % 7 k from numbers(300000) group by g, k) group by g)
+----
+300000 300000
+
+query II
+select count(), sum(c) from (select g, count() c from (select number % 150000 g, number k from numbers(300000) group by g, k) group by g)
+----
+150000 300000
+
+# NULL keys whose groups change at every row: the even groups have only NULL keys and count 0.
+query II
+select count(), sum(c) from (select number % 1000 g, count(distinct if(number % 2 = 0, null, number % 3)) c from numbers(1000000) group by g)
+----
+1000 1500
+
+statement ok
+set enable_partitioned_count_distinct = 0
+
+query I
+select count(distinct s) from t
+----
+300
+
+query I
+select count(distinct if(i32 is null, null, s)) from t
+----
+300
+
+query I
+select count() from (select if(i32 is null, null, s) x from t group by x)
+----
+301
+
+query I
+select count(distinct if(tiny < 0, '', repeat(s, 40))) from t
+----
+301
+
+query I
+select count(distinct to_binary(s)) from t
+----
+300
+
+query I
+select count(distinct s) from (select unnest(['шарах', 'шарарах', 'шарари', 'шарарари', 'мадада в', 'мада в', 'шарах']) s)
+----
+6
+
+query II
+select tiny, count(distinct s) from t group by tiny order by tiny limit 3
+----
+-100 3
+-99 3
+-98 3
+
+query II
+select sum(c), count() from (select k3, tiny, count(distinct s) c from t group by k3, tiny)
+----
+1200 800
+
+query II
+select k3, count(distinct if(i32 is null, null, s)) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
+
+query IIIIIII
+select count(distinct i64), count(distinct tiny), count(distinct i32), count(distinct u64), count(distinct d), count(distinct ts), count(distinct s) from t
+----
+30011 200 1000 51 365 1000 300
+
+query I
+select count() from (select i32 from t group by i32)
+----
+1001
+
+query II
+select tiny, count(distinct i64) from t group by tiny order by tiny limit 3
+----
+-100 600
+-99 600
+-98 600
+
+query II
+select sum(c), count() from (select tiny, count(distinct i32) c from t group by tiny)
+----
+1000 200
+
+query TI
+select d, count(distinct i64) from t group by d order by d nulls first limit 3
+----
+NULL 30011
+1970-01-01 182
+1970-01-02 183
+
+query III
+select k3, tiny, count(distinct d) from t group by k3, tiny order by k3 nulls first, tiny limit 4
+----
+NULL -100 30
+NULL -99 30
+NULL -98 30
+NULL -97 31
+
+query III
+select sum(c), count(), count(k3) from (select k3, tiny, count(distinct ts) c from t group by k3, tiny)
+----
+4000 800 600
+
+query II
+select k3, count(distinct i64) c from t group by k3 order by c desc, k3 limit 2
+----
+0 28191
+1 28191
+
+query II
+settings (max_threads = 1) select k3, count(distinct u64) from t group by k3 order by k3
+----
+0 51
+1 51
+2 51
+NULL 51
+
+query II
+select sum(c), count() from (select tiny, u64, count(distinct i64) c from t group by tiny, u64)
+----
+120000 250
+
+query TI
+select s, count(distinct i64) from t group by s order by s limit 2
+----
+0 400
+1 400
+
+query II
+select tiny, count(distinct i64) from t where i64 < 0 group by tiny
+----
+
+# A group whose keys are all NULL counts 0.
+query II
+select k3, count(distinct i32) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
+
+query IIIII
+select count(distinct i32), count(*), count(i32), count(d), count(k3) from t
+----
+1000 120000 85714 66666 110909
+
+statement ok
+unset enable_partitioned_count_distinct
+
+# Decimal64 / Decimal128 / Decimal256, composite nullable COUNT(DISTINCT), companion SUM/AVG,
+# multi-distinct GroupingSets expansion, forced spills, and uniq_state compatibility.
+statement ok
+create table dec_multi(
+    g smallint null,
+    hg bigint not null,
+    d64 decimal(18, 2) null,
+    d128 decimal(38, 0) null,
+    d256 decimal(76, 4) null,
+    amt decimal(18, 2) null
+)
+
+statement ok
+insert into dec_multi select
+    if(number % 13 = 0, null, (number % 4)::smallint),
+    number % 500,
+    if(number % 253 = 0, null, (number % 250 - 125)::decimal(18, 2)),
+    if(number % 257 = 0, null, (number % 1000)::decimal(38, 0) * 1000000000000000000::decimal(38, 0) + 7::decimal(38, 0)),
+    if(number % 263 = 0, null, (number % 300 - 150)::decimal(76, 4)),
+    if(number % 9 = 0, null, (number % 20)::decimal(18, 2))
+from numbers(30000)
+
+query III
+select count(distinct d64), count(distinct d128), count(distinct d256) from dec_multi
+----
+250 1000 300
+
+query I
+select count(distinct d64) from dec_multi where d64 is null
+----
+0
+
+# Grouped COUNT(DISTINCT) with Decimal64 group keys and Decimal128 counted keys.
+query II
+select sum(c), count() from (select d64, count(distinct d128) c from dec_multi where d64 is not null group by d64)
+----
+1000 250
+
+query II
+select g, count(distinct d128) from dec_multi group by g order by g nulls first
+----
+NULL 1000
+0 250
+1 250
+2 250
+3 250
+
+# Composite nullable COUNT(DISTINCT a, b): rows with ANY null argument are skipped, while
+# companion SUM/AVG/COUNT(*) still include those rows.
+statement ok
+create table comp_null(g int not null, a int null, b decimal(38, 0) null, v int null)
+
+statement ok
+insert into comp_null values
+    (1, 10, 100, 5),
+    (1, 10, 100, 7),
+    (1, 10, null, 11),
+    (1, null, 100, 13),
+    (1, null, null, 17),
+    (1, 20, 200, null),
+    (2, null, 300, 19),
+    (2, 30, null, 23)
+
+query IIII
+select count(distinct a, b), count(*), sum(v), min(v) from comp_null
+----
+2 8 95 5
+
+query IIIIR
+select g, count(distinct a, b), count(*), sum(v), avg(v) from comp_null group by g order by g
+----
+1 2 6 53 10.6
+2 0 2 42 21.0
+
+statement ok
+create table comp_empty(g int not null, a int null, b decimal(38, 0) null, v int null)
+
+query III
+select count(distinct a, b), count(*), sum(v) from comp_empty
+----
+0 0 NULL
+
+query III
+select count(distinct a), count(distinct b), sum(v) from comp_empty
+----
+0 0 NULL
+
+# Multi-distinct + companion SUM / AVG / MIN / MAX / COUNT(*): ungrouped, few-group, and high-group.
+query IIIIRR
+select
+    count(distinct d64),
+    count(distinct d128),
+    count(distinct d64, d128),
+    count(*),
+    sum(amt),
+    round(avg(amt), 4)
+from dec_multi
+----
+250 1000 1000 30000 253321.00 9.4998
+
+query IIIIIR
+select
+    g,
+    count(distinct d64),
+    count(distinct d128),
+    count(distinct d256),
+    count(*),
+    sum(amt)
+from dec_multi
+group by g
+order by g nulls first
+----
+NULL 250 1000 300 2308 19482.00
+0 125 250 75 6923 49232.00
+1 125 250 75 6923 55381.00
+2 125 250 75 6923 61528.00
+3 125 250 75 6923 67698.00
+
+# High-cardinality GROUP BY (`hg` = 500 groups over 30K rows) exercises `DecimalUniqSet` directly.
+query III
+select count(), sum(c1), sum(c2) from (
+    select hg, count(distinct d128) c1, count(distinct d256) c2
+    from dec_multi
+    group by hg
+)
+----
+500 1000 1500
+
+# Persisted `uniq_state` / `uniq_merge` round-trip on Decimal columns.
+query III
+select uniq_merge(s64), uniq_merge(s128), uniq_merge(s256) from (
+    select g, uniq_state(d64) s64, uniq_state(d128) s128, uniq_state(d256) s256
+    from dec_multi
+    group by g
+)
+----
+250 1000 300
+
+# Single-item COUNT(DISTINCT bitmap) regression check (previously broken by pre-bind AST GROUP BY rewrite),
+# UnaryDistinct SUM/AVG(DISTINCT decimal) replay via DecimalUniqSet, canonical composite key-set sharing,
+# and nullable group-key overlap (`COUNT(DISTINCT g, d128)` must return 0 for the `g IS NULL` group).
+query I
+select count(distinct bmp) from (select to_bitmap('1,2,3') as bmp union all select to_bitmap('1,2,3') union all select to_bitmap('2,3,4'))
+----
+2
+
+query RRR
+select sum(distinct d128), sum(distinct d64), round(avg(distinct d64), 4) from dec_multi
+----
+499500000000000000007000 -125.00 -0.5000
+
+query II
+select count(distinct d64, d128), count(distinct d128, d64) from dec_multi
+----
+1000 1000
+
+query II
+select g, count(distinct g, d128) from dec_multi group by g order by g nulls first
+----
+NULL 0
+0 250
+1 250
+2 250
+3 250
+
+# Forced spills across Decimal distinct aggregation and multi-distinct GroupingSets.
+statement ok
+set force_aggregate_data_spill = 1
+
+query IIIR
+settings (max_threads = 2) select count(distinct d64), count(distinct d128), count(distinct d64, d128), sum(amt) from dec_multi
+----
+250 1000 1000 253321.00
+
+query II
+settings (max_threads = 2) select g, count(distinct d128) from dec_multi group by g order by g nulls first
+----
+NULL 1000
+0 250
+1 250
+2 250
+3 250
+
+statement ok
+unset force_aggregate_data_spill
+
+statement ok
+drop database count_distinct

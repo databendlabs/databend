@@ -5,13 +5,6 @@ status: ok
 scalar: nextval(seq)
 type: UInt64
 
-=== dict_get_uses_dictionary_adapter ===
-description: dict_get should resolve dictionary metadata through the type-check adapter.
-sql: dict_get(dict, 'field', number)
-status: ok
-scalar: dict_get(default.dict, 'field', number)
-type: String
-
 === read_file_uses_stage_adapter ===
 description: Two-argument read_file should resolve the stage through the type-check adapter.
 sql: read_file('@stage', 'file.txt')
@@ -54,16 +47,37 @@ status: error
 code: 1065
 message: nextval function argument identifier should only contain one part
 
-=== dict_get_requires_dictionary_identifier ===
-description: dict_get should reject a non-identifier dictionary argument before catalog resolution.
-sql: dict_get('dict', 'field', number)
-status: error
-code: 1065
-message: async function can only used as column
+=== get_presigned_url_bare_stage ===
+description: get_presigned_url should accept bare @stage syntax and resolve stage info.
+sql: get_presigned_url(@stage, 'dir/file.xlsx')
+status: ok
+scalar: get_presigned_url(@stage, 'dir/file.xlsx')
+type: String
 
-=== dict_get_rejects_three_part_identifier ===
-description: dict_get should accept only one-or-two-part dictionary identifiers.
-sql: dict_get(catalog.db.dict, 'field', number)
+=== get_presigned_url_with_expire ===
+description: get_presigned_url should accept quoted @stage and an expiration duration in seconds.
+sql: get_presigned_url('@stage', 'dir/file.xlsx', 600)
+status: ok
+scalar: get_presigned_url('@stage', 'dir/file.xlsx', 600)
+type: String
+
+=== get_presigned_url_rejects_invalid_arity ===
+description: get_presigned_url should require two or three arguments.
+sql: get_presigned_url('@stage')
 status: error
 code: 1065
-message: dict_get function argument identifier should contain one or two parts
+message: get_presigned_url function need two or three arguments but got 1
+
+=== get_presigned_url_rejects_non_positive_expire ===
+description: get_presigned_url should reject zero or negative constant expiration.
+sql: get_presigned_url(@stage, 'file.xlsx', 0)
+status: error
+code: 1065
+message: get_presigned_url expiration time must be positive, got 0
+
+=== get_presigned_url_rejects_stage_subpath ===
+description: get_presigned_url stage argument must be a stage name without a subpath.
+sql: get_presigned_url(@stage/sub, 'file.xlsx')
+status: error
+code: 1065
+message: stage argument must be a stage name, but got @stage/sub

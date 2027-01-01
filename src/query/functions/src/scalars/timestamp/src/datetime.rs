@@ -455,10 +455,20 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
     registry.register_aliases("to_day_of_year", &["dayofyear"]);
     registry.register_aliases("to_month", &["month"]);
     registry.register_aliases("to_quarter", &["quarter"]);
-    registry.register_aliases("to_week_of_year", &["week", "weekofyear"]);
+    registry.register_aliases("to_week_of_year", &["week", "weekofyear", "weekiso"]);
+    registry.register_aliases("to_hour", &["hour"]);
+    registry.register_aliases("to_minute", &["minute"]);
+    registry.register_aliases("to_second", &["second"]);
 
-    registry.register_aliases("to_timestamp", &["to_datetime", "str_to_timestamp"]);
-    registry.register_aliases("try_to_timestamp", &["try_to_datetime"]);
+    registry.register_aliases("to_timestamp", &[
+        "to_datetime",
+        "str_to_timestamp",
+        "to_timestamp_ltz",
+    ]);
+    registry.register_aliases("try_to_timestamp", &[
+        "try_to_datetime",
+        "try_to_timestamp_ltz",
+    ]);
 
     registry.register_passthrough_nullable_1_arg::<StringType, TimestampType, _>(
         "to_timestamp",

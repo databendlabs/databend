@@ -23,40 +23,21 @@
 //! ranges and `if` branch selection. They come from
 //! `databend_common_expression::FoldRules`.
 //!
-//! # Folding policy
-//!
-//! The keys of a grouping scope and the pre-aggregate forms compared with
-//! them are bound with the same folding policy, that of the scope; every
-//! other expression folds as it is evaluated. The policies differ only for
-//! grouping sets, whose keys keep their structure, see `may_fold`: the
-//! aggregate injects NULLs into the outputs of the keys, so folding by value
-//! would turn `a IS NULL` over a NOT NULL key `a` into `false`. A type
-//! checker derives the policy from the scope, see `scalar_folding_policy`;
-//! only the body of a SQL UDF, bound in a context without a parent, has it
-//! passed.
+//! Every expression folds the same way, keys included. Keys are compared as
+//! written, see `grouping_key/identity.rs`: `SELECT a + 2 FROM t GROUP BY
+//! a + (1 + 1)` is rejected.
 //!
 //! # Layers of folding
 //!
 //! - `FoldRules`: the node-local rules, shared by the layers below.
 //! - Bind time, this module: applies the rules to `ScalarExpr` as it is
 //!   bound, with [`ScalarFacts`] for the parents. Its results are visible to
-//!   binding: keys and forms compare as folded, and a folded constant types
-//!   its parent as a literal does.
+//!   binding: a folded constant types its parent as a literal does.
 //! - The optimizer: rules that evaluate predicates with `ConstantFolder`,
 //!   e.g. selectivity estimation and the conversion of outer joins to inner
 //!   joins.
 //! - Physical plans: `ConstantFolder::fold` on the expressions they evaluate,
 //!   e.g. of filters and project sets.
-//!
-//! Two known inconsistencies are kept:
-//!
-//! - A lambda body is compiled with `ConstantFolder::fold` whatever the
-//!   policy, see `compile_lambda_body`. Under `ROLLUP`, `x -> x + (1 + 1)`
-//!   is thus the key `x -> x + 2::UInt16`, the type of `1 + 1`, though not
-//!   `x -> x + 2`.
-//! - An ordinary GROUP BY compares keys and forms as folded, grouping sets as
-//!   written: `SELECT a + 2 FROM t GROUP BY a + (1 + 1)` binds, and with
-//!   `ROLLUP(a + (1 + 1))` it is rejected.
 
 use databend_common_ast::Span;
 use databend_common_exception::Result;
@@ -66,6 +47,7 @@ use databend_common_expression::Expr as EExpr;
 use databend_common_expression::FilterDomain;
 use databend_common_expression::FoldRules;
 use databend_common_expression::FunctionEval;
+use databend_common_expression::FunctionFamily;
 use databend_common_expression::IfPruning;
 use databend_common_expression::RangeConstraint;
 use databend_common_expression::RawExpr;
@@ -81,7 +63,6 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use crate::ColumnBinding;
 use crate::Symbol;
-use crate::binder::ScalarFoldingPolicy;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
@@ -195,29 +176,8 @@ fn full_domain(data_type: &DataType) -> Option<Domain> {
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    /// The folding policy of the expression being bound: that of the
-    /// grouping scope whose keys, or the pre-aggregate forms compared with
-    /// them, are being bound, see `key_binding_scope`, and `Normal`
-    /// otherwise. The body of a SQL UDF folds as the expression it is
-    /// expanded in.
-    pub(super) fn scalar_folding_policy(&self) -> ScalarFoldingPolicy {
-        if let Some(policy) = self.inherited_folding_policy {
-            return policy;
-        }
-        self.key_binding_scope()
-            .map_or(ScalarFoldingPolicy::Normal, |scope| scope.folding_policy)
-    }
-
     /// Whether bind-time folding may make `step`, the one place that decides
-    /// it.
-    ///
-    /// Under `ScalarFoldingPolicy::PreserveStructure`, nothing is folded: the
-    /// keys of grouping sets and the pre-aggregate forms compared with them
-    /// keep the structure they are written with. The aggregate injects NULLs
-    /// into the outputs of the keys, so a constant derived from types, such
-    /// as `is_null(a)` over a NOT NULL key `a`, does not hold after it; and a
-    /// folded constant would be matched to any key that folds to the same
-    /// value. Otherwise:
+    /// it:
     ///
     /// - a constant cast always folds;
     /// - a call folds unless it is a set-returning function, which yields
@@ -230,9 +190,6 @@ where A: TypeCheckAdapter
     ///   type. The caller then keeps the constant only if it has the checked
     ///   type, so that the call binds as checked.
     pub(super) fn may_fold(&self, step: FoldStep<'_>) -> bool {
-        if !self.scalar_folding_policy().allows_folding() {
-            return false;
-        }
         match step {
             FoldStep::ConstantCast => true,
             FoldStep::Call(call) => {
@@ -379,23 +336,14 @@ where A: TypeCheckAdapter
             domain: None,
             removable: false,
             deterministic: args.iter().all(|(_, facts)| facts.deterministic)
-                && !BUILTIN_FUNCTIONS
+                && BUILTIN_FUNCTIONS
                     .get_property(func_name)
-                    .is_some_and(|property| property.non_deterministic),
+                    .is_none_or(|property| property.is_deterministic()),
             column_free,
             evaluable,
         };
-        let raw = RawExpr::FunctionCall {
-            span,
-            name: func_name.to_string(),
-            params: params.to_vec(),
-            args: args
-                .iter()
-                .enumerate()
-                .map(|(index, (scalar, facts))| Self::placeholder(index, scalar, facts))
-                .collect(),
-        };
-        let Ok(checked) = type_check::check(raw, &BUILTIN_FUNCTIONS) else {
+        let family = BUILTIN_FUNCTIONS.family(func_name);
+        let Ok(checked) = self.check_bound_call(span, &family, params, args.iter().copied()) else {
             return unknown;
         };
         match &checked {
@@ -465,15 +413,14 @@ where A: TypeCheckAdapter
         let Some(property) = BUILTIN_FUNCTIONS.get_property(func_name) else {
             return;
         };
-        if !property.non_deterministic {
+        if property.is_deterministic() {
             return;
         }
-        if property.context_deps.is_empty() {
+        let deps = property.context_deps();
+        if deps.is_empty() {
             self.adapter.set_result_cache_uncacheable();
         } else {
-            self.func_ctx
-                .query_specific_values
-                .record_deps(property.context_deps);
+            self.func_ctx.query_specific_values.record_deps(deps);
         }
     }
 
@@ -481,9 +428,9 @@ where A: TypeCheckAdapter
         call: &expr::FunctionCall<usize>,
         arg_facts: &[ArgFacts],
     ) -> bool {
-        !BUILTIN_FUNCTIONS
+        BUILTIN_FUNCTIONS
             .get_property(&call.function.signature.name)
-            .is_some_and(|property| property.non_deterministic)
+            .is_none_or(|property| property.is_deterministic())
             && arg_facts.iter().all(|arg| arg.deterministic)
     }
 
@@ -589,22 +536,59 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Represents a child for a one-level type check. Constants and
-    /// column-free children keep their lowered form, so that constant
-    /// coercion and overload ranking see the same arguments as a full
-    /// lowering; any other child becomes a column of its type, keeping an
-    /// explicit cast on top because overload ranking looks at it.
+    /// Overload selection reads the bound child, not the placeholder. Keep
+    /// explicit casts for validators that inspect the pre-fold expression.
+    pub(super) fn check_bound_call<'x>(
+        &self,
+        span: Span,
+        family: &FunctionFamily<'_>,
+        params: &[Scalar],
+        args: impl Iterator<Item = (&'x ScalarExpr, &'x ScalarFacts)> + Clone,
+    ) -> Result<EExpr<usize>> {
+        let validate = self.require_context_independent || self.pre_fold_expr_validator.is_some();
+        let placeholders = args.clone().enumerate().map(|(index, (scalar, facts))| {
+            if validate {
+                Self::placeholder(index, scalar, facts)
+            } else {
+                Self::value_placeholder(index, scalar, facts)
+            }
+        });
+        family.check_raw(span, params, placeholders, |i, _| {
+            let (scalar, facts) = args.clone().nth(i).unwrap();
+            scalar.argument_shape(Some(facts.column_free))
+        })
+    }
+
+    /// Cast checks and context validators may inspect the child's outer cast.
     pub(super) fn placeholder(
         index: usize,
         child: &ScalarExpr,
         facts: &ScalarFacts,
     ) -> RawExpr<usize> {
-        let column = |span: Span, data_type: DataType| RawExpr::ColumnRef {
-            span,
+        if !facts.column_free
+            && let ScalarExpr::CastExpr(cast) = child
+        {
+            return RawExpr::Cast {
+                span: cast.span,
+                is_try: cast.is_try,
+                expr: Box::new(Self::column_placeholder(index, &cast.argument)),
+                dest_type: (*cast.target_type).clone(),
+            };
+        }
+        Self::value_placeholder(index, child, facts)
+    }
+
+    fn column_placeholder(index: usize, child: &ScalarExpr) -> RawExpr<usize> {
+        RawExpr::ColumnRef {
+            span: child.span(),
             id: index,
-            data_type,
+            data_type: child.data_type().into_owned(),
             display_name: format!("#{index}"),
-        };
+        }
+    }
+
+    /// Keep constants for coercion and column-free subtrees for evaluation.
+    fn value_placeholder(index: usize, child: &ScalarExpr, facts: &ScalarFacts) -> RawExpr<usize> {
         match child {
             ScalarExpr::ConstantExpr(constant) => RawExpr::Constant {
                 span: constant.span,
@@ -619,16 +603,7 @@ where A: TypeCheckAdapter
             _ if facts.column_free => child.as_raw_expr_with(&|_: &ColumnBinding| -> usize {
                 unreachable!("a column-free expression has no column reference")
             }),
-            ScalarExpr::CastExpr(cast) => RawExpr::Cast {
-                span: cast.span,
-                is_try: cast.is_try,
-                expr: Box::new(column(
-                    cast.argument.span(),
-                    cast.argument.data_type().into_owned(),
-                )),
-                dest_type: (*cast.target_type).clone(),
-            },
-            _ => column(child.span(), child.data_type().into_owned()),
+            _ => Self::column_placeholder(index, child),
         }
     }
 
@@ -846,19 +821,9 @@ where A: TypeCheckAdapter
                     IfPruning::Keep(indices) => {
                         // Check the shorter call first, so that the arguments
                         // are moved only when it binds.
-                        let raw = RawExpr::FunctionCall {
-                            span,
-                            name: func_name.to_string(),
-                            params: params.clone(),
-                            args: indices
-                                .iter()
-                                .enumerate()
-                                .map(|(index, &arg)| {
-                                    Self::placeholder(index, &args[arg].scalar, &args[arg].facts)
-                                })
-                                .collect(),
-                        };
-                        if type_check::check(raw, &BUILTIN_FUNCTIONS).is_ok() {
+                        let family = BUILTIN_FUNCTIONS.family(func_name);
+                        let kept = indices.iter().map(|&i| (&args[i].scalar, &args[i].facts));
+                        if self.check_bound_call(span, &family, &params, kept).is_ok() {
                             let mut args = args.into_iter().map(Some).collect::<Vec<_>>();
                             let kept = indices
                                 .iter()
@@ -1011,6 +976,31 @@ where A: TypeCheckAdapter
             )
             .collect::<Vec<_>>();
 
+        if folded_args.len() == 2 {
+            let pin =
+                BUILTIN_FUNCTIONS
+                    .family(func_name)
+                    .preserve_column_casts(&params, &call.id, [
+                        &folded_args[0].data_type,
+                        &folded_args[1].data_type,
+                    ]);
+            if pin != [false, false] {
+                let [left, right] = <[BoundScalar; 2]>::try_from(folded_args).ok().unwrap();
+                folded_args = vec![
+                    if pin[0] {
+                        self.pin_checked_arg(&call.args[0], left, &arg_facts[0])
+                    } else {
+                        left
+                    },
+                    if pin[1] {
+                        self.pin_checked_arg(&call.args[1], right, &arg_facts[1])
+                    } else {
+                        right
+                    },
+                ];
+            }
+        }
+
         // reorder
         if func_name == "eq"
             && folded_args.len() == 2
@@ -1044,6 +1034,29 @@ where A: TypeCheckAdapter
             data_type: return_type,
             facts,
         })
+    }
+
+    /// Materialize the cast that selected this overload so later constant or
+    /// cast substitutions cannot flip the call to a competing overload.
+    fn pin_checked_arg(
+        &self,
+        checked_arg: &EExpr<usize>,
+        arg: BoundScalar,
+        facts: &ArgFacts,
+    ) -> BoundScalar {
+        let dest_type = checked_arg.data_type().clone();
+        if dest_type == arg.data_type {
+            return arg;
+        }
+        let span = checked_arg.span().or(arg.scalar.span());
+        if let Some(value) = &facts.constant
+            && arg.facts.evaluable
+            && self.may_fold(FoldStep::ConstantCast)
+        {
+            return Self::folded_constant_of_type(span, value.clone(), dest_type);
+        }
+        let is_try = matches!(checked_arg, EExpr::Cast(cast) if cast.is_try);
+        self.bound_cast(span, is_try, arg, dest_type)
     }
 
     /// The branch an `if` call always yields. A constant branch is typed as

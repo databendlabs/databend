@@ -37,6 +37,7 @@ use crate::ParsedName;
 use crate::error::map_paimon_result;
 use crate::error::read_only;
 use crate::parse_system_name;
+use crate::storage_policy::load_table;
 use crate::system::PaimonSystemTable;
 use crate::table::PaimonTable;
 
@@ -94,8 +95,12 @@ impl Database for PaimonDatabase {
             }
         };
         let identifier = Identifier::new(self.database_name.clone(), base.clone());
-        let paimon_table =
-            map_paimon_result(self.catalog.paimon_catalog().get_table(&identifier).await)?;
+        let paimon_table = load_table(
+            &*self.catalog.paimon_catalog()?,
+            self.catalog.catalog_options(),
+            &identifier,
+        )
+        .await?;
         if let Some(kind) = kind {
             let paimon_table = match branch {
                 Some(branch) => resolve_branch_table(&paimon_table, &base, &branch).await?,
@@ -119,7 +124,7 @@ impl Database for PaimonDatabase {
     async fn list_tables_names(&self) -> Result<Vec<String>> {
         map_paimon_result(
             self.catalog
-                .paimon_catalog()
+                .paimon_catalog()?
                 .list_tables(&self.database_name)
                 .await,
         )
@@ -139,7 +144,11 @@ impl Database for PaimonDatabase {
     async fn mget_tables(&self, table_names: &[String]) -> Result<Vec<Arc<dyn Table>>> {
         let mut tables = Vec::with_capacity(table_names.len());
         for name in table_names {
-            tables.push(self.get_table(name).await?);
+            match self.get_table(name).await {
+                Ok(table) => tables.push(table),
+                Err(err) if err.code() == databend_common_exception::ErrorCode::UNKNOWN_TABLE => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(tables)
     }

@@ -25,8 +25,8 @@ use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::tenant::Tenant;
-use databend_enterprise_data_sharing::ShareMetaStore;
-use databend_enterprise_data_sharing::ShareTableContext;
+use databend_enterprise_features::data_sharing::ShareMetaStore;
+use databend_enterprise_features::data_sharing::ShareTableContext;
 
 use super::storage::resolve_share_storage_params;
 use crate::meta_service_error;

@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_config::Config;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -30,7 +29,6 @@ use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
 use itertools::Itertools;
 use serde_json::Value as JsonValue;
-use serde_json::Value;
 
 use crate::SyncOneBlockSystemTable;
 use crate::SyncSystemTable;
@@ -58,9 +56,7 @@ impl SyncSystemTable for ConfigsTable {
         let mut descs: Vec<String> = vec![];
 
         let query_config = config.query;
-
-        // Obsolete.
-        let query_config_value = Self::remove_obsolete_configs(serde_json::to_value(query_config)?);
+        let query_config_value = serde_json::to_value(query_config)?;
 
         ConfigsTable::extract_config(
             &mut names,
@@ -303,17 +299,5 @@ impl ConfigsTable {
         values.push(value);
         groups.push(group);
         descs.push(desc);
-    }
-
-    fn remove_obsolete_configs(config_json: JsonValue) -> JsonValue {
-        match config_json {
-            Value::Object(mut config_json_obj) => {
-                for key in Config::obsoleted_option_keys().iter() {
-                    config_json_obj.remove(*key);
-                }
-                JsonValue::Object(config_json_obj)
-            }
-            _ => config_json,
-        }
     }
 }

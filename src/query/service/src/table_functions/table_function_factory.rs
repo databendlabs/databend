@@ -55,7 +55,6 @@ use parking_lot::RwLock;
 
 use super::BillingUsageDailyTable;
 use super::LicenseInfoTable;
-use super::others::UdfEchoTable;
 use crate::storages::fuse::table_functions::ClusteringInformationFunc;
 use crate::storages::fuse::table_functions::FuseInvertedIndexTable;
 use crate::storages::fuse::table_functions::FuseSegmentFunc;
@@ -334,11 +333,6 @@ impl TableFunctionFactory {
         );
 
         creators.insert(
-            "generate_series".to_string(),
-            (next_id(), Arc::new(RangeTable::create)),
-        );
-
-        creators.insert(
             "range".to_string(),
             (next_id(), Arc::new(RangeTable::create)),
         );
@@ -413,11 +407,6 @@ impl TableFunctionFactory {
         creators.insert(
             "tag_references".to_string(),
             (next_id(), Arc::new(TagReferencesTable::create)),
-        );
-
-        creators.insert(
-            "udf_echo".to_string(),
-            (next_id(), Arc::new(UdfEchoTable::create)),
         );
 
         creators.insert(

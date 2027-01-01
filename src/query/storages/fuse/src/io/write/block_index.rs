@@ -19,17 +19,14 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::ops::Range;
 use std::sync::Arc;
 
-use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchemaRef;
-use databend_storages_common_index::BloomIndex;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
@@ -39,12 +36,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Buffer;
 use opendal::Operator;
 
-use super::SpatialIndexBuilder;
-use super::VectorIndexBuilder;
 use super::WriteSettings;
-use super::bloom_index_writer::BloomIndexWriteSpec;
-use super::create_inverted_index_builders;
-use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
 
 /// Shared construction context for block-index writers.
@@ -175,20 +167,21 @@ pub struct BlockIndexMergeSource<'a> {
     pub indexes: &'a [BlockIndexMeta],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockIndexSourceRows {
-    pub source: u32,
-    pub rows: Range<u32>,
-}
+pub use databend_storages_common_index::SourceRows as BlockIndexSourceRows;
 
-pub type BlockIndexMergeCheck = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
+pub type BlockIndexMergeCheck = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
-/// The caller verifies complete lineage; each output batch preserves source row order.
+/// The caller verifies that the lineage and `removed_rows` cover every source row; each output
+/// batch preserves source row order.
 pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
     pub table_meta_timestamps: TableMetaTimestamps,
-    pub outputs: Vec<Vec<BlockIndexSourceRows>>,
+    pub outputs: Arc<Vec<Arc<Vec<BlockIndexSourceRows>>>>,
+    /// Source rows that no output keeps, such as rows a TTL deleted.
+    pub removed_rows: u64,
+    pub threads: usize,
+    pub max_live_writer_bytes: usize,
     pub check_interrupt: BlockIndexMergeCheck,
 }
 
@@ -201,44 +194,30 @@ pub struct WrittenBlockIndexOutput {
 pub trait BlockIndexMerge: Send + Sync {
     fn index_name(&self) -> &str;
 
+    /// Optional upfront source open / prefetch step overlapped with the data branch.
+    fn prepare(
+        &self,
+        _operator: &Operator,
+        _threads: usize,
+        _check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Checks that the sources can be merged, as opening them for the merge would, without
+    /// keeping anything open.
+    fn validate(
+        &self,
+        _operator: &Operator,
+        _threads: usize,
+        _check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn merge(&self, context: BlockIndexMergeContext) -> Result<Vec<WrittenBlockIndexOutput>>;
 
     fn apply_output(&self, block: &mut BlockMeta, output: WrittenBlockIndexOutput) -> Result<()>;
-}
-
-pub fn create_block_index_specs(
-    table: &FuseTable,
-    schema: TableSchemaRef,
-) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
-    let columns = table
-        .bloom_index_cols
-        .bloom_index_fields(schema.clone(), BloomIndex::supported_type)?;
-    let indexes = &table.table_info.meta.indexes;
-    let ngram_args = FuseTable::create_ngram_index_args(indexes, &table.schema(), true)?;
-    let mut specs: Vec<Arc<dyn BlockIndexSpec>> =
-        vec![Arc::new(BloomIndexWriteSpec::new(columns, ngram_args))];
-    for builder in create_inverted_index_builders(table)? {
-        specs.push(Arc::new(builder.into_write_spec()));
-    }
-    if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), true)? {
-        specs.push(Arc::new(builder.into_write_spec()));
-    }
-    if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, true) {
-        specs.push(Arc::new(builder.into_write_spec()));
-    }
-    Ok(specs)
-}
-
-/// The indexes of a column group file that a partial UPDATE writes: the ordinary Bloom filters
-/// of the columns of `schema`. Partial UPDATE does not maintain the other indexes.
-pub fn create_column_group_index_specs(
-    table: &FuseTable,
-    schema: TableSchemaRef,
-) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
-    let columns = table
-        .bloom_index_cols
-        .bloom_index_fields(schema, BloomIndex::supported_type)?;
-    Ok(vec![Arc::new(BloomIndexWriteSpec::new(columns, vec![]))])
 }
 
 pub trait BlockIndexSpec: Send + Sync {
@@ -260,12 +239,22 @@ pub trait BlockIndexSpec: Send + Sync {
 pub trait BlockIndexWriter: Send {
     fn write(&mut self, block: &DataBlock) -> Result<()>;
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput>;
+    /// Only defer writers that need the serialized block size.
+    fn needs_file_size(&self, _rows: usize, _block_size: usize) -> bool {
+        false
+    }
+
+    fn finish(
+        self: Box<Self>,
+        block_size: usize,
+        file_size: usize,
+    ) -> Result<PendingBlockIndexOutput>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::BloomIndexWriteSpec;
 
     #[test]
     fn test_non_merge_spec_is_retained_for_rebuild() {

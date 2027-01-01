@@ -119,11 +119,17 @@ SELECT id FROM news WHERE match(content, 'GPT') ORDER BY id
 3
 6
 
-# Switching to a different dictionary takes effect after REFRESH. The small dictionary only
+# A replacement dictionary also applies to blocks with stale postings. The small dictionary only
 # has `AI`: without an `Open` entry there is no path that splits the unknown-word run
 # `OpenAI`, so row 1 drops out while the standalone `AI` in rows 2 and 6 still matches.
 statement ok
 CREATE OR REPLACE INVERTED INDEX idx ON news(content) tokenizer = 'japanese' filters = 'japanese_stop,japanese_stemmer' user_dictionary = '@data/csv/japanese/userdict_small.csv'
+
+query I
+SELECT id FROM news WHERE match(content, 'AI') ORDER BY id
+----
+2
+6
 
 statement ok
 REFRESH INVERTED INDEX idx ON news
@@ -140,6 +146,36 @@ query I
 SELECT id FROM news WHERE match(content, 'GPT') ORDER BY id
 ----
 6
+
+# Reuse analyzers over multiple blocks and compare raw scores at each refresh state.
+statement ok
+CREATE TABLE news_blocks (id INT, content STRING) row_per_block=2
+
+statement ok
+INSERT INTO news_blocks SELECT id, content FROM news
+
+statement ok
+CREATE ASYNC INVERTED INDEX idx ON news_blocks(content) tokenizer='japanese' user_dictionary='@data/csv/japanese/userdict.csv'
+
+statement ok
+CREATE TABLE unbuilt_scores AS SELECT id, score() AS s FROM news_blocks WHERE match(content, 'AI')
+
+query I
+REFRESH INVERTED INDEX idx ON news_blocks LIMIT 1
+----
+1
+
+statement ok
+CREATE TABLE mixed_scores AS SELECT id, score() AS s FROM news_blocks WHERE match(content, 'AI')
+
+statement ok
+REFRESH INVERTED INDEX idx ON news_blocks
+
+query II
+WITH built AS (SELECT id, score() AS s FROM news_blocks WHERE match(content, 'AI'))
+SELECT count(*), count_if(b.s = u.s AND b.s = m.s) FROM built b FULL JOIN unbuilt_scores u ON b.id = u.id FULL JOIN mixed_scores m ON b.id = m.id
+----
+3 3
 
 # The dictionary can also be declared inline in CREATE TABLE; it is snapshotted once the
 # table storage exists and applies to every subsequent write.
@@ -176,11 +212,39 @@ statement ok
 INSERT INTO news_replace VALUES (99, 'old table')
 
 statement ok
+DROP ROLE IF EXISTS ii_userdict_old_role
+
+statement ok
+CREATE ROLE ii_userdict_old_role
+
+statement ok
+GRANT OWNERSHIP ON news_replace TO ROLE ii_userdict_old_role
+
+query I
+SELECT count(*) FROM show_grants('role', 'ii_userdict_old_role') WHERE privileges = 'OWNERSHIP'
+----
+1
+
+statement ok
 CREATE OR REPLACE TABLE news_replace (
     id INT,
     content STRING,
     INVERTED INDEX idx (content) tokenizer = 'japanese' filters = 'japanese_stop,japanese_stemmer' user_dictionary = '@data/csv/japanese/userdict.csv'
 )
+
+# The replaced table's owner is revoked when the staged table is published.
+query I
+SELECT count(*) FROM show_grants('role', 'ii_userdict_old_role') WHERE privileges = 'OWNERSHIP'
+----
+0
+
+query I
+SELECT count(*) FROM system.tables WHERE database = 'test_ii_userdict' AND name = 'news_replace' AND owner = current_role()
+----
+1
+
+statement ok
+DROP ROLE ii_userdict_old_role
 
 query TT
 SHOW CREATE TABLE news_replace

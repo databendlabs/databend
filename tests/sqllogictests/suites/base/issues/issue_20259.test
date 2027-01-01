@@ -46,3 +46,95 @@ DROP TABLE issue_20259;
 
 statement ok
 DROP TABLE issue_20259_source;
+
+# Coverage of #20269 for _segment_name in DELETE/UPDATE, on a table without change tracking.
+# Each INSERT writes one segment.
+statement ok
+CREATE OR REPLACE TABLE issue_20259_seg(a INT, b STRING);
+
+statement ok
+INSERT INTO issue_20259_seg VALUES (1, ''), (2, '');
+
+statement ok
+INSERT INTO issue_20259_seg VALUES (3, ''), (4, '');
+
+statement ok
+INSERT INTO issue_20259_seg VALUES (5, ''), (6, '');
+
+statement ok
+DELETE FROM issue_20259_seg WHERE _segment_name = 'no_such_segment';
+
+query I
+SELECT count(*) FROM issue_20259_seg;
+----
+6
+
+# A subquery on the same table binds its own _segment_name; the outer one belongs to the target.
+statement ok
+DELETE FROM issue_20259_seg
+WHERE _segment_name = (SELECT _segment_name FROM issue_20259_seg WHERE a = 3);
+
+query I
+SELECT a FROM issue_20259_seg ORDER BY a;
+----
+1
+2
+5
+6
+
+statement ok
+UPDATE issue_20259_seg SET b = _segment_name WHERE a = 1;
+
+query IT
+SELECT a, b FROM issue_20259_seg WHERE a != 1 ORDER BY a;
+----
+2 (empty)
+5 (empty)
+6 (empty)
+
+query B
+SELECT position('/_sg/' IN b) > 0 FROM issue_20259_seg WHERE a = 1;
+----
+1
+
+statement ok
+DROP TABLE issue_20259_seg;
+
+# On a change-tracking table, a block whose rows are all deleted or updated is removed without
+# reading it. The changes must be the same as when the block is read.
+statement ok
+CREATE OR REPLACE TABLE issue_20259_ct(a INT, b STRING) change_tracking = true;
+
+statement ok
+INSERT INTO issue_20259_ct VALUES (1, 'a'), (2, 'b');
+
+statement ok
+INSERT INTO issue_20259_ct VALUES (3, 'c'), (4, 'd');
+
+statement ok
+INSERT INTO issue_20259_ct VALUES (5, 'e'), (6, 'f');
+
+statement ok
+SET VARIABLE issue_20259_ct_start = (SELECT snapshot_id FROM fuse_snapshot('default', 'issue_20259_ct') ORDER BY timestamp DESC LIMIT 1);
+
+statement ok
+DELETE FROM issue_20259_ct
+WHERE _block_name = (SELECT _block_name FROM issue_20259_ct WHERE a = 3);
+
+statement ok
+UPDATE issue_20259_ct SET b = 'updated' WHERE a IN (SELECT a FROM issue_20259_ct WHERE a >= 5);
+
+query ITTB
+SELECT a, b, change$action, change$is_update
+FROM issue_20259_ct CHANGES(INFORMATION => DEFAULT) AT (SNAPSHOT => $issue_20259_ct_start)
+ORDER BY a, change$action;
+----
+3 c DELETE 0
+4 d DELETE 0
+5 e DELETE 1
+5 updated INSERT 1
+6 f DELETE 1
+6 updated INSERT 1
+
+statement ok
+DROP TABLE issue_20259_ct;

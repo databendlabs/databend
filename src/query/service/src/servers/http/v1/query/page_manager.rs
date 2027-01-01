@@ -20,10 +20,10 @@ use databend_common_exception::Result;
 use super::Wait;
 use super::blocks_serializer::BlocksSerializer;
 use super::http_query::PaginationConf;
+use super::sized_spsc::SendBlocked;
 use super::sized_spsc::SizedChannelReceiver;
 use super::sized_spsc::SizedChannelSender;
 use super::sized_spsc::sized_spsc;
-use crate::spillers::LiteSpiller;
 
 #[derive(Clone)]
 pub struct Page {
@@ -40,13 +40,12 @@ pub struct PageManager {
     pages_returned: usize,
     end: bool,
     last_page: Option<Page>,
-    receiver: SizedChannelReceiver<LiteSpiller>,
+    receiver: SizedChannelReceiver,
 }
 
 impl PageManager {
-    pub fn create(conf: &PaginationConf) -> (PageManager, SizedChannelSender<LiteSpiller>) {
-        let (sender, receiver) =
-            sized_spsc::<LiteSpiller>(conf.max_rows_in_buffer, conf.max_rows_per_page);
+    pub fn create(conf: &PaginationConf) -> (PageManager, SizedChannelSender) {
+        let (sender, receiver) = sized_spsc(conf.max_rows_in_buffer, conf.max_rows_per_page);
 
         (
             PageManager {
@@ -58,6 +57,10 @@ impl PageManager {
             },
             sender,
         )
+    }
+
+    pub fn send_blocked(&self) -> SendBlocked {
+        self.receiver.send_blocked()
     }
 
     pub fn next_page_no(&mut self) -> Option<usize> {
@@ -139,25 +142,12 @@ impl PageManager {
             "[RESULT-SET-SPILL] Query completed total_pages={}, total_rows={}",
             self.pages_returned, self.rows_returned
         );
-        if let Some(spiller) = self.receiver.close() {
-            let start_time = std::time::Instant::now();
-            match spiller.cleanup().await {
-                Ok(_) => {
-                    let duration_ms = start_time.elapsed().as_millis();
-                    log::info!(
-                        target: "result-set-spill",
-                        "[RESULT-SET-SPILL] Cleanup completed duration_ms={}",
-                        duration_ms
-                    );
-                }
-                Err(error) => {
-                    log::error!(
-                        target: "result-set-spill",
-                        error:?; "[RESULT-SET-SPILL] Failed to cleanup spilled result set files"
-                    );
-                }
-            }
-        };
+        if let Err(error) = self.receiver.close().await {
+            log::error!(
+                target: "result-set-spill",
+                error:?; "[RESULT-SET-SPILL] Failed to cleanup spilled result set files"
+            );
+        }
         self.last_page = None;
     }
 }

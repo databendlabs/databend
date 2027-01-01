@@ -19,26 +19,30 @@ use databend_common_exception::Result;
 use crate::MetadataRef;
 use crate::ScalarExpr;
 use crate::optimizer::ir::SExpr;
-use crate::plans::Filter;
-use crate::plans::Join;
 use crate::plans::JoinType;
+use crate::plans::RelOperator;
 
-pub fn convert_mark_to_semi_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(SExpr, bool)> {
-    let mut filter: Filter = s_expr.plan().clone().try_into()?;
-    let mut join: Join = s_expr.child(0)?.plan().clone().try_into()?;
+pub fn convert_mark_to_semi_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<Option<SExpr>> {
+    let RelOperator::Filter(filter) = s_expr.plan() else {
+        return Ok(None);
+    };
+    let s_join_expr = s_expr.child(0)?;
+    let RelOperator::Join(join) = s_join_expr.plan() else {
+        return Ok(None);
+    };
 
     let has_disjunction = filter.predicates.iter().any(
         |predicate| matches!(predicate, ScalarExpr::FunctionCall(func) if matches!(func.func_name.as_str(), "or" | "or_filters")),
     );
 
     if !join.join_type.is_mark_join() || has_disjunction {
-        return Ok((s_expr.clone(), false));
+        return Ok(None);
     }
 
     let Some(mark_index) = join.marker_index else {
-        return Ok((s_expr.clone(), false));
+        return Ok(None);
     };
-    let mut find_mark_index = false;
+    let mut mark_predicate = None;
 
     // remove mark index filter
     for (idx, predicate) in filter.predicates.iter().enumerate() {
@@ -48,20 +52,22 @@ pub fn convert_mark_to_semi_join(s_expr: &SExpr, metadata: MetadataRef) -> Resul
 
         if let ScalarExpr::BoundColumnRef(col) = predicate {
             if col.column.index == mark_index {
-                find_mark_index = true;
-                filter.predicates.remove(idx);
+                mark_predicate = Some(idx);
                 break;
             }
         }
         // Check if the predicate used mark, if so, we won't convert it to semi join
-        return Ok((s_expr.clone(), false));
+        return Ok(None);
     }
 
-    if !find_mark_index {
+    let Some(mark_predicate) = mark_predicate else {
         // To be conservative, we do not convert
-        return Ok((s_expr.clone(), false));
-    }
+        return Ok(None);
+    };
+    let mut filter = filter.clone();
+    filter.predicates.remove(mark_predicate);
 
+    let mut join = join.clone();
     join.join_type = match join.join_type {
         JoinType::LeftMark => JoinType::RightSemi,
         JoinType::RightMark => JoinType::LeftSemi,
@@ -75,15 +81,14 @@ pub fn convert_mark_to_semi_join(s_expr: &SExpr, metadata: MetadataRef) -> Resul
         c.is_null_equal = false;
     });
 
-    let s_join_expr = s_expr.child(0)?;
     let mut result = SExpr::create_binary(
         Arc::new(join.into()),
-        Arc::new(s_join_expr.child(0)?.clone()),
-        Arc::new(s_join_expr.child(1)?.clone()),
+        s_join_expr.left_child_arc(),
+        s_join_expr.right_child_arc(),
     );
 
     if !filter.predicates.is_empty() {
         result = SExpr::create_unary(Arc::new(filter.into()), Arc::new(result));
     }
-    Ok((result, true))
+    Ok(Some(result))
 }

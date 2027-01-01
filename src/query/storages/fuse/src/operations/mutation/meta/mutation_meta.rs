@@ -101,7 +101,7 @@ pub enum CompactSourceMeta {
     Concat {
         read_res: Vec<BlockReadResult>,
         metas: Vec<Arc<BlockMeta>>,
-        index: BlockMetaIndex,
+        outputs: Vec<BlockMetaIndex>,
         virtual_column_layout: Option<VirtualColumnLayout>,
     },
     Extras(CompactExtraInfo),

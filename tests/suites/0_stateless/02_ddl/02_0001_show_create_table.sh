@@ -47,7 +47,7 @@ query "SHOW CREATE TABLE test.c"
 
 
 stmt """
-CREATE OR REPLACE TABLE test.d (a int not null) ENGINE=FUSE 'fs:///tmp/load/files/' CONNECTION=(access_key_id='1a2b3c' aws_secret_key='4x5y6z') CLUSTER BY (a, a % 3) COMPRESSION='lz4' STORAGE_FORMAT='parquet'
+CREATE OR REPLACE TABLE test.d (a int not null) ENGINE=FUSE 's3://testbucket/02_0001/load/files/' CONNECTION=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='${STORAGE_S3_ENDPOINT_URL}') CLUSTER BY (a, a % 3) COMPRESSION='lz4' STORAGE_FORMAT='parquet'
 """
 
 

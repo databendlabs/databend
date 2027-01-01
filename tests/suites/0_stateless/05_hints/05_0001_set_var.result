@@ -4,14 +4,14 @@ x	x
 timezone	Asia/Shanghai
 timezone	Asia/Shanghai	UTC	["Africa/Abidjan", "Africa/Accra", "Africa/Addis_Ababa", "Africa...	SESSION	Sets the timezone.	String
 timezone	UTC
-storage_read_buffer_size	1048576
+input_read_buffer_size	4194304
 timezone	Asia/Shanghai
-storage_read_buffer_size	200
+input_read_buffer_size	200
 timezone	UTC
-storage_read_buffer_size	1048576
+input_read_buffer_size	4194304
 timezone	UTC
 timezone	UTC
-storage_read_buffer_size	1048576
+input_read_buffer_size	4194304
 1
 3
 1

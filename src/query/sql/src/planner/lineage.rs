@@ -1424,10 +1424,10 @@ fn target_column_from_field_index(
     mutation: &crate::plans::Mutation,
     field_index: FieldIndex,
 ) -> Option<QueryLineageColumn> {
-    if let Some(column_index) = mutation.field_index_map.get(&field_index)
+    if let Some(&column_index) = mutation.target_field_symbols.get(&field_index)
         && let Some(column_entry) = metadata
             .columns_by_table_index(mutation.target_table_index)
-            .find(|entry| entry.index().to_string() == *column_index)
+            .find(|entry| entry.index() == column_index)
     {
         return Some(QueryLineageColumn {
             name: column_entry.name(),

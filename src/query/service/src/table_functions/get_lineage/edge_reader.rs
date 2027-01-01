@@ -319,6 +319,7 @@ impl LineageEdgeReader {
             internal_column: None,
             table_index: None,
             stat_info: None,
+            rewritten_stored_columns: Vec::new(),
         });
 
         let mut build_res = build_local_pipeline(&child_ctx, &physical_plan).await?;

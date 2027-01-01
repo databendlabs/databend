@@ -102,7 +102,7 @@ impl GrpcClientAuthArgs {
         let Some(path) = &self.password_file else {
             return Ok(Secret::new(""));
         };
-        let password = read_password_file(path)?;
+        let password = read_secret_file(path, "gRPC authentication password")?;
         if password.is_empty() {
             bail!("gRPC authentication password must not be empty");
         }
@@ -110,16 +110,19 @@ impl GrpcClientAuthArgs {
     }
 }
 
-fn read_password_file(path: &Path) -> anyhow::Result<String> {
-    let mut password = fs::read_to_string(path)
-        .with_context(|| format!("failed to read gRPC authentication password from {path:?}"))?;
-    if password.ends_with('\n') {
-        password.pop();
-        if password.ends_with('\r') {
-            password.pop();
+/// Reads a secret from `path`, without the line break that ends the file.
+///
+/// `what` names the secret in the error for a file that cannot be read.
+pub(crate) fn read_secret_file(path: &Path, what: &str) -> anyhow::Result<String> {
+    let mut secret =
+        fs::read_to_string(path).with_context(|| format!("failed to read {what} from {path:?}"))?;
+    if secret.ends_with('\n') {
+        secret.pop();
+        if secret.ends_with('\r') {
+            secret.pop();
         }
     }
-    Ok(password)
+    Ok(secret)
 }
 
 #[cfg(test)]

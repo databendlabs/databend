@@ -41,6 +41,7 @@ use crate::binder::ColumnBindingBuilder;
 use crate::binder::ExprContext;
 use crate::binder::INTERNAL_COLUMN_FACTORY;
 use crate::binder::SelectClauseExprs;
+use crate::binder::SelectItemId;
 use crate::binder::SelectItems;
 use crate::binder::bind_table_reference::JoinConditions;
 use crate::binder::project::SelectInfo;
@@ -150,12 +151,12 @@ impl Binder {
         Ok(scalar)
     }
 
-    /// The SELECT aliases that WHERE resolves to their expressions, bound
-    /// unmasked, if a table lets WHERE use unmasked values.
+    /// The SELECT items that a reference in WHERE stands for the expressions
+    /// of, bound unmasked, if a table lets WHERE use unmasked values.
     fn masking_where_aliases(
         &self,
         clauses: &SelectClauseExprs<'_>,
-    ) -> Option<Vec<(String, CoreExprId)>> {
+    ) -> Option<Vec<(SelectItemId, CoreExprId)>> {
         let has_original_where = self.metadata.read().tables().iter().any(|table| {
             !table
                 .table()
@@ -164,7 +165,7 @@ impl Binder {
                 .masking_where_use_unmasked_value
                 .is_empty()
         });
-        has_original_where.then(|| clauses.alias_roots().collect())
+        has_original_where.then(|| clauses.item_roots_by_id().collect())
     }
 
     /// Bind the WHERE of a grouped query, whose aliases resolve to the

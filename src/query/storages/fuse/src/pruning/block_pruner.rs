@@ -27,6 +27,7 @@ use databend_storages_common_pruner::IndexMatches;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangeResult;
+use databend_storages_common_pruner::RuntimeStatsPruner;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::column_oriented_segment::BlockReadInfo;
@@ -37,7 +38,6 @@ use super::SegmentLocation;
 use crate::pruning::BloomIndexFile;
 use crate::pruning::PruningContext;
 use crate::pruning::PruningCostKind;
-use crate::pruning::RuntimeStatsPruner;
 
 pub struct BlockPruner {
     pub pruning_ctx: Arc<PruningContext>,
@@ -396,9 +396,20 @@ impl BlockPruner {
                     .measure_async(
                         PruningCostKind::BlocksInverted,
                         inverted_index_pruner.should_keep(
+                            &pruning_ctx,
                             &block_meta.location.0,
                             block_meta.inverted_index_metas.as_deref(),
                             row_count,
+                            block_meta.block_size,
+                            async |reader, settings| {
+                                reader
+                                    .read_by_meta(
+                                        settings,
+                                        &block_meta,
+                                        &crate::FuseStorageFormat::Parquet,
+                                    )
+                                    .await
+                            },
                         ),
                     )
                     .await?;
@@ -453,6 +464,7 @@ impl BlockPruner {
                     .prune_virtual_columns(
                         &block_meta.virtual_block_meta,
                         projected_virtual_schema.as_deref(),
+                        Some(&block_meta),
                     )
                     .await?;
             }

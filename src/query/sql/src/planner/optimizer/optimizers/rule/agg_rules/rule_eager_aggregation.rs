@@ -1424,17 +1424,9 @@ impl Optimizer for EagerAggregationOptimizer {
         "EagerAggregationOptimizer".to_string()
     }
 
-    async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr, ErrorCode> {
-        self.optimize_sync(&s_expr)
-    }
-}
-
-impl EagerAggregationOptimizer {
     /// Forced eager aggregation uses the last (most eager) candidate, top-down.
-    pub fn optimize_sync(&mut self, s_expr: &SExpr) -> Result<SExpr, ErrorCode> {
-        s_expr
-            .accept(self)
-            .map(|res| res.unwrap_or_else(|| s_expr.clone()))
+    async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr, ErrorCode> {
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
     }
 }
 

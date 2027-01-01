@@ -21,6 +21,11 @@ use super::display::FormatOptions;
 use super::display::IdHumanizer;
 use super::display::MetadataIdHumanizer;
 use super::display::TreeHumanizer;
+use super::display_maintenance::format_compact_block_plan;
+use super::display_maintenance::format_compact_segment_plan;
+use super::display_maintenance::format_optimize_plan;
+use super::display_maintenance::format_recluster_plan;
+use super::display_maintenance::format_refresh_plan;
 use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::StatContext;
@@ -143,10 +148,11 @@ impl Plan {
             Plan::DropTableClusterKey(_) => Ok("DropTableClusterKey".to_string()),
             Plan::AlterTableTtl(_) => Ok("AlterTableTtl".to_string()),
             Plan::RefreshTableCache(_) => Ok("RefreshTableCache".to_string()),
-            Plan::ReclusterTable(_) => Ok("ReclusterTable".to_string()),
+            Plan::ReclusterTable(plan) => Ok(format_recluster_plan(plan)),
             Plan::TruncateTable(_) => Ok("TruncateTable".to_string()),
-            Plan::OptimizeCompactSegment(_) => Ok("OptimizeCompactSegment".to_string()),
-            Plan::OptimizeCompactBlock { .. } => Ok("OptimizeCompactBlock".to_string()),
+            Plan::Optimize(plan) => format_optimize_plan(plan, options, stat_context),
+            Plan::OptimizeCompactSegment(plan) => Ok(format_compact_segment_plan(plan)),
+            Plan::OptimizeCompactBlock(plan) => Ok(format_compact_block_plan(plan)),
             Plan::VacuumTable(_) => Ok("VacuumTable".to_string()),
             Plan::VacuumTables(_) => Ok("VacuumTables".to_string()),
             Plan::VacuumAll(_) => Ok("VacuumAll".to_string()),
@@ -186,11 +192,12 @@ impl Plan {
             // Indexes
             Plan::CreateTableIndex(_) => Ok("CreateTableIndex".to_string()),
             Plan::DropTableIndex(_) => Ok("DropTableIndex".to_string()),
-            Plan::RefreshTableIndex(_) => Ok("RefreshTableIndex".to_string()),
 
             // Virtual Columns
-            Plan::RefreshVirtualColumn(_) => Ok("RefreshVirtualColumn".to_string()),
             Plan::VacuumVirtualColumn(_) => Ok("VacuumVirtualColumn".to_string()),
+
+            // Refresh
+            Plan::Refresh(plan) => Ok(format_refresh_plan(plan)),
 
             // Insert
             Plan::Insert(_) => Ok("Insert".to_string()),
@@ -314,11 +321,6 @@ impl Plan {
 
             Plan::System(_) => Ok("System".to_string()),
 
-            // Dictionary
-            Plan::CreateDictionary(_) => Ok("CreateDictionary".to_string()),
-            Plan::DropDictionary(_) => Ok("DropDictionary".to_string()),
-            Plan::ShowCreateDictionary(_) => Ok("ShowCreateDictionary".to_string()),
-            Plan::RenameDictionary(_) => Ok("RenameDictionary".to_string()),
             Plan::ShowWarehouses => Ok("ShowWarehouses".to_string()),
             Plan::ShowWorkers => Ok("ShowWorkers".to_string()),
             Plan::ShowOnlineNodes => Ok("ShowOnlineNodes".to_string()),

@@ -31,6 +31,7 @@ async fn test_config() -> anyhow::Result<()> {
         admin: AdminConfig {
             api_address: "127.0.0.1:28002".to_string(),
             tls: Default::default(),
+            auth: None,
         },
         config_display: "test config display".to_string(),
     };

@@ -33,6 +33,7 @@ use super::NamespaceFunction;
 use super::SessionFunction;
 use super::TypeChecker;
 use super::rewrite_function::check_function_arity;
+use super::rewrite_function::rewrite_function_name;
 use crate::TypeCheckAdapter;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
@@ -98,7 +99,9 @@ pub(crate) fn is_context_function(name: &str) -> bool {
         "database",
         "currentdatabase",
         "current_database",
+        "current_schema",
         "version",
+        "current_version",
         "user",
         "currentuser",
         "current_user",
@@ -112,6 +115,30 @@ pub(crate) fn is_context_function(name: &str) -> bool {
     FUNCTIONS.contains(&name)
 }
 
+/// Whether `name`, in lowercase, is a function the binder rewrites into other expressions of
+/// its arguments alone, such as `coalesce` or `nullif`: its value depends on nothing else, so a
+/// plan that calls it can be cached. The other special functions read the session, the roles in
+/// effect or a stream.
+pub(crate) fn is_value_function(name: &str) -> bool {
+    const FUNCTIONS: &[&str] = &[
+        "coalesce",
+        "decode",
+        "array_sort",
+        "array_aggregate",
+        "to_variant",
+        "try_to_variant",
+        "greatest",
+        "least",
+        "greatest_ignore_nulls",
+        "least_ignore_nulls",
+        "hex_decode_string",
+        "base64_decode_string",
+        "try_hex_decode_string",
+        "try_base64_decode_string",
+    ];
+    FUNCTIONS.contains(&name) || rewrite_function_name(name).is_some()
+}
+
 impl<'a, A> TypeChecker<'a, A> {
     pub fn all_special_functions() -> &'static [Ascii<&'static str>] {
         static FUNCTIONS: &[Ascii<&'static str>] = &[
@@ -119,7 +146,9 @@ impl<'a, A> TypeChecker<'a, A> {
             Ascii::new("database"),
             Ascii::new("currentdatabase"),
             Ascii::new("current_database"),
+            Ascii::new("current_schema"),
             Ascii::new("version"),
+            Ascii::new("current_version"),
             Ascii::new("user"),
             Ascii::new("currentuser"),
             Ascii::new("current_user"),
@@ -173,11 +202,12 @@ impl<'a> CoreExprArena<'a> {
                 check_function_arity(span, func_name, args.len(), 0, Some(0))?;
                 SpecialFunction::Namespace(NamespaceFunction::CurrentDatabase)
             }
-            "current_database" => {
+            // A Snowflake schema maps to a Databend database.
+            "current_database" | "current_schema" => {
                 check_function_arity(span, func_name, args.len(), 0, Some(0))?;
                 SpecialFunction::Namespace(NamespaceFunction::CurrentDatabase)
             }
-            "version" => {
+            "version" | "current_version" => {
                 check_function_arity(span, func_name, args.len(), 0, Some(0))?;
                 SpecialFunction::Session(SessionFunction::Version)
             }

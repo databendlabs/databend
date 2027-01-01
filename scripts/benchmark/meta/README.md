@@ -178,6 +178,83 @@ colon, as the second example shows. `--run-secs` caps the run by wall clock
 time, while `--number` still bounds how many operations each client issues. Run
 `databend-metabench --help` for the full list of workloads.
 
+## Same-tenant database and table creation
+
+Use `ddl-smoke.py` to prepare and restore a seed, `ddl-round.py` to measure
+one Meta API run, and `ddl-sql.py` for a separate Query measurement. The
+`databend-metabench` `ddl` workload counts only objects that were actually
+created and retains separate latency histograms for databases, tables, and
+mixed groups. It uses normal Meta APIs, not `batch_create_tables`.
+
+- [Test protocol](meta-ddl-5m-test-plan.md): datasets, workload modes, and how
+  to measure and compare runs.
+- [5M-table results](reports/meta-ddl-5m-report.md): measured Meta API rates
+  and the snapshot diagnostic.
+
+With Python 3.11 or newer, build the release binaries and verify the complete
+snapshot/restore path in a new work directory:
+
+```bash
+cargo build --locked --release -p databend-meta-binaries \
+  --bin databend-meta --bin databend-metactl --bin databend-metabench
+python3 scripts/benchmark/meta/ddl-smoke.py --work-dir /data/ddl/smoke
+```
+
+Build a verified offline seed on the Meta test host. Start with `--dataset pilot`
+(100K tables) before using `business` (2.5M) or `capacity` (5M). The latter two
+use 100K databases each. Allow space for the three raft dirs and the export.
+
+```bash
+python3 scripts/benchmark/meta/ddl-smoke.py --dataset capacity \
+  --tenant ddl_capacity --fill-clients 64 --reserve-gib 35 \
+  --work-dir /data/ddl/capacity
+```
+
+For the **one Meta host + one load host** topology, start a fresh copy of the
+seed for each measured point, on an isolated private network. This serves three
+local voters (not three independent machines) and samples all three admin
+status and metrics endpoints. Stop it with `SIGTERM` before the next point.
+`--private-grpc-host` advertises the private host but listens on all interfaces,
+so restrict access to the load host at the network boundary. Do not publish the
+ports or use this launcher in production.
+
+```bash
+python3 scripts/benchmark/meta/ddl-smoke.py \
+  --serve-seed /data/ddl/capacity/seed.data --work-dir /data/ddl/run-t-64-1 \
+  --private-grpc-host meta-1.internal --snapshot-logs 1024 --reserve-gib 35
+```
+
+Alternatively, use `--serve-offline-copy /data/ddl/capacity/fill` instead of
+`--serve-seed` when the original three seed voters have stopped cleanly and
+will remain stopped. Use their original `--port-base` (default `36101`). This
+copies all three raft directories and avoids re-decoding the export. Keep the
+seed directories unchanged; a measured run writes only into its own work dir.
+
+From the isolated load host, run one point against the endpoints it prints.
+`ddl-round.py` checks the baseline counts before writing, applies a growth cap,
+and records visible growth versus successful acknowledgments in `summary.json`.
+Repeat with a fresh restore and namespace for each point. The modes are
+`database`, `table`, `mixed`, `hot1`, and `hot10`. A point can end before
+`--seconds` if it reaches the operation limit computed from `--growth-percent`.
+
+```bash
+python3 scripts/benchmark/meta/ddl-round.py \
+  --endpoints meta-1.internal:36102,meta-1.internal:36202,meta-1.internal:36302 \
+  --tenant ddl_capacity --expected-databases 100000 --expected-tables 5000000 \
+  --namespace t64r1 --mode table --clients 64 --seconds 90 --output /data/ddl/t64r1
+```
+
+For SQL validation, use Query configured with the same tenant and real S3, a
+dedicated bucket/root, and the same set of Meta endpoints. Set
+`DDL_BENCH_SQL_DSN` to the test DSN and install `databend-driver`. Use a fresh
+restore for each scenario; bound `--number` per worker to keep growth within
+budget, and validate the before/after counts separately for SQL runs.
+
+```bash
+python3 scripts/benchmark/meta/ddl-sql.py --mode table --namespace sqlt64r1 \
+  --clients 64 --number 3906 --seconds 90 --output /data/ddl/sqlt64r1
+```
+
 ## reports/
 
 Past benchmark write-ups, kept so their numbers stay reproducible against the

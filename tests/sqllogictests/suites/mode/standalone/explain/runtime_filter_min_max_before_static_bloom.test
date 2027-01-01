@@ -5,9 +5,6 @@ statement ok
 set enable_join_runtime_filter = 1;
 
 statement ok
-set enable_bloom_runtime_filter = 0;
-
-statement ok
 set inlist_runtime_filter_threshold = 0;
 
 statement ok

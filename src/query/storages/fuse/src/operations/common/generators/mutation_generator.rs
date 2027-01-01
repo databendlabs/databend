@@ -15,26 +15,46 @@
 databend_common_tracing::register_module_tag!("[SINK-COMMIT]");
 
 use std::any::Any;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_metrics::storage::*;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
+use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 use log::info;
+use parking_lot::Mutex;
 
 use crate::operations::common::ConflictResolveContext;
 use crate::operations::common::SnapshotGenerator;
 use crate::statistics::TableStatsGenerator;
 use crate::statistics::merge_statistics;
 use crate::statistics::reducers::deduct_statistics_mut;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshCommitOutcome {
+    InPlaceNoSnapshot,
+    SupersededNoop,
+    Committed {
+        snapshot_location: String,
+        direct: bool,
+        superseded: HashSet<usize>,
+        replaced_segments: HashMap<String, Location>,
+    },
+}
+
+pub type RefreshCommitReceipt = Arc<Mutex<Option<RefreshCommitOutcome>>>;
 
 #[derive(Clone)]
 pub struct MutationGenerator {
@@ -44,6 +64,8 @@ pub struct MutationGenerator {
     pub(crate) mutation_kind: MutationKind,
     logical_change_delta: (u64, u64),
     expected_indexes: Vec<TableIndex>,
+    expected_stored_columns: Vec<(ColumnId, String)>,
+    refresh_commit_receipt: Option<RefreshCommitReceipt>,
 }
 
 impl MutationGenerator {
@@ -54,12 +76,75 @@ impl MutationGenerator {
             mutation_kind,
             logical_change_delta: (0, 0),
             expected_indexes: Vec::new(),
+            expected_stored_columns: Vec::new(),
+            refresh_commit_receipt: None,
         }
     }
 
     pub fn with_expected_indexes(mut self, expected_indexes: Vec<TableIndex>) -> Self {
         self.expected_indexes = expected_indexes;
         self
+    }
+
+    pub fn with_expected_stored_columns(
+        mut self,
+        expected_stored_columns: Vec<(ColumnId, String)>,
+    ) -> Self {
+        self.expected_stored_columns = expected_stored_columns;
+        self
+    }
+
+    pub fn with_refresh_commit_receipt(mut self, receipt: Option<RefreshCommitReceipt>) -> Self {
+        self.refresh_commit_receipt = receipt;
+        self
+    }
+
+    pub fn record_refresh_outcome(&self, outcome: RefreshCommitOutcome) {
+        if let Some(receipt) = &self.refresh_commit_receipt {
+            *receipt.lock() = Some(outcome);
+        }
+    }
+
+    pub fn prepare_committed_refresh(
+        &self,
+        snapshot: &TableSnapshot,
+        snapshot_location: &str,
+    ) -> Option<(RefreshCommitReceipt, RefreshCommitOutcome)> {
+        let receipt = self.refresh_commit_receipt.as_ref()?.clone();
+        let snap_segs: HashSet<&Location> = snapshot.segments.iter().collect();
+        let base_segs = self.base_snapshot.segments();
+        let mut superseded = HashSet::new();
+        let mut replaced_segments = HashMap::new();
+        let mut record = |idx: usize, new_loc: &Location| {
+            if snap_segs.contains(new_loc) {
+                if let Some(old_loc) = base_segs.get(idx) {
+                    replaced_segments.insert(old_loc.0.clone(), new_loc.clone());
+                }
+            } else {
+                superseded.insert(idx);
+            }
+        };
+        match &self.conflict_resolve_ctx {
+            ConflictResolveContext::RefreshSegments(r) => {
+                for (&idx, committed) in r {
+                    record(idx, &committed.location);
+                }
+            }
+            ConflictResolveContext::ModifiedSegmentExistsInLatest(c) => {
+                for (&idx, loc) in &c.replaced_segments {
+                    record(idx, loc);
+                }
+            }
+            _ => return None,
+        }
+        let direct = snapshot.prev_snapshot_id == self.base_snapshot.snapshot_id()
+            && snapshot.segments.len() == base_segs.len();
+        Some((receipt, RefreshCommitOutcome::Committed {
+            snapshot_location: snapshot_location.into(),
+            direct,
+            superseded,
+            replaced_segments,
+        }))
     }
 }
 
@@ -98,6 +183,18 @@ impl SnapshotGenerator for MutationGenerator {
                     "Index {} definition changed during refresh",
                     expected.name
                 )));
+            }
+        }
+        for (col_id, expected) in &self.expected_stored_columns {
+            let ok = table_info.meta.schema.fields().iter().any(|f| {
+                f.column_id() == *col_id
+                    && matches!(f.computed_expr(), Some(ComputedExpr::Stored(e)) if e == expected)
+            });
+            if !ok {
+                let msg = format!(
+                    "Stored computed column (id={col_id}) definition changed during refresh"
+                );
+                return Err(ErrorCode::AlterTableError(msg));
             }
         }
         Ok(())
@@ -152,6 +249,23 @@ impl SnapshotGenerator for MutationGenerator {
                 new_summary.virtual_segment_schema = None;
                 new_summary.virtual_col_stats = None;
                 new_summary.spatial_stats = None;
+                if !self.expected_stored_columns.is_empty() {
+                    use databend_common_expression as expr;
+                    let schema = table_info.schema();
+                    let stale = self
+                        .expected_stored_columns
+                        .iter()
+                        .filter_map(|&(c, _)| schema.fields().iter().find(|f| f.column_id() == c))
+                        .flat_map(expr::TableField::leaf_column_ids)
+                        .chain([
+                            expr::ORIGIN_VERSION_COLUMN_ID,
+                            expr::ORIGIN_BLOCK_ID_COLUMN_ID,
+                            expr::ORIGIN_BLOCK_ROW_NUM_COLUMN_ID,
+                        ]);
+                    for id in stale {
+                        new_summary.col_stats.remove(&id);
+                    }
+                }
                 for (latest_pos, change) in surviving {
                     new_segments[latest_pos] = change.location.clone();
                     change.apply_to(&mut new_summary);
@@ -210,9 +324,10 @@ impl SnapshotGenerator for MutationGenerator {
                 ) && !is_materialized_view_engine(&table_info.meta.engine)
                 {
                     // for compaction, a basic but very important verification:
-                    // the number of rows should be the same
+                    // the number of rows should be the same, except the rows
+                    // deleted by the table TTL, counted where they are removed.
                     assert_eq!(
-                        ctx.merged_statistics.row_count,
+                        ctx.merged_statistics.row_count + self.logical_change_delta.1,
                         ctx.removed_statistics.row_count
                     );
                 }

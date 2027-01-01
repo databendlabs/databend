@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FunctionContext;
@@ -36,7 +35,6 @@ use databend_common_sql::evaluator::BlockOperator;
 use databend_common_storage::MutationStatus;
 use itertools::Itertools;
 
-use crate::operations::BlockMetaIndex;
 use crate::operations::merge_into::mutator::SplitByExprMutator;
 // (source_schema,condition,values_exprs)
 pub type UnMatchedExprs = Vec<(DataSchemaRef, Option<RemoteExpr>, Vec<RemoteExpr>)>;
@@ -80,7 +78,7 @@ impl MergeIntoNotMatchedProcessor {
                 },
                 split_mutator: {
                     let filter = item.1.as_ref().map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS));
-                    SplitByExprMutator::create(filter, func_ctx.clone())
+                    SplitByExprMutator::create(filter, func_ctx.clone())?
                 },
             });
         }
@@ -148,19 +146,8 @@ impl Processor for MergeIntoNotMatchedProcessor {
     }
 
     fn process(&mut self) -> Result<()> {
-        if let Some(mut data_block) = self.input_data.take() {
+        if let Some(data_block) = self.input_data.take() {
             if data_block.is_empty() {
-                return Ok(());
-            }
-            // target build optimization, we `take_meta` not `get_meta`, because the `BlockMetaIndex` is
-            // just used to judge whether we need to update `mutation_status`, we shouldn't pass it through.
-            // no_need_add_status means this the origin data block from targe table, and we can push it directly.
-            let no_need_add_status = data_block.get_meta().is_some()
-                && BlockMetaIndex::downcast_from(data_block.take_meta().unwrap()).is_some();
-            if no_need_add_status {
-                // no need to give source schema, the data block's schema is complete, so we won'f fill default
-                // field values.The computed field will be processed in `TransformResortAddOnWithoutSourceSchema`.
-                self.output_data.push(data_block);
                 return Ok(());
             }
             let start = Instant::now();

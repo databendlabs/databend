@@ -1,3 +1,0 @@
-name = "Dictionary sources"
-prepare = ["nox", "-f", "tests/nox/noxfile.py", "-s", "sqllogic_hook", "--", "prepare", "dictionaries"]
-cleanup = ["nox", "-f", "tests/nox/noxfile.py", "-s", "sqllogic_hook", "--", "cleanup", "dictionaries"]

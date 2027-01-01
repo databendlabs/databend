@@ -119,6 +119,7 @@ impl TableMetaFunc for ClusteringStatistics {
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), tbl.schema());
         let schema = tbl.schema();
         let prepared_cluster_key_exprs = prepare_cluster_key_exprs(&stats_exprs, schema.as_ref());
+        let func_ctx = ctx.get_function_context()?;
 
         let chunk_size = ctx.get_settings().get_max_threads()? as usize * 4;
         let format_vec = |v: &[Scalar]| -> String {
@@ -157,6 +158,7 @@ impl TableMetaFunc for ClusteringStatistics {
                                 .is_some())
                     });
                     ranges.push(get_min_max_stats(
+                        &func_ctx,
                         &prepared_cluster_key_exprs,
                         &block.col_stats,
                         block.row_count,

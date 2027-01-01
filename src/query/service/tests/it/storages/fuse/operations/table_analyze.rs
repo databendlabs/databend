@@ -37,10 +37,7 @@ use databend_common_storages_fuse::io::SnapshotStatsReader;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::AnalyzeHistogramInfo;
 use databend_common_storages_fuse::operations::AnalyzeOptions;
-use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
-use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::statistics::reducers::merge_statistics_mut;
-use databend_query::pipelines::PipelineBuildResult;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::sessions::QueryContext;
@@ -980,18 +977,9 @@ async fn test_analyze_does_not_publish_virtual_column_statistics() -> anyhow::Re
 
     // INSERT alone does not materialize the virtual columns. Refresh the blocks first so
     // the two segment summaries contain virtual stats to exercise the ANALYZE path.
-    let table = latest_fuse_table(&ctx, name).await?;
-    let results = prepare_refresh_virtual_column(ctx.clone(), &table, None, true, None).await?;
-    assert_eq!(results.len(), 2);
-    let mut build_res = PipelineBuildResult::create();
-    commit_refresh_virtual_column(ctx.clone(), &table, &mut build_res.main_pipeline, results)
+    fixture
+        .execute_command(&format!("REFRESH VIRTUAL COLUMN ON {name} OVERWRITE"))
         .await?;
-    build_res.set_max_threads(ctx.get_settings().get_max_threads()? as usize);
-    let settings = ExecutorSettings::try_create(ctx.clone())?;
-    let executor =
-        PipelineCompleteExecutor::from_pipelines(vec![build_res.main_pipeline], settings)?;
-    ctx.set_executor(executor.get_inner())?;
-    executor.execute().await?;
 
     let table = latest_fuse_table(&ctx, name).await?;
     let snapshot = table.read_table_snapshot().await?.unwrap();

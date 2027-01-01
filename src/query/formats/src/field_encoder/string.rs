@@ -91,15 +91,19 @@ impl FieldEncoderToString {
             Column::Binary(c) => Ok(self.encode_binary(c, row_index)?),
             Column::String(c) => Ok(Cow::Borrowed(unsafe { c.index_unchecked(row_index) })),
             Column::Timestamp(c) => Ok(Cow::Owned(
-                self.timestamp_text(unsafe { *c.get_unchecked(row_index) })
-                    .to_string(),
+                self.timestamp_text(
+                    unsafe { *c.get_unchecked(row_index) },
+                    self.settings.timezone,
+                )
+                .to_string(),
             )),
             Column::TimestampTz(c) => Ok(Cow::Owned(
                 self.timestamp_tz_text(unsafe { *c.get_unchecked(row_index) })
                     .to_string(),
             )),
             Column::TimestampNtz(c) => Ok(Cow::Owned(
-                format_timestamp(unsafe { *c.get_unchecked(row_index) }, &CIVIL_TZ).to_string(),
+                self.timestamp_text(unsafe { *c.get_unchecked(row_index) }, CIVIL_TZ)
+                    .to_string(),
             )),
             Column::Date(c) => Ok(Cow::Owned(
                 self.date_text(unsafe { *c.get_unchecked(row_index) })
@@ -168,12 +172,37 @@ impl FieldEncoderToString {
             Column::Decimal(c) => write!(out, "{}", c.index(row_index).unwrap()).unwrap(),
 
             // quoted string
-            Column::Binary(c) => out.push_str(self.encode_binary(c, row_index)?.as_ref()),
+            Column::Binary(c) => {
+                let text = self.encode_binary(c, row_index)?;
+                // Preserve ordinary Hex/Base64 tokens. Empty tokens disappear in arrays,
+                // and nullable decoders may consume a Base64 NULL prefix as SQL NULL.
+                match self.binary_format() {
+                    BinaryDisplayFormat::Utf8 | BinaryDisplayFormat::Utf8Lossy => {
+                        // BendSQL reads doubled quotes and doubled backslashes literally.
+                        let quote = self.quote_char as char;
+                        out.push(quote);
+                        for ch in text.chars() {
+                            if ch == quote || ch == '\\' {
+                                out.push(ch);
+                            }
+                            out.push(ch);
+                        }
+                        out.push(quote);
+                    }
+                    _ if text.is_empty() || text.starts_with(NULL_BYTES_UPPER) => {
+                        self.write_quoted_string(&text, out);
+                    }
+                    _ => out.push_str(&text),
+                }
+            }
             Column::String(c) => {
                 self.write_quoted_string(unsafe { c.index_unchecked(row_index) }, out)
             }
             Column::Timestamp(c) => self.write_quoted_text(
-                self.timestamp_text(unsafe { *c.get_unchecked(row_index) }),
+                self.timestamp_text(
+                    unsafe { *c.get_unchecked(row_index) },
+                    self.settings.timezone,
+                ),
                 out,
             ),
             Column::TimestampTz(c) => self.write_quoted_text(
@@ -181,7 +210,7 @@ impl FieldEncoderToString {
                 out,
             ),
             Column::TimestampNtz(c) => self.write_quoted_text(
-                format_timestamp(unsafe { *c.get_unchecked(row_index) }, &CIVIL_TZ),
+                self.timestamp_text(unsafe { *c.get_unchecked(row_index) }, CIVIL_TZ),
                 out,
             ),
             Column::Date(c) => {
@@ -231,10 +260,10 @@ impl FieldEncoderToString {
     }
 
     #[inline]
-    fn timestamp_text(&self, value: i64) -> impl Display + '_ {
+    fn timestamp_text(&self, value: i64, timezone: chrono_tz::Tz) -> impl Display + '_ {
         fmt::from_fn(move |out| match self.settings.http_json_result_mode {
             HttpHandlerDataFormat::Display => {
-                Display::fmt(&format_timestamp(value, &self.settings.timezone), out)
+                Display::fmt(&format_timestamp(value, &timezone), out)
             }
             HttpHandlerDataFormat::Driver => Display::fmt(&value, out),
         })
@@ -351,15 +380,19 @@ impl FieldEncoderToString {
         out.push_str(self.encode_f64(value).as_ref());
     }
 
+    fn binary_format(&self) -> BinaryDisplayFormat {
+        match self.settings.http_json_result_mode {
+            HttpHandlerDataFormat::Driver => BinaryDisplayFormat::Hex,
+            HttpHandlerDataFormat::Display => self.settings.binary_format,
+        }
+    }
+
     fn encode_binary<'a>(
         &self,
         column: &'a BinaryColumn,
         row_index: usize,
     ) -> Result<Cow<'a, str>> {
-        let fmt = match self.settings.http_json_result_mode {
-            HttpHandlerDataFormat::Driver => BinaryDisplayFormat::Hex,
-            HttpHandlerDataFormat::Display => self.settings.binary_format,
-        };
+        let fmt = self.binary_format();
         let value = unsafe { column.index_unchecked(row_index) };
         match fmt {
             BinaryDisplayFormat::Hex => Ok(Cow::Owned(hex::encode_upper(value))),
@@ -618,11 +651,14 @@ mod tests {
     #[test]
     fn test_write_array_with_binary_keeps_legacy_nested_format() {
         let encoder = FieldEncoderToString::create(&OutputFormatSettings::default());
-        let values = BinaryType::from_data(vec![b"x".as_slice(), b"y\"z".as_slice()]);
-        let column = Column::Array(Box::new(ArrayColumn::new(values, vec![0_u64, 2].into())));
+        let values = BinaryType::from_data(vec![b"".as_slice(), b"x", b"y\"z", b""]);
+        let column = Column::Array(Box::new(ArrayColumn::new(
+            values,
+            vec![0_u64, 0, 1, 4].into(),
+        )));
 
-        let rendered = encoder.encode(&column, 0).unwrap();
-
-        assert_eq!(rendered.as_ref(), "[78,79227A]");
+        assert_eq!(encoder.encode(&column, 0).unwrap(), "[]");
+        assert_eq!(encoder.encode(&column, 1).unwrap(), r#"[""]"#);
+        assert_eq!(encoder.encode(&column, 2).unwrap(), r#"[78,79227A,""]"#);
     }
 }

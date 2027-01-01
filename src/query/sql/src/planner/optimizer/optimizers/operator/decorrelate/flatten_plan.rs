@@ -802,6 +802,12 @@ impl SubqueryDecorrelatorOptimizer {
             &derived_columns,
             true,
         )?;
+        let null_equal_indexes = join
+            .equi_conditions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, condition)| condition.is_null_equal.then_some(index))
+            .collect();
 
         Ok((
             SExpr::create_binary(
@@ -809,12 +815,13 @@ impl SubqueryDecorrelatorOptimizer {
                     equi_conditions: JoinEquiCondition::new_conditions(
                         left_conditions,
                         right_conditions,
-                        vec![],
+                        null_equal_indexes,
                     ),
                     non_equi_conditions,
                     join_type: join.join_type,
                     marker_index: join.marker_index,
                     from_correlated_subquery: false,
+                    mark_nulls_from_key: join.mark_nulls_from_key,
                     is_lateral: false,
                     single_to_inner: None,
                     build_side_cache_info: None,

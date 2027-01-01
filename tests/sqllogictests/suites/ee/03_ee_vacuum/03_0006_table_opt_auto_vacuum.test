@@ -19,10 +19,10 @@ statement ok
 use auto_vacuum_tbl_opt;
 
 statement ok
-create or replace table t (c int) 'fs:///tmp/tbl_auto_vacuum/' data_retention_num_snapshots_to_keep = 1;
+create or replace table t (c int) 's3://testbucket/tbl_auto_vacuum/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') data_retention_num_snapshots_to_keep = 1;
 
 statement ok
-create or replace stage stage_av url = 'fs:///tmp/tbl_auto_vacuum/';
+create or replace stage stage_av url = 's3://testbucket/tbl_auto_vacuum/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # CASE1: By default, no auto vacuum should be triggered
 statement ok

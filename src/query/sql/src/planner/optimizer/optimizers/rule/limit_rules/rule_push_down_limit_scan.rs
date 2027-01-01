@@ -22,10 +22,8 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Limit;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
-use crate::plans::Scan;
 
 /// Input:    Limit
 ///             \
@@ -64,24 +62,29 @@ impl Rule for RulePushDownLimitScan {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         let Some(mut count) = limit.limit else {
             return Ok(());
         };
         count += limit.offset;
 
         let scan_expr = s_expr.child(0)?;
-        let mut scan: Scan = scan_expr.plan().clone().try_into()?;
+        let RelOperator::Scan(scan) = scan_expr.plan() else {
+            return Ok(());
+        };
 
         // RAP is safe for limit pushdown only after it participates in row selection.
         if scan.has_secure_predicates_not_applied_by_prewhere() {
             return Ok(());
         }
 
+        let mut scan = scan.clone();
         scan.limit = Some(scan.limit.map_or(count, |c| cmp::max(c, count)));
         let new_scan_expr = SExpr::create_leaf(Arc::new(RelOperator::Scan(scan)));
 
-        let mut result = s_expr.replace_children(vec![Arc::new(new_scan_expr)]);
+        let mut result = s_expr.replace_children([Arc::new(new_scan_expr)]);
         result.set_applied_rule(&self.id);
         state.add_result(result);
         Ok(())

@@ -648,6 +648,15 @@ impl<T: StatNumberValue, Op: StatComparisonOp> HistogramBucketComparison<'_, T, 
                 (false, false) => parts.strict_greater_count,
                 (false, true) => parts.strict_greater_count + parts.equality_count,
             };
+            let ndv = self.bucket.num_distinct();
+            if Op::INCLUDE_EQUAL && selected_value_count == 1.0 && ndv > 0.0 {
+                // An inclusive boundary slice selecting a single discrete point (`x <= lower` or
+                // `x >= upper`) carries one distinct value's equality mass (`1 / ndv`).
+                let min_selectivity = 1.0 / ndv.max(1.0);
+                if selected_value_count / parts.value_count < min_selectivity {
+                    return StatEstimate::exact(self.num_values() * min_selectivity);
+                }
+            }
             return StatEstimate::exact(
                 selected_value_count * (self.num_values() / parts.value_count),
             );
@@ -2905,6 +2914,29 @@ mod tests {
                 prop_assert_eq!(sparse.get_bit(index), validity[index] && dense_result);
             }
         }
+    }
+
+    #[test]
+    fn test_sparse_discrete_histogram_partial_bucket_uses_ndv_equality_mass() {
+        // Sparse microsecond-timestamp bucket: 1 distinct value over 1e11 microseconds, 428M rows.
+        let bucket = TypedHistogramBucket::new(0_i64, 100_000_000_000_i64, 428_000_000.0, 1.0);
+        let at_upper = 100_000_000_000_i64;
+        let gte = HistogramBucketComparison::<_, GteOp> {
+            bucket: &bucket,
+            constant: &at_upper,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!((gte.number_selected_count().expected - 428_000_000.0).abs() < 1.0);
+
+        let at_lower = 0_i64;
+        let lte = HistogramBucketComparison::<_, LteOp> {
+            bucket: &bucket,
+            constant: &at_lower,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!((lte.number_selected_count().expected - 428_000_000.0).abs() < 1.0);
     }
 
     #[test]

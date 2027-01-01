@@ -37,9 +37,6 @@ Databend Meta is a transactional metadata service.
 - [`kv-tests`](./kv-tests/): Test suite for KV API implementations.
 - [`schema-api-test-suite`](./schema-api-test-suite/): Test suite for schema API.
 
-**Enterprise**:
-- [`ee`](./ee/): Enterprise functionalities.
-
 
 ## How to add new meta data types to store in meta-service
 

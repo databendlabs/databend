@@ -131,13 +131,6 @@ status: error
 code: 1065
 message: type check adapter does not provide sequence resolver
 
-=== dictionary_capability_unavailable ===
-description: The persisted adapter has no dictionary resolver.
-sql: dict_get(dict, 'field', number)
-status: error
-code: 1065
-message: type check adapter does not provide dictionary resolver
-
 === stage_capability_unavailable ===
 description: The persisted adapter has no stage resolver.
 sql: read_file('@stage', 'file.txt')

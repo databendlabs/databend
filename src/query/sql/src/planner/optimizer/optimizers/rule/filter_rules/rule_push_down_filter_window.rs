@@ -20,6 +20,7 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::Filter;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 
 /// Push down predicates that have one value per window partition, so the
 /// filter removes whole partitions. See `WindowFilterPushDown`.
@@ -62,14 +63,16 @@ impl Rule for RulePushDownFilterWindow {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let Filter { predicates } = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(Filter { predicates }) = s_expr.plan() else {
+            return Ok(());
+        };
         let window_expr = s_expr.unary_child();
         let Some(push_down) = WindowFilterPushDown::try_new(window_expr)? else {
             return Ok(());
         };
         let mut pushed_down = vec![];
         let mut remaining = vec![];
-        for predicate in predicates {
+        for predicate in predicates.iter().cloned() {
             if push_down.can_push_down(&predicate)? {
                 pushed_down.push(predicate);
             } else {

@@ -32,9 +32,9 @@ error:
   | ^^^^^^^^^^^ no function matches signature `map(UInt8, String)`, you might need to add explicit type casts.
 
 candidate functions:
-  map(Array(Nothing), Array(Nothing)) :: Map(Nothing)                 : unable to unify `UInt8` with `Array(Nothing)`
-  map(Array(Nothing) NULL, Array(Nothing) NULL) :: Map(Nothing) NULL  : unable to unify `UInt8` with `Array(Nothing)`
-  map(Array(T0), Array(T1)) :: Map(T0, T1)                            : unable to unify `UInt8` with `Array(T0)`
+  map(Array(Nothing), Array(Nothing)) :: Map(Nothing)
+  map(Array(Nothing) NULL, Array(Nothing) NULL) :: Map(Nothing) NULL
+  map(Array(T0), Array(T1)) :: Map(T0, T1)
 ... and 1 more
 
 

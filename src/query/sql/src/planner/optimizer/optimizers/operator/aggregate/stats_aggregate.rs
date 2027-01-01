@@ -23,7 +23,9 @@ use crate::MetadataRef;
 use crate::Visibility;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::AsyncExprVisitor;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::VisitAction;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::BoundColumnRef;
@@ -50,25 +52,9 @@ impl RuleStatsAggregateOptimizer {
         }
     }
 
-    #[async_recursion::async_recursion(#[recursive::recursive])]
-    pub async fn optimize_async(&self, mut s_expr: SExpr) -> Result<SExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            let child = self.optimize_async(Arc::unwrap_or_clone(child)).await?;
-            children.push(Arc::new(child));
-        }
-        let s_expr = s_expr.replace_children(children);
-        if let RelOperator::Aggregate(_) = s_expr.plan.as_ref() {
-            self.normalize_aggregate(s_expr).await
-        } else {
-            Ok(s_expr)
-        }
-    }
-
-    async fn normalize_aggregate(&self, mut s_expr: SExpr) -> Result<SExpr> {
-        let agg: Aggregate = s_expr.plan().clone().try_into()?;
+    async fn normalize_aggregate(&self, agg: &Aggregate, s_expr: &SExpr) -> Result<Option<SExpr>> {
         if s_expr.arity() != 1 || agg.grouping_sets.is_some() || !agg.group_items.is_empty() {
-            return Ok(s_expr);
+            return Ok(None);
         }
 
         // agg --> eval scalar --> scan
@@ -76,12 +62,12 @@ impl RuleStatsAggregateOptimizer {
         if arg_eval_scalar.arity() != 1
             || arg_eval_scalar.plan.as_ref().rel_op() != RelOp::EvalScalar
         {
-            return Ok(s_expr);
+            return Ok(None);
         }
 
         let child = arg_eval_scalar.child(0)?;
         if child.arity() != 0 {
-            return Ok(s_expr);
+            return Ok(None);
         }
 
         if let RelOperator::Scan(scan) = child.plan.as_ref() {
@@ -119,7 +105,7 @@ impl RuleStatsAggregateOptimizer {
                 }
 
                 if column_ids.is_empty() {
-                    return Ok(s_expr);
+                    return Ok(None);
                 }
 
                 let mut eval_scalar_results = Vec::with_capacity(agg.aggregate_functions.len());
@@ -188,7 +174,7 @@ impl RuleStatsAggregateOptimizer {
                     }
                 }
                 if eval_scalar_results.is_empty() {
-                    return Ok(s_expr);
+                    return Ok(None);
                 }
 
                 let eval_scalar = EvalScalar {
@@ -202,26 +188,24 @@ impl RuleStatsAggregateOptimizer {
                     let source_table_indexes = DummyTableScan::collect_source_tables(child);
                     let dummy_scan = DummyTableScan::with_source_tables(source_table_indexes);
                     let leaf = SExpr::create_leaf(Arc::new(dummy_scan.into()));
-                    return Ok(SExpr::create_unary(
+                    return Ok(Some(SExpr::create_unary(
                         Arc::new(eval_scalar.into()),
                         Arc::new(leaf),
-                    ));
+                    )));
                 } else {
                     let agg = Aggregate {
                         aggregate_functions: agg_results,
                         ..agg.clone()
                     };
-                    assert_eq!(s_expr.children.len(), 1);
-                    let arg_eval_scalar = s_expr.children.pop().unwrap();
-                    let child = SExpr::create_unary(Arc::new(agg.into()), arg_eval_scalar);
-                    return Ok(SExpr::create_unary(
+                    let child = SExpr::create_unary(Arc::new(agg.into()), s_expr.unary_child_arc());
+                    return Ok(Some(SExpr::create_unary(
                         Arc::new(eval_scalar.into()),
                         Arc::new(child),
-                    ));
+                    )));
                 }
             }
         }
-        Ok(s_expr)
+        Ok(None)
     }
 
     // from RangeIndex::supported_stat_type
@@ -245,6 +229,22 @@ impl Optimizer for RuleStatsAggregateOptimizer {
     }
 
     async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
-        self.optimize_async(s_expr).await
+        Ok(s_expr.accept_async(self).await?.unwrap_or(s_expr))
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncExprVisitor for RuleStatsAggregateOptimizer {
+    async fn visit(&mut self, _: &SExpr) -> Result<VisitAction> {
+        Ok(VisitAction::Continue)
+    }
+
+    async fn post_visit(&mut self, s_expr: &SExpr) -> Result<VisitAction> {
+        if let RelOperator::Aggregate(agg) = s_expr.plan()
+            && let Some(rewritten) = self.normalize_aggregate(agg, s_expr).await?
+        {
+            return Ok(VisitAction::Replace(rewritten));
+        }
+        Ok(VisitAction::Continue)
     }
 }

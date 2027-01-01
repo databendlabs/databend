@@ -30,6 +30,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::FunctionContext;
 use crate::FunctionRegistry;
 use crate::NullableInput;
 use crate::Scalar;
@@ -153,6 +154,41 @@ impl CastPlan {
                 .iter()
                 .all(|step| step.is_context_independent(registry)),
             _ => false,
+        }
+    }
+
+    /// Whether this cast plan is deterministic and session-safe for transparent routing
+    /// to a persisted `STORED` column in `func_ctx` (including composite container casts
+    /// and default-rounding numeric/decimal conversions).
+    pub(crate) fn is_stored_eval_safe(
+        &self,
+        func_ctx: &FunctionContext,
+        registry: &FunctionRegistry,
+    ) -> bool {
+        match &self.step {
+            CastStep::Identity | CastStep::Null | CastStep::Empty | CastStep::ToVector => true,
+            CastStep::Function { call, value_call } => {
+                registry.is_stored_eval_safe_function(
+                    &call.id,
+                    &call.function.signature.name,
+                    &call.function.signature.args_type,
+                    func_ctx,
+                ) && registry.is_stored_eval_safe_function(
+                    &value_call.id,
+                    &value_call.function.signature.name,
+                    &value_call.function.signature.args_type,
+                    func_ctx,
+                )
+            }
+            CastStep::Nullable(inner)
+            | CastStep::FromNullable(inner)
+            | CastStep::ToNullable(inner)
+            | CastStep::Elements(inner)
+            | CastStep::VariantToArray(inner)
+            | CastStep::VariantToMap(inner) => inner.is_stored_eval_safe(func_ctx, registry),
+            CastStep::Chain(steps) | CastStep::Tuple(steps) => steps
+                .iter()
+                .all(|step| step.is_stored_eval_safe(func_ctx, registry)),
         }
     }
 
@@ -339,8 +375,7 @@ fn cast_function_call(
         [sig_type] if sig_type == arg_type => (vec![], function.signature.return_type.clone()),
         [DataType::Generic(0)] => {
             let return_type = Substitution::equation(0, arg_type.clone())
-                .apply(&function.signature.return_type)
-                .ok()?;
+                .apply(&function.signature.return_type)?;
             (vec![arg_type.clone()], return_type)
         }
         _ => return None,
@@ -383,7 +418,7 @@ pub(crate) fn resolve_registered_cast(
         .get(function_name)
         .into_iter()
         .flatten()
-        .map(|(_, id)| CastOverload::Builtin(*id))
+        .map(|(id, _)| CastOverload::Builtin(id.id()))
         .chain(
             fn_registry
                 .factories

@@ -45,6 +45,7 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::principal::AutoIncrementKey;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::masked_headers_for_debug;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
 use databend_common_meta_app::schema::SequenceIdent;
@@ -243,7 +244,7 @@ impl ScalarExpr {
             | ScalarExpr::TypedConstantExpr(_, _) => true,
             ScalarExpr::FunctionCall(func) => {
                 if let Some(property) = BUILTIN_FUNCTIONS.get_property(&func.func_name) {
-                    if property.kind == FunctionKind::SRF || property.non_deterministic {
+                    if property.kind == FunctionKind::SRF || !property.is_deterministic() {
                         return false;
                     }
                 }
@@ -610,6 +611,38 @@ impl ScalarExpr {
                     self.visit(expr)?;
                 }
                 Ok(())
+            }
+
+            fn visit_lambda_function(&mut self, lambda: &'a LambdaFunc) -> Result<()> {
+                // A lambda body may be evaluated over the values of several rows at once, as
+                // `json_path_transform` does.
+                if remote_expr_depends_on_other_rows(&lambda.lambda_expr) {
+                    self.depends_on_other_rows = true;
+                    return Ok(());
+                }
+                for expr in &lambda.args {
+                    self.visit(expr)?;
+                }
+                Ok(())
+            }
+        }
+
+        fn remote_expr_depends_on_other_rows(expr: &RemoteExpr) -> bool {
+            match expr {
+                RemoteExpr::Constant { .. } | RemoteExpr::ColumnRef { .. } => false,
+                RemoteExpr::Cast { expr, .. } => remote_expr_depends_on_other_rows(expr),
+                RemoteExpr::FunctionCall { id, args, .. } => {
+                    BUILTIN_FUNCTIONS
+                        .get_property(&id.name())
+                        .is_some_and(|property| property.depends_on_other_rows)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
+                RemoteExpr::LambdaFunctionCall {
+                    args, lambda_expr, ..
+                } => {
+                    remote_expr_depends_on_other_rows(lambda_expr)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
             }
         }
 
@@ -1335,6 +1368,7 @@ fn resolve_return_type(
         func_name,
         params,
         arguments.iter().map(ScalarExpr::data_type),
+        |i| arguments[i].argument_shape(None),
         &BUILTIN_FUNCTIONS,
     )
 }
@@ -1400,7 +1434,7 @@ fn hash_column_set<H: Hasher>(columns: &ColumnSet, state: &mut H) {
 }
 
 /// UDFCall includes script & lambda call
-#[derive(Clone, Debug, Educe)]
+#[derive(Clone, Educe)]
 #[educe(PartialEq, Eq, Hash)]
 pub struct UDFCall {
     pub external_access_integrations: Vec<String>,
@@ -1416,6 +1450,26 @@ pub struct UDFCall {
     pub return_type: Box<DataType>,
     pub arguments: Vec<ScalarExpr>,
     pub udf_type: UDFType,
+}
+
+impl std::fmt::Debug for UDFCall {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UDFCall")
+            .field(
+                "external_access_integrations",
+                &self.external_access_integrations,
+            )
+            .field("span", &self.span)
+            .field("name", &self.name)
+            .field("handler", &self.handler)
+            .field("headers", &masked_headers_for_debug(&self.headers))
+            .field("display_name", &self.display_name)
+            .field("arg_types", &self.arg_types)
+            .field("return_type", &self.return_type)
+            .field("arguments", &self.arguments)
+            .field("udf_type", &self.udf_type)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1566,11 +1620,10 @@ pub enum AsyncFunctionArgument {
         key: AutoIncrementKey,
         expr: AutoIncrementExpr,
     },
-    // The dictionary argument is connection URL of remote source, like Redis, MySQL ...
-    // Used by `dict_get` function to connect source and read data.
-    DictGetFunction(DictGetFunctionArgument),
     // Used by `read_file` function to read stage files.
-    ReadFile(ReadFileFunctionArgument),
+    ReadFile(StageFileFunctionArgument),
+    // Used by `get_presigned_url` function to generate presigned download URLs.
+    GetPresignedUrl(StageFileFunctionArgument),
     Sleep,
 }
 
@@ -1583,8 +1636,8 @@ impl AsyncFunctionArgument {
             AsyncFunctionArgument::SequenceFunction(_)
             | AsyncFunctionArgument::AutoIncrement { .. } => true,
             // The value only depends on the arguments of the row.
-            AsyncFunctionArgument::DictGetFunction(_)
-            | AsyncFunctionArgument::ReadFile(_)
+            AsyncFunctionArgument::ReadFile(_)
+            | AsyncFunctionArgument::GetPresignedUrl(_)
             | AsyncFunctionArgument::Sleep => false,
         }
     }
@@ -1592,61 +1645,10 @@ impl AsyncFunctionArgument {
 
 #[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
 #[educe(PartialEq, Eq, Hash)]
-pub struct ReadFileFunctionArgument {
+pub struct StageFileFunctionArgument {
     pub stage_name: Option<String>,
     #[educe(Hash(ignore), PartialEq(ignore))]
     pub stage_info: Option<Box<StageInfo>>,
-}
-
-#[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub struct RedisSource {
-    pub host: String,
-    pub port: u16,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub db_index: Option<i64>,
-}
-
-impl Display for RedisSource {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "redis://")?;
-        if let Some(username) = &self.username {
-            write!(f, "{}:", username)?
-        }
-        if let Some(password) = &self.password {
-            write!(f, "{}@", password)?;
-        }
-        write!(f, "{}:{}", self.host, self.port)?;
-        if let Some(db_index) = &self.db_index {
-            write!(f, "/{}", db_index)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub struct SqlSource {
-    // SQL source connection URL, like `mysql://user:password@localhost:3306/db`
-    pub connection_url: String,
-    pub table: String,
-    pub key_field: String,
-    pub value_field: String,
-}
-
-#[derive(Clone, Debug, Educe, EnumAsInner, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub enum DictionarySource {
-    Mysql(SqlSource),
-    Redis(RedisSource),
-}
-
-#[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub struct DictGetFunctionArgument {
-    pub dict_source: DictionarySource,
-    pub default_value: Scalar,
 }
 
 // Asynchronous functions are functions that need to call remote interfaces.
@@ -1700,15 +1702,15 @@ impl AsyncFunctionCall {
                 let reply = catalog.get_autoincrement_next_value(req).await?;
                 Ok(Scalar::Number(NumberScalar::UInt64(reply.start)))
             }
-            AsyncFunctionArgument::DictGetFunction(_dict_get_function_argument) => {
-                Err(ErrorCode::Internal("Cannot generate dict_get function"))
-            }
             AsyncFunctionArgument::Sleep => {
                 Err(ErrorCode::Internal("Cannot generate sleep function"))
             }
             AsyncFunctionArgument::ReadFile(_) => {
                 Err(ErrorCode::Internal("Cannot generate read_file function"))
             }
+            AsyncFunctionArgument::GetPresignedUrl(_) => Err(ErrorCode::Internal(
+                "Cannot generate get_presigned_url function",
+            )),
         }
     }
 }
@@ -2158,6 +2160,43 @@ mod tests {
         assert!(!sleep.depends_on_other_rows());
     }
 
+    /// Parity with `as_expr()` while `minus` still uses `preserve_column`.
+    #[test]
+    fn test_column_sensitive_call_matches_lowering() -> Result<()> {
+        let byte = DataType::Number(NumberDataType::UInt8).wrap_nullable();
+        let idx = ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                "idx".into(),
+                Symbol::new(0),
+                Box::new(byte.clone()),
+                Visibility::Visible,
+            )
+            .build(),
+        });
+        let variant = ScalarExpr::ConstantExpr(ConstantExpr {
+            span: None,
+            value: Scalar::default_value(&DataType::Variant),
+        });
+        let mut call = FunctionCall::new(None, "subtract", vec![], vec![variant, idx.clone()])?;
+        assert_stored_type_matches_inferred(&ScalarExpr::FunctionCall(call.clone()));
+        assert_eq!(
+            *call.return_type,
+            DataType::Number(NumberDataType::Int16).wrap_nullable()
+        );
+        for arg in [idx, column_expr(1)] {
+            call.arguments[1] = ScalarExpr::CastExpr(CastExpr {
+                span: None,
+                is_try: false,
+                argument: Box::new(arg),
+                target_type: Box::new(byte.clone()),
+            });
+            call.refresh_return_type()?;
+            assert_stored_type_matches_inferred(&ScalarExpr::FunctionCall(call.clone()));
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_function_call_return_type_survives_type_preserving_rewrite() {
         let mut expr = ScalarExpr::FunctionCall(
@@ -2235,5 +2274,25 @@ mod tests {
             [Symbol::new(11), Symbol::new(12)].into_iter().collect()
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_udf_call_debug_masks_headers() {
+        let call = UDFCall {
+            external_access_integrations: vec![],
+            span: None,
+            name: "f".to_string(),
+            handler: "h".to_string(),
+            headers: BTreeMap::from([("X-Api-Key".to_string(), "secret-token-123".to_string())]),
+            display_name: "f()".to_string(),
+            arg_types: vec![],
+            return_type: Box::new(DataType::String),
+            arguments: vec![],
+            udf_type: UDFType::Server("https://udf.example.com".to_string()),
+        };
+        let dbg = format!("{call:?}");
+        assert!(dbg.contains("X-Api-Key"), "{dbg}");
+        assert!(dbg.contains("***"), "{dbg}");
+        assert!(!dbg.contains("secret-token-123"), "{dbg}");
     }
 }

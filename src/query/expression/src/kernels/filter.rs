@@ -18,6 +18,7 @@ use std::ops::Range;
 use binary::BinaryColumnBuilder;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::TrueIdxIter;
+use databend_common_column::bitmap::compress;
 use databend_common_exception::Result;
 use string::StringColumnBuilder;
 
@@ -173,7 +174,7 @@ impl RowSelection for FilterSelection<'_> {
     }
 
     fn select_bits(&self, bitmap: &Bitmap) -> Bitmap {
-        filter_bitmap(self.filter, bitmap)
+        compress(self.filter, bitmap)
     }
 
     fn select_binary(&self, column: &BinaryColumn) -> BinaryColumn {
@@ -412,106 +413,5 @@ impl<T: ValueType> RowSink for TypedSink<'_, '_, T> {
             let item = unsafe { T::index_column_unchecked(self.column, start + i) };
             T::push_item_mut(&mut self.builder, item);
         });
-    }
-}
-
-/// Filters a bitmap one 64-bit word at a time: a mask word with all bits set
-/// keeps the value word, a mixed word packs its selected value bits.
-fn filter_bitmap(mask: &Bitmap, values: &Bitmap) -> Bitmap {
-    assert_eq!(values.len(), mask.len());
-    let mut out = BitPacker::with_capacity(mask.true_count());
-    let mut mask_words = mask.chunks::<u64>();
-    let mut value_words = values.chunks::<u64>();
-    for (mask_word, value_word) in mask_words.by_ref().zip(value_words.by_ref()) {
-        out.push_selected(value_word, mask_word);
-    }
-    let remainder_len = mask_words.remainder_len();
-    if remainder_len > 0 {
-        let mask_word = mask_words.remainder() & low_bits(remainder_len);
-        out.push_selected(value_words.remainder(), mask_word);
-    }
-    out.finish()
-}
-
-/// Appends bits to a bitmap 64 at a time.
-struct BitPacker {
-    bytes: Vec<u8>,
-    /// The pending bits, `pending_len` of them.
-    pending: u64,
-    pending_len: usize,
-    len: usize,
-}
-
-impl BitPacker {
-    fn with_capacity(bits: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(bits.div_ceil(64) * 8),
-            pending: 0,
-            pending_len: 0,
-            len: 0,
-        }
-    }
-
-    /// Appends the bits of `values` at the set bits of `mask`.
-    #[inline]
-    fn push_selected(&mut self, values: u64, mask: u64) {
-        match mask {
-            0 => {}
-            u64::MAX => self.push(values, 64),
-            _ => self.push(compress_bits(values, mask), mask.count_ones() as usize),
-        }
-    }
-
-    /// Appends the low `len` bits of `bits`; the higher bits must be unset.
-    #[inline]
-    fn push(&mut self, bits: u64, len: usize) {
-        debug_assert!(len == 64 || bits >> len == 0);
-        self.pending |= bits << self.pending_len;
-        self.len += len;
-        let pending_len = self.pending_len + len;
-        if pending_len < 64 {
-            self.pending_len = pending_len;
-            return;
-        }
-        self.bytes.extend_from_slice(&self.pending.to_le_bytes());
-        // The bits of `bits` that did not fit in the flushed word.
-        let flushed = 64 - self.pending_len;
-        self.pending = if flushed == 64 { 0 } else { bits >> flushed };
-        self.pending_len = pending_len - 64;
-    }
-
-    fn finish(mut self) -> Bitmap {
-        let pending_bytes = self.pending_len.div_ceil(8);
-        self.bytes
-            .extend_from_slice(&self.pending.to_le_bytes()[..pending_bytes]);
-        Bitmap::from_u8_vec(self.bytes, self.len)
-    }
-}
-
-/// Packs the bits of `values` at the set bits of `mask` into the low bits of
-/// the result, in order (a software `pext`). Loops over the set bits or the
-/// unset bits of `mask`, whichever are fewer.
-#[inline]
-fn compress_bits(values: u64, mask: u64) -> u64 {
-    if mask.count_ones() < 32 {
-        let mut out = 0;
-        let mut next = 0;
-        for_each_set_bit(mask, |i| {
-            out |= ((values >> i) & 1) << next;
-            next += 1;
-        });
-        out
-    } else {
-        // Removes the unset positions from the highest one down, so that the
-        // positions still to remove do not move.
-        let mut out = values;
-        let mut unset = !mask;
-        while unset != 0 {
-            let i = 63 - unset.leading_zeros();
-            let below = (1u64 << i) - 1;
-            out = (out & below) | ((out >> 1) & !below);
-            unset ^= 1 << i;
-        }
-        out
     }
 }

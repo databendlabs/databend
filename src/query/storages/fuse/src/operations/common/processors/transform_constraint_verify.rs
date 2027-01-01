@@ -19,7 +19,7 @@ use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Value;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
+use databend_common_pipeline_transforms::Transform;
 
 pub struct TransformConstraintVerify {
     constraints: Vec<(String, Expr)>,
@@ -41,14 +41,10 @@ impl TransformConstraintVerify {
     }
 }
 
-#[async_trait::async_trait]
-impl AsyncAccumulatingTransform for TransformConstraintVerify {
+impl Transform for TransformConstraintVerify {
     const NAME: &'static str = "TransformConstraintVerify";
 
-    async fn transform(
-        &mut self,
-        data: DataBlock,
-    ) -> databend_common_exception::Result<Option<DataBlock>> {
+    fn transform(&mut self, data: DataBlock) -> databend_common_exception::Result<DataBlock> {
         // TODO: only Check Constraint now
         let evaluator = Evaluator::new(&data, &self.func_ctx, &BUILTIN_FUNCTIONS);
 
@@ -78,6 +74,6 @@ impl AsyncAccumulatingTransform for TransformConstraintVerify {
             }
         }
 
-        Ok(Some(data))
+        Ok(data)
     }
 }

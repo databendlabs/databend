@@ -56,19 +56,16 @@ pub struct PresignStmt {
     pub action: PresignAction,
     pub location: PresignLocation,
     #[drive(skip)]
-    pub expire: Duration,
+    pub expire: Option<Duration>,
     pub content_type: Option<String>,
 }
 
 impl Display for PresignStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "PRESIGN {} {} EXPIRE = {}",
-            self.action,
-            self.location,
-            self.expire.as_secs()
-        )?;
+        write!(f, "PRESIGN {} {}", self.action, self.location)?;
+        if let Some(expire) = self.expire {
+            write!(f, " EXPIRE = {}", expire.as_secs())?;
+        }
         if let Some(content_type) = &self.content_type {
             write!(f, " CONTENT_TYPE = '{}'", content_type)?;
         }
@@ -79,7 +76,7 @@ impl Display for PresignStmt {
 impl PresignStmt {
     pub fn apply_option(&mut self, opt: PresignOption) {
         match opt {
-            PresignOption::Expire(v) => self.expire = Duration::from_secs(v),
+            PresignOption::Expire(v) => self.expire = Some(Duration::from_secs(v)),
             PresignOption::ContentType(v) => self.content_type = Some(v),
         }
     }

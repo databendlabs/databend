@@ -19,7 +19,6 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use databend_common_catalog::session_type::SessionType;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -75,7 +74,6 @@ pub struct SessionContext {
     query_ids_results: RwLock<Vec<(String, Option<String>)>>,
     // Used in set variables inside session
     variables: Arc<RwLock<HashMap<String, Scalar>>>,
-    typ: SessionType,
     txn_mgr: Mutex<TxnManagerRef>,
     temp_tbl_mgr: Mutex<TempTblMgrRef>,
     /// The session ID from the client's perspective. For HTTP, the client carries it
@@ -87,11 +85,7 @@ pub struct SessionContext {
 }
 
 impl SessionContext {
-    pub fn try_create(
-        settings: Arc<Settings>,
-        typ: SessionType,
-        current_user: Option<UserInfo>,
-    ) -> Result<Self> {
+    pub fn try_create(settings: Arc<Settings>, current_user: Option<UserInfo>) -> Result<Self> {
         Ok(SessionContext {
             settings,
             abort: Default::default(),
@@ -107,7 +101,6 @@ impl SessionContext {
             query_context_shared: Default::default(),
             query_ids_results: Default::default(),
             variables: Default::default(),
-            typ,
             txn_mgr: Mutex::new(TxnManager::init()),
             client_session_id: Default::default(),
             temp_tbl_mgr: Mutex::new(TempTblMgr::init()),
@@ -208,7 +201,7 @@ impl SessionContext {
             }
         }
 
-        if conf.query.common.management_mode || self.typ == SessionType::Local {
+        if conf.query.common.management_mode {
             if let Some(tenant) = &self.current_tenant {
                 return tenant.clone();
             }

@@ -22,8 +22,8 @@ use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_sql::plans::VacuumTemporaryFilesPlan;
 use databend_common_storages_fuse::table_functions::vacuum_inactive_temp_tables;
-use databend_enterprise_vacuum_handler::get_vacuum_handler;
-use databend_enterprise_vacuum_handler::vacuum_handler::VacuumTempOptions;
+use databend_enterprise_features::vacuum::VacuumTempOptions;
+use databend_enterprise_features::vacuum::get_vacuum_handler;
 use parking_lot::Mutex;
 
 use crate::interpreters::Interpreter;

@@ -24,6 +24,9 @@ use crate::core::InputPort;
 use crate::core::Processor;
 
 /// Sink with multiple inputs.
+///
+/// `on_start` and `on_finish` run on the IO runtime. `consume` and `finish` run on the query
+/// workers, for the CPU work.
 #[async_trait]
 pub trait AsyncMpscSink: Send {
     const NAME: &'static str;
@@ -38,7 +41,13 @@ pub trait AsyncMpscSink: Send {
         Ok(())
     }
 
-    async fn consume(&mut self, data_block: DataBlock) -> Result<bool>;
+    /// Returns whether the sink needs no more blocks.
+    fn consume(&mut self, data_block: DataBlock) -> Result<bool>;
+
+    /// Called once after the last block, before `on_finish`.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct AsyncMpscSinker<T: AsyncMpscSink + 'static> {
@@ -49,6 +58,7 @@ pub struct AsyncMpscSinker<T: AsyncMpscSink + 'static> {
 
     cur_input_index: usize,
     called_on_start: bool,
+    called_finish: bool,
     called_on_finish: bool,
 }
 
@@ -61,6 +71,7 @@ impl<T: AsyncMpscSink + 'static> AsyncMpscSinker<T> {
             input_data: None,
             cur_input_index: 0,
             called_on_start: false,
+            called_finish: false,
             called_on_finish: false,
         })
     }
@@ -96,10 +107,19 @@ impl<T: AsyncMpscSink + 'static> AsyncMpscSinker<T> {
         }
     }
 
-    fn finish_inputs(&mut self) {
+    fn finish_event(&mut self) -> Event {
+        if !self.called_finish {
+            return Event::Sync;
+        }
+
+        if !self.called_on_finish {
+            return Event::Async;
+        }
+
         for input in &self.inputs {
             input.finish();
         }
+        Event::Finished
     }
 }
 
@@ -119,27 +139,18 @@ impl<T: AsyncMpscSink + 'static> Processor for AsyncMpscSinker<T> {
         }
 
         if self.input_data.is_some() {
-            return Ok(Event::Async);
+            return Ok(Event::Sync);
         }
 
         if self.finished {
-            if !self.called_on_finish {
-                return Ok(Event::Async);
-            }
-
-            self.finish_inputs();
-            return Ok(Event::Finished);
+            return Ok(self.finish_event());
         }
 
         match self.get_current_input() {
             Some(input) => {
                 if input.is_finished() {
                     // All finished
-                    if self.called_on_finish {
-                        Ok(Event::Finished)
-                    } else {
-                        Ok(Event::Async)
-                    }
+                    Ok(self.finish_event())
                 } else {
                     let block = input.pull_data().ok_or_else(|| {
                         databend_common_exception::ErrorCode::Internal(
@@ -147,11 +158,22 @@ impl<T: AsyncMpscSink + 'static> Processor for AsyncMpscSinker<T> {
                         )
                     })??;
                     self.input_data = Some(block);
-                    Ok(Event::Async)
+                    Ok(Event::Sync)
                 }
             }
             None => Ok(Event::NeedData),
         }
+    }
+
+    fn process(&mut self) -> Result<()> {
+        if let Some(data_block) = self.input_data.take() {
+            self.finished = self.inner.consume(data_block)?;
+        } else if !self.called_finish {
+            self.called_finish = true;
+            self.inner.finish()?;
+        }
+
+        Ok(())
     }
 
     #[async_backtrace::framed]
@@ -159,8 +181,6 @@ impl<T: AsyncMpscSink + 'static> Processor for AsyncMpscSinker<T> {
         if !self.called_on_start {
             self.called_on_start = true;
             self.inner.on_start().await?;
-        } else if let Some(data_block) = self.input_data.take() {
-            self.finished = self.inner.consume(data_block).await?;
         } else if !self.called_on_finish {
             let result = self.inner.on_finish().await;
             self.called_on_finish = true;
@@ -215,13 +235,15 @@ mod tests {
             Ok(())
         }
 
-        async fn consume(
-            &mut self,
-            data_block: DataBlock,
-        ) -> databend_common_exception::Result<bool> {
+        fn consume(&mut self, data_block: DataBlock) -> databend_common_exception::Result<bool> {
             self.count
                 .fetch_add(data_block.num_rows(), Ordering::SeqCst);
             Ok(false)
+        }
+
+        fn finish(&mut self) -> databend_common_exception::Result<()> {
+            self.count.fetch_add(100, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -249,23 +271,29 @@ mod tests {
         upstream_output2.push_data(Ok(DataBlock::new(vec![], 2)));
 
         // on start
-        matches!(sink.event()?, Event::Async);
+        assert!(matches!(sink.event()?, Event::Async));
         sink.async_process().await?;
         assert_eq!(count.load(Ordering::SeqCst), 1);
         // consume block1
-        matches!(sink.event()?, Event::Async);
-        sink.async_process().await?;
+        assert!(matches!(sink.event()?, Event::Sync));
+        sink.process()?;
         assert_eq!(count.load(Ordering::SeqCst), 2);
         // consume block2
-        matches!(sink.event()?, Event::Async);
-        sink.async_process().await?;
+        assert!(matches!(sink.event()?, Event::Sync));
+        sink.process()?;
         assert_eq!(count.load(Ordering::SeqCst), 4);
+        // finish
+        upstream_output1.finish();
+        upstream_output2.finish();
+        assert!(matches!(sink.event()?, Event::Sync));
+        sink.process()?;
+        assert_eq!(count.load(Ordering::SeqCst), 104);
         // on finish
-        matches!(sink.event()?, Event::Async);
+        assert!(matches!(sink.event()?, Event::Async));
         sink.async_process().await?;
-        assert_eq!(count.load(Ordering::SeqCst), 14);
+        assert_eq!(count.load(Ordering::SeqCst), 114);
         // finished
-        matches!(sink.event()?, Event::Finished);
+        assert!(matches!(sink.event()?, Event::Finished));
 
         Ok(())
     }
@@ -291,7 +319,7 @@ mod tests {
             Ok(())
         }
 
-        async fn consume(&mut self, _data_block: DataBlock) -> Result<bool> {
+        fn consume(&mut self, _data_block: DataBlock) -> Result<bool> {
             Ok(false)
         }
     }
@@ -306,7 +334,7 @@ mod tests {
             Err(ErrorCode::Internal("finish failed"))
         }
 
-        async fn consume(&mut self, _data_block: DataBlock) -> Result<bool> {
+        fn consume(&mut self, _data_block: DataBlock) -> Result<bool> {
             Ok(false)
         }
     }
@@ -326,6 +354,7 @@ mod tests {
             input_data: None,
             cur_input_index: 0,
             called_on_start: true,
+            called_finish: true,
             called_on_finish: false,
         };
 
@@ -359,6 +388,7 @@ mod tests {
             input_data: None,
             cur_input_index: 0,
             called_on_start: true,
+            called_finish: true,
             called_on_finish: false,
         };
 

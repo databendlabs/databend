@@ -12,30 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Virtual column sidecar maintenance operations, mirroring `operations/table_index`:
-//! - `plan`: metadata-first layout planning, legacy equidistant block sampling, and
-//!   block-level `VirtualColumnRefreshPartInfo` generation.
-//! - `processors`: 3-stage distributed pipeline processors (`VirtualColumnRefreshSource`
-//!   -> `BuildVirtualColumnTransform` -> `WriteVirtualColumnTransform`) and shared
-//!   build/upload helpers.
-//! - `refresh`: standalone `prepare_refresh_virtual_column` / `commit_refresh_virtual_column`
-//!   helpers and shared `MutationKind::Refresh` commit pipeline wiring.
-//! - `vacuum`: legacy virtual column metadata cleanup and unreferenced sidecar GC.
+//! Virtual column sidecar maintenance helpers (`sampler`, `sidecar`, and `vacuum`).
 
-mod plan;
-mod processors;
-mod refresh;
+mod sampler;
+mod sidecar;
 mod vacuum;
 
-pub use plan::PlannedVirtualColumnRefresh;
-pub use plan::VirtualColumnRefreshPartInfo;
-pub use plan::plan_refresh_virtual_column;
-pub use plan::virtual_column_source_fields;
-pub use processors::BuildVirtualColumnTransform;
-pub use processors::VirtualColumnRefreshSource;
-pub use processors::WriteVirtualColumnTransform;
-pub use refresh::commit_refresh_virtual_column;
-pub use refresh::prepare_refresh_virtual_column;
+pub(crate) use sampler::SegmentPlanner;
+pub(crate) use sampler::VcLayoutJob;
+pub(crate) use sampler::empty_virtual_paths_mutation;
+pub(crate) use sampler::exceeds_segment_limit;
+pub(crate) use sampler::needs_sidecar_refresh;
+pub use sampler::virtual_column_source_fields;
+pub(crate) use sidecar::build_virtual_column_state;
+pub(crate) use sidecar::write_virtual_column_sidecar;
 pub use vacuum::VirtualColumnVacuumResult;
 pub use vacuum::cleanup_vacuum_virtual_column_files;
 pub use vacuum::do_vacuum_virtual_column;

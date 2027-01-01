@@ -184,7 +184,6 @@ async fn test_non_equi_serial_subquery_and_right_outer_byte_budget() -> Result<(
         plan("SELECT b.k FROM big_table b WHERE b.k >= (SELECT min(k) FROM small_table)").await?;
     assert!(f.contains("Exchange(Broadcast)") && f.matches("Exchange(Merge)").count() <= 2);
     s.set_setting("enable_cbo".into(), "1".into())?;
-    s.set_setting("enable_experimental_new_join".into(), "1".into())?;
     let h = plan("SELECT p.k, b.p FROM pb p RIGHT OUTER JOIN bw b ON p.k = b.k").await?;
     assert!(!h.contains("Exchange(Broadcast)") && h.contains("Exchange(Hash)"));
     let m = plan("SELECT p.k, b.v FROM pb p RIGHT OUTER JOIN bm b ON p.k = b.k").await?;

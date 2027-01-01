@@ -17,7 +17,7 @@ sqllogic_filter() {
 	management) SQLLOGIC_FILTER=(--run_suite management) ;;
 	no_table_meta_cache) SQLLOGIC_FILTER=(--run_suite no_table_meta_cache) ;;
 	paimon) SQLLOGIC_FILTER=(--run_dir paimon) ;;
-	query) SQLLOGIC_FILTER=(--run_suite query,dictionaries) ;;
+	query) SQLLOGIC_FILTER=(--run_suite query) ;;
 	stage) SQLLOGIC_FILTER=(--run_suite stage) ;;
 	task) SQLLOGIC_FILTER=(--run_suite task) ;;
 	tpcds) SQLLOGIC_FILTER=(--run_suite tpcds) ;;

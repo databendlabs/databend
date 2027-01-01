@@ -8,7 +8,7 @@ statement ok
 use test_txn_external_table;
 
 statement ok
-create or replace table ext_t(c int) 'fs:///tmp/http_handler_txn_external_table/';
+create or replace table ext_t(c int) 's3://testbucket/http_handler_txn_external_table/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 BEGIN;

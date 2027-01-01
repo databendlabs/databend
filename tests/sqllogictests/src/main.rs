@@ -39,6 +39,9 @@ use crate::error::Result;
 use crate::hook::Hooks;
 use crate::report::ErrorRecord;
 use crate::report::RunReport;
+use crate::schedule::ScheduledFile;
+use crate::schedule::ScheduledGroup;
+use crate::schedule::build_execution_plan;
 use crate::settings_matrix::SettingsGroup;
 use crate::settings_matrix::collect_settings_passes;
 use crate::util::ColumnType;
@@ -52,6 +55,7 @@ mod diagnostics;
 mod error;
 mod hook;
 mod report;
+mod schedule;
 mod settings_matrix;
 mod util;
 
@@ -231,26 +235,26 @@ async fn run_suits(
 ) -> Result<()> {
     // Todo: set validator to process regex
     let mut num_of_tests = 0;
-    let mut files = vec![];
+    let mut files = Vec::with_capacity(selected_paths.len());
     let start = Instant::now();
     for suit_file in selected_paths.iter().cloned() {
-        let records_in_file = parse_file::<ColumnType>(&suit_file)
-            .map_err(|error| {
-                DSqlLogicTestError::SelfError(format!(
-                    "failed to parse {}: {error}",
-                    suit_file.display()
-                ))
-            })?
-            .len();
+        let records = parse_file::<ColumnType>(&suit_file).map_err(|error| {
+            DSqlLogicTestError::SelfError(format!(
+                "failed to parse {}: {error}",
+                suit_file.display()
+            ))
+        })?;
         // Each `# run-with-settings:` directive reruns the whole file once more.
         let settings_passes = collect_settings_passes(&suit_file)?;
-        num_of_tests += records_in_file * (1 + settings_passes.len());
-        files.push((suit_file, settings_passes));
+        let scheduled = ScheduledFile::from_records(suit_file, &records, settings_passes);
+        num_of_tests += scheduled.work_units;
+        files.push(scheduled);
     }
     let selected_files = files.len();
 
     if args.complete {
-        for (file, _) in files {
+        for scheduled in files {
+            let file = scheduled.path;
             let file_name = file.file_name().unwrap().to_str().unwrap().to_string();
 
             let col_separator = " ";
@@ -278,25 +282,27 @@ async fn run_suits(
         }
     } else {
         // Every file runs once with default settings, plus once per
-        // `# run-with-settings:` directive. Files run in parallel, but the
-        // passes of one file run sequentially: each pass gets its own sandbox
-        // tenant, yet some state (e.g. internal stage storage paths) is not
-        // tenant-scoped, so concurrent passes of the same file could pollute
-        // each other.
-        let mut tasks = Vec::with_capacity(files.len());
-        for (file, settings_passes) in &files {
-            let client_type = client_type.clone();
-            tasks.push(async move {
-                let mut error_records = vec![];
-                let passes = std::iter::once(None).chain(settings_passes.iter().map(Some));
-                for settings in passes {
-                    error_records
-                        .extend(run_file_async(&client_type, args.bench, file, settings).await?);
-                }
-                Ok(error_records)
-            });
+        // `# run-with-settings:` directive. Independent groups run in parallel
+        // (LPT order), while passes of one file, files sharing stateful
+        // `include` targets, and global-cache tests are serialized by the
+        // execution plan so non-tenant-scoped stage paths and `system.caches`
+        // state cannot collide across concurrent workers.
+        let plan = build_execution_plan(files, args.parallel);
+        let parallel_tasks: Vec<_> = plan
+            .parallel_groups
+            .iter()
+            .map(|group| run_scheduled_group(group, client_type.clone(), args.bench))
+            .collect();
+        let mut error_records =
+            run_parallel_async(parallel_tasks, args.parallel, args.no_fail_fast).await;
+        if args.no_fail_fast || error_records.is_empty() {
+            let exclusive_tasks: Vec<_> = plan
+                .exclusive_groups
+                .iter()
+                .map(|group| run_scheduled_group(group, client_type.clone(), args.bench))
+                .collect();
+            error_records.extend(run_parallel_async(exclusive_tasks, 1, args.no_fail_fast).await);
         }
-        let error_records = run_parallel_async(tasks).await;
         let report = RunReport::new(
             selected_files,
             num_of_tests,
@@ -323,13 +329,32 @@ async fn run_suits(
     Ok(())
 }
 
+async fn run_scheduled_group(
+    group: &ScheduledGroup,
+    client_type: ClientType,
+    bench: bool,
+) -> std::result::Result<Vec<ErrorRecord>, ErrorRecord> {
+    let mut error_records = vec![];
+    for scheduled in &group.files {
+        let passes = std::iter::once(None).chain(scheduled.settings_passes.iter().map(Some));
+        for settings in passes {
+            error_records
+                .extend(run_file_async(&client_type, bench, &scheduled.path, settings).await?);
+        }
+    }
+    Ok(error_records)
+}
+
 async fn run_parallel_async(
     tasks: Vec<impl Future<Output = std::result::Result<Vec<ErrorRecord>, ErrorRecord>>>,
+    parallel: usize,
+    no_fail_fast: bool,
 ) -> Vec<ErrorRecord> {
-    let args = SqlLogicTestArgs::parse();
-    let jobs = tasks.len().clamp(1, args.parallel);
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let jobs = tasks.len().min(parallel.max(1));
     let tasks = stream::iter(tasks).buffer_unordered(jobs);
-    let no_fail_fast = args.no_fail_fast;
     if !no_fail_fast {
         tasks
             .filter_map(|result| async { result.err() })

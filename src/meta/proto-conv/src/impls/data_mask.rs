@@ -57,6 +57,7 @@ impl FromToProto for mt::DatamaskMeta {
             comment: p.comment.clone(),
             create_on: DateTime::<Utc>::from_pb(p.create_on)?,
             update_on: p.update_on.from_pb_opt()?,
+            strict: p.strict,
         };
         Ok(v)
     }
@@ -82,6 +83,7 @@ impl FromToProto for mt::DatamaskMeta {
             comment: self.comment.clone(),
             create_on: self.create_on.to_pb(),
             update_on: self.update_on.to_pb_opt(),
+            strict: self.strict,
         }
     }
 }

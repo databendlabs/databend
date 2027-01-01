@@ -21,6 +21,9 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::QuerySpecificValues;
 
 use crate::DefinitionScope;
+use crate::MetadataRef;
+use crate::Symbol;
+use crate::optimizer::ir::PlannedQuery;
 
 #[async_trait]
 pub trait QueryExecutor: Send + Sync {
@@ -39,6 +42,18 @@ pub trait QueryExecutor: Send + Sync {
             ));
         }
         self.execute_query_with_sql_string(sql).await
+    }
+
+    /// Execute a locally planned query while planning and return its blocks projected to
+    /// `output_columns`, or `None` when the executor declines to run it, e.g. because reading
+    /// it would exceed the planning-time budget.
+    async fn execute_planned_query(
+        &self,
+        _planned: PlannedQuery,
+        _metadata: MetadataRef,
+        _output_columns: &[Symbol],
+    ) -> Result<Option<Vec<DataBlock>>> {
+        Ok(None)
     }
 }
 
@@ -75,5 +90,16 @@ impl QueryExecutor for RecordingQueryExecutor {
     ) -> Result<Vec<DataBlock>> {
         self.query_specific_values.record();
         self.inner.execute_query_in_scope(sql, scope).await
+    }
+
+    async fn execute_planned_query(
+        &self,
+        planned: PlannedQuery,
+        metadata: MetadataRef,
+        output_columns: &[Symbol],
+    ) -> Result<Option<Vec<DataBlock>>> {
+        self.inner
+            .execute_planned_query(planned, metadata, output_columns)
+            .await
     }
 }

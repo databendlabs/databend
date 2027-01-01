@@ -15,14 +15,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::tenant::Tenant;
-use databend_enterprise_data_sharing::*;
+use databend_enterprise_features::data_sharing::*;
 
 mod manager;
 mod presentation;
@@ -35,7 +34,7 @@ pub struct RealDataSharingHandler;
 
 impl RealDataSharingHandler {
     pub fn init() -> Result<()> {
-        GlobalInstance::set(Arc::new(Self) as Arc<dyn DataSharingHandler>);
+        set_data_sharing_handler(Arc::new(Self));
         Ok(())
     }
 }

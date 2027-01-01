@@ -24,5 +24,4 @@ pub use crate::format_settings::BinaryDisplayFormat;
 pub use crate::format_settings::HttpHandlerDataFormat;
 pub use crate::format_settings::InputFormatSettings;
 pub use crate::format_settings::OutputFormatSettings;
-pub use crate::position::*;
 pub use crate::stat_buffer::StatBuffer;

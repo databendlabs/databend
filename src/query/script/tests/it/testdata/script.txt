@@ -1040,6 +1040,122 @@ Some(Var(UInt64(1)))
 
 
 ---------- Input ----------
+LET id := 1;
+LET y := (SELECT number FROM numbers(3) WHERE number = id);
+RETURN y;
+---------- IR -------------
+QUERY SELECT 1, __expr_result1(1)
+ITER __expr_result1(1), __expr_result_iter2(2)
+READ __expr_result_iter2(2), $0, id(0)
+QUERY SELECT (SELECT number FROM numbers(3) WHERE number = id) NAMES [id = id(0)], __expr_result4(4)
+ITER __expr_result4(4), __expr_result_iter5(5)
+READ __expr_result_iter5(5), $0, y(3)
+QUERY SELECT :3, __expr_result7(7)
+ITER __expr_result7(7), __expr_result_iter8(8)
+READ __expr_result_iter8(8), $0, __return_val6(6)
+RETURN __return_val6(6)
+---------- QUERY ---------
+QUERY: SELECT 1
+BLOCK: ($0): (1)
+QUERY: SELECT (SELECT number FROM numbers(3) WHERE number = id) NAMES [id = 1]
+BLOCK: ($0): (1)
+QUERY: SELECT 1
+BLOCK: ($0): (1)
+---------- Output ---------
+Some(Var(UInt64(1)))
+
+
+---------- Input ----------
+LET x RESULTSET := SELECT * FROM numbers(3);
+FOR r IN x DO
+    LET y := (SELECT number FROM numbers(3) AS t WHERE t.number = r.number + 1);
+    RETURN y;
+END FOR;
+---------- IR -------------
+QUERY SELECT * FROM numbers(3), x(0)
+ITER x(0), r(3)
+__LOOP1(1):
+JUMP_IF_ENDED r(3), __LOOP_END2(2)
+QUERY SELECT (SELECT number FROM numbers(3) AS t WHERE t.number = r.number + 1) NAMES [r.number = r(3)."number"], __expr_result5(5)
+ITER __expr_result5(5), __expr_result_iter6(6)
+READ __expr_result_iter6(6), $0, y(4)
+QUERY SELECT :4, __expr_result8(8)
+ITER __expr_result8(8), __expr_result_iter9(9)
+READ __expr_result_iter9(9), $0, __return_val7(7)
+RETURN __return_val7(7)
+NEXT r(3)
+GOTO __LOOP1(1)
+__LOOP_END2(2):
+---------- QUERY ---------
+QUERY: SELECT * FROM numbers(3)
+BLOCK: (number): (0), (1), (2)
+QUERY: SELECT (SELECT number FROM numbers(3) AS t WHERE t.number = r.number + 1) NAMES [r.number = 0]
+BLOCK: ($0): (1)
+QUERY: SELECT 1
+BLOCK: ($0): (1)
+---------- Output ---------
+Some(Var(UInt64(1)))
+
+
+---------- Input ----------
+LET x RESULTSET := SELECT * FROM numbers(3);
+FOR r IN x DO
+    LET y := (SELECT t.number FROM numbers(3) AS t WHERE t.number = r.missing);
+    RETURN y;
+END FOR;
+---------- IR -------------
+QUERY SELECT * FROM numbers(3), x(0)
+ITER x(0), r(3)
+__LOOP1(1):
+JUMP_IF_ENDED r(3), __LOOP_END2(2)
+QUERY SELECT (SELECT t.number FROM numbers(3) AS t WHERE t.number = r.missing) NAMES [r.missing = r(3)."missing"], __expr_result5(5)
+ITER __expr_result5(5), __expr_result_iter6(6)
+READ __expr_result_iter6(6), $0, y(4)
+QUERY SELECT :4, __expr_result8(8)
+ITER __expr_result8(8), __expr_result_iter9(9)
+READ __expr_result_iter9(9), $0, __return_val7(7)
+RETURN __return_val7(7)
+NEXT r(3)
+GOTO __LOOP1(1)
+__LOOP_END2(2):
+---------- QUERY ---------
+QUERY: SELECT * FROM numbers(3)
+BLOCK: (number): (0), (1), (2)
+QUERY: SELECT (SELECT t.number FROM numbers(3) AS t WHERE t.number = r.missing)
+BLOCK: ($0): (1)
+QUERY: SELECT 1
+BLOCK: ($0): (1)
+---------- Output ---------
+Some(Var(UInt64(1)))
+
+
+---------- Input ----------
+LET n := 2;
+LET y := (SELECT count(*) FROM (SELECT number FROM numbers(3) LIMIT n OFFSET n));
+RETURN y;
+---------- IR -------------
+QUERY SELECT 2, __expr_result1(1)
+ITER __expr_result1(1), __expr_result_iter2(2)
+READ __expr_result_iter2(2), $0, n(0)
+QUERY SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT n OFFSET n)) NAMES [n = n(0)], __expr_result4(4)
+ITER __expr_result4(4), __expr_result_iter5(5)
+READ __expr_result_iter5(5), $0, y(3)
+QUERY SELECT :3, __expr_result7(7)
+ITER __expr_result7(7), __expr_result_iter8(8)
+READ __expr_result_iter8(8), $0, __return_val6(6)
+RETURN __return_val6(6)
+---------- QUERY ---------
+QUERY: SELECT 2
+BLOCK: ($0): (2)
+QUERY: SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT n OFFSET n)) NAMES [n = 2]
+BLOCK: ($0): (1)
+QUERY: SELECT 1
+BLOCK: ($0): (1)
+---------- Output ---------
+Some(Var(UInt64(1)))
+
+
+---------- Input ----------
 LET ok := EXISTS (SELECT * FROM numbers(1) AS t WHERE t.number = 0);
 RETURN ok;
 ---------- IR -------------

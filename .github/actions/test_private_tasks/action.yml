@@ -5,10 +5,6 @@ runs:
   steps:
     - uses: ./.github/actions/setup_test
 
-    - name: Install lsof
-      shell: bash
-      run: sudo apt-get update -yq && sudo apt-get install -yq lsof
-
     - uses: ./.github/actions/setup_minio
       with:
         data: true

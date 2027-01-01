@@ -21,9 +21,8 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Filter;
 use crate::plans::RelOp;
-use crate::plans::Sort;
+use crate::plans::RelOperator;
 
 /// Input:  Filter
 ///           \
@@ -62,19 +61,20 @@ impl Rule for RulePushDownFilterSort {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
-        let sort: Sort = s_expr.child(0)?.plan().clone().try_into()?;
         let sort_expr = s_expr.child(0)?;
+        let RelOperator::Sort(sort) = sort_expr.plan() else {
+            return Ok(());
+        };
 
         if sort.limit.is_some() {
             return Ok(());
         }
 
         let mut result = SExpr::create_unary(
-            Arc::new(sort.into()),
+            sort_expr.plan.clone(),
             Arc::new(SExpr::create_unary(
-                Arc::new(filter.into()),
-                Arc::new(sort_expr.child(0)?.clone()),
+                s_expr.plan.clone(),
+                sort_expr.unary_child_arc(),
             )),
         );
         result.set_applied_rule(&self.id);

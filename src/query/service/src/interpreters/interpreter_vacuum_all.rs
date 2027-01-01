@@ -14,6 +14,8 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::cache_policy::CachePolicy;
+use databend_common_catalog::table_context::TableContextCachePolicy;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
@@ -21,6 +23,7 @@ use databend_common_sql::plans::VacuumAllPlan;
 use databend_common_sql::plans::VacuumDropTablePlan;
 use databend_common_sql::plans::VacuumTablesPlan;
 use databend_common_sql::plans::VacuumTemporaryFilesPlan;
+use databend_common_storages_fuse::table_functions::vacuum_dropped_table_indexes;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::VacuumDropTablesInterpreter;
@@ -28,7 +31,9 @@ use crate::interpreters::VacuumTablesInterpreter;
 use crate::interpreters::VacuumTemporaryFilesInterpreter;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
+use crate::sessions::TableContext;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextTableAccess;
 
 pub struct VacuumAllInterpreter {
     ctx: Arc<QueryContext>,
@@ -60,14 +65,11 @@ impl Interpreter for VacuumAllInterpreter {
         Box::pin(async move {
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(self.ctx.get_license_key(), Vacuum)?;
+            self.ctx
+                .set_cache_policy(self.ctx.cache_policy().at_most(CachePolicy::MAINTENANCE));
 
-            VacuumTablesInterpreter::try_create(self.ctx.clone(), VacuumTablesPlan {
-                catalog: self.plan.catalog.clone(),
-                database: None,
-            })?
-            .execute2()
-            .await?;
-
+            // Phase 1: dropped tables and databases (data + metadata + clone-group unbinding) so
+            // expired soft-dropped clones release ancestor bindings before active-table GC runs.
             VacuumDropTablesInterpreter::try_create(self.ctx.clone(), VacuumDropTablePlan {
                 catalog: self.plan.catalog.clone(),
                 database: String::new(),
@@ -75,6 +77,21 @@ impl Interpreter for VacuumAllInterpreter {
             .execute2()
             .await?;
 
+            // Phase 2: active tables (`do_vacuum2`: snapshots, segments, blocks, zone maps, table
+            // stats `_ts/`, indexes `_i_i_v2/`/`_i_v_v2/`/`_i_s/`, and virtual columns `_vb_v2/`).
+            VacuumTablesInterpreter::try_create(self.ctx.clone(), VacuumTablesPlan {
+                catalog: self.plan.catalog.clone(),
+                database: None,
+            })?
+            .execute2()
+            .await?;
+
+            // Phase 3: dropped/replaced table indexes across all index types.
+            let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
+            let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
+            vacuum_dropped_table_indexes(&table_ctx, catalog, None, false).await?;
+
+            // Phase 4: temporary spill files and inactive temporary tables.
             VacuumTemporaryFilesInterpreter::try_create(
                 self.ctx.clone(),
                 VacuumTemporaryFilesPlan {

@@ -23,7 +23,7 @@ use databend_common_sql::plans::CreateTableTagPlan;
 use databend_common_sql::plans::DropTableTagPlan;
 use databend_common_version::BUILD_INFO;
 use databend_enterprise_query::table_ref::RealTableRefHandler;
-use databend_enterprise_table_ref_handler::TableRefHandler;
+use databend_query::ee_features::TableRefHandler;
 use databend_query::sessions::TableContextTableAccess;
 
 use super::shared_stream::command;

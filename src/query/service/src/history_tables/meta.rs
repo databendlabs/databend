@@ -325,6 +325,8 @@ impl HistoryMetaHandle {
     }
 
     pub async fn set_u64_to_meta(&self, meta_key: &str, value: u64) -> Result<()> {
+        use databend_meta_client::kvapi::KvApiExt;
+
         self.meta_client
             .upsert_kv(UpsertKV::new(
                 meta_key,
@@ -346,6 +348,8 @@ impl HistoryMetaHandle {
     }
 
     async fn set_last_error(&self, meta_key: &str, error: &HistoryEtlError) -> Result<()> {
+        use databend_meta_client::kvapi::KvApiExt;
+
         self.meta_client
             .upsert_kv(UpsertKV::update(
                 format!("{}/last_error", meta_key),
@@ -524,6 +528,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     pub async fn test_history_table_heartbeat_from_others() -> Result<()> {
+        use databend_meta_client::kvapi::KvApiExt;
+
         let meta_store = setup_meta_client().await;
         let meta_client = meta_store.inner().clone();
 

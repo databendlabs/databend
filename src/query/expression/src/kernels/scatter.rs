@@ -32,9 +32,14 @@ impl DataBlock {
 
         let scatter_indices = Self::divide_indices_by_scatter_size(indices, scatter_size)?;
 
+        let mut empty_block: Option<Self> = None;
         let mut results = Vec::with_capacity(scatter_size);
         for indices in scatter_indices.iter().take(scatter_size) {
-            let block = self.take_with_optimize_size_by_runs(indices.as_slice())?;
+            let block = if indices.is_empty() {
+                empty_block.get_or_insert_with(|| self.slice(0..0)).clone()
+            } else {
+                self.take_with_optimize_size_by_runs(indices.as_slice())?
+            };
             results.push(block);
         }
 

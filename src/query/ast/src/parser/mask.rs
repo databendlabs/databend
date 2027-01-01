@@ -50,7 +50,7 @@ const SECRET_NAME_PARTS: &[&str] = &[
 /// treats `.` and `-` as `_`. A `key` component counts (`access_key_id`,
 /// `"adls.account-key"`) unless it is the whole name, like `PRIMARY KEY`.
 pub(crate) fn is_secret_name(name: &str) -> bool {
-    // Match the Unicode normalization used by connection/dictionary binders.
+    // Match the Unicode normalization used by connection binders.
     let name = name.to_lowercase().replace(['.', '-'], "_");
     SECRET_NAME_PARTS.iter().any(|part| name.contains(part))
         || (name.contains('_') && name.split('_').any(|part| part == "key"))
@@ -366,9 +366,9 @@ fn mask_tokens(mut masked: Masked<'_>, nested: NestedMasker) -> (String, SqlSecr
                 masked.replace(span.clone(), "'***'");
             }
             _ if pending_key.is_some() || pending_header => {
-                // Dictionary options also accept bare identifiers, numbers and
-                // booleans. Do not consume delimiters, function names or
-                // qualified column names.
+                // Connection and table options also accept bare identifiers,
+                // numbers and booleans. Do not consume delimiters, function
+                // names or qualified column names.
                 let function = tokens.peek().is_some_and(|next| {
                     next.as_ref()
                         .is_ok_and(|next| matches!(next.kind, TokenKind::LParen | TokenKind::Dot))
@@ -1013,10 +1013,10 @@ mod tests {
                 "SETTINGS (enterprise_license = 'leak_lic') SELECT 1; SELECT 2",
                 "SETTINGS (enterprise_license = 'le***ic') SELECT 1; SELECT 2",
             ),
-            // Option values outside queries, e.g. a dictionary source.
+            // Option values outside queries, e.g. a connection or table option.
             (
-                "CREATE DICTIONARY d (a INT) PRIMARY KEY a SOURCE(MYSQL(password = leak_bare))",
-                "CREATE DICTIONARY d (a INT) PRIMARY KEY a SOURCE(MYSQL(password = '***'))",
+                "CREATE CONNECTION c STORAGE_TYPE = 's3' SECRET_ACCESS_KEY = leak_bare",
+                "CREATE CONNECTION c STORAGE_TYPE = 's3' SECRET_ACCESS_KEY = '***'",
             ),
         ] {
             let masked = mask_sql_secrets(sql);
@@ -1223,10 +1223,9 @@ mod tests {
                 "CREATE FUNCTION f(INT) RETURNS INT LANGUAGE python HANDLER='h' HEADERS=('Authorization'='Bearer leak_udf') ADDRESS='http://x'",
                 &["leak_udf"],
             ),
-            (
-                "CREATE DICTIONARY d (a INT) PRIMARY KEY a SOURCE(MYSQL(host='h' port='3306' username='u' password='leak_dict' db='d' table='t'))",
-                &["leak_dict"],
-            ),
+            ("CREATE TABLE t (a INT) host='h' password='leak_opt'", &[
+                "leak_opt",
+            ]),
             (
                 "EXPLAIN CREATE CONNECTION c STORAGE_TYPE='s3' SECRET_ACCESS_KEY='leak_key'",
                 &["leak_key"],

@@ -48,12 +48,12 @@ use databend_common_meta_store::MetaStore;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::FuseTable;
+use databend_enterprise_features::vacuum::VacuumTempOptions;
 use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::do_vacuum_drop_table;
 use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::vacuum_drop_tables_by_table_info;
 use databend_enterprise_query::storages::fuse::operations::vacuum_temporary_files::do_vacuum_temporary_files;
 use databend_enterprise_query::storages::fuse::vacuum_drop_tables;
 use databend_enterprise_query::test_kits::context::EESetup;
-use databend_enterprise_vacuum_handler::vacuum_handler::VacuumTempOptions;
 use databend_meta_client::kvapi::KvApiExt;
 use databend_meta_client::kvapi::ListOptions;
 use databend_meta_client::types::TxnRequest;
@@ -1495,10 +1495,11 @@ async fn test_vacuum_drop_create_or_replace_impl(vacuum_stmts: &[&str]) -> anyho
     let items = meta.list_kv_collect(ListOptions::unlimited(prefix)).await?;
     assert_eq!(items.len(), 6);
 
-    // there should be ownerships for 2 db ids and 5 table ids, one of the ownership is revoked by drop table
+    // there should be ownerships for 2 db ids and 1 table id: CREATE OR REPLACE revokes the
+    // replaced table's ownership, and DROP TABLE revokes db2.t1's
     let prefix = "__fd_object_owners";
     let items = meta.list_kv_collect(ListOptions::unlimited(prefix)).await?;
-    assert_eq!(items.len(), 7);
+    assert_eq!(items.len(), 3);
 
     for sql in vacuum_stmts {
         fixture.execute_command(sql).await?;

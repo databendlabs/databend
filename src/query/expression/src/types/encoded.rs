@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::iter::TrustedLen;
 use std::ops::Range;
 
+use databend_common_column::binview::View;
 use databend_common_column::binview::ViewProbe;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
@@ -291,6 +292,31 @@ impl DictColumn {
         with_narrow_buffer!(&self.keys, |b| self.take_values(b.as_slice()))
     }
 
+    /// Bytes of the rows once decoded, with `view_bytes` the bytes a string adds to its view.
+    fn decoded_size(
+        &self,
+        validity: Option<&Bitmap>,
+        view_bytes: impl Fn(&View) -> usize,
+    ) -> usize {
+        let Column::String(values) = &self.values else {
+            return (self.values.memory_size(true) * self.len())
+                .checked_div(self.values.len())
+                .unwrap_or_default();
+        };
+        let views = values.views().as_slice();
+        let value_len = |key: u64| view_bytes(&views[key as usize]);
+        let bytes: usize = match validity {
+            Some(validity) => self
+                .keys
+                .iter()
+                .zip(validity.iter())
+                .map(|(key, valid)| if valid { value_len(key) } else { 0 })
+                .sum(),
+            None => self.keys.iter().map(value_len).sum(),
+        };
+        bytes + self.len() * std::mem::size_of::<View>()
+    }
+
     /// Returns `values[keys[i]]` for the given keys.
     pub fn take_values<I: TakeIndex + ?Sized>(&self, keys: &I) -> Column {
         BlockEntry::Column(self.values.clone())
@@ -446,6 +472,16 @@ impl DictColumn {
         let Column::String(values) = &self.values else {
             return None;
         };
+        // On a full scan of a reused dictionary, evaluate a tight loop over
+        // values and map the results in bulk. A sliced column can retain a
+        // much larger dictionary, so keep lazy evaluation for sparse inputs.
+        if rows.is_none() && values.len() <= self.len() / 2 {
+            return Some(self.match_values(None, |key| {
+                // SAFETY: match_values iterates the dictionary in bounds.
+                let value = unsafe { values.index_unchecked(key) };
+                pattern.compare(value.as_bytes()) ^ not
+            }));
+        }
         // Cache by dictionary index, so repeated keys do not match again: 0 not matched yet,
         // 1 false, 2 true. Values no row references are never matched.
         let mut dict_matches = vec![0u8; values.len()];
@@ -1176,10 +1212,38 @@ impl EncodedColumn {
         }
     }
 
+    /// With `gc`, the logical size: the bytes of the rows once decoded, see
+    /// [`Self::decoded_size`]. Otherwise the bytes held, which for a dictionary do not depend on
+    /// how many rows still reference it.
     pub fn memory_size(&self, gc: bool) -> usize {
         match self {
-            EncodedColumn::Dict(c) => c.keys.memory_size() + c.values.memory_size(gc),
+            _ if gc => self.decoded_size(None),
+            EncodedColumn::Dict(c) => c.keys.memory_size() + c.values.memory_size(false),
             EncodedColumn::For(c) => c.deltas().memory_size(),
+        }
+    }
+
+    /// Bytes of the rows once decoded. The key of a row that `validity` unsets is a placeholder,
+    /// so its value is not counted.
+    pub fn decoded_size(&self, validity: Option<&Bitmap>) -> usize {
+        match self {
+            EncodedColumn::Dict(c) => c.decoded_size(validity, |view| view.length as usize),
+            EncodedColumn::For(c) => c.deltas().len() * c.decoded_width(),
+        }
+    }
+
+    /// [`Self::decoded_size`] as `memory_size(false)` counts a plain column, where a string
+    /// inlined in its view adds no bytes to it.
+    fn stored_size(&self, validity: Option<&Bitmap>) -> usize {
+        match self {
+            EncodedColumn::Dict(c) => c.decoded_size(validity, |view| {
+                if view.is_inline() {
+                    0
+                } else {
+                    view.length as usize
+                }
+            }),
+            EncodedColumn::For(_) => self.decoded_size(validity),
         }
     }
 
@@ -1390,6 +1454,18 @@ impl Column {
             Column::Encoded(encoded) => encoded.as_dict().is_some(),
             Column::Nullable(column) => column.column().is_dict_encoded(),
             _ => false,
+        }
+    }
+
+    /// Bytes of the column when read back from storage, where in-memory encodings are not kept.
+    pub fn stored_memory_size(&self) -> usize {
+        match self {
+            Column::Encoded(encoded) => encoded.stored_size(None),
+            Column::Nullable(column) if let Column::Encoded(encoded) = column.column() => {
+                let validity = column.validity();
+                encoded.stored_size(Some(validity)) + validity.as_slice().0.len()
+            }
+            column => column.memory_size(false),
         }
     }
 

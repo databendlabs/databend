@@ -34,9 +34,7 @@ async fn test_add_udf() -> anyhow::Result<()> {
 
     // lambda udf
     let udf = create_test_lambda_udf();
-    udf_api
-        .add_udf_with_owner(udf.clone(), false, None)
-        .await??;
+    udf_api.add_udf_with_owner(udf.clone(), false, None).await?;
 
     let value = kv_api
         .get_kv(format!("__fd_udfs/admin/{}", udf.name).as_str())
@@ -55,9 +53,7 @@ async fn test_add_udf() -> anyhow::Result<()> {
     // udf server
     let udf = create_test_udf_server();
 
-    udf_api
-        .add_udf_with_owner(udf.clone(), false, None)
-        .await??;
+    udf_api.add_udf_with_owner(udf.clone(), false, None).await?;
 
     let value = kv_api
         .get_kv(format!("__fd_udfs/admin/{}", udf.name).as_str())
@@ -77,9 +73,7 @@ async fn test_add_udf() -> anyhow::Result<()> {
     // udf script
     let udf = create_test_udf_script();
 
-    udf_api
-        .add_udf_with_owner(udf.clone(), false, None)
-        .await??;
+    udf_api.add_udf_with_owner(udf.clone(), false, None).await?;
 
     let value = kv_api
         .get_kv(format!("__fd_udfs/admin/{}", udf.name).as_str())
@@ -103,18 +97,10 @@ async fn test_add_udf() -> anyhow::Result<()> {
 async fn test_add_existing_udf_writes_nothing() -> anyhow::Result<()> {
     let (_, udf_api) = new_udf_api().await?;
     let udf = create_test_udf_server();
-    assert!(
-        udf_api
-            .add_udf_with_owner(udf.clone(), false, None)
-            .await??
-    );
+    assert!(udf_api.add_udf_with_owner(udf.clone(), false, None).await?);
     let mut replacement = udf.clone();
     replacement.description = "must not replace".into();
-    assert!(
-        !udf_api
-            .add_udf_with_owner(replacement, false, None)
-            .await??
-    );
+    assert!(!udf_api.add_udf_with_owner(replacement, false, None).await?);
     assert_eq!(udf_api.get_udf(&udf.name).await?.unwrap().data, udf);
     Ok(())
 }
@@ -131,11 +117,11 @@ async fn test_successfully_get_udfs() -> anyhow::Result<()> {
 
     udf_api
         .add_udf_with_owner(lambda_udf.clone(), false, None)
-        .await??;
+        .await?;
 
     udf_api
         .add_udf_with_owner(udf_server.clone(), false, None)
-        .await??;
+        .await?;
 
     let udfs = udf_api.list_udf().await?;
     assert_eq!(udfs, vec![lambda_udf, udf_server]);
@@ -151,11 +137,11 @@ async fn test_successfully_drop_udf() -> anyhow::Result<()> {
 
     udf_api
         .add_udf_with_owner(lambda_udf.clone(), false, None)
-        .await??;
+        .await?;
 
     udf_api
         .add_udf_with_owner(udf_server.clone(), false, None)
-        .await??;
+        .await?;
 
     let udfs = udf_api.list_udf().await?;
     assert_eq!(udfs, vec![lambda_udf.clone(), udf_server.clone()]);

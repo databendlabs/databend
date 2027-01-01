@@ -1260,7 +1260,6 @@ pub enum TypeName {
     Vector(u64),
     Nullable(Box<TypeName>),
     NotNull(Box<TypeName>),
-    StageLocation,
 }
 
 impl TypeName {
@@ -1392,9 +1391,6 @@ impl Display for TypeName {
             }
             TypeName::Vector(dimension) => {
                 write!(f, "VECTOR({dimension})")?;
-            }
-            TypeName::StageLocation => {
-                write!(f, "STAGE_LOCATION")?;
             }
             TypeName::TimestampTz => {
                 write!(f, "TIMESTAMP WITH TIME ZONE")?;

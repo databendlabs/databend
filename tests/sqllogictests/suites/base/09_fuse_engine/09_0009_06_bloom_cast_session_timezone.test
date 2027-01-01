@@ -1,0 +1,74 @@
+# Bloom pruning of `date_col = <TIMESTAMP>` probes the filter with the constant cast
+# back to DATE. That cast must use the session time zone, like the filter does.
+# East of UTC, the probe used to look for the previous day and skip the block that
+# holds the matching date. Issue #21164.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0009_06
+
+statement ok
+CREATE DATABASE db_09_0009_06
+
+statement ok
+USE db_09_0009_06
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+CREATE TABLE t(id INT, d DATE)
+
+# Block 1 holds 2024-01-10 but not 2024-01-09; block 2 holds 2024-01-09.
+# Both blocks overlap in range, so only bloom pruning can tell them apart.
+statement ok
+INSERT INTO t SELECT number, add_days('2024-01-02'::DATE, (number * 2)::INT64) FROM numbers(30)
+
+statement ok
+INSERT INTO t SELECT number + 100, add_days('2023-12-01'::DATE, (number * 2 + 1)::INT64) FROM numbers(60)
+
+query IT
+SELECT id, d FROM t WHERE d = TIMESTAMP '2024-01-10 00:00:00'
+----
+4 2024-01-10
+
+query IT
+SELECT id, d FROM t WHERE d = to_timestamp('2024-01-10 00:00:00')
+----
+4 2024-01-10
+
+query I
+SELECT count(*) FROM t WHERE d IN (TIMESTAMP '2024-01-02 00:00:00', TIMESTAMP '2024-01-10 00:00:00')
+----
+2
+
+query IT
+SELECT id, d FROM t WHERE d::TIMESTAMP = TIMESTAMP '2024-01-12 00:00:00'
+----
+5 2024-01-12
+
+# A timestamp that is not midnight matches no date.
+query I
+SELECT count(*) FROM t WHERE d = TIMESTAMP '2024-01-10 08:00:00'
+----
+0
+
+query I
+UPDATE t SET id = 50 WHERE d = TIMESTAMP '2024-01-12 00:00:00'
+----
+1
+
+query I
+DELETE FROM t WHERE d = TIMESTAMP '2024-01-10 00:00:00'
+----
+1
+
+statement ok
+UNSET timezone
+
+query IT
+SELECT id, d FROM t WHERE d IN ('2024-01-10', '2024-01-12') ORDER BY id
+----
+50 2024-01-12
+
+statement ok
+DROP DATABASE db_09_0009_06

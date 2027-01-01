@@ -10,7 +10,8 @@ cd "$SCRIPT_PATH/../../" || exit 1
 usage() {
 	cat <<'USAGE'
 Usage:
-  make heaptrack
+  make heaptrack-meta
+  make heaptrack-query
 
 Environment variables:
   HEAPTRACK_TARGET            Target to profile: meta|query. Default: meta
@@ -41,8 +42,8 @@ Notes:
   <output>.raw.zst
 
 Examples:
-  make heaptrack
-  HEAPTRACK_TARGET=query make heaptrack
+  make heaptrack-meta
+  make heaptrack-query
 USAGE
 }
 
@@ -74,10 +75,10 @@ mkdir -p "$HEAPTRACK_OUTPUT_DIR"
 resolve_package_from_bin() {
 	local bin="$1"
 	case "$bin" in
-	databend-meta | databend-meta-oss | databend-metabench | databend-metactl | databend-metaverifier)
+	databend-meta | databend-metabench | databend-metactl | databend-metaverifier)
 		echo "databend-meta-binaries"
 		;;
-	databend-query | databend-query-oss | table-meta-inspector)
+	databend-query | table-meta-inspector)
 		echo "databend-binaries"
 		;;
 	*)

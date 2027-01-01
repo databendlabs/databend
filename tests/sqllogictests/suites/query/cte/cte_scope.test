@@ -44,3 +44,53 @@ ORDER BY k
 
 statement ok
 drop table cte_scope_t
+
+# A CTE defined inside a correlated subquery can reference the outer query,
+# because the outer query encloses its WITH clause. Issue #21156.
+statement ok
+create or replace table cte_scope_outer(a int, b int)
+
+statement ok
+insert into cte_scope_outer values (11, 22), (12, 21), (13, 22)
+
+query II
+SELECT a, (WITH cte AS (SELECT CASE WHEN cte_scope_outer.a = 11 THEN 22 ELSE NULL END) SELECT * FROM cte)
+FROM cte_scope_outer
+ORDER BY a
+----
+11 22
+12 NULL
+13 NULL
+
+query II
+SELECT a, (WITH cte AS (SELECT CASE WHEN cte_scope_outer.a = 11 THEN b ELSE NULL END FROM cte_scope_outer tsub ORDER BY tsub.a LIMIT 1) SELECT * FROM cte)
+FROM cte_scope_outer
+ORDER BY a
+----
+11 22
+12 NULL
+13 NULL
+
+query II
+SELECT * FROM cte_scope_outer
+WHERE a = (WITH cte AS (SELECT a FROM cte_scope_outer t WHERE t.b = cte_scope_outer.b) SELECT min(a) FROM cte)
+ORDER BY a
+----
+11 22
+12 21
+
+query II
+SELECT * FROM cte_scope_outer
+WHERE EXISTS (WITH cte AS (SELECT * FROM cte_scope_outer ts WHERE ts.a = cte_scope_outer.a AND b > 21) SELECT a FROM cte)
+ORDER BY a
+----
+11 22
+13 22
+
+# Inside a correlated subquery, the CTE body still cannot see columns that only
+# the referencing site provides.
+statement error 1065
+SELECT (WITH t AS (SELECT x) SELECT * FROM (SELECT 1 AS x) s, LATERAL (SELECT * FROM t)) FROM cte_scope_outer
+
+statement ok
+drop table cte_scope_outer

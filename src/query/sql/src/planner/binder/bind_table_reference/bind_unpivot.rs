@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::sync::Arc;
 
 use databend_common_ast::Span;
@@ -43,7 +44,8 @@ impl Binder {
         unpivot: &Unpivot,
     ) -> Result<(SExpr, BindContext)> {
         let targets = Self::unpivot_targets(unpivot);
-        let mut generated = self.normalize_select_list(&mut bind_context, &targets)?;
+        let ast_pool = self.ast_pool.share();
+        let mut generated = self.normalize_select_list(&ast_pool, &mut bind_context, &targets)?;
         self.analyze_project_set_select(&mut bind_context, &mut generated)?;
 
         let mut source_indices = ColumnSet::new();

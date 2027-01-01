@@ -21,10 +21,8 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::EvalScalar;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
-use crate::plans::Sort;
 
 /// Input:  Order by
 ///           \
@@ -73,7 +71,9 @@ impl Rule for RulePushDownSortEvalScalar {
         if self.metadata.read().lazy_columns().is_empty() {
             return Ok(());
         }
-        let sort: Sort = s_expr.plan().clone().try_into()?;
+        let RelOperator::Sort(sort) = s_expr.plan() else {
+            return Ok(());
+        };
         let eval_plan = s_expr.child(0)?;
         let eval_child_output_cols = &RelExpr::with_s_expr(eval_plan.child(0)?)
             .derive_relational_prop()?
@@ -82,16 +82,8 @@ impl Rule for RulePushDownSortEvalScalar {
         if !sort.used_columns().is_subset(eval_child_output_cols) {
             return Ok(());
         }
-        let eval_scalar: EvalScalar = eval_plan.plan().clone().try_into()?;
-
-        let sort_expr = SExpr::create_unary(
-            Arc::new(RelOperator::Sort(sort)),
-            Arc::new(eval_plan.child(0)?.clone()),
-        );
-        let mut result = SExpr::create_unary(
-            Arc::new(RelOperator::EvalScalar(eval_scalar)),
-            Arc::new(sort_expr),
-        );
+        let sort_expr = SExpr::create_unary(s_expr.plan.clone(), eval_plan.unary_child_arc());
+        let mut result = SExpr::create_unary(eval_plan.plan.clone(), Arc::new(sort_expr));
 
         result.set_applied_rule(&self.id);
         state.add_result(result);

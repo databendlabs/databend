@@ -258,6 +258,7 @@ fn new_data_mask_meta() -> databend_common_meta_app::data_mask::DatamaskMeta {
         comment: Some("some comment".to_string()),
         create_on: Utc.with_ymd_and_hms(2014, 11, 28, 12, 0, 9).unwrap(),
         update_on: Some(Utc.with_ymd_and_hms(2014, 11, 28, 12, 0, 9).unwrap()),
+        strict: false,
     }
 }
 

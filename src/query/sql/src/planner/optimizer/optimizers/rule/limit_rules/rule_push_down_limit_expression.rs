@@ -19,10 +19,7 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::EvalScalar;
-use crate::plans::Limit;
 use crate::plans::RelOp;
-use crate::plans::RelOperator;
 
 /// Input:  Limit
 ///           \
@@ -65,18 +62,10 @@ impl Rule for RulePushDownLimitEvalScalar {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
         let eval_plan = s_expr.child(0)?;
-        let eval_scalar: EvalScalar = eval_plan.plan().clone().try_into()?;
 
-        let limit_expr = SExpr::create_unary(
-            Arc::new(RelOperator::Limit(limit)),
-            Arc::new(eval_plan.child(0)?.clone()),
-        );
-        let mut result = SExpr::create_unary(
-            Arc::new(RelOperator::EvalScalar(eval_scalar)),
-            Arc::new(limit_expr),
-        );
+        let limit_expr = SExpr::create_unary(s_expr.plan.clone(), eval_plan.unary_child_arc());
+        let mut result = SExpr::create_unary(eval_plan.plan.clone(), Arc::new(limit_expr));
 
         result.set_applied_rule(&self.id);
         state.add_result(result);

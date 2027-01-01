@@ -110,7 +110,6 @@ impl IPhysicalPlan for AsyncFunction {
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         self.input.build_pipeline(builder)?;
 
-        let operators = TransformAsyncFunction::init_operators(&self.async_func_descs)?;
         let async_func_states =
             TransformAsyncFunction::create_async_func_states(&self.async_func_descs);
 
@@ -118,7 +117,6 @@ impl IPhysicalPlan for AsyncFunction {
             TransformAsyncFunction::new(
                 builder.ctx.clone(),
                 self.async_func_descs.clone(),
-                operators.clone(),
                 async_func_states.clone(),
             )
         })?;

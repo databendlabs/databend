@@ -1,5 +1,9 @@
 # Vector keys use the persisted Linear cluster type, but require the vector
 # layout transform and full sort even when source cluster statistics are current.
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 create or replace database vector_recluster_task_kind
 
@@ -54,6 +58,125 @@ query II
 select count(), sum(id) from mixed
 ----
 6 21
+
+# `vector_block_size` raises the blocks recluster writes for a vector cluster key
+# above the block thresholds, 100 rows here: the 1,000 rows are less than
+# 1,000,000 bytes and take one block.
+statement ok
+create table big_blocks(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100 vector_block_size=1000000
+
+statement ok
+insert into big_blocks select number, [number % 7, number % 11]::vector(2) from numbers(500)
+
+statement ok
+insert into big_blocks select number + 500, [number % 7, number % 11]::vector(2) from numbers(500)
+
+statement ok
+alter table big_blocks recluster final
+
+query BBI
+select count() <= 2, min(row_count) >= 400, sum(row_count) from fuse_block('vector_recluster_task_kind', 'big_blocks')
+----
+1 1 1000
+
+# Unset, the default size is 1 GiB, so the 1,000 rows take one block. 0 leaves
+# the blocks to the block thresholds.
+statement ok
+create table default_blocks(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100
+
+statement ok
+insert into default_blocks select number, [number % 7, number % 11]::vector(2) from numbers(1000)
+
+statement ok
+alter table default_blocks recluster final
+
+query II
+select count(), sum(row_count) from fuse_block('vector_recluster_task_kind', 'default_blocks')
+----
+1 1000
+
+statement ok
+create table threshold_blocks(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100 vector_block_size=0
+
+statement ok
+insert into threshold_blocks select number, [number % 7, number % 11]::vector(2) from numbers(1000)
+
+statement ok
+alter table threshold_blocks recluster final
+
+query BI
+select count() > 1, sum(row_count) from fuse_block('vector_recluster_task_kind', 'threshold_blocks')
+----
+1 1000
+
+# A vector TopN on the cluster key searches far blocks with a quarter of the
+# candidates. 11 blocks of 1 row near the query and a far block of 100 rows. The
+# index has no refinement, so LIMIT 50 takes 50 candidates a block: the far block
+# returns 13, 24 in all, and the blocks are searched again in full. The TopN is
+# then the 11 near rows and the 39 nearest of the far block, ids 100 to 138, with
+# their distances, not the placeholder of unscored rows.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+create table far_block(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding)
+
+statement ok
+insert into far_block values (1, [1, 0])
+
+statement ok
+insert into far_block values (2, [2, 0])
+
+statement ok
+insert into far_block values (3, [3, 0])
+
+statement ok
+insert into far_block values (4, [4, 0])
+
+statement ok
+insert into far_block values (5, [5, 0])
+
+statement ok
+insert into far_block values (6, [6, 0])
+
+statement ok
+insert into far_block values (7, [7, 0])
+
+statement ok
+insert into far_block values (8, [8, 0])
+
+statement ok
+insert into far_block values (9, [9, 0])
+
+statement ok
+insert into far_block values (10, [10, 0])
+
+statement ok
+insert into far_block values (11, [11, 0])
+
+statement ok
+insert into far_block select number + 100, [number + 100, 0]::vector(2) from numbers(100)
+
+# More than 8 blocks, all with an index file: the budget applies. A cluster may
+# split the far rows into more blocks.
+query BB
+select count() >= 12, count_if(vector_index_size > 0) = count() from fuse_block('vector_recluster_task_kind', 'far_block')
+----
+1 1
+
+query IIIB
+select count(), count_if(id <= 11), max(id), max(d) < 200 from (select id, l2_distance(embedding, [0, 0]::vector(2)) as d from far_block order by d limit 50)
+----
+50 11 138 1
+
+statement ok
+set enable_compact_after_write = 1
+
+statement error 1301
+alter table big_blocks set options(vector_block_size = '-1')
+
+statement error 1301
+alter table big_blocks set options(vector_block_size = 'abc')
 
 statement ok
 drop database vector_recluster_task_kind

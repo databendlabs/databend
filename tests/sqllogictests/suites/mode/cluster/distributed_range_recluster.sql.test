@@ -1,5 +1,9 @@
 # Distributed range-partitioned RECLUSTER FINAL tests.
-# Covers multi-col + expr keys, ALTER CLUSTER BY, skewed + NULL keys, WHERE, PARTITION BY, and toggle.
+# Covers multi-col + expr keys, ALTER CLUSTER BY, skewed + NULL keys, WHERE, PARTITION BY,
+# retired setting no-op, and complete distributed EXPLAIN / EXPLAIN FRAGMENTS pinning across
+# VKR (`lineage_vkr` + per-slice block pruning + FTS merge + VC sidecar), distributed Range Shuffle
+# (`FastZstd` pass-through + in-memory bucket sort), Mode 1 (`lineage_components`),
+# Mode 2 (`lineage_sharded_premerge`), and distributed multi-task `Hilbert`.
 
 statement ok
 DROP DATABASE IF EXISTS db_dist_range_recluster
@@ -115,7 +119,7 @@ SELECT pt, count(), sum(k), sum(v) FROM t_part GROUP BY pt ORDER BY pt
 0 2000 999000 999000
 1 2000 999000 2999000
 
-# 6. Fallback when enable_range_recluster = 0.
+# 6. Retired enable_range_recluster = 0 remains a silent no-op and still executes Range cleanly.
 statement ok
 SET enable_range_recluster = 0
 
@@ -132,6 +136,604 @@ SELECT count() FROM t_expr
 
 statement ok
 UNSET enable_range_recluster
+
+# 7a. Distributed Virtual Key-Range (VKR `[lo, hi)`) Lineage Gather + Variant Virtual Column
+#     + Inverted Index Merge + dead-page skip on JUST 2 overlapping sorted blocks (< 4N blocks)
+#     across 3 cluster nodes, pinned end-to-end via EXPLAIN and EXPLAIN FRAGMENTS!
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+UNSET recluster_block_size
+
+statement ok
+CREATE TABLE t_vkr_fts (
+    k BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    attrs VARIANT NULL,
+    wide_payload VARCHAR NOT NULL,
+    INVERTED INDEX idx_vkr_doc(doc),
+    INVERTED INDEX idx_vkr_attrs(attrs)
+) CLUSTER BY (k) row_per_block = 400 data_page_rows = 13 ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO t_vkr_fts
+SELECT
+    number * 2,
+    concat('alpha_', to_string(number % 20), ' shared_token'),
+    parse_json(concat('{"tier":"gold","shard":', to_string(number % 4), '}')),
+    repeat('P', 1024)
+FROM numbers_local(400)
+
+statement ok
+INSERT INTO t_vkr_fts
+SELECT
+    number * 2 + 1,
+    concat('beta_', to_string(number % 20), ' shared_token'),
+    parse_json(concat('{"tier":"silver","shard":', to_string(number % 4), '}')),
+    repeat('Q', 1024)
+FROM numbers_local(400)
+
+statement ok
+ALTER TABLE t_vkr_fts SET OPTIONS (row_per_block = 250)
+
+query I
+SELECT block_count FROM fuse_snapshot('db_dist_range_recluster', 't_vkr_fts') LIMIT 1
+----
+2
+
+query T
+EXPLAIN ALTER TABLE t_vkr_fts RECLUSTER FINAL
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_vkr_fts, cluster_key: (k), target_level: 1
+        ├── mode: lineage_vkr
+        ├── execution: distributed (cluster_nodes: 3, active_nodes: 3, vkr_slices: 3)
+        ├── input_blocks: 2, rows: 800, commit: [removed_segments: 2, retained_blocks: 0]
+        ├── pipeline: [KeyScan -> VkrFilter -> DeadLeadingPageSkip -> StreamingPageGather -> VirtualColumnSidecar -> StreamingInvertedIndexMerge -> BlockSerialize]
+        ├── features: [index_merge: true, virtual_column: true, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: blocks: 2, source_rows: 800, key_range: [-inf, split_0), index_sources: 2
+        │   ├── node[1]: blocks: 2, source_rows: 800, key_range: [split_0, split_1), index_sources: 2
+        │   └── node[2]: blocks: 2, source_rows: 800, key_range: [split_1, +inf), index_sources: 2
+        └── Exchange
+            ├── output columns: [#k, #doc, #attrs, #wide_payload]
+            ├── exchange type: SliceDispatch(zero_network_shuffle)
+            └── ReclusterRangeSource
+                └── phase_a_blocks: 0 (bypassed)
+
+query T
+EXPLAIN FRAGMENTS ALTER TABLE t_vkr_fts RECLUSTER FINAL
+----
+Fragment 0:
+  DataExchange: Shuffle
+    ExchangeSink
+    ├── output columns: [#k, #doc, #attrs, #wide_payload]
+    ├── destination fragment: [1]
+    └── ReclusterRangeSource
+        └── phase_a_blocks: 0 (bypassed)
+(empty)
+(empty)
+Fragment 1:
+  DataExchange: Merge
+    ExchangeSink
+    ├── output columns: []
+    ├── destination fragment: [3]
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_vkr_fts, cluster_key: (k), target_level: 1
+        ├── mode: lineage_vkr
+        ├── execution: distributed (cluster_nodes: 3, active_nodes: 1, vkr_slices: 1)
+        ├── input_blocks: 2, rows: 800, commit: [removed_segments: 2, retained_blocks: 0]
+        ├── pipeline: [KeyScan -> VkrFilter -> DeadLeadingPageSkip -> StreamingPageGather -> VirtualColumnSidecar -> StreamingInvertedIndexMerge -> BlockSerialize]
+        ├── features: [index_merge: true, virtual_column: true, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: blocks: 2, source_rows: 800, key_range: [-inf, split_0), index_sources: 2
+        │   ├── node[1]: idle (blocks: 0, source_rows: 0)
+        │   └── node[2]: idle (blocks: 0, source_rows: 0)
+        └── ExchangeSource
+            ├── output columns: [#k, #doc, #attrs, #wide_payload]
+            └── source fragment: [0]
+(empty)
+(empty)
+Fragment 3:
+    CommitSink
+    └── ExchangeSource
+        ├── output columns: []
+        └── source fragment: [1]
+(empty)
+
+statement ok
+ALTER TABLE t_vkr_fts RECLUSTER FINAL
+
+query T
+EXPLAIN ALTER TABLE t_vkr_fts RECLUSTER FINAL
+----
+ReclusterNoOp
+
+query III
+SELECT count(), min(k), max(k) FROM t_vkr_fts
+----
+800 0 799
+
+query I
+SELECT (info:max_depth::INT <= 1)::INT FROM clustering_information('db_dist_range_recluster', 't_vkr_fts')
+----
+1
+
+query I rowsort
+SELECT count() FROM t_vkr_fts WHERE MATCH(doc, 'shared_token')
+UNION ALL SELECT count() FROM t_vkr_fts WHERE MATCH(doc, 'alpha_7')
+UNION ALL SELECT count() FROM t_vkr_fts WHERE MATCH(attrs, 'tier:gold')
+----
+20
+400
+800
+
+# 7b. Pure wide-column VKR (`index_merge: false`, ~18.6 MiB multi-page blocks) + per-slice block pruning:
+#     Blocks 1 & 2 span `[0, 17998]`, while Block 3 spans `[15000, 20999]`, so `node[0]` (`[-inf, split_0)`)
+#     prunes Block 3 completely (`blocks: 2, source_rows: 12000`) while `node[1..2]` read `blocks: 3`.
+statement ok
+CREATE TABLE t_vkr_prune (
+    k BIGINT NOT NULL,
+    wide_payload VARCHAR NOT NULL
+) CLUSTER BY (k) row_per_block = 6000 data_page_rows = 97
+
+statement ok
+INSERT INTO t_vkr_prune
+SELECT
+    (number * 3)::BIGINT,
+    concat(
+        sha2(to_string(number * 24 + 0), 512), sha2(to_string(number * 24 + 1), 512),
+        sha2(to_string(number * 24 + 2), 512), sha2(to_string(number * 24 + 3), 512),
+        sha2(to_string(number * 24 + 4), 512), sha2(to_string(number * 24 + 5), 512),
+        sha2(to_string(number * 24 + 6), 512), sha2(to_string(number * 24 + 7), 512),
+        sha2(to_string(number * 24 + 8), 512), sha2(to_string(number * 24 + 9), 512),
+        sha2(to_string(number * 24 + 10), 512), sha2(to_string(number * 24 + 11), 512),
+        sha2(to_string(number * 24 + 12), 512), sha2(to_string(number * 24 + 13), 512),
+        sha2(to_string(number * 24 + 14), 512), sha2(to_string(number * 24 + 15), 512),
+        sha2(to_string(number * 24 + 16), 512), sha2(to_string(number * 24 + 17), 512),
+        sha2(to_string(number * 24 + 18), 512), sha2(to_string(number * 24 + 19), 512),
+        sha2(to_string(number * 24 + 20), 512), sha2(to_string(number * 24 + 21), 512),
+        sha2(to_string(number * 24 + 22), 512), sha2(to_string(number * 24 + 23), 512)
+    )
+FROM numbers_local(6000)
+
+statement ok
+INSERT INTO t_vkr_prune SELECT k + 1, wide_payload FROM t_vkr_prune
+
+statement ok
+INSERT INTO t_vkr_prune SELECT 15000 + floor(k / 3)::BIGINT, wide_payload FROM t_vkr_prune WHERE k % 3 = 0
+
+statement ok
+ALTER TABLE t_vkr_prune SET OPTIONS (row_per_block = 4500)
+
+query T
+EXPLAIN ALTER TABLE t_vkr_prune RECLUSTER FINAL
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_vkr_prune, cluster_key: (k), target_level: 1
+        ├── mode: lineage_vkr
+        ├── execution: distributed (cluster_nodes: 3, active_nodes: 3, vkr_slices: 3)
+        ├── input_blocks: 3, rows: 18000, commit: [removed_segments: 3, retained_blocks: 0]
+        ├── pipeline: [KeyScan -> VkrFilter -> DeadLeadingPageSkip -> StreamingPageGather -> BlockSerialize]
+        ├── features: [index_merge: false, virtual_column: false, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: blocks: 2, source_rows: 12000, key_range: [-inf, split_0)
+        │   ├── node[1]: blocks: 3, source_rows: 18000, key_range: [split_0, split_1)
+        │   └── node[2]: blocks: 3, source_rows: 18000, key_range: [split_1, +inf)
+        └── Exchange
+            ├── output columns: [#k, #wide_payload]
+            ├── exchange type: SliceDispatch(zero_network_shuffle)
+            └── ReclusterRangeSource
+                └── phase_a_blocks: 0 (bypassed)
+
+statement ok
+ALTER TABLE t_vkr_prune RECLUSTER FINAL
+
+query I
+SELECT count() FROM t_vkr_prune
+----
+18000
+
+query I
+SELECT (info:max_depth::INT <= 1)::INT FROM clustering_information('db_dist_range_recluster', 't_vkr_prune')
+----
+1
+
+# 7c. Cross-timezone VKR (`CLUSTER BY (to_yyyymmddhh(ts), id)`): blocks written in `UTC` and
+#     reclustered in `Asia/Shanghai` must NOT prune blocks using write-time UTC min/max stats,
+#     preserving 100% of rows and merged inverted indexes across all VKR `[lo, hi)` slices.
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE t_vkr_tz (
+    ts TIMESTAMP NOT NULL,
+    id BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    wide_payload VARCHAR NOT NULL,
+    INVERTED INDEX idx_tz_doc(doc)
+) CLUSTER BY (to_yyyymmddhh(ts), id) row_per_block = 400 data_page_rows = 97
+
+statement ok
+INSERT INTO t_vkr_tz
+SELECT
+    date_add(second, (number * 90)::INT, '2026-01-01 00:00:00'::TIMESTAMP),
+    number::BIGINT,
+    concat('tz_tok u_', to_string(number % 10)),
+    repeat('U', 1024)
+FROM numbers_local(400)
+
+statement ok
+INSERT INTO t_vkr_tz
+SELECT
+    date_add(second, 18000 + (number * 135)::INT, '2026-01-01 00:00:00'::TIMESTAMP),
+    (400 + number)::BIGINT,
+    concat('tz_tok s_', to_string(number % 10)),
+    repeat('S', 1024)
+FROM numbers_local(400)
+
+statement ok
+ALTER TABLE t_vkr_tz SET OPTIONS (row_per_block = 250)
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query T
+EXPLAIN ALTER TABLE t_vkr_tz RECLUSTER FINAL
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_vkr_tz, cluster_key: (to_yyyymmddhh(ts), id), target_level: 1
+        ├── mode: lineage_vkr
+        ├── execution: distributed (cluster_nodes: 3, active_nodes: 3, vkr_slices: 3)
+        ├── input_blocks: 2, rows: 800, commit: [removed_segments: 2, retained_blocks: 0]
+        ├── pipeline: [KeyScan -> VkrFilter -> DeadLeadingPageSkip -> StreamingPageGather -> StreamingInvertedIndexMerge -> BlockSerialize]
+        ├── features: [index_merge: true, virtual_column: false, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: blocks: 2, source_rows: 800, key_range: [-inf, split_0), index_sources: 2
+        │   ├── node[1]: blocks: 2, source_rows: 800, key_range: [split_0, split_1), index_sources: 2
+        │   └── node[2]: blocks: 2, source_rows: 800, key_range: [split_1, +inf), index_sources: 2
+        └── Exchange
+            ├── output columns: [#ts, #id, #doc, #wide_payload, #to_yyyymmddhh<Timestamp>(t_vkr_tz.ts (#0))]
+            ├── exchange type: SliceDispatch(zero_network_shuffle)
+            └── ReclusterRangeSource
+                └── phase_a_blocks: 0 (bypassed)
+
+statement ok
+ALTER TABLE t_vkr_tz RECLUSTER FINAL
+
+query III
+SELECT count(), sum(id), sum(length(wide_payload)) FROM t_vkr_tz
+----
+800 319600 819200
+
+query I
+SELECT count() FROM t_vkr_tz WHERE MATCH(doc, 'tz_tok')
+----
+800
+
+statement ok
+UNSET timezone
+
+statement ok
+DROP TABLE t_vkr_tz
+
+# 7d. Signed-zero (`-0.0` / `+0.0`) & `NaN` DOUBLE cluster key under VKR: blocks mixing `±0.0`
+#     around split boundaries must preserve 100% of rows without silent VKR boundary drops.
+statement ok
+CREATE TABLE t_vkr_float (
+    k DOUBLE NOT NULL,
+    id BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    INVERTED INDEX idx_float_doc(doc)
+) CLUSTER BY (k) row_per_block = 400
+
+statement ok
+INSERT INTO t_vkr_float
+SELECT
+    CASE
+        WHEN number < 150 THEN -2.0 + number * 0.01
+        WHEN number % 2 = 0 THEN 0.0::DOUBLE
+        ELSE (-0.0)::DOUBLE
+    END,
+    number::BIGINT,
+    'flt_tok'
+FROM numbers_local(400)
+
+statement ok
+INSERT INTO t_vkr_float
+SELECT
+    CASE
+        WHEN number < 250 THEN (if(number % 2 = 0, (-0.0)::DOUBLE, 0.0::DOUBLE))
+        WHEN number < 395 THEN (number - 249) * 0.01
+        ELSE ('NaN'::DOUBLE)
+    END,
+    (400 + number)::BIGINT,
+    'flt_tok'
+FROM numbers_local(400)
+
+statement ok
+ALTER TABLE t_vkr_float SET OPTIONS (row_per_block = 250)
+
+statement ok
+ALTER TABLE t_vkr_float RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(id), count_if(isnan(k)), count_if(k = 0.0) FROM t_vkr_float
+----
+800 319600 5 500
+
+query I
+SELECT count() FROM t_vkr_float WHERE MATCH(doc, 'flt_tok')
+----
+800
+
+statement ok
+DROP TABLE t_vkr_float
+
+# 8. Distributed Phase-A/B In-Memory Bucket Sort + FastZstd pass-through
+#    + Virtual Column sidecar rebuild after ALTER CLUSTER BY, pinned end-to-end via EXPLAIN!
+statement ok
+ALTER TABLE t_vkr_fts CLUSTER BY (-k)
+
+query T
+EXPLAIN ALTER TABLE t_vkr_fts RECLUSTER FINAL
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_vkr_fts, cluster_key: (- k), target_level: 1
+        ├── mode: range_shuffle
+        ├── execution: distributed (cluster_nodes: 3, buckets_per_node: 1, flight_pass_through: fast_zstd)
+        ├── input_blocks: 3 (phase_a: 3, tight_bypass: 0), rows: 800, commit: [removed_segments: 1, retained_blocks: 0]
+        ├── pipeline: [PhaseAChannelBuffer(FastZstd) -> InMemBucketSort -> VirtualColumnSidecar -> BlockSerialize]
+        ├── features: [virtual_column: true, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: buckets: [0..=0], tight_bypass_blocks: 0, tight_rows: 0
+        │   ├── node[1]: buckets: [1..=1], tight_bypass_blocks: 0, tight_rows: 0
+        │   └── node[2]: buckets: [2..=2], tight_bypass_blocks: 0, tight_rows: 0
+        └── Exchange
+            ├── output columns: [#k, #doc, #attrs, #wide_payload, #minus<Int64>(t_vkr_fts.k (#0))]
+            ├── exchange type: RangeShuffle(split_keys: 2, buckets: 3, pass_through: fast_zstd)
+            └── ReclusterRangeSource
+                ├── phase_a_blocks: 3, read_rows: 800
+                └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
+
+statement ok
+ALTER TABLE t_vkr_fts RECLUSTER FINAL
+
+query III
+SELECT count(), sum(k), count_if(wide_payload LIKE 'P%') FROM t_vkr_fts
+----
+800 319600 400
+
+query I
+SELECT count() FROM t_vkr_fts WHERE MATCH(doc, 'shared_token')
+----
+800
+
+# 9. Multi-node Mode 1 (`lineage_components`, 0 sampling, 1-round final) across 3 disjoint key islands,
+#    pinned end-to-end via EXPLAIN!
+statement ok
+CREATE TABLE t_comp_lineage (
+    k BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    wide_payload VARCHAR NOT NULL,
+    INVERTED INDEX idx_comp_doc(doc)
+) CLUSTER BY (k) row_per_block = 200
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    FOR island IN 0 TO 2 DO
+        INSERT INTO t_comp_lineage SELECT :island * 10000 + number * 2, concat('i_', to_string(:island), ' tok'), repeat('C', 1024) FROM numbers_local(200);
+        INSERT INTO t_comp_lineage SELECT :island * 10000 + number * 2 + 1, concat('i_', to_string(:island), ' tok'), repeat('D', 1024) FROM numbers_local(200);
+    END FOR;
+    RETURN 6;
+END;
+$$
+----
+6
+
+query T
+EXPLAIN ALTER TABLE t_comp_lineage RECLUSTER FINAL
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_comp_lineage, cluster_key: (k), target_level: 1
+        ├── mode: lineage_components
+        ├── execution: distributed (cluster_nodes: 3, active_nodes: 3, vkr_slices: 0)
+        ├── input_blocks: 6, rows: 1200, commit: [removed_segments: 6, retained_blocks: 0]
+        ├── pipeline: [KeyScan -> StreamingPageGather -> StreamingInvertedIndexMerge -> BlockSerialize]
+        ├── features: [index_merge: true, virtual_column: false, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: blocks: 2, source_rows: 400, key_range: full_blocks, index_sources: 2
+        │   ├── node[1]: blocks: 2, source_rows: 400, key_range: full_blocks, index_sources: 2
+        │   └── node[2]: blocks: 2, source_rows: 400, key_range: full_blocks, index_sources: 2
+        └── Exchange
+            ├── output columns: [#k, #doc, #wide_payload]
+            ├── exchange type: SliceDispatch(zero_network_shuffle)
+            └── ReclusterRangeSource
+                └── phase_a_blocks: 0 (bypassed)
+
+statement ok
+ALTER TABLE t_comp_lineage RECLUSTER FINAL
+
+query T
+EXPLAIN ALTER TABLE t_comp_lineage RECLUSTER FINAL
+----
+ReclusterNoOp
+
+# 10. Multi-node Mode 2 (`lineage_sharded_premerge`) for > 64 deeply overlapping wide blocks,
+#     pinned end-to-end via EXPLAIN!
+statement ok
+CREATE TABLE t_sharded_lineage (
+    k BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    wide_payload VARCHAR NOT NULL,
+    INVERTED INDEX idx_shard_doc(doc)
+) CLUSTER BY (k) row_per_block = 100
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    FOR b IN 0 TO 71 DO
+        INSERT INTO t_sharded_lineage SELECT number * 100 + :b, concat('b_', to_string(:b), ' tok'), repeat('S', 1024) FROM numbers_local(100);
+    END FOR;
+    RETURN 72;
+END;
+$$
+----
+72
+
+query T
+EXPLAIN ALTER TABLE t_sharded_lineage RECLUSTER
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_sharded_lineage, cluster_key: (k), target_level: 1
+        ├── mode: lineage_sharded_premerge
+        ├── execution: distributed (cluster_nodes: 3, active_nodes: 3, vkr_slices: 0)
+        ├── input_blocks: 72, rows: 7200, commit: [removed_segments: 72, retained_blocks: 0]
+        ├── pipeline: [KeyScan -> StreamingPageGather -> StreamingInvertedIndexMerge -> BlockSerialize]
+        ├── features: [index_merge: true, virtual_column: false, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: blocks: 24, source_rows: 2400, key_range: full_blocks, index_sources: 24
+        │   ├── node[1]: blocks: 24, source_rows: 2400, key_range: full_blocks, index_sources: 24
+        │   └── node[2]: blocks: 24, source_rows: 2400, key_range: full_blocks, index_sources: 24
+        └── Exchange
+            ├── output columns: [#k, #doc, #wide_payload]
+            ├── exchange type: SliceDispatch(zero_network_shuffle)
+            └── ReclusterRangeSource
+                └── phase_a_blocks: 0 (bypassed)
+
+statement ok
+ALTER TABLE t_sharded_lineage RECLUSTER FINAL
+
+query I
+SELECT count() FROM t_sharded_lineage
+----
+7200
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_dist_range_recluster', 't_sharded_lineage')
+----
+1
+
+# 10b. > 64 overlapping non-FTS blocks without wide-page savings select multi-bucket distributed
+#      `range_shuffle` (`buckets_per_node: 4`, `split_keys: 11`, `buckets: 12`) rather than VKR.
+statement ok
+CREATE TABLE t_gt64_non_fts (
+    k BIGINT NOT NULL,
+    wide_payload VARCHAR NOT NULL
+) CLUSTER BY (k) row_per_block = 100
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    FOR b IN 0 TO 71 DO
+        INSERT INTO t_gt64_non_fts SELECT number * 100 + :b, repeat('R', 1024) FROM numbers_local(100);
+    END FOR;
+    RETURN 72;
+END;
+$$
+----
+72
+
+query T
+EXPLAIN ALTER TABLE t_gt64_non_fts RECLUSTER
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_gt64_non_fts, cluster_key: (k), target_level: 1
+        ├── mode: range_shuffle
+        ├── execution: distributed (cluster_nodes: 3, buckets_per_node: 4, flight_pass_through: fast_zstd)
+        ├── input_blocks: 72 (phase_a: 72, tight_bypass: 0), rows: 7200, commit: [removed_segments: 72, retained_blocks: 0]
+        ├── pipeline: [PhaseAChannelBuffer(FastZstd) -> InMemBucketSort -> BlockSerialize]
+        ├── features: [virtual_column: false, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: buckets: [0..=3], tight_bypass_blocks: 0, tight_rows: 0
+        │   ├── node[1]: buckets: [4..=7], tight_bypass_blocks: 0, tight_rows: 0
+        │   └── node[2]: buckets: [8..=11], tight_bypass_blocks: 0, tight_rows: 0
+        └── Exchange
+            ├── output columns: [#k, #wide_payload]
+            ├── exchange type: RangeShuffle(split_keys: 11, buckets: 12, pass_through: fast_zstd)
+            └── ReclusterRangeSource
+                ├── phase_a_blocks: 72, read_rows: 7200
+                └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
+
+statement ok
+DROP TABLE t_gt64_non_fts
+
+# 11. Distributed multi-task Hilbert (`execution: distributed (tasks: 3)`) across 3 partitions,
+#     pinned end-to-end via EXPLAIN!
+statement ok
+CREATE TABLE t_dist_hilbert (
+    p INT NOT NULL,
+    x INT NOT NULL,
+    y INT NOT NULL
+) PARTITION BY (p) CLUSTER BY HILBERT(x, y) row_per_block = 2 recluster_depth = 8
+
+statement ok
+INSERT INTO t_dist_hilbert
+SELECT
+    floor(number / 18)::INT,
+    if(number % 2 = 0, 0, 100),
+    if(number % 2 = 0, 100, 0)
+FROM numbers_local(54)
+
+query T
+EXPLAIN ALTER TABLE t_dist_hilbert RECLUSTER FINAL
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── Recluster
+        ├── table: db_dist_range_recluster.t_dist_hilbert, cluster_key: HILBERT(x, y)
+        ├── mode: hilbert
+        ├── execution: distributed (tasks: 3)
+        ├── input_blocks: 27, rows: 54, commit: [removed_segments: 3, retained_blocks: 0]
+        ├── pipeline: [ParquetRead -> HilbertKeyEncode -> HilbertSort -> BlockSerialize]
+        ├── features: [virtual_column: false, ttl_filter: false]
+        └── node tasks
+            ├── task[0]: blocks: 9, rows: 18, target_level: 1
+            ├── task[1]: blocks: 9, rows: 18, target_level: 1
+            └── task[2]: blocks: 9, rows: 18, target_level: 1
+
+statement ok
+ALTER TABLE t_dist_hilbert RECLUSTER FINAL
+
+query T
+EXPLAIN ALTER TABLE t_dist_hilbert RECLUSTER FINAL
+----
+ReclusterNoOp
+
+statement ok
+UNSET enable_compact_after_write
 
 statement ok
 UNSET max_threads

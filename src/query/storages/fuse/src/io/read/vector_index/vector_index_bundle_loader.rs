@@ -109,22 +109,6 @@ pub async fn load_bundle_footer(
     Ok(footer)
 }
 
-/// The cached bytes a storage read within a full read of a component may span: one request
-/// costs about as much as reading a few MiB from object storage.
-const FULL_READ_MAX_GAP: u64 = 4 << 20;
-
-/// Read settings for the pages of a whole component of `length` bytes. The pages missing
-/// from the disk cache are merged like a read of the whole component: not limited to
-/// `max_range_size`, which a single page may reach, and across up to `FULL_READ_MAX_GAP`
-/// bytes of cached pages.
-pub fn full_read_settings(settings: &ReadSettings, length: u64) -> ReadSettings {
-    ReadSettings {
-        max_gap_size: settings.max_gap_size.max(FULL_READ_MAX_GAP),
-        max_range_size: settings.max_range_size.max(length),
-        ..*settings
-    }
-}
-
 /// The caches a bundle read goes through: the disk cache of object bytes, as `kind` with
 /// `disk`, and the memory cache of decoded bytes, if any.
 pub struct BundleReadCache {

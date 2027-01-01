@@ -23,9 +23,11 @@ use databend_common_catalog::table::TableStatistics;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
 use databend_common_expression::stat_distribution::StatCardinality;
 use databend_common_expression::types::DataType;
 use databend_common_statistics::Histogram;
+use databend_common_statistics::StatCount;
 use databend_storages_common_table_meta::meta::ColumnCountMinSketch;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::table::ChangeType;
@@ -68,6 +70,13 @@ pub struct ScanColumnStatistics {
     /// Domain unit for lazy synthesis; Datum no longer carries the logical type.
     /// Sampled histograms do not use this construction input.
     pub histogram_spacing_unit: f64,
+    /// The exact sum of the non-NULL values of the column over all the rows of
+    /// the table, typed as `sum` returns it without the Nullable wrapper. Only a
+    /// scan that reads every row, unfiltered, may use it.
+    pub sum: Option<Scalar>,
+    /// Whether `basic` may count fewer NULLs than the column has, so that its null count is
+    /// only a lower bound, as for a field of a nullable tuple (`collect_statistics.rs`).
+    pub null_count_lower_bound: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,6 +93,7 @@ pub struct Statistics {
     /// `ColumnStatisticsProvider::approx_top_n`.
     pub approx_top_n: HashMap<Symbol, (ColumnTopN, u64)>,
     pub column_data_types: HashMap<Symbol, DataType>,
+    pub virtual_columns: ColumnSet,
     pub total_table_columns: usize,
 }
 
@@ -179,6 +189,12 @@ impl Scan {
             .filter(|(col, _)| columns.contains(*col))
             .map(|(col, data_type)| (*col, data_type.clone()))
             .collect();
+        let virtual_columns = self
+            .statistics
+            .virtual_columns
+            .intersection(&columns)
+            .copied()
+            .collect();
 
         Scan {
             table_index: self.table_index,
@@ -195,6 +211,7 @@ impl Scan {
                 count_min_sketch,
                 approx_top_n,
                 column_data_types,
+                virtual_columns,
                 total_table_columns: self.statistics.total_table_columns,
             }),
             prewhere,
@@ -374,11 +391,20 @@ impl Operator for Scan {
             }
             if let Some(scan_col_stat) = v {
                 let histogram = self.statistics.histograms.get(k).cloned().flatten();
-                if let Ok(Some(column_stat)) = scan_col_stat.basic.to_column_stat(
+                if let Ok(Some(mut column_stat)) = scan_col_stat.basic.to_column_stat(
                     num_rows,
                     histogram,
                     scan_col_stat.histogram_spacing_unit,
                 ) {
+                    // A count of NULLs in every row is exact even as a lower bound.
+                    if scan_col_stat.null_count_lower_bound
+                        && let StatCount::Exact(null_count) = column_stat.null_count()
+                        && num_rows != Some(null_count)
+                    {
+                        let upper =
+                            num_rows.map_or(f64::INFINITY, |rows| rows.max(null_count) as f64);
+                        column_stat.set_null_count(StatCount::estimate(null_count as f64, upper));
+                    }
                     column_stats.insert(*k, column_stat);
                 }
             }
@@ -532,6 +558,8 @@ mod tests {
                             histogram_spacing_unit: Statistics::histogram_spacing_unit(
                                 &DataType::Timestamp,
                             ),
+                            sum: None,
+                            null_count_lower_bound: false,
                         }),
                     ),
                     (
@@ -541,6 +569,8 @@ mod tests {
                             histogram_spacing_unit: Statistics::histogram_spacing_unit(
                                 &DataType::TimestampTz.wrap_nullable(),
                             ),
+                            sum: None,
+                            null_count_lower_bound: false,
                         }),
                     ),
                     (Symbol::new(3), None),
@@ -698,6 +728,8 @@ mod tests {
                     Some(ScanColumnStatistics {
                         basic,
                         histogram_spacing_unit: 1.0,
+                        sum: None,
+                        null_count_lower_bound: false,
                     }),
                 )]
                 .into_iter()

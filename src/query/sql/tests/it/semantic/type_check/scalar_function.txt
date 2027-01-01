@@ -153,7 +153,7 @@ code: 1065
 message: no function matches signature `try_to_boolean(Boolean NULL)`, you might need to add explicit type casts.
 
 candidate functions:
-  try_to_boolean(Variant) :: Boolean NULL       : unable to unify `Boolean NULL` with `Variant`
-  try_to_boolean(Variant NULL) :: Boolean NULL  : unable to unify `Boolean` with `Variant`
-  try_to_boolean(String) :: Boolean NULL        : unable to unify `Boolean NULL` with `String`
+  try_to_boolean(Variant) :: Boolean NULL
+  try_to_boolean(Variant NULL) :: Boolean NULL
+  try_to_boolean(String) :: Boolean NULL
 ... and 21 more

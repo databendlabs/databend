@@ -24,7 +24,6 @@ use bitvec::prelude::BitVec;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use parking_lot::Mutex;
-use parking_lot::MutexGuard;
 use parking_lot::RwLock;
 use rand::Rng;
 use rand::distributions::Uniform;
@@ -35,7 +34,6 @@ use crate::hnsw_index::common::fixed_length_priority_queue::FixedLengthPriorityQ
 use crate::hnsw_index::common::types::PointOffsetType;
 use crate::hnsw_index::common::types::ScoredPointOffset;
 use crate::hnsw_index::entry_points::EntryPoints;
-use crate::hnsw_index::graph_layers::GraphLayers;
 use crate::hnsw_index::graph_layers::GraphLayersBase;
 use crate::hnsw_index::graph_links::GraphLinksSerializer;
 use crate::hnsw_index::links_container::ItemsBuffer;
@@ -109,11 +107,6 @@ impl GraphLayersBase for GraphLayersBuilder {
 }
 
 impl GraphLayersBuilder {
-    #[allow(dead_code)]
-    pub fn get_entry_points(&self) -> MutexGuard<'_, EntryPoints> {
-        self.entry_points.lock()
-    }
-
     pub fn into_graph_data(self, format: GraphLinksFormat) -> Result<(Vec<u8>, Vec<u8>)> {
         let serializer =
             Self::links_layers_to_serializer(self.links_layers, format, self.m, self.m0);
@@ -134,18 +127,6 @@ impl GraphLayersBuilder {
             })?;
 
         Ok((links_buf, data_buf))
-    }
-
-    #[allow(dead_code)]
-    pub fn into_graph_layers_ram(self, format: GraphLinksFormat) -> GraphLayers {
-        GraphLayers {
-            m: self.m,
-            m0: self.m0,
-            links: Self::links_layers_to_serializer(self.links_layers, format, self.m, self.m0)
-                .to_graph_links_ram(),
-            entry_points: self.entry_points.into_inner(),
-            visited_pool: self.visited_pool,
-        }
     }
 
     fn links_layers_to_serializer(
@@ -213,44 +194,6 @@ impl GraphLayersBuilder {
             use_heuristic,
             true,
         )
-    }
-
-    #[allow(dead_code)]
-    pub fn merge_from_other(&mut self, other: GraphLayersBuilder) {
-        self.max_level = AtomicUsize::new(max(
-            self.max_level.load(std::sync::atomic::Ordering::Relaxed),
-            other.max_level.load(std::sync::atomic::Ordering::Relaxed),
-        ));
-        let mut visited_list = self.visited_pool.get(self.num_points());
-        if other.links_layers.len() > self.links_layers.len() {
-            self.links_layers
-                .resize_with(other.links_layers.len(), Vec::new);
-        }
-        for (point_id, layers) in other.links_layers.into_iter().enumerate() {
-            let current_layers = &mut self.links_layers[point_id];
-            for (level, other_links) in layers.into_iter().enumerate() {
-                if current_layers.len() <= level {
-                    current_layers.push(other_links);
-                } else {
-                    let other_links = other_links.into_inner();
-                    visited_list.next_iteration();
-                    let mut current_links = current_layers[level].write();
-                    current_links.iter().for_each(|x| {
-                        visited_list.check_and_update_visited(x);
-                    });
-                    for other_link in other_links
-                        .into_vec()
-                        .into_iter()
-                        .filter(|x| !visited_list.check_and_update_visited(*x))
-                    {
-                        current_links.push(other_link);
-                    }
-                }
-            }
-        }
-        self.entry_points
-            .lock()
-            .merge_from_other(other.entry_points.into_inner());
     }
 
     fn num_points(&self) -> usize {
@@ -356,25 +299,6 @@ impl GraphLayersBuilder {
             });
     }
 
-    /// Add a new point using pre-existing links.
-    /// Mutually exclusive with [`Self::link_new_point`].
-    #[allow(dead_code)]
-    pub fn add_new_point(&self, point_id: PointOffsetType, levels: Vec<Vec<PointOffsetType>>) {
-        let level = self.get_point_level(point_id);
-        debug_assert_eq!(levels.len(), level + 1);
-
-        for (level, neighbours) in levels.iter().enumerate() {
-            let mut links = self.links_layers[point_id as usize][level].write();
-            links.fill_from(neighbours.iter().copied());
-        }
-
-        let was_ready = self.ready_list.write().replace(point_id as usize, true);
-        debug_assert!(!was_ready);
-        self.entry_points
-            .lock()
-            .new_point(point_id, level, |_| true);
-    }
-
     /// Link a new point on a specific level.
     /// Returns an entry point for the level below.
     fn link_new_point_on_level(
@@ -458,30 +382,6 @@ impl GraphLayersBuilder {
                 let mut links = self.links_layers[nearest_point.idx as usize][curr_level].write();
                 links.connect(point_id, nearest_point.idx, level_m, scorer);
             }
-        }
-    }
-
-    /// This function returns average number of links per node in HNSW graph
-    /// on specified level.
-    ///
-    /// Useful for:
-    /// - estimating memory consumption
-    /// - percolation threshold estimation
-    /// - debugging
-    #[allow(dead_code)]
-    pub fn get_average_connectivity_on_level(&self, level: usize) -> f32 {
-        let mut sum = 0;
-        let mut count = 0;
-        for links in self.links_layers.iter() {
-            if links.len() > level {
-                sum += links[level].read().links().len();
-                count += 1;
-            }
-        }
-        if count == 0 {
-            0.0
-        } else {
-            sum as f32 / count as f32
         }
     }
 }

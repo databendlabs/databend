@@ -40,7 +40,9 @@ use crate::ScalarExpr;
 use crate::Symbol;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::VisitAction;
 use crate::plans::AdaptiveTopKCountInfo;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
@@ -73,27 +75,8 @@ impl HeavyHitterAggregateOptimizer {
         Self { opt_ctx, force }
     }
 
-    pub fn optimize_sync(&self, s_expr: SExpr) -> Result<SExpr> {
-        self.rewrite(&s_expr)
-    }
-
-    #[recursive::recursive]
-    fn rewrite(&self, s_expr: &SExpr) -> Result<SExpr> {
-        if let Some(rewritten) = self.try_rewrite(s_expr)? {
-            return Ok(rewritten);
-        }
-        let children = s_expr
-            .children()
-            .map(|child| Ok(Arc::new(self.rewrite(child)?)))
-            .collect::<Result<Vec<_>>>()?;
-        if children
-            .iter()
-            .zip(s_expr.children())
-            .all(|(new, old)| new.as_ref() == old)
-        {
-            return Ok(s_expr.clone());
-        }
-        Ok(s_expr.replace_children(children))
+    pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
     }
 
     /// Rewrites `s_expr` if it is a matching `TopN`, or a `Sort` with a limit.
@@ -228,6 +211,15 @@ impl HeavyHitterAggregateOptimizer {
             return Ok(likely);
         }
         Ok(groups.is_none_or(|groups| groups / rows <= MAX_GROUPS_PER_ROW))
+    }
+}
+
+impl ExprVisitor for HeavyHitterAggregateOptimizer {
+    fn visit(&mut self, s_expr: &SExpr) -> Result<VisitAction> {
+        Ok(match self.try_rewrite(s_expr)? {
+            Some(rewritten) => VisitAction::Replace(rewritten),
+            None => VisitAction::Continue,
+        })
     }
 }
 

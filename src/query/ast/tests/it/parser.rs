@@ -738,7 +738,7 @@ SELECT * from s;"#,
         r#"CREATE STAGE IF NOT EXISTS test_stage url='azblob://load/files/' connection=(account_name='1a2b3c' account_key='4x5y6z') file_format=(type = CSV compression = GZIP record_delimiter=',')"#,
         r#"CREATE OR REPLACE STAGE test_stage url='azblob://load/files/' connection=(account_name='1a2b3c' account_key='4x5y6z') file_format=(type = CSV compression = GZIP record_delimiter=',')"#,
         r#"ALTER STAGE my_stage SET FILE_FORMAT = (TYPE = CSV)"#,
-        r#"ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 'fs:///tmp/'"#,
+        r#"ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 's3://bucket/tmp/'"#,
         r#"ALTER STAGE my_stage UNSET COMMENT, FILE_FORMAT"#,
         r#"DROP STAGE abc"#,
         r#"DROP STAGE ~"#,
@@ -754,6 +754,14 @@ SELECT * from s;"#,
         r#"drop role if exists 'test'"#,
         r#"OPTIMIZE TABLE catalog.db.t COMPACT SEGMENT LIMIT 10;"#,
         r#"OPTIMIZE TABLE t COMPACT LIMIT 10;"#,
+        r#"OPTIMIZE TABLE t;"#,
+        r#"OPTIMIZE TABLE db.t REFRESH WHERE c1 > 0 LIMIT 10, COMPACT SEGMENT LIMIT 2, RECLUSTER FINAL WHERE c1 IN (1, 2) LIMIT 3;"#,
+        r#"OPTIMIZE TABLE t REFRESH INDEX;"#,
+        r#"OPTIMIZE TABLE t REFRESH INDEX (idx1, idx2);"#,
+        r#"OPTIMIZE TABLE t REFRESH STORED COLUMN (s1) WHERE c1 > 0;"#,
+        r#"OPTIMIZE TABLE t REFRESH VIRTUAL COLUMN OVERWRITE LIMIT 1;"#,
+        r#"OPTIMIZE TABLES REFRESH;"#,
+        r#"OPTIMIZE TABLES FROM catalog.db REFRESH LIMIT 10;"#,
         r#"OPTIMIZE TABLE t PURGE;"#,
         r#"OPTIMIZE TABLE db.t PURGE;"#,
         r#"ALTER TABLE t CLUSTER BY(c1);"#,
@@ -833,10 +841,6 @@ SELECT * from s;"#,
         r#"VACUUM DROPPED OBJECTS FROM db;"#,
         r#"VACUUM TEMPORARY FILES RETAIN 7 DAYS LIMIT 10;"#,
         r#"ATTACH TABLE db.attached (c1, c2) 's3://testbucket/data/' CONNECTION=(aws_key_id='minioadmin' aws_secret_key='minioadmin' endpoint_url='http://127.0.0.1:9900');"#,
-        r#"CREATE DICTIONARY IF NOT EXISTS db.dict1 (id int, name string) PRIMARY KEY id SOURCE(mysql(host='127.0.0.1' port='3306')) COMMENT 'test dictionary';"#,
-        r#"SHOW CREATE DICTIONARY db.dict1;"#,
-        r#"DROP DICTIONARY IF EXISTS db.dict1;"#,
-        r#"RENAME DICTIONARY IF EXISTS db.dict1 TO db.dict2;"#,
         r#"REFRESH INVERTED INDEX idx2 ON db.t LIMIT 5;"#,
         r#"REFRESH VIRTUAL COLUMN FOR db.t WHERE c1 > 0 LIMIT 5 OVERWRITE;"#,
         r#"REFRESH LINEAGE FOR ALL VIEWS;"#,
@@ -1139,7 +1143,7 @@ SELECT * from s;"#,
         "#,
         r#"
             COPY INTO mytable
-                FROM 'fs:///path/to/data.csv'
+                FROM 's3://bucket/path/to/data.csv'
                 FILE_FORMAT = (
                     type = CSV
                     field_delimiter = ','
@@ -1405,7 +1409,6 @@ SELECT * from s;"#,
         r#"SHOW CONNECTIONS;"#,
         r#"SHOW LOCKS IN ACCOUNT"#,
         r#"SHOW STATISTICS FROM TABLE test_db.test"#,
-        r#"SHOW DICTIONARIES FROM db LIKE 'dict%'"#,
         r#"DROP INVERTED INDEX IF EXISTS idx2 ON test_db.test"#,
         r#"SHOW VIRTUAL COLUMNS FROM test FROM test_db LIKE 'v%'"#,
         // pipes
@@ -1514,15 +1517,6 @@ SELECT * from s;"#,
             )
             select * from abc;
         "#,
-        // dictionary
-        r#"CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-            (
-                user_name String,
-                age Int16
-            )
-            PRIMARY KEY username
-            SOURCE (mysql(host='localhost' username='root' password='1234'))
-            COMMENT 'This is a comment';"#,
         // Stored Procedure
         r#"describe PROCEDURE p1()"#,
         r#"describe PROCEDURE p1(string, timestamp)"#,
@@ -1745,20 +1739,6 @@ fn test_statement_error() {
         r#"drop table IDENTIFIER(a)"#,
         r#"drop table IDENTIFIER(:a)"#,
         r#"SHOW GRANTS ON task t1;"#,
-        // dictionary
-        r#"CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-            (
-                user_name String,
-                age Int16
-            );"#,
-        r#"CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-        (
-            user_name tuple(),
-            age Int16
-        )
-        PRIMARY KEY username
-        SOURCE ()
-        COMMENT 'This is a comment';"#,
         // Stored Procedure
         r#"desc procedure p1"#,
         r#"desc procedure p1(array, c int)"#,
@@ -1829,6 +1809,27 @@ fn test_removed_syntax() {
         assert!(
             parse_sql(&tokens, Dialect::PostgreSQL).is_err(),
             "removed syntax should fail to parse: {case}"
+        );
+    }
+}
+
+#[test]
+fn test_invalid_optimize_syntax() {
+    let cases = [
+        "OPTIMIZE TABLE t PURGE, REFRESH",
+        "OPTIMIZE TABLE t LIMIT 10",
+        "OPTIMIZE TABLE t COMPACT,",
+        "OPTIMIZE TABLE t REFRESH INDEX ()",
+        "OPTIMIZE TABLES",
+        "OPTIMIZE TABLES COMPACT",
+        "OPTIMIZE TABLES FROM db RECLUSTER",
+    ];
+
+    for case in cases {
+        let tokens = tokenize_sql(case).unwrap();
+        assert!(
+            parse_sql(&tokens, Dialect::PostgreSQL).is_err(),
+            "should fail to parse: {case}"
         );
     }
 }
@@ -1917,11 +1918,15 @@ fn test_stage_local_filesystem_uri_errors() {
     let cases = [
         (
             "create stage mystage url='/test/load/'",
-            "local filesystem paths must use fs:///path/ instead of /path/",
+            "local filesystem locations are not supported",
         ),
         (
             "create stage mystage url='file:///tmp/00_0002/'",
-            "local filesystem paths must use fs:///path/ instead of file:///path/",
+            "local filesystem locations are not supported",
+        ),
+        (
+            "create stage mystage url='fs:///tmp/00_0002/'",
+            "local filesystem locations are not supported",
         ),
         (
             "create stage mystage url='s3://bucket:abc/path/'",
@@ -2095,7 +2100,7 @@ fn test_reserved_error() {
     let mut mint = Mint::new("tests/it/testdata");
     let file = &mut mint.new_goldenfile("reserved-error.txt").unwrap();
     let cases = &[r#"CREATE OR
-            REPLACE FUNCTION ai_list_files (data_stage STAGE_LOCATION, l INT) RETURNS TABLE (
+            REPLACE FUNCTION list_files (file_url VARCHAR, l INT) RETURNS TABLE (
             stage VARCHAR,
             relative_path VARCHAR,
             path VARCHAR,
@@ -2105,7 +2110,7 @@ fn test_reserved_error() {
             content_type VARCHAR,
             etag VARCHAR,
             truncated BOOLEAN
-           ) LANGUAGE python HANDLER='ai_list_files' address='https://api.bendml.com'"#];
+           ) LANGUAGE python HANDLER='list_files' address='https://example.com'"#];
 
     for case in cases {
         run_parser(file, statement_body, case);
@@ -2717,5 +2722,84 @@ fn test_unicode_ident_tokenize() {
     for input in err_cases {
         let result: std::result::Result<Vec<_>, _> = Tokenizer::new(input).collect();
         assert!(result.is_err(), "expected error for input: {input}");
+    }
+}
+
+#[test]
+fn test_snowflake_type_names() {
+    let cases = [
+        ("DECIMAL", "Decimal(38, 0)"),
+        ("NUMERIC", "Decimal(38, 0)"),
+        ("NUMBER", "Decimal(38, 0)"),
+        ("DEC", "Decimal(38, 0)"),
+        ("NUMBER(10, 2)", "Decimal(10, 2)"),
+        ("NUMERIC(10, 2)", "Decimal(10, 2)"),
+        ("DEC(10)", "Decimal(10, 0)"),
+        ("BYTEINT", "Int8"),
+        ("FLOAT4", "Float32"),
+        ("FLOAT8", "Float64"),
+        ("DOUBLE PRECISION", "Float64"),
+        ("NCHAR(10)", "STRING"),
+        ("NVARCHAR(10)", "STRING"),
+        ("NVARCHAR2(10)", "STRING"),
+        ("CHAR VARYING(10)", "STRING"),
+        ("CHARACTER VARYING", "STRING"),
+        ("TIMESTAMP_LTZ", "TIMESTAMP"),
+        ("TIMESTAMP_LTZ(3)", "TIMESTAMP"),
+        ("ARRAY", "VARIANT"),
+        ("OBJECT", "VARIANT"),
+        ("ARRAY(INT)", "ARRAY(Int32)"),
+        ("OBJECT(a INT, b VARCHAR)", "TUPLE(a Int32, b STRING)"),
+        ("VECTOR(FLOAT, 3)", "VECTOR(3)"),
+        ("NUMBER NOT NULL", "Decimal(38, 0) NOT NULL"),
+    ];
+    for (sql, expected) in cases {
+        let sql = format!("CAST(c AS {sql})");
+        let tokens = tokenize_sql(&sql).unwrap();
+        let Expr::Cast { target_type, .. } = parse_expr(&tokens, Dialect::PostgreSQL).unwrap()
+        else {
+            panic!("expected a cast: {sql}");
+        };
+        assert_eq!(target_type.to_string(), expected, "{sql}");
+    }
+
+    // Keywords added for the type names stay usable as identifiers.
+    let tokens = tokenize_sql("number + dec + object + byteint").unwrap();
+    parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
+}
+
+#[test]
+fn test_snowflake_copy_options() {
+    let cases = [
+        (
+            r#"COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '"' EMPTY_FIELD_AS_NULL = FALSE NULL_IF = ('NULL')) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"#,
+            &[
+                r#"FILE_FORMAT = (empty_field_as = STRING, null_if = ('NULL'), quote = '"', type = CSV)"#,
+                "COLUMN_MATCH_MODE = CASE_INSENSITIVE",
+            ][..],
+        ),
+        (
+            r#"COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = NONE EMPTY_FIELD_AS_NULL = TRUE) MATCH_BY_COLUMN_NAME = NONE"#,
+            &[
+                "FILE_FORMAT = (empty_field_as = NULL, quote = NONE, type = CSV)",
+                "COLUMN_MATCH_MODE = POSITION",
+            ][..],
+        ),
+        (
+            r#"COPY INTO @s FROM t HEADER = TRUE FILE_FORMAT = (TYPE = CSV)"#,
+            &["FILE_FORMAT = (output_header = true, type = CSV)"][..],
+        ),
+        (
+            r#"COPY INTO @s FROM t FILE_FORMAT = (TYPE = CSV OUTPUT_HEADER = FALSE) HEADER = TRUE"#,
+            &["FILE_FORMAT = (output_header = false, type = CSV)"][..],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let tokens = tokenize_sql(sql).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        let stmt = stmt.to_string();
+        for fragment in expected {
+            assert!(stmt.contains(fragment), "{sql}\n=> {stmt}");
+        }
     }
 }

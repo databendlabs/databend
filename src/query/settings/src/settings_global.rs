@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_config::GlobalConfig;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserSetting;
 use databend_common_meta_app::principal::UserSettingValue;
@@ -54,6 +55,21 @@ impl Settings {
     pub async fn set_global_setting(&self, k: String, v: String) -> Result<()> {
         DefaultSettings::check_setting_scope(&k, SettingScope::Global)?;
         let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
+        // A global 0 would let every abandoned HTTP query of the tenant run to completion.
+        if key == "http_handler_result_timeout_secs" && value == UserSettingValue::UInt64(0) {
+            return Err(ErrorCode::WrongValueForVariable(
+                "http_handler_result_timeout_secs = 0 is only allowed for a session or a query, not globally",
+            ));
+        }
+        // A fraction is stored as a string. Older nodes read the global value of an
+        // integer setting with `parse::<u64>` and fail to start sessions on it.
+        if let UserSettingValue::String(fraction) = &value
+            && DefaultSettings::has_float_range(&key)
+        {
+            return Err(ErrorCode::WrongValueForVariable(format!(
+                "{key} = {fraction}: a fractional value is only allowed for a session or a query, not globally"
+            )));
+        }
         // A session or config value of `key` still takes precedence in this session.
         self.apply_change(key.clone(), ChangeValue {
             value: value.clone(),
@@ -148,15 +164,39 @@ impl Settings {
                         );
                         continue;
                     }
-                    match &default_setting_value.value {
-                        UserSettingValue::UInt64(_) => ChangeValue {
+                    // A value this version cannot read, such as one a newer version
+                    // wrote, is skipped rather than failing every session.
+                    let value = if DefaultSettings::has_float_range(&name) {
+                        DefaultSettings::convert_value(name.clone(), val.clone())
+                            .map(|(_, value)| value)
+                    } else {
+                        match &default_setting_value.value {
+                            UserSettingValue::UInt64(_) => val
+                                .parse::<u64>()
+                                .map(UserSettingValue::UInt64)
+                                .map_err(ErrorCode::from),
+                            UserSettingValue::String(_) => {
+                                Ok(UserSettingValue::String(val.clone()))
+                            }
+                        }
+                    };
+                    match value {
+                        Ok(value) => ChangeValue {
                             level: ScopeLevel::Global,
-                            value: UserSettingValue::UInt64(val.parse::<u64>()?),
+                            value,
                         },
-                        UserSettingValue::String(_) => ChangeValue {
-                            level: ScopeLevel::Global,
-                            value: UserSettingValue::String(val),
-                        },
+                        Err(cause) => {
+                            warn!(
+                                "[SETTINGS] Ignoring invalid global setting: {} = {} ({})",
+                                name,
+                                val,
+                                cause.message()
+                            );
+                            // An earlier global value it replaces is gone too.
+                            self.changes
+                                .remove_if(&name, |_, change| change.level == ScopeLevel::Global);
+                            continue;
+                        }
                     }
                 }
             };

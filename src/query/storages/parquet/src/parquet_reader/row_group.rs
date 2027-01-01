@@ -18,13 +18,13 @@ use std::sync::Arc;
 
 use bytes::Buf;
 use bytes::Bytes;
-use databend_common_base::rangemap::RangeMerger;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_storages_common_cache::CacheFill;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::kinds::column;
+use databend_storages_common_io::ReadSettings as IoReadSettings;
 use opendal::Operator;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::RowGroups;
@@ -103,24 +103,24 @@ impl ChunkReader for ColumnChunkData {
 ///
 /// It's inspired by `InMemoryRowGroup` in apache `parquet` crate,
 /// but it is a private struct. Therefore, we copied the main codes here and did some optimizations.
-pub struct InMemoryRowGroup<'a> {
-    location: &'a str,
+pub struct InMemoryRowGroup {
+    location: String,
     op: Operator,
 
-    core: RowGroupCore<&'a RowGroupMetaData>,
+    core: RowGroupCore<RowGroupMetaData>,
     read_settings: ReadSettings,
 }
 
-impl<'a> InMemoryRowGroup<'a> {
+impl InMemoryRowGroup {
     pub fn new(
-        location: &'a str,
+        location: &str,
         op: Operator,
-        rg: &'a RowGroupMetaData,
+        rg: RowGroupMetaData,
         page_locations: Option<Vec<Vec<PageLocation>>>,
         read_settings: ReadSettings,
     ) -> Self {
         Self {
-            location,
+            location: location.to_string(),
             op,
             core: RowGroupCore::new(rg, page_locations),
             read_settings,
@@ -142,7 +142,7 @@ impl<'a> InMemoryRowGroup<'a> {
         self.core
             .async_fetch(projection, selection, async |ranges| {
                 let (chunk, _) =
-                    get_ranges(ranges, &self.read_settings, self.location, &self.op).await?;
+                    get_ranges(ranges, &self.read_settings, &self.location, &self.op).await?;
                 Ok(chunk)
             })
             .await
@@ -155,31 +155,73 @@ pub async fn get_ranges(
     location: &str,
     op: &Operator,
 ) -> Result<(Vec<Bytes>, bool)> {
-    let range_merger = RangeMerger::from_iter_with_whole_read(
-        ranges.iter().cloned(),
-        read_settings.max_gap_size,
-        read_settings.max_range_size,
-        read_settings.parquet_fast_read_bytes,
-    );
-    let merged_ranges = range_merger.ranges();
-    let merged = merged_ranges.len() < ranges.len();
+    if ranges.is_empty() {
+        return Ok((Vec::new(), false));
+    }
 
-    let chunks = cached_range_read(op, location, merged_ranges, read_settings.enable_cache).await?;
+    let mut units = Vec::with_capacity(ranges.len());
+    let mut min_start = u64::MAX;
+    let mut max_end = 0u64;
+    for (idx, range) in ranges.iter().enumerate() {
+        if !range.is_empty() {
+            let id = u32::try_from(idx)
+                .map_err(|_| ErrorCode::Internal("parquet range count exceeds u32::MAX"))?;
+            min_start = min_start.min(range.start);
+            max_end = max_end.max(range.end);
+            units.push((id, range.clone()));
+        }
+    }
 
-    Ok((
-        ranges
-            .iter()
-            .cloned()
-            .map(|raw_range| {
-                let range = range_merger.get(raw_range.clone()).unwrap().1;
-                let chunk = chunks.get(&range).unwrap();
-                let start = (raw_range.start - range.start) as usize;
-                let end = (raw_range.end - range.start) as usize;
-                chunk.clone().slice(start..end)
-            })
-            .collect(),
-        merged,
-    ))
+    if units.is_empty() {
+        return Ok((vec![Bytes::new(); ranges.len()], false));
+    }
+
+    let span = max_end.saturating_sub(min_start);
+    let io_settings = if span <= read_settings.parquet_fast_read_bytes {
+        IoReadSettings {
+            max_gap_size: read_settings.max_gap_size.max(span),
+            max_range_size: read_settings.max_range_size.max(span),
+            parquet_fast_read_bytes: read_settings.parquet_fast_read_bytes,
+        }
+    } else {
+        IoReadSettings {
+            max_gap_size: read_settings.max_gap_size,
+            max_range_size: read_settings.max_range_size,
+            parquet_fast_read_bytes: read_settings.parquet_fast_read_bytes,
+        }
+    };
+
+    // `enable_cache` is off for stage tables, COPY included, and spill files: they stay off
+    // the disk cache so rewritten stage objects are never served stale. Iceberg, Hive, and
+    // result cache reads turn it on and cache per column/page unit.
+    let fill = if read_settings.enable_cache {
+        CacheFill::ReadWrite
+    } else {
+        CacheFill::Bypass
+    };
+    let storage = DiskCachedStorage::new(op.clone());
+    let read = storage
+        .read_units(
+            CacheKind::of::<column::Data>(),
+            location,
+            &units,
+            fill,
+            &io_settings,
+        )
+        .await?;
+
+    let merged = read.fetched.owner_memory.chunks.len() + read.cached.len() < units.len();
+    let mut result = vec![Bytes::new(); ranges.len()];
+    for (id, _) in &units {
+        let data = read.unit(*id).ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "parquet range unit {id} of {location} was not read"
+            ))
+        })?;
+        result[*id as usize] = data;
+    }
+
+    Ok((result, merged))
 }
 
 pub struct RowGroupCore<T> {
@@ -427,18 +469,6 @@ impl AsMetaRef for Arc<RowGroupMetaData> {
     }
 }
 
-/// Takes a function and spawns it to a tokio blocking pool if available
-pub async fn maybe_spawn_blocking<F, T>(f: F) -> Result<T>
-where
-    F: FnOnce() -> Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    match databend_common_base::runtime::try_spawn_blocking(f) {
-        Ok(handler) => handler.await.map_err(ErrorCode::from_std_error)?,
-        Err(f) => f(),
-    }
-}
-
 /// Implements [`PageIterator`] for a single column chunk, yielding a single [`PageReader`]
 ///
 /// It is a private struct in apache `parquet` crate, so we just copied it here.
@@ -456,7 +486,7 @@ impl Iterator for ColumnChunkIterator {
 
 impl PageIterator for ColumnChunkIterator {}
 
-impl RowGroups for InMemoryRowGroup<'_> {
+impl RowGroups for InMemoryRowGroup {
     fn num_rows(&self) -> usize {
         self.core.num_rows()
     }
@@ -502,9 +532,6 @@ pub async fn cached_range_read(
     } else {
         CacheFill::Bypass
     };
-    // The units are the merged ranges, not column chunks: the same column read under another
-    // projection is another entry. Known limitation; caching per column chunk needs the reader
-    // to keep the chunk ranges through the merge.
     let storage = DiskCachedStorage::new(op.clone());
     storage
         .read_ranges(
@@ -590,7 +617,7 @@ mod test {
         let meta = RowGroupMetaData::builder(descr.into()).build().unwrap();
 
         // for gap=0;
-        let gap0 = InMemoryRowGroup::new(path, op.clone(), &meta, None, ReadSettings {
+        let gap0 = InMemoryRowGroup::new(path, op.clone(), meta.clone(), None, ReadSettings {
             max_gap_size: 0,
             max_range_size: 0,
             parquet_fast_read_bytes: 1,
@@ -598,7 +625,7 @@ mod test {
         });
 
         // for gap=10
-        let gap10 = InMemoryRowGroup::new(path, op, &meta, None, ReadSettings {
+        let gap10 = InMemoryRowGroup::new(path, op, meta, None, ReadSettings {
             max_gap_size: 10,
             max_range_size: 200,
             parquet_fast_read_bytes: 1,
@@ -608,7 +635,7 @@ mod test {
         let (gap0_chunks, gap0_merged) = get_ranges(
             ranges.as_ref(),
             &gap0.read_settings,
-            gap0.location,
+            &gap0.location,
             &gap0.op,
         )
         .await
@@ -617,7 +644,7 @@ mod test {
         let (gap10_chunks, gap10_merged) = get_ranges(
             ranges.as_ref(),
             &gap10.read_settings,
-            gap10.location,
+            &gap10.location,
             &gap10.op,
         )
         .await
@@ -630,5 +657,144 @@ mod test {
         for (chunk0, chunk10) in gap0_chunks.iter().zip(gap10_chunks.iter()) {
             assert_eq!(*chunk0, *chunk10);
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_ranges_isolates_oversized_column_and_respects_fast_read() {
+        use std::sync::Mutex;
+
+        use opendal::raw::Access;
+        use opendal::raw::Layer;
+        use opendal::raw::LayeredAccess;
+        use opendal::raw::OpList;
+        use opendal::raw::OpRead;
+        use opendal::raw::OpWrite;
+        use opendal::raw::RpDelete;
+        use opendal::raw::RpList;
+        use opendal::raw::RpRead;
+        use opendal::raw::RpWrite;
+
+        #[derive(Clone, Debug, Default)]
+        struct RecordingLayer {
+            ranges: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        impl<A: Access> Layer<A> for RecordingLayer {
+            type LayeredAccess = RecordingAccessor<A>;
+
+            fn layer(&self, inner: A) -> Self::LayeredAccess {
+                RecordingAccessor {
+                    inner,
+                    ranges: self.ranges.clone(),
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct RecordingAccessor<A: Access> {
+            inner: A,
+            ranges: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        impl<A: Access> LayeredAccess for RecordingAccessor<A> {
+            type Inner = A;
+            type Reader = A::Reader;
+            type Writer = A::Writer;
+            type Lister = A::Lister;
+            type Deleter = A::Deleter;
+
+            fn inner(&self) -> &Self::Inner {
+                &self.inner
+            }
+
+            async fn read(
+                &self,
+                path: &str,
+                args: OpRead,
+            ) -> opendal::Result<(RpRead, Self::Reader)> {
+                let range = args.range();
+                if let Some(size) = range.size() {
+                    self.ranges
+                        .lock()
+                        .unwrap()
+                        .push(range.offset()..range.offset() + size);
+                }
+                self.inner.read(path, args).await
+            }
+
+            async fn write(
+                &self,
+                path: &str,
+                args: OpWrite,
+            ) -> opendal::Result<(RpWrite, Self::Writer)> {
+                self.inner.write(path, args).await
+            }
+
+            async fn list(
+                &self,
+                path: &str,
+                args: OpList,
+            ) -> opendal::Result<(RpList, Self::Lister)> {
+                self.inner.list(path, args).await
+            }
+
+            async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
+                self.inner.delete().await
+            }
+        }
+
+        let payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let layer = RecordingLayer::default();
+        let recorded = layer.ranges.clone();
+        let op = Operator::new(Memory::default())
+            .unwrap()
+            .layer(layer)
+            .finish();
+        let path = "/tmp/test/unified_merge_io";
+        op.write(path, payload.clone()).await.unwrap();
+
+        // Two small leading columns + one oversized column exceeding `max_range_size`.
+        // Strict post-merge span checking coalesces the two small columns into `0..1024`
+        // without gluing them onto the oversized column `1024..5120`.
+        let ranges = [0..512, 512..1024, 1024..5120];
+        let settings = ReadSettings {
+            max_gap_size: 256,
+            max_range_size: 2048,
+            parquet_fast_read_bytes: 1024,
+            enable_cache: false,
+        };
+        let (chunks, merged) = get_ranges(&ranges, &settings, path, &op).await.unwrap();
+        assert!(merged);
+        for (chunk, range) in chunks.iter().zip(ranges.iter()) {
+            assert_eq!(
+                chunk.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+        let mut reads = recorded.lock().unwrap().clone();
+        reads.sort_unstable_by_key(|r| r.start);
+        assert_eq!(reads, vec![0..1024, 1024..5120]);
+
+        // When total span fits `parquet_fast_read_bytes`, disjoint ranges still collapse
+        // into a single whole-span read.
+        recorded.lock().unwrap().clear();
+        let disjoint = [0..64, 4096..4160];
+        let fast_settings = ReadSettings {
+            max_gap_size: 0,
+            max_range_size: 64,
+            parquet_fast_read_bytes: 8192,
+            enable_cache: false,
+        };
+        let (fast_chunks, fast_merged) = get_ranges(&disjoint, &fast_settings, path, &op)
+            .await
+            .unwrap();
+        assert!(fast_merged);
+        for (chunk, range) in fast_chunks.iter().zip(disjoint.iter()) {
+            assert_eq!(
+                chunk.as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(*recorded.lock().unwrap(), vec![0..4160]);
     }
 }

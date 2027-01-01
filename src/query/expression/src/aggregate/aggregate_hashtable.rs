@@ -61,6 +61,8 @@ struct GroupKeyState {
     code_columns: SmallVec<[(usize, usize); 4]>,
     rank_of_code: Vec<u32>,
     code_addresses: Vec<RowPtr>,
+    // Once all codes have addresses, later batches need only gather them.
+    resolved_codes: usize,
     /// The states of the groups of `code_addresses`.
     code_places: Vec<StateAddr>,
 }
@@ -123,6 +125,7 @@ impl GroupKeyState {
 
     /// Forgets the groups of the codes.
     fn clear_addresses(&mut self) {
+        self.resolved_codes = 0;
         self.code_addresses.fill(RowPtr::null());
         self.code_places.fill(StateAddr::null());
     }
@@ -641,6 +644,20 @@ impl AggregateHashTable {
             return None;
         }
 
+        // One independent dimension (including projections sharing its keys)
+        // already has the desired codes. Borrow them instead of widening each
+        // batch into a zeroed Vec and doing a mixed-radix multiply by one.
+        if let &[(column, 1)] = group_state.code_columns.as_slice() {
+            let (codes, _) = group_key_by_codes(&group_columns[column])?.codes();
+            return crate::with_narrow_buffer!(codes, |keys| Self::probe_codes(
+                state,
+                group_columns,
+                group_state,
+                &keys.as_slice()[..row_count],
+                probe
+            ));
+        }
+
         // Code of a row = mixed radix number of its independent keys' codes.
         let mut row_codes = vec![0u32; row_count];
         for &(column, stride) in &group_state.code_columns {
@@ -650,19 +667,29 @@ impl AggregateHashTable {
             }
         }
 
+        Self::probe_codes(state, group_columns, group_state, &row_codes, probe)
+    }
+
+    fn probe_codes<K: Copy + Into<u64>>(
+        state: &mut ProbeState,
+        group_columns: ProjectedBlock,
+        group_state: &mut GroupKeyState,
+        row_codes: &[K],
+        probe: impl FnOnce(&mut ProbeState, GroupRows, usize) -> usize,
+    ) -> Option<usize> {
         // Only codes without a cached address need a representative in this batch.
         let mut representatives = Vec::new();
-        for (row, code) in row_codes.iter().enumerate() {
-            if !group_state.code_addresses[*code as usize]
-                .as_ptr()
-                .is_null()
-            {
-                continue;
-            }
-            let rank = &mut group_state.rank_of_code[*code as usize];
-            if *rank == u32::MAX {
-                *rank = representatives.len() as u32;
-                representatives.push(row as u32);
+        if group_state.resolved_codes < group_state.code_addresses.len() {
+            for (row, code) in row_codes.iter().enumerate() {
+                let code = (*code).into() as usize;
+                if !group_state.code_addresses[code].as_ptr().is_null() {
+                    continue;
+                }
+                let rank = &mut group_state.rank_of_code[code];
+                if *rank == u32::MAX {
+                    *rank = representatives.len() as u32;
+                    representatives.push(row as u32);
+                }
             }
         }
 
@@ -684,17 +711,19 @@ impl AggregateHashTable {
             group_hash_entries((&keys).into(), &mut state.group_hashes[..distinct]);
             let count = probe(state, GroupRows::Columns((&keys).into()), distinct);
             for (rank, row) in representatives.iter().enumerate() {
-                let code = row_codes[*row as usize] as usize;
+                let code = row_codes[*row as usize].into() as usize;
                 group_state.code_addresses[code] = state.addresses[rank];
                 group_state.code_places[code] = state.state_places[rank];
                 group_state.rank_of_code[code] = u32::MAX;
             }
+            group_state.resolved_codes += distinct;
             count
         };
 
         for (row, code) in row_codes.iter().enumerate() {
-            state.addresses[row] = group_state.code_addresses[*code as usize];
-            state.state_places[row] = group_state.code_places[*code as usize];
+            let code = (*code).into() as usize;
+            state.addresses[row] = group_state.code_addresses[code];
+            state.state_places[row] = group_state.code_places[code];
         }
         Some(new_group_count)
     }

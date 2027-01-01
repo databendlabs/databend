@@ -23,7 +23,7 @@ use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_sql::plans::CreateDatamaskPolicyPlan;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_data_mask_feature::get_datamask_handler;
+use databend_enterprise_features::data_mask::get_datamask_handler;
 
 use crate::interpreters::Interpreter;
 use crate::meta_service_error;

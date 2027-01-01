@@ -13,7 +13,7 @@ All test cases are defined in `test_cases.yaml`. Each entry specifies:
 |------------|--------------------------------------------------------------------|
 | `writer`   | Query version that writes data (`"current"` = latest build)       |
 | `reader`   | Query version that reads data (`"current"` = latest build)        |
-| `meta`     | Meta-service versions to run in order (upgrades on-disk meta data) |
+| `meta`     | Pinned Meta bundle versions to run in order (upgrades on-disk data) |
 | `suite`    | sqllogictest sub-directory under `compat-logictest/`               |
 
 To add a test case, append an entry to `test_cases.yaml`.
@@ -49,6 +49,14 @@ cover it:
 Recluster is the only statement that builds a zone map, so the writer and
 reader steps that need one run `OPTIMIZE TABLE ... RECLUSTER` after two inserts
 with overlapping cluster key ranges.
+
+## TTL over a segment summary written before #21267
+
+Before #21267, a segment that merged blocks from before and after `ADD COLUMN` took
+the added column's statistics from the newer blocks only (#21244), and such summaries
+are not repaired (#21305). In `ttl_legacy_summary_backward`, a 1.2.954 writer leaves
+such a segment; under `TTL expires`, the current reader's COMPACT and RECLUSTER FINAL
+must keep the row of the block the summary leaves out.
 
 ## Partial UPDATE dual-write compatibility
 
@@ -90,15 +98,18 @@ Dry run (print cases without executing):
 python3 tests/compat_fuse/test_compat_fuse.py --run-all --dry-run
 ```
 
-Run a single case (local debugging):
+Run a single case with a pinned Meta upgrade chain (local debugging):
 
 ```shell
 python3 tests/compat_fuse/test_compat_fuse.py \
     --writer-version 1.2.46 \
     --reader-version current \
-    --meta-versions 1.2.527 1.2.677 1.2.833 \
+    --meta-versions 1.2.527 1.2.677 1.2.890 \
     --logictest-path base
 ```
+
+This is the chain used by the `base` case in CI. `1.2.890` is the first
+bundle whose Meta meets the current Query's protocol floor.
 
 ## Prerequisites
 

@@ -12,19 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod merger;
-mod sequential_file;
+mod engine;
+mod fast_fields;
+mod fast_postings;
+mod output;
+mod plan;
 mod source;
+mod sstable;
+mod streaming_file;
+mod window;
 
-pub use merger::InvertedIndexMerger;
-pub use merger::MergeOutput;
-pub use merger::MergeSource;
-pub use merger::SourceRows;
-pub use sequential_file::SEQUENTIAL_WINDOW_SIZE;
-pub use sequential_file::SequentialFileHandle;
-pub use sequential_file::SequentialReadStats;
+pub use engine::MergeOptions;
+pub use engine::MergeOutput;
+pub use engine::estimate_index_merge_writer_bytes;
+pub use engine::merge_in_process;
+pub use engine::merge_sources_parallel;
+pub use output::MergeInterruptCheck;
+pub use plan::TERM_WINDOW_BYTES;
+pub use source::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
+pub use source::MergeSource;
 pub use source::MergeSourceDirectory;
-pub use source::json_term_record_option;
+pub use source::MergeSourceReader;
+pub use source::SOURCE_OPEN_TAIL_READ_SIZE;
+pub use source::StreamHead;
+pub use source::check_schema;
+pub use source::merge_source_tail_range;
+pub use source::open_merge_source;
+pub use source::open_merge_source_with_tail;
+pub use source::streaming_chunk_size;
+
+pub(super) use crate::index_common::invalid_input as invalid;
 
 #[cfg(test)]
 pub(crate) mod test_util {
@@ -37,11 +54,8 @@ pub(crate) mod test_util {
 
     use super::source::json_term_record_option;
 
-    /// `(doc id, term frequency, positions)` of one posting.
     pub type Posting = (u32, u32, Vec<u32>);
 
-    /// Everything a merge reads, in the order it reads it: for each field, each term in order
-    /// with its postings.
     pub fn walk(index: &Index) -> Vec<(Vec<u8>, Vec<Posting>)> {
         let searcher = index.reader().unwrap().searcher();
         let segment = searcher.segment_reader(0);

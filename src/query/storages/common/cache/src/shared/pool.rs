@@ -301,8 +301,11 @@ impl PoolStore {
             victims.len() >= BATCH_ENTRIES || bytes >= RECLAIM_BATCH_BYTES
         };
         for step in 0..self.shards.len() {
-            let Some(mut shard) = self.shards[(start + step) % self.shards.len()].try_write()
-            else {
+            let idx = (start + step) % self.shards.len();
+            if self.shards[idx].try_read().is_some_and(|s| s.is_empty()) {
+                continue;
+            }
+            let Some(mut shard) = self.shards[idx].try_write() else {
                 continue;
             };
             let mut checked = 0;

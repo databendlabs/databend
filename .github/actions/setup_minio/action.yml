@@ -14,9 +14,19 @@ runs:
   using: "composite"
   steps:
     - name: Run Minio
+      if: runner.os == 'Linux'
       shell: bash
       run: |
         ./scripts/ci/ci-setup-minio.sh
       env:
         TEST_MINIO_CP_DATA: ${{ inputs.data }}
         TEST_MINIO_ENABLE_VERSION: ${{ inputs.versioning }}
+
+    # No docker on macOS runners: serve the same buckets with s3s-fs.
+    - name: Run s3s-fs
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        ./scripts/ci/ci-setup-s3s-fs.sh
+      env:
+        TEST_MINIO_CP_DATA: ${{ inputs.data }}

@@ -258,25 +258,27 @@ impl Binder {
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
 pub struct WindowInfo {
     pub window_functions: Vec<WindowFunctionInfo>,
-    pub window_functions_map: HashMap<String, usize>,
+    window_functions_map: HashMap<WindowFunc, usize>,
 }
 
 impl WindowInfo {
-    pub fn reorder(&mut self) {
-        self.window_functions
-            .sort_by_key(|a| std::cmp::Reverse(a.order_by_items.len()));
-
-        self.window_functions_map.clear();
-        for (i, window) in self.window_functions.iter().enumerate() {
-            self.window_functions_map
-                .insert(window.display_name.clone(), i);
-        }
+    pub fn get_window_info(&self, window: &WindowFunc) -> Option<&WindowFunctionInfo> {
+        self.window_functions_map
+            .get(window)
+            .map(|index| &self.window_functions[*index])
     }
 
-    pub fn get_window_info(&self, display_name: &str) -> Option<&WindowFunctionInfo> {
-        self.window_functions_map
-            .get(display_name)
-            .map(|index| &self.window_functions[*index])
+    pub fn lookup_window_column(&self, window: &WindowFunc, name: &str) -> Option<ColumnBinding> {
+        let info = self.get_window_info(window)?;
+        Some(
+            ColumnBindingBuilder::new(
+                name.to_string(),
+                info.index,
+                Box::new(window.func.return_type()),
+                Visibility::Visible,
+            )
+            .build(),
+        )
     }
 }
 
@@ -462,17 +464,6 @@ impl<'a> WindowRewriter<'a> {
             frame: window.frame.clone(),
         };
 
-        // push window info to BindContext
-        let window_infos = &mut self.bind_context.windows;
-        window_infos.window_functions.push(window_info);
-        window_infos.window_functions_map.insert(
-            window.display_name.clone(),
-            window_infos.window_functions.len() - 1,
-        );
-
-        // we want the window with more order by items resolve firstly
-        // thus we can eliminate some useless order by items
-        window_infos.reorder();
         let replaced_window = WindowFunc {
             span: window.span,
             display_name: window.display_name.clone(),
@@ -482,6 +473,16 @@ impl<'a> WindowRewriter<'a> {
             frame: window.frame.clone(),
         };
 
+        let window_infos = &mut self.bind_context.windows;
+        let position = window_infos.window_functions.len();
+        window_infos.window_functions.push(window_info);
+        // Later consumers can see either the bound call or its rewritten inputs.
+        window_infos
+            .window_functions_map
+            .insert(window.clone(), position);
+        window_infos
+            .window_functions_map
+            .insert(replaced_window.clone(), position);
         Ok(replaced_window)
     }
 
@@ -589,7 +590,7 @@ impl<'a> VisitorMut<'a> for WindowRewriter<'a> {
                 let window_infos = &self.bind_context.windows;
 
                 if let Some(column) =
-                    find_replaced_window_function(window_infos, window, &window.display_name)
+                    window_infos.lookup_window_column(window, &window.display_name)
                 {
                     BoundColumnRef { span: None, column }.into()
                 } else {
@@ -609,31 +610,6 @@ impl<'a> VisitorMut<'a> for WindowRewriter<'a> {
         // TODO(leiysky): should we recursively process subquery here?
         Ok(())
     }
-}
-
-/// Replace [`WindowFunction`] with a [`ColumnBinding`] if the function is already replaced.
-pub fn find_replaced_window_function(
-    window_info: &WindowInfo,
-    window: &WindowFunc,
-    new_name: &str,
-) -> Option<ColumnBinding> {
-    window_info
-        .window_functions_map
-        .get(&window.display_name)
-        .map(|i| {
-            let window_func_info = &window_info.window_functions[*i];
-            debug_assert_eq!(
-                window_func_info.func.return_type(),
-                window.func.return_type()
-            );
-            ColumnBindingBuilder::new(
-                new_name.to_string(),
-                window_func_info.index,
-                Box::new(window.func.return_type()),
-                Visibility::Visible,
-            )
-            .build()
-        })
 }
 
 pub fn bind_window_function_info(
@@ -721,6 +697,8 @@ fn bind_window_function_infos(
     let mut scalar_indexes = HashSet::new();
     let mut partition_order_scalar_indexes = HashMap::new();
 
+    let mut window_infos = window_infos.iter().collect::<Vec<_>>();
+    window_infos.sort_by_key(|window| std::cmp::Reverse(window.order_by_items.len()));
     for window_info in window_infos {
         let mut window_plan = Window {
             span: window_info.span,

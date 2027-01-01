@@ -23,11 +23,14 @@ use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Literal;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::number::UInt8Type;
 use indexmap::Equivalent;
+use indexmap::IndexMap;
 use itertools::Itertools;
 
 use super::Any;
@@ -44,10 +47,10 @@ use crate::binder::AliasLookup;
 use crate::binder::Binder;
 use crate::binder::ColumnBinding;
 use crate::binder::ColumnBindingBuilder;
+use crate::binder::GROUPING_FUNC_NAME;
 use crate::binder::GroupingKeyScope;
 use crate::binder::GroupingScopeState;
-use crate::binder::NameResolutionResult;
-use crate::binder::ScalarFoldingPolicy;
+use crate::binder::ResolvedRef;
 use crate::binder::SelectClauseExprs;
 use crate::binder::SelectItems;
 use crate::binder::Visibility;
@@ -58,17 +61,20 @@ use crate::optimizer::ir::SExpr;
 use crate::planner::semantic::CoreExprArena;
 use crate::planner::semantic::CoreExprId;
 use crate::planner::semantic::FullTypeCheckAdapter;
+use crate::planner::semantic::KeyRegistry;
 use crate::planner::semantic::TypeChecker;
-use crate::planner::semantic::normalize_identifier;
+use crate::planner::semantic::WrittenKey;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::AggregateFunctionScalarSortDesc;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
+use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
 use crate::plans::FunctionCall;
 use crate::plans::GroupingSets;
 use crate::plans::MAX_GROUPING_KEYS;
+use crate::plans::ProjectSet;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::UDAFCall;
@@ -76,57 +82,13 @@ use crate::plans::Visitor;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
-/// Information for `GROUPING SETS`.
-///
-/// `GROUPING SETS` will generate several `GROUP BY` sets, and union their results. For example:
-///
-/// ```sql
-/// SELECT min(a), b, c FROM t GROUP BY GROUPING SETS (b, c);
-/// ```
-///
-/// is equal to:
-///
-/// ```sql
-/// (SELECT min(a), b, NULL FROM t GROUP BY b) UNION (SELECT min(a), NULL, c FROM t GROUP BY c);
-/// ```
-///
-/// In Databend, we do not really rewrite the plan to a `UNION` plan.
-/// We will add a new virtual column `_grouping_id` to the group by items,
-/// where `_grouping_id` is the result value of function [grouping](https://docs.databend.com/sql/sql-functions/other-functions/grouping).
-///
-/// For example, we will rewrite the SQL above to:
-///
-/// ```sql
-/// SELECT min(a), b, c FROM t GROUP BY (b, c, _grouping_id);
-/// ```
-///
-/// To get the right result, we also need to fill dummy data for each grouping set.
-///
-/// The above SQL again, if the columns' data is:
-///
-///  a  |  b  |  c
-/// --- | --- | ---
-///  1  |  2  |  3
-///  4  |  5  |  6
-///
-/// We will expand the data to:
-///
-/// - Grouping sets (b):
-///
-///  a  |  b  |   c    | grouping(b,c)
-/// --- | --- |  ---   |    ---
-///  1  |  2  |  NULL  |     2 (0b10)
-///  4  |  5  |  NULL  |     2 (0b10)
-///
-/// - Grouping sets (c):
-///
-///  a  |   b    |  c  | grouping(b,c)
-/// --- |  ---   | --- |   ---
-///  1  |  NULL  |  3  |    1 (0b01)
-///  4  |  NULL  |  6  |    1 (0b01)
+/// Bound grouping sets. The optimizer may rewrite them to `UNION ALL`;
+/// native expansion instead nulls out omitted keys and groups by
+/// `_grouping_id` as well as the key outputs. `grouping()` reads the mask
+/// to distinguish omitted keys from input NULLs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct GroupingSetsInfo {
-    /// Index for virtual column `grouping_id`.
+    /// Binding for the `_grouping_id` mask.
     pub grouping_id_column: ColumnBinding,
     /// The keys of each grouping set, as the output symbols in `group_items`.
     ///
@@ -135,6 +97,8 @@ pub struct GroupingSetsInfo {
     /// pre-aggregate expression. Aggregate arguments and sort keys never read
     /// the output symbols.
     pub sets: Vec<Vec<Symbol>>,
+    /// Number of occurrences of each distinct set, in the same order as `sets`.
+    multiplicities: Vec<usize>,
 }
 
 /// A GROUP BY item, lowered with the other clauses of its SELECT, see
@@ -148,10 +112,19 @@ pub(crate) enum GroupItem {
         root: CoreExprId,
         /// The name of the key output: the expression as written.
         name: String,
+        /// Whether the item is a column reference, which may resolve to a position.
+        column_ref: bool,
     },
 }
 
 impl GroupItem {
+    fn site(&self) -> GroupItemSite {
+        match self {
+            GroupItem::Position(position) => GroupItemSite::Position(*position),
+            GroupItem::Expr { root, .. } => GroupItemSite::Expr(*root),
+        }
+    }
+
     /// Lower a GROUP BY item of a SELECT with `select_len` items. An integer
     /// literal is a one-based position in the SELECT list.
     fn lower<'a>(arena: &mut CoreExprArena<'a>, expr: &'a Expr, select_len: usize) -> Result<Self> {
@@ -159,26 +132,29 @@ impl GroupItem {
             Expr::Literal {
                 span,
                 value: Literal::UInt64(position),
-            } => {
-                if *position < 1 {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "GROUP BY position {position} is illegal"
-                    ))
-                    .set_span(*span));
-                }
-                if *position > select_len as u64 {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "GROUP BY position {position} is not in select list"
-                    ))
-                    .set_span(*span));
-                }
-                Self::Position(*position as usize - 1)
-            }
+            } => Self::position(*span, *position, select_len)?,
             expr => Self::Expr {
                 root: arena.lower_ast_expr(expr)?,
                 name: format!("{:#}", expr),
+                column_ref: matches!(expr, Expr::ColumnRef { .. }),
             },
         })
+    }
+
+    fn position(span: Span, position: u64, select_len: usize) -> Result<Self> {
+        if position < 1 {
+            return Err(ErrorCode::SemanticError(format!(
+                "GROUP BY position {position} is illegal"
+            ))
+            .set_span(span));
+        }
+        if position > select_len as u64 {
+            return Err(ErrorCode::SemanticError(format!(
+                "GROUP BY position {position} is not in select list"
+            ))
+            .set_span(span));
+        }
+        Ok(Self::Position(position as usize - 1))
     }
 }
 
@@ -188,6 +164,45 @@ impl GroupItem {
 pub(crate) enum ExpandedGroup {
     Normal(Vec<GroupItem>),
     GroupingSets(Vec<Vec<GroupItem>>),
+}
+
+impl ExpandedGroup {
+    /// The items, of every grouping set.
+    pub(crate) fn items(&self) -> impl Iterator<Item = &GroupItem> {
+        let (normal, sets) = match self {
+            ExpandedGroup::Normal(items) => (Some(items), None),
+            ExpandedGroup::GroupingSets(sets) => (None, Some(sets)),
+        };
+        normal
+            .into_iter()
+            .flatten()
+            .chain(sets.into_iter().flatten().flatten())
+    }
+
+    /// Turn items that are script variable references resolved to an integer into
+    /// positions, as `:var` is. Run once names of `arena` are resolved.
+    pub(crate) fn resolve_positions(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        select_len: usize,
+    ) -> Result<()> {
+        let sets = match self {
+            ExpandedGroup::Normal(items) => std::slice::from_mut(items),
+            ExpandedGroup::GroupingSets(sets) => sets.as_mut_slice(),
+        };
+        for item in sets.iter_mut().flatten() {
+            if let GroupItem::Expr {
+                root,
+                column_ref: true,
+                ..
+            } = item
+                && let Some((span, position)) = arena.position_literal(*root)
+            {
+                *item = GroupItem::position(span, position, select_len)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A lowered GROUP BY. ALL is expanded once the aggregates of the SELECT
@@ -211,19 +226,6 @@ impl LoweredGroupBy {
             group_by => Ok(Self::Expanded(Binder::expand_group(
                 arena, group_by, select_len,
             )?)),
-        }
-    }
-}
-
-impl ExpandedGroup {
-    /// The folding policy of the keys, and so of the pre-aggregate forms
-    /// matched against them, which must fold identically. Only grouping sets
-    /// preserve column-dependent structure, as NULLs are injected into their
-    /// outputs: `a IS NULL` over a NOT NULL `a` is not constant there.
-    pub(crate) fn folding_policy(&self) -> ScalarFoldingPolicy {
-        match self {
-            ExpandedGroup::Normal(_) => ScalarFoldingPolicy::Normal,
-            ExpandedGroup::GroupingSets(_) => ScalarFoldingPolicy::PreserveStructure,
         }
     }
 }
@@ -260,20 +262,12 @@ pub struct AggregateInfo {
     /// Output columns of aggregation, including group items and aggregate functions.
     output_columns: Vec<ColumnBinding>,
 
-    /// Mapping: (group item) -> (index of group item in `group_items`)
-    /// This is used to check if a scalar expression is a group item.
-    /// For example, `SELECT count(*) FROM t GROUP BY a+1 HAVING a+1+1`.
-    /// The group item `a+1` is involved in `a+1+1`, so it's a valid `HAVING`.
-    /// We will check the validity by lookup this map with display name.
-    /// The Index is the index of the group item in `group_items`, eg [0, 1, 2]
+    /// Bound key expression to its position in `group_items`. Post-aggregate
+    /// matching uses `GroupingKeyIdentities` instead.
     group_items_map: HashMap<ScalarExpr, usize>,
 
     /// Information of grouping sets
     grouping_sets: Option<GroupingSetsInfo>,
-
-    /// SELECT items that GROUP BY refers to by position or alias.
-    /// Such an item is the key itself.
-    select_item_keys: Vec<usize>,
 }
 
 impl AggregateInfo {
@@ -299,9 +293,9 @@ impl AggregateInfo {
         self.group_items.iter().any(|item| item.index == index)
     }
 
-    /// The output binding of the key whose input expression is exactly `expr`.
-    pub fn lookup_grouping_key_output(&self, expr: &ScalarExpr) -> Option<ColumnBinding> {
-        let item = self.lookup_group_item(expr)?;
+    /// The output binding of the key at `position` in the group items.
+    pub fn grouping_key_output(&self, position: usize) -> Option<ColumnBinding> {
+        let item = self.group_items.get(position)?;
         if let Some(sets) = &self.grouping_sets {
             return (item.index != sets.grouping_id_column.index)
                 .then(|| grouping_key_output_binding(item, "group_item", Visibility::Visible));
@@ -319,6 +313,15 @@ impl AggregateInfo {
         })
     }
 
+    /// Whether the aggregate has keys. A global aggregate has none, and the
+    /// grouping id that grouping sets add to the group items is not a key.
+    pub fn has_grouping_keys(&self) -> bool {
+        match &self.grouping_sets {
+            Some(_) => self.group_items.len() > 1,
+            None => !self.group_items.is_empty(),
+        }
+    }
+
     /// Whether `index` is the output symbol of a grouping key.
     pub fn is_grouping_key_output(&self, index: Symbol) -> bool {
         self.has_group_item_index(index)
@@ -328,13 +331,9 @@ impl AggregateInfo {
                 .is_none_or(|sets| index != sets.grouping_id_column.index)
     }
 
-    /// SELECT items that GROUP BY refers to by position or alias.
-    pub fn select_item_keys(&self) -> &[usize] {
-        &self.select_item_keys
-    }
-
-    /// Register `scalar` as a key unless it is one. A new key outputs the
-    /// column it is, or a new symbol named `name`. Under GROUPING SETS every
+    /// Register `scalar` as a key unless it is one, and return its position
+    /// in the group items. A new key outputs the column it is, or a new
+    /// symbol named `name`. Under GROUPING SETS every
     /// key outputs a new symbol: NULLs are injected into the output, while
     /// aggregate arguments still read the input, and no symbol may change type
     /// across the aggregate.
@@ -344,9 +343,10 @@ impl AggregateInfo {
         scalar: ScalarExpr,
         name: String,
         grouping_sets: bool,
-    ) {
-        let Entry::Vacant(entry) = self.group_items_map.entry(scalar) else {
-            return;
+    ) -> usize {
+        let entry = match self.group_items_map.entry(scalar) {
+            Entry::Occupied(entry) => return *entry.get(),
+            Entry::Vacant(entry) => entry,
         };
         let scalar = entry.key();
         let index = match scalar {
@@ -364,7 +364,7 @@ impl AggregateInfo {
             scalar: scalar.clone(),
             index,
         });
-        entry.insert(self.group_items.len() - 1);
+        *entry.insert(self.group_items.len() - 1)
     }
 
     pub fn replace_group_items(&mut self, group_items: Vec<ScalarItem>) {
@@ -835,52 +835,47 @@ impl AggregateInfo {
         }
     }
 
-    pub(crate) fn replace_grouping(&self, function: &FunctionCall) -> Result<FunctionCall> {
-        // `grouping<...>(_grouping_id)` is the internal rewritten form. Alias-expanded
-        // QUALIFY expressions can bind to it directly and must not be rewritten again.
-        if !function.params.is_empty() {
-            return Ok(function.clone());
+    /// `grouping()` over the keys at `positions` of the group items, computed
+    /// from the grouping id.
+    pub(crate) fn grouping_of_keys(&self, span: Span, positions: &[usize]) -> Result<FunctionCall> {
+        if positions.is_empty() {
+            return Err(ErrorCode::BadArguments(
+                "grouping requires at least one argument",
+            ));
         }
+        let Some(grouping_sets) = &self.grouping_sets else {
+            return Err(self.grouping_argument_error());
+        };
+        FunctionCall::new(
+            span,
+            GROUPING_FUNC_NAME,
+            positions
+                .iter()
+                .map(|position| Scalar::Number(NumberScalar::Int64(*position as _)))
+                .collect(),
+            vec![ScalarExpr::BoundColumnRef(BoundColumnRef {
+                span,
+                column: grouping_sets.grouping_id_column.clone(),
+            })],
+        )
+    }
 
+    /// Check a `grouping()` call in an expression after the aggregate. A call
+    /// with parameters is the form over the grouping id that the type checker
+    /// binds a valid call to, see `TypeChecker::resolve_grouping`; it is never
+    /// written, see `CoreExprArena::lower_scalar_function`. A call without
+    /// them was bound where `grouping()` is not valid, with its arguments as
+    /// they are, and is rejected.
+    pub(crate) fn check_grouping(&self, function: &FunctionCall) -> Result<()> {
+        if !function.params.is_empty() {
+            return Ok(());
+        }
         if function.arguments.is_empty() {
             return Err(ErrorCode::BadArguments(
                 "grouping requires at least one argument",
             ));
         }
-
-        let Some(grouping_sets) = &self.grouping_sets else {
-            return Err(self.grouping_argument_error());
-        };
-        let grouping_id_column = grouping_sets.grouping_id_column.clone();
-
-        let mut replaced_params = Vec::with_capacity(function.arguments.len());
-        for arg in &function.arguments {
-            // An argument that is a key is bound to its output symbol.
-            let position = match arg {
-                ScalarExpr::BoundColumnRef(column_ref)
-                    if self.is_grouping_key_output(column_ref.column.index) =>
-                {
-                    self.group_items
-                        .iter()
-                        .position(|item| item.index == column_ref.column.index)
-                }
-                _ => None,
-            };
-            let Some(index) = position else {
-                return Err(self.grouping_argument_error());
-            };
-            replaced_params.push(Scalar::Number(NumberScalar::Int64(index as _)));
-        }
-
-        FunctionCall::new(
-            function.span,
-            function.func_name.clone(),
-            replaced_params,
-            vec![ScalarExpr::BoundColumnRef(BoundColumnRef {
-                span: function.span,
-                column: grouping_id_column,
-            })],
-        )
+        Err(self.grouping_argument_error())
     }
 }
 
@@ -969,9 +964,7 @@ impl<'a> VisitorMut<'a> for ExistingAggregateRewriter<'a> {
 
     fn visit_function_call(&mut self, func: &'a mut FunctionCall) -> Result<()> {
         if func.func_name.eq_ignore_ascii_case("grouping") {
-            let replaced = self.aggregate_info.replace_grouping(func)?;
-            *func = replaced;
-            return Ok(());
+            return self.aggregate_info.check_grouping(func);
         }
 
         for expr in &mut func.arguments {
@@ -1015,8 +1008,7 @@ impl<'a> VisitorMut<'a> for AggregateRewriter<'a> {
 
     fn visit_function_call(&mut self, func: &'a mut FunctionCall) -> Result<()> {
         if func.func_name.eq_ignore_ascii_case("grouping") {
-            *func = self.aggregate_info.replace_grouping(func)?;
-            return Ok(());
+            return self.aggregate_info.check_grouping(func);
         }
 
         for expr in &mut func.arguments {
@@ -1057,12 +1049,11 @@ impl Binder {
         &self,
         clauses: &SelectClauseExprs<'_>,
         udaf_names: &HashSet<String>,
-        input_context: &BindContext,
     ) -> Option<ExpandedGroup> {
         match clauses.group_by()? {
             LoweredGroupBy::All => Some(ExpandedGroup::Normal(
                 clauses
-                    .group_by_all(&self.name_resolution_ctx, udaf_names, input_context)
+                    .group_by_all(&self.name_resolution_ctx, udaf_names)
                     .into_iter()
                     .map(GroupItem::Position)
                     .collect(),
@@ -1082,9 +1073,6 @@ impl Binder {
     ///     `SELECT a AS b, count(a) FROM t GROUP BY a, a + 1`. A name in it is
     ///     an input column first, and otherwise an explicit SELECT alias,
     ///     which stands for the pre-aggregate form of its item.
-    ///
-    /// The keys are bound with the folding policy of the SELECT items, which
-    /// their pre-aggregate forms are bound with as well.
     pub(crate) fn analyze_group_items(
         &mut self,
         bind_context: &mut BindContext,
@@ -1100,8 +1088,7 @@ impl Binder {
                 select_items.reborrow(),
                 items,
                 group_by_aliases,
-                false,
-                &mut vec![],
+                None,
             ),
             ExpandedGroup::GroupingSets(sets) => self.resolve_grouping_sets(
                 bind_context,
@@ -1218,15 +1205,12 @@ impl Binder {
     }
 
     /// Open the grouping scope of a grouped SELECT, before its GROUP BY is
-    /// bound with `folding_policy`, the policy of its keys.
-    pub(crate) fn open_grouping_scope(
-        bind_context: &mut BindContext,
-        folding_policy: ScalarFoldingPolicy,
-    ) {
+    /// bound.
+    pub(crate) fn open_grouping_scope(bind_context: &mut BindContext) {
         bind_context.grouping_key_scope = Some(GroupingKeyScope {
             state: GroupingScopeState::GroupBy,
-            folding_policy,
             input_columns: Default::default(),
+            key_identities: None,
         });
     }
 
@@ -1327,9 +1311,88 @@ impl Binder {
                 sets: g.sets.clone(),
             }),
         };
-        new_expr = SExpr::create_unary(Arc::new(aggregate_plan.into()), Arc::new(new_expr));
+        let new_expr = new_expr.build_unary(aggregate_plan);
+        let Some(grouping) = &agg_info.grouping_sets else {
+            return Ok(new_expr);
+        };
+        self.repeat_grouping_set_results(
+            grouping,
+            agg_info.group_items.iter().map(|i| i.index),
+            new_expr,
+        )
+    }
 
-        Ok(new_expr)
+    // Aggregate each distinct set once, then emit one row per occurrence. This keeps the
+    // grouping mask unchanged and prevents duplicate input rows from inflating aggregates.
+    fn repeat_grouping_set_results(
+        &mut self,
+        grouping: &GroupingSetsInfo,
+        group_bys: impl IntoIterator<Item = Symbol>,
+        input: SExpr,
+    ) -> Result<SExpr> {
+        if grouping.multiplicities.iter().all(|&n| n == 1) {
+            return Ok(input);
+        }
+        let ids = GroupingSets {
+            grouping_id_index: grouping.grouping_id_column.index,
+            sets: grouping.sets.clone(),
+        }
+        .grouping_ids(group_bys);
+        let copies = |n| {
+            ScalarExpr::from(ConstantExpr {
+                span: None,
+                value: Scalar::Array(UInt8Type::from_data(std::iter::repeat_n(0, n))),
+            })
+        };
+        let mut args = Vec::new();
+        for (id, &n) in ids.into_iter().zip(&grouping.multiplicities) {
+            if n == 1 {
+                continue;
+            }
+            args.push(
+                FunctionCall::new(None, "eq", vec![], vec![
+                    BoundColumnRef {
+                        span: None,
+                        column: grouping.grouping_id_column.clone(),
+                    }
+                    .into(),
+                    ConstantExpr {
+                        span: None,
+                        value: Scalar::Number(NumberScalar::UInt32(id)),
+                    }
+                    .into(),
+                ])?
+                .into(),
+            );
+            args.push(copies(n));
+        }
+        args.push(copies(1));
+        let copies = FunctionCall::new(None, "if", vec![], args)?;
+        let column = self.create_derived_column_binding(
+            "_grouping_set_copies".to_string(),
+            *copies.return_type.clone(),
+        );
+        let index = column.index;
+        let unnest = FunctionCall::new(None, "unnest", vec![], vec![
+            BoundColumnRef { span: None, column }.into(),
+        ])?;
+        let ordinal = self.create_derived_column_binding(
+            "_grouping_set_copy".to_string(),
+            *unnest.return_type.clone(),
+        );
+        Ok(input
+            .build_unary(EvalScalar {
+                items: vec![ScalarItem {
+                    index,
+                    scalar: copies.into(),
+                }],
+            })
+            .build_unary(ProjectSet {
+                srfs: vec![ScalarItem {
+                    index: ordinal.index,
+                    scalar: unnest.into(),
+                }],
+            }))
     }
 
     fn resolve_grouping_sets(
@@ -1339,15 +1402,18 @@ impl Binder {
         sets: &[Vec<GroupItem>],
         group_by_aliases: AliasLookup<'_>,
     ) -> Result<()> {
-        let mut grouping_sets = Vec::with_capacity(sets.len());
+        let mut build = GroupingSetsBuild {
+            keys: KeyRegistry::grouping_sets(),
+            sets: vec![],
+            bound: HashMap::new(),
+        };
         for set in sets {
             self.resolve_group_items(
                 bind_context,
                 select_items.reborrow(),
                 set,
                 group_by_aliases,
-                true,
-                &mut grouping_sets,
+                Some(&mut build),
             )?;
         }
         let agg_info = &mut bind_context.aggregate_info;
@@ -1357,28 +1423,16 @@ impl Binder {
                 agg_info.group_items.len()
             )));
         }
-        // `grouping_sets` stores formatted `ScalarExpr` for each grouping set.
-        let grouping_sets = grouping_sets
-            .into_iter()
-            .map(|set| {
-                let mut set = set
-                    .into_iter()
-                    .map(|s| {
-                        let offset = *agg_info.group_items_map.get(&s).unwrap();
-                        agg_info.group_items[offset].index
-                    })
-                    .collect::<Vec<_>>();
-                // Grouping sets with the same items should be treated as the same.
-                set.sort();
-                set
-            })
-            .collect::<Vec<_>>();
-
-        // Because we are not using union all to implement grouping sets
-        // We will remove the duplicated grouping sets here.
-        // For example: SELECT  brand, segment,  SUM (quantity) FROM     sales GROUP BY  GROUPING sets(brand, segment),  GROUPING sets(brand, segment);
-        // brand X segment will not appear twice in the result, the results are not standard but acceptable.
-        let grouping_sets = grouping_sets.into_iter().unique().collect();
+        let mut grouping_sets = IndexMap::new();
+        for set in build.sets {
+            let mut set = set
+                .into_iter()
+                .map(|position| agg_info.group_items[position].index)
+                .collect::<Vec<_>>();
+            set.sort_unstable();
+            *grouping_sets.entry(set).or_insert(0) += 1;
+        }
+        let (sets, multiplicities) = grouping_sets.into_iter().unzip();
         // Add a virtual column `_grouping_id` to group items.
         let grouping_id_column = self.create_derived_column_binding(
             GROUPING_ID_COLUMN_NAME.to_string(),
@@ -1401,10 +1455,16 @@ impl Binder {
 
         let grouping_sets_info = GroupingSetsInfo {
             grouping_id_column,
-            sets: grouping_sets,
+            sets,
+            multiplicities,
         };
 
         agg_info.grouping_sets = Some(grouping_sets_info);
+        // The keys are matched after the aggregate only, so the identities
+        // are published once every key is bound.
+        if let Some(scope) = &mut bind_context.grouping_key_scope {
+            scope.key_identities = Some(Arc::new(build.keys.finish()));
+        }
 
         Ok(())
     }
@@ -1415,23 +1475,45 @@ impl Binder {
         mut select_items: SelectItems<'_>,
         group_by: &[GroupItem],
         group_by_aliases: AliasLookup<'_>,
-        collect_grouping_sets: bool,
-        grouping_sets: &mut Vec<Vec<ScalarExpr>>,
+        mut grouping_sets: Option<&mut GroupingSetsBuild>,
     ) -> Result<()> {
-        if collect_grouping_sets {
-            grouping_sets.push(Vec::with_capacity(group_by.len()));
+        let collect_grouping_sets = grouping_sets.is_some();
+        if let Some(build) = grouping_sets.as_deref_mut() {
+            build.sets.push(Vec::with_capacity(group_by.len()));
         }
+        // The keys registered by this call; the others are checked already.
+        let first_new_key = bind_context.aggregate_info.group_items.len();
         let arena = select_items.exprs().arena();
+        // A key of grouping sets out of the domain of `identity.rs` is
+        // rejected once the keys are checked for aggregate and window
+        // functions, whose errors come first.
+        let mut out_of_domain = None;
+        // What each ordinary key is written as, registered once dependent
+        // keys are pruned.
+        let mut ordinary_keys = vec![];
         for item in group_by.iter() {
-            // An item that refers to a SELECT item, by position or by alias,
-            // is that item, which is a key itself.
+            // An item that ROLLUP or CUBE repeats in sets is the key it is
+            // bound to the first time.
+            if let Some(build) = grouping_sets.as_deref_mut()
+                && let Some(&position) = build.bound.get(&item.site())
+            {
+                build.add_to_set(position);
+                continue;
+            }
             let positions = match item {
                 GroupItem::Position(position) => Ok((None, vec![*position])),
-                GroupItem::Expr { root, name } => self
-                    .group_item_alias_positions(bind_context, arena, *root, group_by_aliases)
-                    .ok_or((*root, name)),
+                GroupItem::Expr { root, name, .. } => {
+                    Self::group_item_alias_positions(arena, *root).ok_or((*root, name))
+                }
             };
-            let (scalar, name, select_item_positions) = match positions {
+            let written: Vec<WrittenKey> = match &positions {
+                Ok((_, positions)) => positions
+                    .iter()
+                    .map(|position| WrittenKey::Item(*position))
+                    .collect(),
+                Err((root, _)) => vec![WrittenKey::Expr(*root)],
+            };
+            let (scalar, name) = match positions {
                 Ok((span, positions)) => {
                     let scalar = self.resolve_select_item_key(
                         bind_context,
@@ -1440,7 +1522,7 @@ impl Binder {
                         &positions,
                     )?;
                     let alias = select_items.exprs().alias(positions[0]).to_string();
-                    (scalar, alias, positions)
+                    (scalar, alias)
                 }
                 Err((root, name)) => {
                     let (mut scalar, _) = {
@@ -1458,37 +1540,37 @@ impl Binder {
                     let mut analyzer =
                         SetReturningAnalyzer::new(bind_context, self.metadata.clone());
                     analyzer.visit(&mut scalar)?;
-                    (scalar, name.clone(), vec![])
+                    (scalar, name.clone())
                 }
             };
 
             let agg_info = &mut bind_context.aggregate_info;
-            for position in select_item_positions {
-                if !agg_info.select_item_keys.contains(&position) {
-                    agg_info.select_item_keys.push(position);
-                }
+            let key =
+                agg_info.register_group_item(&self.metadata, scalar, name, collect_grouping_sets);
+            let Some(build) = grouping_sets.as_deref_mut() else {
+                ordinary_keys.push((written, agg_info.group_items[key].scalar.clone()));
+                continue;
+            };
+            if let Err(no_identity) = build.keys.register(
+                select_items.exprs(),
+                &self.name_resolution_ctx,
+                &written,
+                key,
+            ) {
+                out_of_domain.get_or_insert(no_identity.into_error());
             }
-            if collect_grouping_sets && !grouping_sets.last().unwrap().contains(&scalar) {
-                grouping_sets.last_mut().unwrap().push(scalar.clone());
-            }
-            agg_info.register_group_item(&self.metadata, scalar, name, collect_grouping_sets);
+            build.bound.insert(item.site(), key);
+            build.add_to_set(key);
         }
+        let new_keys = &bind_context.aggregate_info.group_items[first_new_key..];
 
-        // Check group by contains aggregate functions or not
         let f = |scalar: &ScalarExpr| {
             scalar.is_aggregate() || matches!(scalar, ScalarExpr::WindowFunction(_))
         };
 
-        reject_grouping_functions(
-            bind_context
-                .aggregate_info
-                .group_items
-                .iter()
-                .map(|item| &item.scalar),
-            "GROUP BY items",
-        )?;
+        reject_grouping_functions(new_keys.iter().map(|item| &item.scalar), "GROUP BY items")?;
 
-        for item in bind_context.aggregate_info.group_items.iter() {
+        for item in new_keys {
             let mut finder = Finder::new(&f);
             finder.visit(&item.scalar)?;
             if let Some(scalar) = finder.scalars().first().copied() {
@@ -1506,55 +1588,111 @@ impl Binder {
             }
         }
 
-        // If it's `GROUP BY GROUPING SETS`, ignore the optimization below.
+        if let Some(err) = out_of_domain {
+            return Err(err);
+        }
+
         if collect_grouping_sets {
             return Ok(());
         }
 
         // Remove dependent group items, group by a, f(a, b), f(a), b ---> group by a,b
-        let mut results = vec![];
-        let mut other_group_items = bind_context
-            .aggregate_info
-            .group_items
+        let group_items = bind_context.aggregate_info.group_items.clone();
+        let mut other_group_items = group_items
             .iter()
             .map(|item| item.scalar.clone())
             .collect::<HashSet<_>>();
-        for item in bind_context.aggregate_info.group_items.iter() {
+        let mut pruned = Vec::with_capacity(group_items.len());
+        for item in group_items.iter() {
             other_group_items.remove(&item.scalar);
-            if prune_by_children(&item.scalar, &other_group_items) {
-                other_group_items.insert(item.scalar.clone());
-                continue;
-            }
-            results.push(item.clone());
+            pruned.push(prune_by_children(&item.scalar, &other_group_items));
             other_group_items.insert(item.scalar.clone());
         }
-
-        bind_context.aggregate_info.group_items_map.clear();
-        for (i, item) in results.iter().enumerate() {
-            bind_context
-                .aggregate_info
-                .group_items_map
-                .insert(item.scalar.clone(), i);
+        // A pruned key is computed after the aggregate from the keys it reads,
+        // to which the nodes written as it are matched as written. Pruning
+        // compares bound forms, which may be folded: `(a + (1 + 1)) * 3` reads
+        // the key `a + 2` bound, but not as written, and keeps its own item.
+        if pruned.contains(&true) {
+            let mut kept = KeyRegistry::ordinary();
+            for (key, item) in group_items.iter().enumerate() {
+                if pruned[key] {
+                    continue;
+                }
+                for (written, _) in ordinary_keys.iter().filter(|(_, s)| *s == item.scalar) {
+                    // A key without an identity is read only by its item.
+                    let _ = kept.register(
+                        select_items.exprs(),
+                        &self.name_resolution_ctx,
+                        written,
+                        key,
+                    );
+                }
+            }
+            for (key, item) in group_items.iter().enumerate() {
+                if pruned[key]
+                    && !ordinary_keys.iter().filter(|(_, s)| *s == item.scalar).all(
+                        |(written, _)| {
+                            kept.reads_only_keys(
+                                select_items.exprs(),
+                                &self.name_resolution_ctx,
+                                written,
+                            )
+                        },
+                    )
+                {
+                    pruned[key] = false;
+                }
+            }
         }
-        bind_context.aggregate_info.group_items = results;
+        let results = group_items
+            .into_iter()
+            .zip(pruned)
+            .filter_map(|(item, pruned)| (!pruned).then_some(item))
+            .collect();
+
+        bind_context.aggregate_info.replace_group_items(results);
+
+        let mut keys = KeyRegistry::ordinary();
+        for (written, scalar) in &ordinary_keys {
+            let Some(&key) = bind_context.aggregate_info.group_items_map.get(scalar) else {
+                // Pruned: the nodes written as it match the keys it is
+                // computed from.
+                continue;
+            };
+            let registered = keys.register(
+                select_items.exprs(),
+                &self.name_resolution_ctx,
+                written,
+                key,
+            );
+            if let Err(_no_identity) = registered {
+                // Out of the domain of `identity.rs`, e.g. a subquery: unlike
+                // a key of grouping sets it is not rejected, but no node is
+                // matched to it. Only a SELECT item that GROUP BY names by
+                // position or alias reads it, see `Binder::bind_select_list`.
+            }
+        }
+        if let Some(scope) = &mut bind_context.grouping_key_scope {
+            scope.key_identities = Some(Arc::new(keys.finish()));
+        }
 
         Ok(())
     }
 
     /// The SELECT items that a GROUP BY item names, and the span of the
     /// name, if the item is a bare name that no input column has but the
-    /// explicit alias of SELECT items.
+    /// explicit alias of SELECT items, as its name is resolved.
     fn group_item_alias_positions(
-        &self,
-        bind_context: &BindContext,
         arena: &CoreExprArena<'_>,
         root: CoreExprId,
-        aliases: AliasLookup<'_>,
     ) -> Option<(Span, Vec<usize>)> {
-        let name = normalize_identifier(arena.bare_name(root)?, &self.name_resolution_ctx);
+        let name = arena.bare_name(root)?;
         // Other results, errors included, are left to the type checker.
-        match bind_context.resolve_name(None, None, &name, aliases, &self.name_resolution_ctx) {
-            Ok(NameResolutionResult::SelectItems { positions, .. }) => Some((name.span, positions)),
+        match arena.resolved_ref(root)? {
+            Ok(ResolvedRef::Items(items)) => Some((
+                name.span,
+                items.iter().map(|item| item.position()).collect(),
+            )),
             _ => None,
         }
     }
@@ -1654,6 +1792,30 @@ pub(crate) fn check_post_aggregate_expr(
         expr,
         "aggregate functions must be registered while they are bound",
     )
+}
+
+struct GroupingSetsBuild {
+    /// The identities of the keys, published once every key is bound.
+    keys: KeyRegistry,
+    sets: Vec<Vec<usize>>,
+    /// The key that each GROUP BY item is bound to, by where it is written:
+    /// ROLLUP and CUBE repeat an item in many sets.
+    bound: HashMap<GroupItemSite, usize>,
+}
+
+impl GroupingSetsBuild {
+    fn add_to_set(&mut self, position: usize) {
+        let set = self.sets.last_mut().expect("a set is being bound");
+        if !set.contains(&position) {
+            set.push(position);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GroupItemSite {
+    Position(usize),
+    Expr(CoreExprId),
 }
 
 /// Grouping-sets keys output a dedicated nullable symbol. It only identifies

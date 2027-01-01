@@ -25,7 +25,6 @@ pub mod data_mask;
 pub mod data_sharing;
 pub mod enterprise_services;
 pub mod fail_safe;
-pub mod license;
 pub mod materialized_view;
 pub mod resource_management;
 pub mod row_access_policy;
@@ -33,6 +32,7 @@ pub mod storage_encryption;
 pub mod storages;
 pub mod stream;
 pub mod table_ref;
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_kits;
 
 /// Convert a meta service error to an ErrorCode.

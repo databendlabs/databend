@@ -1,0 +1,213 @@
+statement ok
+CREATE OR REPLACE TABLE items (
+    item_id INT NOT NULL,
+    site_id VARCHAR NOT NULL,
+    seller_id INT NOT NULL
+);
+
+statement ok
+INSERT INTO items
+SELECT
+    number::INT,
+    concat('S', (number % 5)::VARCHAR),
+    (number % 2000)::INT
+FROM numbers(10000);
+
+statement ok
+ANALYZE TABLE items;
+
+statement ok
+CREATE OR REPLACE TABLE orders (
+    order_id INT NOT NULL,
+    item_id INT NOT NULL,
+    region VARCHAR NOT NULL
+);
+
+statement ok
+INSERT INTO orders
+SELECT
+    number::INT,
+    (number % 10000)::INT,
+    concat('R', (number % 5)::VARCHAR)
+FROM numbers(10000);
+
+statement ok
+ANALYZE TABLE orders;
+
+query T
+EXPLAIN SELECT * FROM items
+WHERE site_id = 'S1' AND seller_id IN (1, 2, 3, 4, 5, 6, 7, 8);
+----
+TableScan
+├── table: default.default.items
+├── scan id: 0
+├── output columns: [item_id (#0), site_id (#1), seller_id (#2)]
+├── read rows: 10000
+├── read size: 29.65 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [items.site_id (#1) = 'S1' and contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#2))], limit: NONE]
+└── estimated rows: 7.99
+
+query T
+EXPLAIN SELECT count()
+FROM orders o
+JOIN items i ON o.item_id = i.item_id
+WHERE o.region IN ('R0', 'R1')
+  AND i.site_id = 'S1'
+  AND i.seller_id IN (1, 2, 3, 4, 5, 6, 7, 8);
+----
+AggregateFinal
+├── output columns: [count() (#6)]
+├── group by: []
+├── aggregate functions: [count()]
+├── estimated rows: 1.00
+└── AggregatePartial
+    ├── group by: []
+    ├── aggregate functions: [count()]
+    ├── estimated rows: 1.00
+    └── HashJoin
+        ├── output columns: []
+        ├── join type: INNER
+        ├── build keys: [i.item_id (#3)]
+        ├── probe keys: [o.item_id (#1)]
+        ├── keys is null equal: [false]
+        ├── filters: []
+        ├── build join filters:
+        │   └── filter id:0, build key:i.item_id (#3), probe targets:[o.item_id (#1)@scan0], filter type:bloom,inlist,min_max
+        ├── estimated rows: 7.99
+        ├── TableScan(Build)
+        │   ├── table: default.default.items
+        │   ├── scan id: 1
+        │   ├── output columns: [item_id (#3)]
+        │   ├── read rows: 10000
+        │   ├── read size: 29.65 KiB
+        │   ├── partitions total: 1
+        │   ├── partitions scanned: 1
+        │   ├── pruning stats: <slt:ignore>
+        │   ├── push downs: [filters: [items.site_id (#4) = 'S1' and contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#5))], limit: NONE]
+        │   └── estimated rows: 7.99
+        └── TableScan(Probe)
+            ├── table: default.default.orders
+            ├── scan id: 0
+            ├── output columns: [item_id (#1)]
+            ├── read rows: 10000
+            ├── read size: 22.74 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: <slt:ignore>
+            ├── push downs: [filters: [orders.region (#2) = 'R0' or orders.region (#2) = 'R1'], limit: NONE]
+            ├── apply join filters: [#0]
+            └── estimated rows: 3600.00
+
+query T
+EXPLAIN SELECT seller_id, count()
+FROM items
+WHERE seller_id IN (1, 2, 3, 4, 5, 6, 7, 8)
+GROUP BY seller_id;
+----
+AggregateFinal
+├── output columns: [count() (#3), items.seller_id (#2)]
+├── group by: [seller_id]
+├── aggregate functions: [count()]
+├── estimated rows: 8.00
+└── AggregatePartial
+    ├── group by: [seller_id]
+    ├── aggregate functions: [count()]
+    ├── estimated rows: 8.00
+    └── TableScan
+        ├── table: default.default.items
+        ├── scan id: 0
+        ├── output columns: [seller_id (#2)]
+        ├── read rows: 10000
+        ├── read size: 6.91 KiB
+        ├── partitions total: 1
+        ├── partitions scanned: 1
+        ├── pruning stats: <slt:ignore>
+        ├── push downs: [filters: [contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#2))], limit: NONE]
+        └── estimated rows: 39.93
+
+query T
+EXPLAIN SELECT * FROM items
+WHERE seller_id >= 5 AND seller_id IN (1, 2, 3, 4, 5, 6, 7, 8);
+----
+TableScan
+├── table: default.default.items
+├── scan id: 0
+├── output columns: [item_id (#0), site_id (#1), seller_id (#2)]
+├── read rows: 10000
+├── read size: 29.65 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [items.seller_id (#2) >= 5 and contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#2))], limit: NONE]
+└── estimated rows: 19.98
+
+statement ok
+CREATE OR REPLACE TABLE items_null (
+    k INT NULL
+);
+
+statement ok
+INSERT INTO items_null
+SELECT CASE WHEN number % 5 = 0 THEN NULL ELSE (number % 100)::INT END
+FROM numbers(1000);
+
+statement ok
+ANALYZE TABLE items_null;
+
+query T
+EXPLAIN SELECT * FROM items_null WHERE k IN (1, 2, 3, 4);
+----
+TableScan
+├── table: default.default.items_null
+├── scan id: 0
+├── output columns: [k (#0)]
+├── read rows: 1000
+├── read size: < 1 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [is_true(contains([1, 2, 3, 4], items_null.k (#0)))], limit: NONE]
+└── estimated rows: 39.74
+
+query T
+EXPLAIN SELECT * FROM items_null WHERE k NOT IN (1, 2, 3, 4);
+----
+TableScan
+├── table: default.default.items_null
+├── scan id: 0
+├── output columns: [k (#0)]
+├── read rows: 1000
+├── read size: < 1 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [is_true(NOT contains([1, 2, 3, 4], items_null.k (#0)))], limit: NONE]
+└── estimated rows: 760.26
+
+query T
+EXPLAIN SELECT * FROM items
+WHERE site_id NOT IN ('S1', 'S1a', 'S1b', 'S1c', 'S1d', 'S2');
+----
+TableScan
+├── table: default.default.items
+├── scan id: 0
+├── output columns: [item_id (#0), site_id (#1), seller_id (#2)]
+├── read rows: 10000
+├── read size: 29.65 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [NOT contains(['S1', 'S1a', 'S1b', 'S1c', 'S1d', 'S2'], items.site_id (#1))], limit: NONE]
+└── estimated rows: 2621.44
+
+statement ok
+DROP TABLE IF EXISTS items;
+
+statement ok
+DROP TABLE IF EXISTS orders;
+
+statement ok
+DROP TABLE IF EXISTS items_null;

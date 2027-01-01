@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "databend-test-helper"
 version = "0.1.0"
-description = "Testing utilities for starting and stopping Databend processes"
+description = "Testing utilities for starting, configuring, and stopping local databend-meta clusters"
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [
@@ -17,17 +17,10 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
-dependencies = [
-    "psutil>=5.0.0",
-    "requests>=2.20.0",
-    "toml>=0.10.0",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-databend_test_helper = ["configs/*.toml"]

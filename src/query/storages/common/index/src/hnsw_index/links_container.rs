@@ -15,7 +15,7 @@
 
 // Ported from qdrant `lib/segment/src/index/hnsw_index/links_container.rs`
 // (v1.20.0, "Heuristic optimization", qdrant#6501), with the redundancy test of
-// qdrant#10239. Unlike qdrant, the first link is also marked as processed.
+// qdrant#10239. This implementation also marks the first link as processed.
 
 use std::cell::Cell;
 use std::iter::Copied;
@@ -65,10 +65,6 @@ impl LinksContainer {
         }
     }
 
-    pub fn push(&mut self, link: PointOffsetType) {
-        self.links.push(link);
-    }
-
     pub fn links(&self) -> &[PointOffsetType] {
         &self.links
     }
@@ -82,6 +78,7 @@ impl LinksContainer {
     }
 
     /// Put points into the container.
+    #[cfg(test)]
     pub fn fill_from(&mut self, points: impl Iterator<Item = PointOffsetType>) {
         self.links.clear();
         self.links.extend(points);

@@ -46,11 +46,10 @@ use log::info;
 use super::cow_pipeline::BatchCompletion;
 use super::cow_pipeline::ByteBudget;
 use super::cow_pipeline::ByteBudgetPermit;
-use super::cow_pipeline::MatchedBlockMutationKind;
+use super::cow_pipeline::MatchedBlockMutation;
 use super::cow_pipeline::MatchedBlockMutationTask;
 use super::cow_pipeline::MatchedBlockUploadTask;
 use super::cow_pipeline::MatchedMutationBatch;
-use super::cow_pipeline::coalesce_cow_full_block_read_settings;
 use super::cow_pipeline::compute_matched_prefetch_width;
 use super::cow_pipeline::compute_matched_upload_width;
 use super::cow_pipeline::limit_matched_io_operator;
@@ -68,7 +67,6 @@ use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
 use crate::operations::merge_into::processors::RowIdKind;
-use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
 
 pub(super) struct AggregationContext {
@@ -99,18 +97,6 @@ fn take_mutation_offsets(
     Ok(std::mem::take(offsets))
 }
 
-fn validate_matched_mutation_log(
-    target_build_optimization: bool,
-    logs: &MutationLogs,
-) -> Result<()> {
-    if !target_build_optimization || !logs.entries.is_empty() || logs.logical_deleted_rows != 0 {
-        return Err(ErrorCode::Internal(
-            "unexpected mutation log in matched aggregator",
-        ));
-    }
-    Ok(())
-}
-
 pub struct MatchedAggregatorConfig {
     ctx: Arc<dyn TableContext>,
     file_owner: Arc<TableFileOwner>,
@@ -125,7 +111,7 @@ impl MatchedAggregatorConfig {
         let target_table_schema =
             Arc::new(table.schema_with_stream().remove_virtual_computed_fields());
         let write_settings = table.get_write_settings();
-        let read_settings = coalesce_cow_full_block_read_settings(ReadSettings::from_ctx(&ctx)?);
+        let read_settings = ReadSettings::from_ctx(&ctx)?;
         let s = ctx.get_settings();
         let (mt, mio) = (
             s.get_max_threads()? as usize,
@@ -184,55 +170,24 @@ pub struct MatchedAggregator {
     config: MatchedAggregatorConfig,
     segment_locations: AHashMap<SegmentIndex, Location>,
     block_mutation_row_offset: HashMap<u64, (UpdateOffset, DeleteOffset)>,
-    target_build_optimization: bool,
-    meta_indexes: HashSet<(SegmentIndex, BlockIndex)>,
-    logical_updated_rows: u64,
-    logical_deleted_rows: u64,
 }
 
 impl MatchedAggregator {
     pub fn create(
         config: MatchedAggregatorConfig,
         segment_locations: Vec<(SegmentIndex, Location)>,
-        target_build_optimization: bool,
     ) -> Self {
         Self {
             config,
             block_mutation_row_offset: HashMap::new(),
             segment_locations: AHashMap::from_iter(segment_locations),
-            target_build_optimization,
-            meta_indexes: HashSet::new(),
-            logical_updated_rows: 0,
-            logical_deleted_rows: 0,
         }
     }
 
+    /// Accumulates a block of `_row_id`s that a matched clause updates or deletes, marked by
+    /// [`RowIdKind`].
     #[async_backtrace::framed]
     pub async fn accumulate(&mut self, data_block: DataBlock) -> Result<()> {
-        // An optimization: If we use target table as build side, the deduplicate will be done
-        // in hashtable probe phase. In this case, we don't support delete for now, so we
-        // don't add MutationStatus here.
-        if data_block.get_meta().is_some() && data_block.is_empty() {
-            if let Some(logs) = MutationLogs::downcast_ref_from(data_block.get_meta().unwrap()) {
-                validate_matched_mutation_log(self.target_build_optimization, logs)?;
-                self.logical_updated_rows += logs.logical_updated_rows;
-                return Ok(());
-            }
-            if let Some(meta_index) =
-                BlockMetaIndex::downcast_ref_from(data_block.get_meta().unwrap())
-            {
-                if !self
-                    .meta_indexes
-                    .insert((meta_index.segment_idx, meta_index.block_idx))
-                {
-                    info!(
-                        "[MERGE-INTO] Duplicated block detected: segment_idx={}, block_idx={}",
-                        meta_index.segment_idx, meta_index.block_idx
-                    );
-                }
-            }
-            return Ok(());
-        }
         if data_block.is_empty() {
             return Ok(());
         }
@@ -318,109 +273,64 @@ impl MatchedAggregator {
     #[async_backtrace::framed]
     pub(crate) async fn prepare_tasks(&mut self) -> Result<VecDeque<DataBlock>> {
         let start = Instant::now();
-        let mut kinds = Vec::new();
-        if self.target_build_optimization {
-            let mut by_segment: BTreeMap<SegmentIndex, Vec<BlockIndex>> = BTreeMap::new();
-            for (segment_idx, reverse_block_idx) in std::mem::take(&mut self.meta_indexes) {
-                by_segment
-                    .entry(segment_idx)
-                    .or_default()
-                    .push(reverse_block_idx);
-            }
-            let mut logical_updated_rows = std::mem::take(&mut self.logical_updated_rows);
-            let mut logical_deleted_rows = std::mem::take(&mut self.logical_deleted_rows);
-            for (segment_idx, reverse_block_idxs) in by_segment {
-                let block_count = self.load_segment_blocks(segment_idx).await?.len();
-                for reverse_block_idx in reverse_block_idxs {
-                    let block_idx = block_count - reverse_block_idx - 1;
-                    info!(
-                        "[MERGE-INTO] Target build optimization applying: segment_idx={}, block_idx={}",
-                        segment_idx, block_idx
-                    );
-                    kinds.push(MatchedBlockMutationKind::Log {
-                        entry: MutationLogEntry::DeletedBlock {
-                            index: BlockMetaIndex {
-                                segment_idx,
-                                block_idx,
-                            },
-                        },
-                        logical_updated_rows: std::mem::take(&mut logical_updated_rows),
-                        logical_deleted_rows: std::mem::take(&mut logical_deleted_rows),
-                    });
+        let offsets = take_mutation_offsets(&mut self.block_mutation_row_offset)?;
+        let mut mutations = Vec::with_capacity(offsets.len());
+        let mut by_segment: BTreeMap<SegmentIndex, Vec<(usize, UpdateOffset, DeleteOffset)>> =
+            BTreeMap::new();
+        for (prefix, (update_offsets, delete_offsets)) in offsets {
+            let (segment_idx, reverse_block_idx) = split_prefix(prefix);
+            by_segment.entry(segment_idx as usize).or_default().push((
+                reverse_block_idx as usize,
+                update_offsets,
+                delete_offsets,
+            ));
+        }
+        // Decode one segment at a time so untouched block metadata is dropped before reading the next.
+        for (segment_idx, entries) in by_segment {
+            let blocks = self.load_segment_blocks(segment_idx).await?;
+            for (reverse_block_idx, mut update_offsets, mut delete_offsets) in entries {
+                let block_idx = blocks.len() - reverse_block_idx - 1;
+                assert!(block_idx < blocks.len());
+                info!(
+                    "[MERGE-INTO] Applying mutation: segment_idx={}, block_idx={}",
+                    segment_idx, block_idx
+                );
+
+                let logical_updated_rows = update_offsets.len() as u64;
+                let logical_deleted_rows = delete_offsets.len() as u64;
+                // Reuse the larger allocation instead of retaining a second set
+                // of offsets for every queued block. Counts above keep their roles.
+                if update_offsets.capacity() < delete_offsets.capacity() {
+                    std::mem::swap(&mut update_offsets, &mut delete_offsets);
                 }
-            }
-            if kinds.is_empty() && (logical_updated_rows > 0 || logical_deleted_rows > 0) {
-                kinds.push(MatchedBlockMutationKind::Log {
-                    entry: MutationLogEntry::DoNothing,
+                update_offsets.extend(delete_offsets);
+
+                mutations.push(MatchedBlockMutation {
+                    index: BlockMetaIndex {
+                        segment_idx,
+                        block_idx,
+                    },
+                    block_meta: blocks[block_idx].clone(),
+                    modified_offsets: update_offsets,
                     logical_updated_rows,
                     logical_deleted_rows,
                 });
             }
-        } else {
-            let offsets = take_mutation_offsets(&mut self.block_mutation_row_offset)?;
-            kinds.reserve(offsets.len());
-            let mut by_segment: BTreeMap<SegmentIndex, Vec<(usize, UpdateOffset, DeleteOffset)>> =
-                BTreeMap::new();
-            for (prefix, (update_offsets, delete_offsets)) in offsets {
-                let (segment_idx, reverse_block_idx) = split_prefix(prefix);
-                by_segment.entry(segment_idx as usize).or_default().push((
-                    reverse_block_idx as usize,
-                    update_offsets,
-                    delete_offsets,
-                ));
-            }
-            // Decode one segment at a time so untouched block metadata is dropped before reading the next.
-            for (segment_idx, entries) in by_segment {
-                let blocks = self.load_segment_blocks(segment_idx).await?;
-                for (reverse_block_idx, mut update_offsets, mut delete_offsets) in entries {
-                    let block_idx = blocks.len() - reverse_block_idx - 1;
-                    assert!(block_idx < blocks.len());
-                    info!(
-                        "[MERGE-INTO] Applying mutation: segment_idx={}, block_idx={}",
-                        segment_idx, block_idx
-                    );
-
-                    let logical_updated_rows = update_offsets.len() as u64;
-                    let logical_deleted_rows = delete_offsets.len() as u64;
-                    // Reuse the larger allocation instead of retaining a second set
-                    // of offsets for every queued block. Counts above keep their roles.
-                    if update_offsets.capacity() < delete_offsets.capacity() {
-                        std::mem::swap(&mut update_offsets, &mut delete_offsets);
-                    }
-                    update_offsets.extend(delete_offsets);
-
-                    kinds.push(MatchedBlockMutationKind::Apply {
-                        index: BlockMetaIndex {
-                            segment_idx,
-                            block_idx,
-                        },
-                        block_meta: blocks[block_idx].clone(),
-                        modified_offsets: update_offsets,
-                        logical_updated_rows,
-                        logical_deleted_rows,
-                    });
-                }
-            }
-            kinds.sort_unstable_by_key(|k| match k {
-                MatchedBlockMutationKind::Apply { index, .. } => {
-                    (index.segment_idx, index.block_idx)
-                }
-                MatchedBlockMutationKind::Log { .. } => (usize::MAX, usize::MAX),
-            });
         }
+        mutations.sort_unstable_by_key(|m| (m.index.segment_idx, m.index.block_idx));
 
-        if kinds.is_empty() {
+        if mutations.is_empty() {
             metrics_inc_merge_into_apply_milliseconds(start.elapsed().as_millis() as u64);
             return Ok(VecDeque::new());
         }
 
-        let batch = MatchedMutationBatch::new(kinds.len(), start);
-        Ok(kinds
+        let batch = MatchedMutationBatch::new(mutations.len(), start);
+        Ok(mutations
             .into_iter()
-            .map(|kind| {
+            .map(|mutation| {
                 DataBlock::empty_with_meta(Box::new(MatchedBlockMutationTask {
                     context: self.config.aggregation_ctx.clone(),
-                    kind,
+                    mutation,
                     batch: batch.clone(),
                 }))
             })
@@ -431,22 +341,19 @@ impl MatchedAggregator {
 impl AggregationContext {
     pub(super) fn apply_update_and_deletion_to_data_block(
         self: &Arc<Self>,
-        kind: MatchedBlockMutationKind,
+        mutation: MatchedBlockMutation,
         read_result: BlockReadResult,
         prefetch_permit: ByteBudgetPermit,
         upload_permit: Option<ByteBudgetPermit>,
         completion: BatchCompletion,
     ) -> Result<MatchedBlockUploadTask> {
-        let MatchedBlockMutationKind::Apply {
+        let MatchedBlockMutation {
             index,
             block_meta,
             modified_offsets,
             logical_updated_rows,
             logical_deleted_rows,
-        } = kind
-        else {
-            unreachable!()
-        };
+        } = mutation;
         info!(
             "[MERGE-INTO] Applying update and delete operations to segment_idx={}, block_idx={}",
             index.segment_idx, index.block_idx
@@ -505,6 +412,8 @@ impl AggregationContext {
             (logical_updated_rows, logical_deleted_rows),
             upload_permit,
             self.concurrent_upload,
+            None,
+            false,
         );
         Ok(MatchedBlockUploadTask::Upload(
             Box::new(payload),
@@ -545,30 +454,5 @@ mod tests {
         let error = take_mutation_offsets(&mut offsets).unwrap_err();
         assert_eq!(error.code(), ErrorCode::MULTIPLE_SOURCE_ROWS_MATCHED);
         assert_eq!(offsets, original);
-    }
-
-    #[test]
-    fn test_validate_matched_mutation_log() {
-        let valid = MutationLogs {
-            entries: vec![],
-            logical_updated_rows: 3,
-            logical_deleted_rows: 0,
-        };
-        assert!(validate_matched_mutation_log(true, &valid).is_ok());
-        assert!(validate_matched_mutation_log(false, &valid).is_err());
-
-        let with_entries = MutationLogs {
-            entries: vec![MutationLogEntry::DoNothing],
-            logical_updated_rows: 3,
-            logical_deleted_rows: 0,
-        };
-        assert!(validate_matched_mutation_log(true, &with_entries).is_err());
-
-        let with_deletes = MutationLogs {
-            entries: vec![],
-            logical_updated_rows: 0,
-            logical_deleted_rows: 1,
-        };
-        assert!(validate_matched_mutation_log(true, &with_deletes).is_err());
     }
 }

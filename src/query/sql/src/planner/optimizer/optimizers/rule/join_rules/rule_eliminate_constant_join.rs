@@ -30,7 +30,6 @@ use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
 use crate::plans::Filter;
 use crate::plans::FunctionCall;
-use crate::plans::Join;
 use crate::plans::JoinType;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
@@ -66,7 +65,9 @@ impl Rule for RuleEliminateConstantJoin {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let join: Join = s_expr.plan().clone().try_into()?;
+        let RelOperator::Join(join) = s_expr.plan() else {
+            return Ok(());
+        };
         if join.is_lateral
             || join.build_side_cache_info.is_some()
             || join.spatial_join.is_some()
@@ -88,9 +89,9 @@ impl Rule for RuleEliminateConstantJoin {
             return Ok(());
         }
 
-        let (left, right) = (s_expr.child(0)?, s_expr.child(1)?);
+        let (left, right) = (s_expr.left_child_arc(), s_expr.right_child_arc());
         for (enabled, constant_side, surviving_side) in
-            [(allow_right, right, left), (allow_left, left, right)]
+            [(allow_right, &right, &left), (allow_left, &left, &right)]
         {
             if !enabled {
                 continue;
@@ -108,7 +109,10 @@ impl Rule for RuleEliminateConstantJoin {
 
             let mut plan = surviving_side.clone();
             if !items.is_empty() {
-                plan = SExpr::create_unary(Arc::new(EvalScalar { items }.into()), Arc::new(plan));
+                plan = Arc::new(SExpr::create_unary(
+                    Arc::new(EvalScalar { items }.into()),
+                    plan,
+                ));
             }
             if apply_conds && has_conds {
                 let mut predicates =
@@ -123,9 +127,12 @@ impl Rule for RuleEliminateConstantJoin {
                     );
                 }
                 predicates.extend(join.non_equi_conditions.iter().cloned());
-                plan = SExpr::create_unary(Arc::new(Filter { predicates }.into()), Arc::new(plan));
+                plan = Arc::new(SExpr::create_unary(
+                    Arc::new(Filter { predicates }.into()),
+                    plan,
+                ));
             }
-            state.add_result(plan);
+            state.add_result(Arc::unwrap_or_clone(plan));
             return Ok(());
         }
         Ok(())
@@ -216,6 +223,7 @@ mod tests {
     use crate::Visibility;
     use crate::plans::BoundColumnRef;
     use crate::plans::DummyTableScan;
+    use crate::plans::Join;
     use crate::plans::JoinEquiCondition;
     use crate::plans::JoinRuntimeFilter;
     use crate::plans::RuntimeFilterOp;

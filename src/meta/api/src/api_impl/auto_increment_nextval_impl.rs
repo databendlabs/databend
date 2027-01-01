@@ -53,7 +53,27 @@ where KV: kvapi::KVApi<Error = MetaError> + ?Sized
         let storage_ident = AutoIncrementStorageIdent::new_generic(tenant, self.key.clone());
         let storage_key = storage_ident.to_string_key();
 
-        let delta = count * self.expr.step as u64;
+        // Check `count * step` before the write: it must be non-negative and fit the `i64` that
+        // `fetch_add_u64` takes. Unchecked, `step as u64` turns a negative step into a huge one,
+        // the product wraps in a release build, and `as i64` turns a delta above `i64::MAX`
+        // negative. The meta-service then lowers the counter, stopping at 0, before the
+        // `got_delta < delta` check below fails the request, so later requests hand out values
+        // that were already handed out. For example, step `i64::MAX` with count 2 gives delta
+        // `2^64 - 2`, which casts to -2: the counter drops by 2.
+        let delta = u64::try_from(self.expr.step)
+            .ok()
+            .and_then(|step| count.checked_mul(step))
+            .filter(|delta| *delta <= i64::MAX as u64);
+
+        let Some(delta) = delta else {
+            return Ok(Err(AutoIncrementError::OutOfAutoIncrementRange {
+                key: self.key,
+                context: format!(
+                    "{}: count: {count}; count * step is negative or above i64::MAX",
+                    self.expr.step,
+                ),
+            }));
+        };
 
         let txn = TxnRequest::new(vec![], vec![TxnOp::fetch_add_u64(
             &storage_key,
@@ -83,5 +103,68 @@ where KV: kvapi::KVApi<Error = MetaError> + ?Sized
         }
 
         Ok(Ok(resp.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::new_local_meta_store;
+    use crate::testing::tenant;
+
+    fn make_expr(step: i64) -> AutoIncrementExpr {
+        AutoIncrementExpr {
+            column_id: 1,
+            start: 0,
+            step,
+            is_ordered: true,
+        }
+    }
+
+    /// A request whose delta does not fit the `i64` of `fetch_add_u64`, or overflows `u64`, or
+    /// that has a negative step, fails before it writes: the stored counter stays at 100.
+    #[tokio::test]
+    async fn test_auto_increment_rejects_sign_cast_overflow_and_negative_step_without_mutation()
+    -> anyhow::Result<()> {
+        let store = new_local_meta_store().await;
+        let t = tenant("t1");
+        let key = AutoIncrementKey::new(100, 1);
+
+        let next_val = |step: i64, count: u64| {
+            NextVal {
+                kv_api: &store,
+                key: key.clone(),
+                expr: make_expr(step),
+            }
+            .next_val(t.clone(), count)
+        };
+
+        let resp = next_val(1, 100).await?.unwrap();
+        assert_eq!((resp.before, resp.after), (0, 100));
+
+        // delta = 2^63 is above i64::MAX.
+        let err = next_val(1, (i64::MAX as u64) + 1).await?.unwrap_err();
+        assert!(matches!(
+            err,
+            AutoIncrementError::OutOfAutoIncrementRange { .. }
+        ));
+
+        // 2 * u64::MAX overflows u64.
+        let err = next_val(2, u64::MAX).await?.unwrap_err();
+        assert!(matches!(
+            err,
+            AutoIncrementError::OutOfAutoIncrementRange { .. }
+        ));
+
+        let err = next_val(-1, 1).await?.unwrap_err();
+        assert!(matches!(
+            err,
+            AutoIncrementError::OutOfAutoIncrementRange { .. }
+        ));
+
+        let resp = next_val(1, 1).await?.unwrap();
+        assert_eq!((resp.before, resp.after), (100, 101));
+
+        Ok(())
     }
 }

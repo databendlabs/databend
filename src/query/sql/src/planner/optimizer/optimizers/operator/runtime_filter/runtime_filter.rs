@@ -86,11 +86,11 @@ impl RuntimeFilterOptimizer {
             }
         }
         let metadata = self.opt_ctx.get_metadata();
-        RuntimeFilterPlanner {
+        let planner = RuntimeFilterPlanner {
             metadata: &metadata,
             rules,
-        }
-        .optimize_expr(s_expr)
+        };
+        Ok(planner.optimize_expr(&s_expr)?.unwrap_or(s_expr))
     }
 }
 
@@ -101,21 +101,22 @@ struct RuntimeFilterPlanner<'a> {
 
 impl RuntimeFilterPlanner<'_> {
     #[recursive::recursive]
-    fn optimize_expr(&self, s_expr: SExpr) -> Result<SExpr> {
-        let s_expr = self.add_join_runtime_filters(s_expr)?;
-        let mut children = Vec::with_capacity(s_expr.arity());
-        for child in s_expr.children() {
-            children.push(Arc::new(self.optimize_expr(child.clone())?));
-        }
-        Ok(s_expr.replace_children(children))
+    /// Plans the filters of a join before visiting its children, so they can be pushed
+    /// through lower joins. Returns `None` if nothing in `s_expr` changed.
+    fn optimize_expr(&self, s_expr: &SExpr) -> Result<Option<SExpr>> {
+        let rewritten = self.add_join_runtime_filters(s_expr)?;
+        let current = rewritten.as_ref().unwrap_or(s_expr);
+        let children = current.map_children(|child| self.optimize_expr(child))?;
+        Ok(children.or(rewritten))
     }
 
-    fn add_join_runtime_filters(&self, s_expr: SExpr) -> Result<SExpr> {
+    /// Returns `None` if the join gets no runtime filter.
+    fn add_join_runtime_filters(&self, s_expr: &SExpr) -> Result<Option<SExpr>> {
         let RelOperator::Join(join) = s_expr.plan() else {
-            return Ok(s_expr);
+            return Ok(None);
         };
         if !supported_join_type(&join.join_type) || !join.runtime_filters.is_empty() {
-            return Ok(s_expr);
+            return Ok(None);
         }
 
         let mut join = join.clone();
@@ -141,7 +142,7 @@ impl RuntimeFilterPlanner<'_> {
         }
 
         if supported_range_join_type(&join.join_type) && !join.non_equi_conditions.is_empty() {
-            let rel_expr = RelExpr::with_s_expr(&s_expr);
+            let rel_expr = RelExpr::with_s_expr(s_expr);
             let probe_prop = rel_expr.derive_relational_prop_child(0)?;
             let build_prop = rel_expr.derive_relational_prop_child(1)?;
             for condition in join.non_equi_conditions.iter() {
@@ -182,14 +183,16 @@ impl RuntimeFilterPlanner<'_> {
             }
         }
         if predicates.is_empty() {
-            return Ok(s_expr);
+            return Ok(None);
         }
 
         let probe_side = self.push_down(predicates, s_expr.child(0)?.clone())?;
-        let build_side = s_expr.child(1)?.clone();
-        Ok(s_expr
-            .replace_plan(Arc::new(RelOperator::Join(join)))
-            .replace_children([Arc::new(probe_side), Arc::new(build_side)]))
+        let build_side = s_expr.right_child_arc();
+        Ok(Some(
+            s_expr
+                .replace_plan(Arc::new(RelOperator::Join(join)))
+                .replace_children([Arc::new(probe_side), build_side]),
+        ))
     }
 
     /// Push runtime filter `predicates` into `child` and return the rewritten child.
@@ -485,12 +488,12 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let out = planner.optimize_expr(SExpr::create_binary(
+            let out = planner.optimize_expr(&SExpr::create_binary(
                 Arc::new(join.into()),
                 Arc::new(probe.clone()),
                 Arc::new(build.clone()),
             ))?;
-            assert!(matches!(out.plan(), RelOperator::Join(j) if j.runtime_filters.is_empty()));
+            assert!(out.is_none());
         }
         Ok(())
     }

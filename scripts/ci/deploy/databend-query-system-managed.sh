@@ -24,25 +24,28 @@ if ! [[ "$num" =~ ^[0-9]*$ ]]; then
 	exit 1
 fi
 
+stop_process_by_name() {
+	local bin=$1
+	pgrep -x "$bin" >/dev/null 2>&1 || return 0
+	killall "$bin" 2>/dev/null || true
+	for _ in $(seq 1 15); do
+		pgrep -x "$bin" >/dev/null 2>&1 || return 0
+		sleep 0.2
+	done
+	echo "The $bin is not killed. force killing."
+	killall -9 "$bin" 2>/dev/null || true
+	for _ in $(seq 1 10); do
+		pgrep -x "$bin" >/dev/null 2>&1 || return 0
+		sleep 0.1
+	done
+}
+
 # Caveat: has to kill query first.
 # `query` tries to remove its liveness record from meta before shutting down.
 # If meta is stopped, `query` will receive an error that hangs graceful
 # shutdown.
-killall databend-query || true
-sleep 3
-
-killall databend-meta || true
-sleep 3
-
-for bin in databend-query databend-meta; do
-	if test -n "$(pgrep $bin)"; then
-		echo "The $bin is not killed. force killing."
-		killall -9 $bin || true
-	fi
-done
-
-# Wait for killed process to cleanup resources
-sleep 1
+stop_process_by_name databend-query
+stop_process_by_name databend-meta
 
 echo 'Start Meta service HA cluster(3 nodes)...'
 
@@ -66,21 +69,23 @@ python3 scripts/ci/wait_tcp.py --timeout 30 --port 28302
 # wait for cluster formation to complete.
 sleep 1
 
+port_is_in_use() {
+	python3 - "$1" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.settimeout(0.2)
+    sys.exit(0 if sock.connect_ex(("127.0.0.1", port)) == 0 else 1)
+PY
+}
+
 find_available_port() {
-	local base_port=20000
-	local max_port=65535
-	local attempts=10
-
-	for ((i = 0; i < attempts; i++)); do
-		port=$((RANDOM % (max_port - base_port + 1) + base_port))
-		if ! lsof -i :$port >/dev/null 2>&1; then
-			echo $port
-			return
-		fi
-	done
-
-	echo "Unable to find an available port after $attempts attempts" >&2
-	exit 1
+	python3 - <<'PY'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
 }
 
 start_databend_query() {
@@ -119,7 +124,7 @@ start_databend_query() {
 	fi
 }
 
-if ! lsof -i :8000 >/dev/null 2>&1; then
+if ! port_is_in_use 8000; then
 	start_databend_query 8000 3307 "logs_1" $node_group
 	num=$((num - 1))
 fi

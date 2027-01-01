@@ -342,3 +342,47 @@ DROP TABLE IF EXISTS t1;
 
 statement ok
 DROP TABLE IF EXISTS t1_random;
+
+# An emptied table with change tracking keeps its earlier data in the old column type,
+# which CHANGES reads: a type change that rewrites data stays rejected.
+statement ok
+CREATE OR REPLACE TABLE t_ct_emptied (a INT) change_tracking = true
+
+statement ok
+INSERT INTO t_ct_emptied VALUES (1)
+
+statement ok
+DELETE FROM t_ct_emptied
+
+statement error 1132
+ALTER TABLE t_ct_emptied MODIFY COLUMN a STRING
+
+statement ok
+DROP TABLE t_ct_emptied
+
+# A rewrite must preserve identifiers containing backticks, also in the expression that
+# rebuilds a tuple whose fields change, and so must the UPDATE that fills a column added
+# with a per-row default. Both bind the table in the database of the statement, whose name
+# may contain a dot.
+statement ok
+CREATE OR REPLACE DATABASE `db.05_0003`
+
+statement ok
+CREATE TABLE `db.05_0003`.`t``q` (`c``1` TUPLE(a INT, b INT))
+
+statement ok
+INSERT INTO `db.05_0003`.`t``q` VALUES ((1, 2))
+
+statement ok
+ALTER TABLE `db.05_0003`.`t``q` MODIFY COLUMN `c``1` TUPLE(a INT, c INT)
+
+statement ok
+ALTER TABLE `db.05_0003`.`t``q` ADD COLUMN `d``1` STRING DEFAULT uuid()
+
+query IIB
+SELECT `c``1`.1, `c``1`.2, `d``1` IS NOT NULL FROM `db.05_0003`.`t``q`
+----
+1 NULL 1
+
+statement ok
+DROP DATABASE `db.05_0003`

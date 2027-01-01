@@ -25,7 +25,6 @@ use databend_common_expression::Column;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::VectorColumn;
 use databend_common_storages_fuse::io::read::BundleReadCache;
-use databend_common_storages_fuse::io::read::full_read_settings;
 use databend_common_storages_fuse::io::read::load_bundle_reads;
 use databend_storages_common_cache::CacheFill;
 use databend_storages_common_cache::CacheKind;
@@ -226,8 +225,9 @@ async fn test_reads_without_memory_cache_fill_disk() -> Result<()> {
     Ok(())
 }
 
-/// A full read of a component with every other page on disk reads the missing pages
-/// with one storage request; with the default merge settings, each is one request.
+/// A full read of a component with every other page on disk merges the missing pages with
+/// the unified default `ReadSettings`, while `UNMERGED` (`max_gap_size = 0`) reads each
+/// missing page separately.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_full_read_merges_missing_pages() -> Result<()> {
     init_globals()?;
@@ -251,16 +251,11 @@ async fn test_full_read_merges_missing_pages() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let cached = pages.iter().step_by(2).cloned().collect::<Vec<_>>();
-    let defaults = ReadSettings {
-        max_gap_size: 48,
-        max_range_size: 512 * 1024,
-        parquet_fast_read_bytes: 0,
-    };
 
     let mut requests = Vec::new();
     for (path, settings) in [
-        ("pages/h0.index", defaults),
-        ("full/h0.index", full_read_settings(&defaults, fp16.length)),
+        ("pages/h0.index", UNMERGED),
+        ("full/h0.index", ReadSettings::default()),
     ] {
         operator.write(path, bundle.clone()).await?;
         read(&storage, path, &cached, refine, CacheFill::ReadWrite).await?;

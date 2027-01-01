@@ -1,0 +1,303 @@
+# Checklist `aggregation`: whether a SELECT aggregates, which columns it may
+# read outside aggregates, and grouping(). See README.md.
+
+statement ok
+CREATE OR REPLACE DATABASE grouping_sets_aggregation
+
+statement ok
+USE grouping_sets_aggregation
+
+statement ok
+CREATE TABLE t(a INT NOT NULL)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE ab(a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO ab VALUES (1, 3), (1, 4), (2, 5)
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_ordinary_sum AS (x) -> sum(x)
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_ordinary_sum_plus AS (x, y) -> sum(x) + y
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_ordinary_sum_typed (x INT) RETURNS BIGINT AS $$ sum(x) $$
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_ordinary_sum_nested AS (x) -> grouping_ordinary_sum(x) + 1
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_ordinary_sum_lambda AS (x) -> sum(x) + array_transform([1], x -> x + 1)[1]
+
+## What makes a SELECT aggregate
+
+# An aggregate whose result is folded away still makes the SELECT aggregate,
+# so it returns one row also over an empty input.
+query I
+SELECT (count(*) IS NOT NULL)::INT FROM (VALUES (1), (2)) t(a) WHERE false
+----
+1
+
+query I
+SELECT 1 FROM (VALUES (1), (2)) t(a) HAVING count(*) = 2
+----
+1
+
+query I
+SELECT 1 FROM (VALUES (1), (2)) t(a) ORDER BY sum(a)
+----
+1
+
+# An aggregate in a window argument.
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT b, sum(sum(a)) OVER () FROM ab
+
+# A lambda body is evaluated per element, so it cannot hold an aggregate.
+statement error (?s)1065.*aggregate functions can not be used in lambda function
+SELECT array_transform([1, 2], x -> x + sum(a)) FROM ab
+
+# A SQL UDF whose body aggregates, also through another UDF, is expanded
+# where it is called. A name in a lambda of the body is the lambda parameter.
+query IIII
+SELECT grouping_ordinary_sum(a), grouping_ordinary_sum_typed(a), grouping_ordinary_sum_nested(a), grouping_ordinary_sum_lambda(a) FROM ab
+----
+4 4 5 6
+
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT b, grouping_ordinary_sum(a) FROM ab
+
+# A SQL UDF that aggregates is no window function.
+statement error (?s)1065.*window syntax is not supported for user-defined functions
+SELECT grouping_ordinary_sum(a) OVER () FROM ab
+
+# Also where an aggregate argument refers to the call by alias.
+statement error (?s)1065.*window syntax is not supported for user-defined functions
+SELECT grouping_ordinary_sum(a) OVER () AS w, sum(w) FROM ab
+
+# An aggregating SQL UDF in HAVING or ORDER BY makes the SELECT aggregate
+# too.
+query I
+SELECT 1 FROM ab HAVING grouping_ordinary_sum(a) = 4
+----
+1
+
+query I
+SELECT count(*) FROM ab ORDER BY grouping_ordinary_sum(a)
+----
+3
+
+# Without an aggregate, HAVING filters the rows.
+query I rowsort
+SELECT a FROM ab HAVING a > 0
+----
+1
+1
+2
+
+## Columns outside aggregates
+
+# A column in a branch that folding removes is still checked.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT if(true, 1, a), count(*) FROM ab GROUP BY b
+
+# Without GROUP BY too.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a, sum(b) FROM ab
+
+# A subquery that aggregates without keys checks its own columns.
+statement error (?s)1065.*column "number" must appear in the GROUP BY clause
+SELECT a + 1, (SELECT number + count(*) FROM numbers(3)) FROM ab GROUP BY a + 1
+
+# The arguments of an aggregating SQL UDF outside its aggregate are such
+# columns.
+query II rowsort
+SELECT a, grouping_ordinary_sum(b) FROM ab GROUP BY ALL
+----
+1 7
+2 5
+
+query I rowsort
+SELECT grouping_ordinary_sum_plus(a, b) FROM ab GROUP BY b
+----
+4
+5
+7
+
+# The argument outside the aggregate in the body must be a key.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT grouping_ordinary_sum_plus(a, a) FROM ab GROUP BY b
+
+# The same in HAVING and ORDER BY.
+query I
+SELECT b FROM ab GROUP BY b HAVING grouping_ordinary_sum(a) > 1
+----
+5
+
+query II
+SELECT a, count(*) FROM ab GROUP BY a ORDER BY grouping_ordinary_sum(b) DESC
+----
+1 2
+2 1
+
+query I
+SELECT b FROM ab GROUP BY b HAVING grouping_ordinary_sum_plus(a, b) > 6
+----
+5
+
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT b FROM ab GROUP BY b HAVING grouping_ordinary_sum_plus(a, a) > 6
+
+query I
+SELECT a FROM t GROUP BY ROLLUP(a) HAVING grouping_ordinary_sum(a) > 2
+----
+NULL
+
+## grouping()
+
+# Only grouping sets have the bits that grouping() reads.
+statement error (?s)1065.*grouping can only be called in GROUP BY GROUPING SETS clauses
+SELECT a, grouping(a) FROM t GROUP BY a
+
+statement error (?s)1065.*grouping can only be called in GROUP BY GROUPING SETS clauses
+SELECT a FROM t GROUP BY a HAVING grouping(a) = 0
+
+statement error (?s)1065.*grouping can only be called in GROUP BY GROUPING SETS clauses
+SELECT a FROM t GROUP BY a ORDER BY grouping(a)
+
+# In the SELECT list.
+query II rowsort
+SELECT grouping(a + 1), grouping(a) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+0 1
+0 1
+1 0
+1 0
+
+# Aggregate arguments are evaluated before the aggregate.
+statement error (?s)1065.*Aggregate function arguments can't contain grouping functions
+SELECT sum(grouping(a)) FROM t GROUP BY CUBE(a)
+
+# grouping() works in QUALIFY and in window arguments. QUALIFY filters after
+# the window, which sees every row.
+query III rowsort
+SELECT a, grouping(a), count(*) OVER () FROM t GROUP BY ROLLUP(a) QUALIFY grouping(a) = 0
+----
+1 0 3
+2 0 3
+
+query II rowsort
+SELECT a, sum(grouping(a)) OVER () FROM t GROUP BY CUBE(a)
+----
+1 1
+2 1
+NULL 1
+
+# In HAVING and ORDER BY, it keeps or orders the rows of the subtotals, also
+# through an alias of a key.
+query II
+SELECT a, count(*) FROM t GROUP BY ROLLUP(a) HAVING grouping(a) = 0 ORDER BY a
+----
+1 1
+2 1
+
+query II
+SELECT a, count(*) FROM t GROUP BY ROLLUP(a) ORDER BY grouping(a) DESC, a
+----
+NULL 2
+1 1
+2 1
+
+query II
+SELECT a AS k, count(*) FROM t GROUP BY ROLLUP(k) ORDER BY grouping(k), k
+----
+1 1
+2 1
+NULL 2
+
+# An argument is a key, written as one or as a whole alias of SELECT items
+# written as one.
+query III rowsort
+SELECT a + 1 AS k, grouping(k), count(*) FROM t GROUP BY ROLLUP(a + 1)
+----
+2 0 1
+3 0 1
+NULL 1 2
+
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT grouping(a + 1) FROM t GROUP BY ROLLUP(a)
+
+# An alias is a key only as a whole, and only if its item is written as one:
+# `1 + a` is valid over the key `a` but is not the key `a + 1`.
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT a + 1 AS k, grouping(k + 0) FROM t GROUP BY ROLLUP(a + 1)
+
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT 1 + a AS k, grouping(k) FROM t GROUP BY ROLLUP(a + 1), a
+
+# The arguments are matched with their aliases expanded: `k + 1` is the key
+# `a + 1`, and `m` names the item `k`, which is the key `a`.
+query II rowsort
+SELECT a AS k, grouping(k + 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 1
+2 1
+NULL 0
+NULL 0
+
+query III rowsort
+SELECT a AS k, k AS m, grouping(m) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 1 0
+2 2 0
+NULL NULL 1
+NULL NULL 1
+
+query II rowsort
+SELECT a AS k, grouping(k + 1) FROM t GROUP BY GROUPING SETS ((k), (k + 1))
+----
+1 1
+2 1
+NULL 0
+NULL 0
+
+# grouping() takes only arguments. A call with parameters is the form bound
+# over the grouping id, which is not written.
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT a, grouping(0)(a) FROM t GROUP BY ROLLUP(a)
+
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT grouping(0)(a::UINT32) FROM t
+
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT grouping('x')(a) FROM t
+
+statement error (?s)1065.*grouping takes only arguments, without parameters or DISTINCT
+SELECT a AS k, k AS m, grouping(DISTINCT m) FROM t GROUP BY ROLLUP(a)
+
+## Cleanup
+
+statement ok
+DROP FUNCTION grouping_ordinary_sum_lambda
+
+statement ok
+DROP FUNCTION grouping_ordinary_sum_nested
+
+statement ok
+DROP FUNCTION grouping_ordinary_sum_typed
+
+statement ok
+DROP FUNCTION grouping_ordinary_sum_plus
+
+statement ok
+DROP FUNCTION grouping_ordinary_sum
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE grouping_sets_aggregation

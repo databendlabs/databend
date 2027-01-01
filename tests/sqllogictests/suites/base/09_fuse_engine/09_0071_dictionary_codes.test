@@ -1,0 +1,40 @@
+statement ok
+create or replace table t_dictionary_codes(s string not null, n int not null) storage_format = 'parquet'
+
+statement ok
+insert into t_dictionary_codes select case number % 4 when 0 then '' when 1 then 'Foo' when 2 then 'foo' else 'bar' end, number from numbers(65536)
+
+statement ok
+set enable_encoded_columns = 1
+
+# A single excluded key, and two distinct keys projecting to the same value.
+query TI
+select lower(s), count(*) from t_dictionary_codes where s <> '' group by lower(s) order by 1
+----
+bar 16384
+foo 32768
+
+query TI
+select s, count(*) from t_dictionary_codes where s like '%oo%' group by s order by 1
+----
+Foo 16384
+foo 16384
+
+# Selection after an earlier predicate and a dictionary with unused entries.
+query I
+select count(*) from t_dictionary_codes where n % 4 <> 0 and s not like '%oo%'
+----
+16384
+
+query TTI
+select s, lower(s), count(*) from t_dictionary_codes where s <> '' group by s, lower(s) order by 1
+----
+Foo foo 16384
+bar bar 16384
+foo foo 16384
+
+statement ok
+unset enable_encoded_columns
+
+statement ok
+drop table t_dictionary_codes

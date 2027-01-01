@@ -37,12 +37,9 @@ use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde::Serialize;
-use smallvec::SmallVec;
 
 use self::function_factory::FunctionFactoryHelper;
-use crate::ColumnIndex;
 use crate::ContextDeps;
-use crate::Expr;
 use crate::FunctionDomain;
 use crate::Scalar;
 use crate::cast_plan::RegisteredCast;
@@ -50,6 +47,7 @@ use crate::cast_plan::resolve_registered_cast;
 use crate::function_stat::DeriveStat;
 use crate::function_stat::ScalarFunctionStat;
 use crate::property::Domain;
+use crate::property::EvaluationStability;
 use crate::property::FunctionProperty;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
@@ -66,6 +64,10 @@ pub mod function_stat;
 pub mod register;
 pub mod register_comparison;
 pub mod register_vectorize;
+pub(crate) mod selection;
+pub use selection::ArgumentShape;
+pub use selection::FunctionFamily;
+pub use selection::ResolvedFunction;
 pub mod stat_distribution;
 
 pub type AutoCastRules<'a> = &'a [(DataType, DataType)];
@@ -422,12 +424,15 @@ pub(crate) fn cast_key(data_type: &DataType) -> DataType {
 
 #[derive(Default)]
 pub struct FunctionRegistry {
-    pub funcs: HashMap<String, Vec<(Arc<Function>, usize)>>,
+    pub funcs: HashMap<String, Vec<(FunctionID, Arc<Function>)>>,
     #[allow(clippy::type_complexity)]
     pub factories: HashMap<String, Vec<(FunctionFactory, usize)>>,
 
     /// Aliases map from alias function name to original function name.
     pub aliases: HashMap<String, String>,
+
+    /// Binary families where avoiding a cast on a column can change the operation.
+    preserve_column: HashSet<String>,
 
     /// Default cast rules for all functions.
     default_cast_rules: Vec<(DataType, DataType)>,
@@ -448,6 +453,9 @@ pub struct FunctionRegistry {
     /// per overload avoids disabling context-free folding for unrelated overloads that share a
     /// name, such as numeric and timestamp arithmetic.
     context_dependent_functions: HashMap<String, HashSet<usize>>,
+    /// Subset of `context_dependent_functions` whose evaluation or domain calculation reads
+    /// [`FunctionContext`] *only* through `FunctionContext::rounding_mode`.
+    rounding_dependent_functions: HashMap<String, HashSet<usize>>,
     /// How overloads take nullable arguments where their signatures do not,
     /// see [`NullableInput`]. The key is the canonical function name and the
     /// registry-local function ID, as for `context_dependent_functions`.
@@ -512,8 +520,8 @@ impl FunctionRegistry {
                 .funcs
                 .get(name.as_str())?
                 .iter()
-                .find(|(_, func_id)| func_id == id)
-                .map(|(func, _)| func.clone()),
+                .find(|(func_id, _)| func_id.id() == *id)
+                .map(|(_, func)| func.clone()),
             FunctionID::Factory {
                 name,
                 id,
@@ -583,48 +591,6 @@ impl FunctionRegistry {
         })
     }
 
-    pub fn search_candidates<Index: ColumnIndex>(
-        &self,
-        name: &str,
-        params: &[Scalar],
-        args: &[Expr<Index>],
-    ) -> SmallVec<[(FunctionID, Arc<Function>); 1]> {
-        let name = name.to_lowercase();
-
-        let mut candidates: SmallVec<[(FunctionID, Arc<Function>); 1]> = SmallVec::new();
-
-        if let Some(funcs) = self.funcs.get(&name) {
-            candidates.extend(funcs.iter().filter_map(|(func, id)| {
-                if func.signature.name == name && func.signature.args_type.len() == args.len() {
-                    Some((
-                        FunctionID::Builtin {
-                            name: name.to_string(),
-                            id: *id,
-                        },
-                        func.clone(),
-                    ))
-                } else {
-                    None
-                }
-            }));
-        }
-
-        if let Some(factories) = self.factories.get(&name) {
-            let args_type = args
-                .iter()
-                .map(Expr::data_type)
-                .cloned()
-                .collect::<Vec<_>>();
-            candidates.extend(factories.iter().filter_map(|(factory, id)| {
-                Self::create_by_factory(factory, &name, *id, params, &args_type)
-            }));
-        }
-
-        candidates.sort_by_key(|(id, _)| id.id());
-
-        candidates
-    }
-
     /// The cast rules of functions without rules of their own. They also find the common type of
     /// values that are not arguments of one function, e.g. the rows of `VALUES` or the sides of
     /// `UNION`.
@@ -662,7 +628,15 @@ impl FunctionRegistry {
         )
     }
 
-    /// Register a group of functions whose result or domain can depend on [`FunctionContext`].
+    /// Whether a resolved scalar call is repeatable without matching execution settings.
+    /// Does not check the call's arguments or any implicit casts.
+    pub fn is_context_independent_scalar(&self, id: &FunctionID, sig_name: &str) -> bool {
+        self.get_property(sig_name)
+            .is_some_and(|p| p.kind == crate::FunctionKind::Scalar && p.is_deterministic())
+            && !self.is_context_dependent(id)
+    }
+
+    /// Mark the overloads added by `register` as dependent on [`FunctionContext`].
     ///
     /// Only functions and factories added by `register` are marked. Existing overloads with the
     /// same name remain context independent.
@@ -678,16 +652,89 @@ impl FunctionRegistry {
         }
     }
 
+    /// Whether the overload can depend on [`FunctionContext`]: every overload of a query-stable
+    /// function, and the overloads registered by `register_context_dependent`.
     pub fn is_context_dependent(&self, id: &FunctionID) -> bool {
-        self.context_dependent_functions
+        let name = id.name();
+        self.is_query_stable(&name)
+            || self
+                .context_dependent_functions
+                .get(name.as_ref())
+                .is_some_and(|ids| ids.contains(&id.id()))
+    }
+
+    fn is_query_stable(&self, name: &str) -> bool {
+        self.properties.get(name).is_some_and(|property| {
+            matches!(
+                property.evaluation_stability(),
+                EvaluationStability::QueryStable(_)
+            )
+        })
+    }
+
+    /// Register a group of numeric/decimal conversion functions whose result or domain can
+    /// depend on [`FunctionContext`] *only* through `FunctionContext::rounding_mode`.
+    ///
+    /// Registered overloads remain marked context-dependent for partition/cluster keys, while
+    /// persisted `STORED` column routing can allow single-value conversions when the session
+    /// uses the default `rounding_mode`.
+    pub fn register_rounding_dependent(&mut self, register: impl FnOnce(&mut FunctionRegistry)) {
+        let existing = self.registered_function_ids();
+        register(self);
+
+        for (name, id) in self.registered_function_ids().difference(&existing) {
+            self.context_dependent_functions
+                .entry(name.clone())
+                .or_default()
+                .insert(*id);
+            self.rounding_dependent_functions
+                .entry(name.clone())
+                .or_default()
+                .insert(*id);
+        }
+    }
+
+    pub fn is_rounding_dependent(&self, id: &FunctionID) -> bool {
+        self.rounding_dependent_functions
             .get(id.name().as_ref())
             .is_some_and(|ids| ids.contains(&id.id()))
+    }
+
+    /// Whether invoking `id` (`sig_name`, `args_type`) is deterministic and session-safe for
+    /// transparent routing to a persisted `STORED` column in `func_ctx`.
+    pub fn is_stored_eval_safe_function(
+        &self,
+        id: &FunctionID,
+        sig_name: &str,
+        args_type: &[DataType],
+        func_ctx: &FunctionContext,
+    ) -> bool {
+        let Some(property) = self.get_property(sig_name) else {
+            return false;
+        };
+        if property.kind != crate::FunctionKind::Scalar || !property.is_deterministic() {
+            return false;
+        }
+        if !self.is_context_dependent(id) {
+            return true;
+        }
+        func_ctx.rounding_mode
+            && self.is_rounding_dependent(id)
+            && args_type.len() == 1
+            && matches!(
+                args_type[0].remove_nullable(),
+                DataType::String
+                    | DataType::Number(_)
+                    | DataType::Decimal(_)
+                    | DataType::Boolean
+                    | DataType::Variant
+            )
     }
 
     fn registered_function_ids(&self) -> HashSet<(String, usize)> {
         self.funcs
             .iter()
-            .flat_map(|(name, funcs)| funcs.iter().map(|(_, id)| (name.clone(), *id)))
+            .flat_map(|(name, funcs)| funcs.iter().map(|(id, _)| (name.clone(), id.id())))
             .chain(
                 self.factories
                     .iter()
@@ -698,11 +745,14 @@ impl FunctionRegistry {
 
     pub fn register_function(&mut self, func: Function) {
         let name = func.signature.name.clone();
-        let id = self.next_function_id(&name);
+        let id = FunctionID::Builtin {
+            name: name.clone(),
+            id: self.next_function_id(&name),
+        };
         self.funcs
             .entry(name)
             .or_default()
-            .push((Arc::new(func), id));
+            .push((id, Arc::new(func)));
     }
 
     pub fn register_function_factory(&mut self, name: &str, factory: FunctionFactory) {
@@ -855,7 +905,7 @@ impl FunctionRegistry {
     fn registered_builtin_ids(&self) -> HashSet<(String, usize)> {
         self.funcs
             .iter()
-            .flat_map(|(name, funcs)| funcs.iter().map(|(_, id)| (name.clone(), *id)))
+            .flat_map(|(name, funcs)| funcs.iter().map(|(id, _)| (name.clone(), id.id())))
             .collect()
     }
 
@@ -1001,36 +1051,37 @@ impl FunctionRegistry {
         for (name, funcs) in &self.funcs {
             let auto_cast_rules = self.get_auto_cast_rules(name);
             let dynamic_cast_rules = self.get_dynamic_cast_rules(name);
-            for (former, former_id) in funcs {
+            for (former_id, former) in funcs {
+                let former_id = former_id.id();
                 for latter in funcs
                     .iter()
-                    .filter(|(_, id)| id > former_id)
-                    .map(|(func, _)| func.clone())
+                    .filter(|(id, _)| id.id() > former_id)
+                    .map(|(_, func)| func.clone())
                     .chain(
                         self.factories
                             .get(name)
                             .map(Vec::as_slice)
                             .unwrap_or(&[])
                             .iter()
-                            .filter(|(_, id)| id > former_id)
+                            .filter(|(_, id)| *id > former_id)
                             .filter_map(|(factory, _)| {
                                 factory.create(&[], &former.signature.args_type)
                             }),
                     )
                 {
                     if former.signature.args_type.len() == latter.signature.args_type.len() {
-                        if let Ok(subst) = try_unify_signature(
+                        if let Some(subst) = try_unify_signature(
                             latter.signature.args_type.iter(),
                             former.signature.args_type.iter(),
                             auto_cast_rules,
                             dynamic_cast_rules,
                         ) {
-                            if subst.apply(&former.signature.return_type).is_ok()
+                            if subst.apply(&former.signature.return_type).is_some()
                                 && former
                                     .signature
                                     .args_type
                                     .iter()
-                                    .all(|sig_ty| subst.apply(sig_ty).is_ok())
+                                    .all(|sig_ty| subst.apply(sig_ty).is_some())
                             {
                                 panic!(
                                     "Ambiguous signatures for function:\n- {}\n- {}\n\

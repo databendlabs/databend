@@ -6,6 +6,14 @@ inputs:
     description: "Build target to use"
     required: true
     default: x86_64-unknown-linux-gnu
+  shard:
+    description: "1-based nextest hash partition index; empty runs all tests"
+    required: false
+    default: ""
+  shards:
+    description: "Total number of nextest hash partitions when shard is set"
+    required: false
+    default: "2"
 
 runs:
   using: "composite"
@@ -18,7 +26,11 @@ runs:
 
     - shell: bash
       run: |
-        cargo nextest run --no-fail-fast --hide-progress-bar --workspace
+        partition_args=()
+        if [[ -n "${{ inputs.shard }}" ]]; then
+          partition_args=(--partition "hash:${{ inputs.shard }}/${{ inputs.shards }}")
+        fi
+        cargo nextest run --no-fail-fast --hide-progress-bar --workspace "${partition_args[@]}"
         grep ' Compiled in ' target/sccache.log || true
       env:
         RUST_LOG: ERROR
@@ -28,7 +40,7 @@ runs:
         # RUST_BACKTRACE: 1
 
     - name: Test vacuum2 streaming GC against AWS S3
-      if: ${{ !cancelled() && env.RUNNER_PROVIDER == 'aws' }}
+      if: ${{ !cancelled() && env.RUNNER_PROVIDER == 'aws' && (inputs.shard == '' || inputs.shard == '1') }}
       shell: bash
       run: |
         cargo nextest run \
@@ -45,7 +57,7 @@ runs:
         RUST_MIN_STACK: 33554432
 
     - name: Test storage classes against AWS S3
-      if: ${{ !cancelled() && env.RUNNER_PROVIDER == 'aws' }}
+      if: ${{ !cancelled() && env.RUNNER_PROVIDER == 'aws' && (inputs.shard == '' || inputs.shard == '1') }}
       shell: bash
       run: |
         cargo nextest run \
@@ -64,7 +76,7 @@ runs:
 
     # Anonymous HeadBucket probes only: needs network access to AWS, no credentials.
     - name: Test S3 region detection against AWS S3
-      if: ${{ !cancelled() && env.RUNNER_PROVIDER == 'aws' }}
+      if: ${{ !cancelled() && env.RUNNER_PROVIDER == 'aws' && (inputs.shard == '' || inputs.shard == '2') }}
       shell: bash
       run: |
         cargo nextest run \
@@ -83,4 +95,4 @@ runs:
       if: failure()
       uses: ./.github/actions/artifact_failure
       with:
-        name: test-unit
+        name: ${{ inputs.shard != '' && format('test-unit-{0}of{1}', inputs.shard, inputs.shards) || 'test-unit' }}

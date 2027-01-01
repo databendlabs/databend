@@ -50,24 +50,3 @@ impl<T> VecExt<T> for Vec<T> {
         unsafe { self.set_len(self.len() + val.len()) };
     }
 }
-
-pub trait VecU8Ext {
-    /// # Safety
-    /// Caller must ensure the array has enough capacity to hold `V`.
-    unsafe fn store_value_uncheckd<V>(&mut self, val: &V);
-}
-
-impl VecU8Ext for Vec<u8> {
-    unsafe fn store_value_uncheckd<T>(&mut self, val: &T) {
-        debug_assert!(self.capacity() >= self.len() + std::mem::size_of::<T>());
-        let end = unsafe { self.as_mut_ptr().add(self.len()) };
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                val as *const T as *const u8,
-                end,
-                std::mem::size_of::<T>(),
-            )
-        };
-        unsafe { self.set_len(self.len() + std::mem::size_of::<T>()) };
-    }
-}

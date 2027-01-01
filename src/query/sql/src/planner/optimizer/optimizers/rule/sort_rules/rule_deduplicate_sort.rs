@@ -20,6 +20,7 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::Sort;
 
 /// Rule to remove duplicate sort items in ORDER BY clause.
@@ -57,7 +58,9 @@ impl Rule for RuleDeduplicateSort {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let sort: Sort = s_expr.plan().clone().try_into()?;
+        let RelOperator::Sort(sort) = s_expr.plan() else {
+            return Ok(());
+        };
 
         if sort.items.len() <= 1 {
             return Ok(());
@@ -82,8 +85,8 @@ impl Rule for RuleDeduplicateSort {
             items: deduplicated_items,
             limit: sort.limit,
             after_exchange: sort.after_exchange,
-            pre_projection: sort.pre_projection,
-            window_partition: sort.window_partition,
+            pre_projection: sort.pre_projection.clone(),
+            window_partition: sort.window_partition.clone(),
         };
 
         let mut result = s_expr.replace_plan(std::sync::Arc::new(new_sort.into()));

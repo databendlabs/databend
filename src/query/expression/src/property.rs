@@ -56,14 +56,24 @@ use crate::with_number_type;
 /// monotonicity cannot be proven for that range.
 pub type MonotonicityCheck = fn(&FunctionContext, &[Domain]) -> Option<usize>;
 
+/// The guarantee shared by all overloads of a function name. This describes repeated
+/// evaluation, not whether an optimizer may change the number of calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvaluationStability {
+    /// Repeatable with the same argument values and execution settings. A function that depends
+    /// on other rows additionally requires the same input order and block boundaries.
+    Repeatable,
+    /// Repeatable with the same arguments and relevant query context (for example, its start
+    /// time). A nonempty set lists the context a cross-query cache must key on; an empty set
+    /// means there is no supported cross-query cache key.
+    QueryStable(ContextDeps),
+    /// No repeatability guarantee for the function name, even with fixed inputs and context.
+    Volatile,
+}
+
 #[derive(Debug, Clone)]
 pub struct FunctionProperty {
-    pub non_deterministic: bool,
-    /// For a non-deterministic function, the context its value depends on, e.g. the date the
-    /// query started on for `today()`: queries that agree on it get the same value, so caches
-    /// keyed by it may reuse what the value went into. Empty when the value differs for every
-    /// query, as for `now()`.
-    pub context_deps: ContextDeps,
+    evaluation_stability: EvaluationStability,
     /// The result for a row also depends on the other rows of the input block, e.g. on the
     /// preceding rows. Removing input rows before the function is evaluated can change its
     /// result for the rows that remain, so a filter must not be moved below it.
@@ -94,16 +104,31 @@ impl FunctionProperty {
         self
     }
 
-    pub fn non_deterministic(mut self) -> Self {
-        self.non_deterministic = true;
+    pub fn with_evaluation_stability(mut self, stability: EvaluationStability) -> Self {
+        self.evaluation_stability = stability;
         self
     }
 
-    /// The function is non-deterministic only through `deps`, see `context_deps`.
-    pub fn depends_on(mut self, deps: impl Into<ContextDeps>) -> Self {
-        self.non_deterministic = true;
-        self.context_deps = deps.into();
-        self
+    pub fn evaluation_stability(&self) -> EvaluationStability {
+        self.evaluation_stability
+    }
+
+    /// The conservative name-level check. It does not check execution settings or function kind.
+    pub fn is_deterministic(&self) -> bool {
+        !self.depends_on_other_rows && self.evaluation_stability == EvaluationStability::Repeatable
+    }
+
+    /// The function is query-stable. If `deps` is nonempty, matching those dependencies also
+    /// permits cross-query reuse.
+    pub fn depends_on(self, deps: impl Into<ContextDeps>) -> Self {
+        self.with_evaluation_stability(EvaluationStability::QueryStable(deps.into()))
+    }
+
+    pub fn context_deps(&self) -> ContextDeps {
+        match self.evaluation_stability {
+            EvaluationStability::QueryStable(deps) => deps,
+            _ => ContextDeps::EMPTY,
+        }
     }
 
     pub fn depends_on_other_rows(mut self) -> Self {
@@ -140,8 +165,7 @@ impl FunctionProperty {
 impl Default for FunctionProperty {
     fn default() -> Self {
         FunctionProperty {
-            non_deterministic: false,
-            context_deps: ContextDeps::EMPTY,
+            evaluation_stability: EvaluationStability::Repeatable,
             depends_on_other_rows: false,
             scalar_args_from: None,
             dictionary_eval: false,
@@ -404,6 +428,20 @@ impl Domain {
 
     pub fn merge(&self, other: &Domain) -> Domain {
         match (self, other) {
+            (
+                Domain::Number(NumberDomain::Float32(this)),
+                Domain::Number(NumberDomain::Float32(other)),
+            ) => Domain::Number(NumberDomain::Float32(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
+            (
+                Domain::Number(NumberDomain::Float64(this)),
+                Domain::Number(NumberDomain::Float64(other)),
+            ) => Domain::Number(NumberDomain::Float64(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
             (Domain::Number(this), Domain::Number(other)) => {
                 with_number_type!(|TYPE| match (this, other) {
                     (NumberDomain::TYPE(this), NumberDomain::TYPE(other)) =>
@@ -441,6 +479,12 @@ impl Domain {
             }),
             (Domain::Timestamp(this), Domain::Timestamp(other)) => {
                 Domain::Timestamp(SimpleDomain {
+                    min: this.min.min(other.min),
+                    max: this.max.max(other.max),
+                })
+            }
+            (Domain::TimestampTz(this), Domain::TimestampTz(other)) => {
+                Domain::TimestampTz(SimpleDomain {
                     min: this.min.min(other.min),
                     max: this.max.max(other.max),
                 })
@@ -561,13 +605,16 @@ impl Domain {
             Domain::Number(NumberDomain::UInt64(SimpleDomain { min, max })) if min == max => {
                 Some(Scalar::Number(NumberScalar::UInt64(*min)))
             }
+            // Require identical IEEE-754 bit patterns so mixed `[-0.0, +0.0]` domains
+            // (`min = -0.0, max = +0.0`) never collapse to a single sign bit, while pure
+            // `[+0.0]` or `[-0.0]` singletons still fold cleanly.
             Domain::Number(NumberDomain::Float32(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float32(*min)))
             }
             Domain::Number(NumberDomain::Float64(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float64(*min)))
             }
@@ -595,16 +642,13 @@ impl Domain {
             Domain::Timestamp(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::Timestamp(*min))
             }
-            Domain::TimestampTz(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::TimestampTz(*min))
-            }
             Domain::TimestampNtz(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::TimestampNtz(*min))
             }
             Domain::Date(SimpleDomain { min, max }) if min == max => Some(Scalar::Date(*min)),
-            Domain::Interval(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::Interval(*min))
-            }
+            // `TimestampTz` and `Interval` order by UTC instant / `total_micros()`, so `min == max`
+            // does not identify a unique stored timezone offset or `(months, days, micros)` triple.
+            Domain::TimestampTz(_) | Domain::Interval(_) => None,
             Domain::Nullable(NullableDomain {
                 has_null: true,
                 value: None,

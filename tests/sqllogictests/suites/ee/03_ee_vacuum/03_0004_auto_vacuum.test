@@ -28,10 +28,10 @@ statement ok
 set enable_auto_vacuum = 1;
 
 statement ok
-create or replace table t (c int) 'fs:///tmp/auto_vacuum/';
+create or replace table t (c int) 's3://testbucket/auto_vacuum/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
-create or replace stage stage_av url = 'fs:///tmp/auto_vacuum/';
+create or replace stage stage_av url = 's3://testbucket/auto_vacuum/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @stage_av/ pattern = '.*';
@@ -114,10 +114,10 @@ statement ok
 set data_retention_time_in_days = 1;
 
 statement ok
-create or replace table t (c int) 'fs:///tmp/auto_vacuum_case2/';
+create or replace table t (c int) 's3://testbucket/auto_vacuum_case2/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
-create or replace stage stage_av url = 'fs:///tmp/auto_vacuum_case2/';
+create or replace stage stage_av url = 's3://testbucket/auto_vacuum_case2/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @stage_av/ pattern = '.*';
@@ -167,10 +167,10 @@ set data_retention_time_in_days = 0;
 
 # CASE 1: Create table with data_retention_num_snapshots_to_keep table option
 statement ok
-create or replace table t (c int) 'fs:///tmp/auto_vacuum_case3/' data_retention_num_snapshots_to_keep = 3;
+create or replace table t (c int) 's3://testbucket/auto_vacuum_case3/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') data_retention_num_snapshots_to_keep = 3;
 
 statement ok
-create or replace stage stage_av url = 'fs:///tmp/auto_vacuum_case3/';
+create or replace stage stage_av url = 's3://testbucket/auto_vacuum_case3/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @stage_av/ pattern = '.*';
@@ -240,7 +240,7 @@ select * from t order by c;
 
 # data_retention_num_snapshots_to_keep must be greater than 0
 statement error
-create or replace table t (c int) 'fs:///tmp/auto_vacuum_case3/' data_retention_num_snapshots_to_keep = 0;
+create or replace table t (c int) 's3://testbucket/auto_vacuum_case3/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') data_retention_num_snapshots_to_keep = 0;
 
 statement ok
 remove @stage_av;
@@ -259,13 +259,13 @@ statement ok
 set enable_auto_vacuum = 1;
 
 statement ok
-create or replace table t_case4 (c int) 'fs:///tmp/auto_vacuum_case4/' data_retention_num_snapshots_to_keep = 2;
+create or replace table t_case4 (c int) 's3://testbucket/auto_vacuum_case4/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') data_retention_num_snapshots_to_keep = 2;
 
 statement ok
 alter table t_case4 set options(data_retention_period_in_hours = 1);
 
 statement ok
-create or replace stage stage_av_case4 url = 'fs:///tmp/auto_vacuum_case4/';
+create or replace stage stage_av_case4 url = 's3://testbucket/auto_vacuum_case4/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @stage_av_case4/ pattern = '.*';
@@ -311,10 +311,10 @@ statement ok
 set enable_auto_vacuum = 1;
 
 statement ok
-create or replace table t_case5 (c int) 'fs:///tmp/auto_vacuum_case5/';
+create or replace table t_case5 (c int) 's3://testbucket/auto_vacuum_case5/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
-create or replace stage stage_av_case5 url = 'fs:///tmp/auto_vacuum_case5/';
+create or replace stage stage_av_case5 url = 's3://testbucket/auto_vacuum_case5/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @stage_av_case5/ pattern = '.*';

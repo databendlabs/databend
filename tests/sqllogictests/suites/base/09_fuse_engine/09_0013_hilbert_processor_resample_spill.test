@@ -17,7 +17,7 @@ statement ok
 SET max_threads = 4
 
 statement ok
-CREATE OR REPLACE TABLE t(b int, c int, payload string) CLUSTER BY HILBERT(b, c) row_per_block=200000 block_per_segment=100 recluster_depth=8
+CREATE OR REPLACE TABLE t(b int, c int, payload string) CLUSTER BY HILBERT(b, c) row_per_block=100000 block_per_segment=100 recluster_depth=8
 
 statement ok
 INSERT INTO t SELECT number % 100, 100 - number % 100, repeat('x', 100) FROM numbers(100000)

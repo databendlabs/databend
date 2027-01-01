@@ -52,12 +52,6 @@ async fn test_type_check_traversal_boundaries() -> Result<()> {
             sql: "number IN ((1, 2), never_loaded(number))",
         },
         SqlTestCase {
-            name: "dictionary_lookup_precedes_key_binding",
-            description: "The async traversal resolves the dictionary before visiting its key expression.",
-            setup_sqls: &[],
-            sql: "dict_get(missing_dict, 'field', never_loaded(number))",
-        },
-        SqlTestCase {
             name: "nested_srf_keeps_argument_context",
             description: "Set-returning argument traversal still rejects nested SRFs before node construction.",
             setup_sqls: &[],
@@ -89,7 +83,6 @@ async fn test_traversal_does_not_eagerly_bind_later_arguments() -> Result<()> {
     for sql in [
         "round(number)(never_loaded(number))",
         "number IN ((1, 2), never_loaded(number))",
-        "dict_get(missing_dict, 'field', never_loaded(number))",
     ] {
         let adapter = TestTypeCheckAdapter::new(settings.clone());
         let mut context = test_bind_context(ExprContext::Unknown);

@@ -1,0 +1,14 @@
+# SQL PRESIGN policies are server configuration, not session settings.
+query TT
+SELECT name, value FROM system.configs WHERE name LIKE 'presign_upload.%' OR name LIKE 'presign_download.%' ORDER BY name
+----
+presign_download.enabled true
+presign_download.max_expire_secs 0
+presign_upload.enabled true
+presign_upload.max_expire_secs 0
+
+statement error 2801
+SET presign_upload_enabled = 1
+
+statement error 2801
+SET presign_download_max_expire_secs = 3600

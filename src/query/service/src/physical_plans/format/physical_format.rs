@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use databend_common_ast::ast::FormatTreeNode;
+use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_base::runtime::profile::get_statistics_desc;
 use databend_common_exception::Result;
 
@@ -27,12 +28,27 @@ pub trait PhysicalFormat {
         // explain analyze
         if let Some(prof) = ctx.profs.get(&self.get_meta().plan_id) {
             let mut children = Vec::with_capacity(format_node.children.len() + 10);
-            for desc in get_statistics_desc().values() {
-                if prof.statistics[desc.index] != 0 {
+            for (stat_name, desc) in get_statistics_desc().iter() {
+                let val = prof.statistics[desc.index];
+                if val != 0 {
+                    let formatted = if *stat_name == ProfileStatisticsName::VariantScanBytes
+                        && let Some((_, _, ratio_pct, needs_opt)) = prof.variant_scan_ratio()
+                    {
+                        if needs_opt {
+                            format!(
+                                "{} ({ratio_pct:.1}% of scan read; consider VIRTUAL or STORED columns)",
+                                desc.human_format(val)
+                            )
+                        } else {
+                            format!("{} ({ratio_pct:.1}% of scan read)", desc.human_format(val))
+                        }
+                    } else {
+                        desc.human_format(val)
+                    };
                     children.push(FormatTreeNode::new(format!(
                         "{}: {}",
                         desc.display_name.to_lowercase(),
-                        desc.human_format(prof.statistics[desc.index])
+                        formatted
                     )));
                 }
             }

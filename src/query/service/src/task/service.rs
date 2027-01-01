@@ -117,6 +117,10 @@ const WATCH_AGAIN_MAX_DELAY: Duration = Duration::from_secs(30);
 /// The delay before a schedule that failed starts again.
 const SCHEDULE_RESTART_DELAY: Duration = Duration::from_secs(1);
 
+/// The delay before checking again whether this node has a warehouse, and before preparing again
+/// after a failure.
+const PREPARE_AGAIN_DELAY: Duration = Duration::from_secs(1);
+
 /// How long a query node's hold on the execution lease of a task outlives its last extension,
 /// which comes every 2 s while the node is up. Longer than a meta-service leader election, so
 /// that a live run is not taken as abandoned during one. A run whose query node cannot reach
@@ -263,12 +267,31 @@ impl TaskService {
                     break;
                 }
             }
-            if let Err(err) = task_service.prepare().await {
-                error!("prepare failed due to {}", err);
+            // Every task run is recorded in the tables created here, so handle no task message
+            // before they exist.
+            while let Err(err) = task_service.prepare_with_warehouse().await {
+                error!(
+                    "prepare failed due to {}; prepare again in {:?}",
+                    err, PREPARE_AGAIN_DELAY
+                );
+                sleep(PREPARE_AGAIN_DELAY).await;
             }
             task_service.work(&tenant, runtime).await;
         });
         Ok(())
+    }
+
+    /// Prepare once this node is assigned to a warehouse: it cannot create a table before.
+    async fn prepare_with_warehouse(&self) -> Result<()> {
+        let config = GlobalConfig::instance();
+        while ClusterDiscovery::instance()
+            .single_node_cluster(&config)
+            .await?
+            .unassign
+        {
+            sleep(PREPARE_AGAIN_DELAY).await;
+        }
+        self.prepare().await
     }
 
     /// Handle the task messages as they come, for as long as the process runs.
@@ -767,7 +790,6 @@ impl TaskService {
         let task_service = TaskService::instance();
         let context = task_service.create_task_context(user, &task).await?;
         if lineage_enabled() {
-            // The task body is no query that query_history records, so its lineage names the run.
             context.attach_lineage_origin(LineageOrigin {
                 task_name: Some(task.task_name.clone()),
                 task_run_id: Some(run_id),
@@ -780,14 +802,9 @@ impl TaskService {
 
         match &task.task_sql {
             TaskSql::Sql(sql) => {
-                // The task body is a user statement, so it emits lineage like a script
-                // statement does. Task bookkeeping SQL keeps lineage off.
+                // Unlike the task bookkeeping SQL, the task body is a user statement.
                 task_service
-                    .execute_sql_in_context(
-                        context,
-                        sql,
-                        QueryFinishHooks::nested_with_hooks().with_lineage(),
-                    )
+                    .execute_sql_in_context(context, sql, QueryFinishHooks::top_level())
                     .await?;
             }
             TaskSql::Script(sqls) => {
@@ -950,10 +967,14 @@ impl TaskService {
         for (key, value) in session_params {
             if key.eq_ignore_ascii_case("database") {
                 context.set_current_database(value.clone()).await?;
-            } else {
-                context
-                    .get_settings()
-                    .set_setting(key.to_lowercase(), value.clone())?;
+            } else if let Err(err) = context
+                .get_settings()
+                .set_setting(key.to_lowercase(), value.clone())
+            {
+                if err.code() != ErrorCode::UNKNOWN_VARIABLE {
+                    return Err(err);
+                }
+                warn!("Unknown task session parameter ignored: {key}");
             }
         }
         Ok(())
@@ -1486,6 +1507,8 @@ WHERE ta.task_name = {task_name}
 
         let client = ScriptClient {
             ctx: context.clone(),
+            log_statements: true,
+            dialect: sql_dialect,
         };
         let mut executor = Executor::load(span, client, compiled);
         let settings = context.get_settings();

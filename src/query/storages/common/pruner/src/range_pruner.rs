@@ -110,6 +110,15 @@ fn build_virtual_col_stats(
 
     let mut stats = HashMap::with_capacity(virtual_refs.len());
     for virtual_ref in virtual_refs {
+        // Never prune using virtual sidecar statistics for a column not physically stored in this
+        // block (e.g., an unmaterialized STORED VARIANT whose sidecar may have been built in a
+        // different session context).
+        if block_meta
+            .column_meta(&virtual_ref.source_column_id)
+            .is_none()
+        {
+            continue;
+        }
         let Some(projected_field) =
             schema.get(virtual_ref.source_column_id, &virtual_ref.encoded_path)
         else {

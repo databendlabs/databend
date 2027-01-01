@@ -74,7 +74,7 @@ error:
   --> SQL:1:1
   |
 1 | parse_json('{"k":"v","k":"v2"}')
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 12 while evaluating function `parse_json('{"k":"v","k":"v2"}')` in expr `CAST('{"k":"v","k":"v2"}' AS Variant)`
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 10 while evaluating function `parse_json('{"k":"v","k":"v2"}')` in expr `CAST('{"k":"v","k":"v2"}' AS Variant)`
 
 
 
@@ -143,6 +143,24 @@ ast            : parse_json('nuLL')
 raw expr       : parse_json('nuLL')
 checked expr   : CAST<String>("nuLL" AS Variant)
 optimized expr : 0x2000000000000000
+output type    : Variant
+output domain  : Undefined
+output         : 'null'
+
+
+ast            : parse_json('undefined')
+raw expr       : parse_json('undefined')
+checked expr   : CAST<String>("undefined" AS Variant)
+optimized expr : 0x2000000000000000
+output type    : Variant
+output domain  : Undefined
+output         : 'null'
+
+
+ast            : parse_json('inf')
+raw expr       : parse_json('inf')
+checked expr   : CAST<String>("inf" AS Variant)
+optimized expr : 0x200000002000000120
 output type    : Variant
 output domain  : Undefined
 output         : 'null'
@@ -229,6 +247,15 @@ output domain  : Undefined
 output         : '[1,2,null,4]'
 
 
+ast            : parse_json('{"a":1,}')
+raw expr       : parse_json('{"a":1,}')
+checked expr   : CAST<String>("{\"a\":1,}" AS Variant)
+optimized expr : 0x400000011000000120000002615001
+output type    : Variant
+output domain  : Undefined
+output         : '{"a":1}'
+
+
 ast            : parse_json('{ key :"val", key123_$测试 :"val" }')
 raw expr       : parse_json('{ key :"val", key123_$测试 :"val" }')
 checked expr   : CAST<String>("{ key :\"val\", key123_$测试 :\"val\" }" AS Variant)
@@ -276,7 +303,7 @@ error:
   --> SQL:1:1
   |
 1 | parse_json('{"k":"v","k":"v2"}', 's')
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 12 while evaluating function `parse_json('{"k":"v","k":"v2"}', 's')` in expr `parse_json('{"k":"v","k":"v2"}', 's')`
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 10 while evaluating function `parse_json('{"k":"v","k":"v2"}', 's')` in expr `parse_json('{"k":"v","k":"v2"}', 's')`
 
 
 

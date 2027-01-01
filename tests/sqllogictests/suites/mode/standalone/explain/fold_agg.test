@@ -176,29 +176,10 @@ query T
 explain select 5,  count(), sum(number), sum(money), 4 from t;
 ----
 EvalScalar
-├── output columns: [count() (#5), sum(number) (#6), sum(money) (#7), 5 (#8), 4 (#9)]
-├── expressions: [5, 4]
+├── output columns: [5 (#8), 4 (#9), count() (#5), sum(number) (#6), sum(money) (#7)]
+├── expressions: [5, 4, 3000, 2498500, 2498500.00]
 ├── estimated rows: 1.00
-└── AggregateFinal
-    ├── output columns: [count() (#5), sum(number) (#6), sum(money) (#7)]
-    ├── group by: []
-    ├── aggregate functions: [count(), sum(number), sum(money)]
-    ├── estimated rows: 1.00
-    └── AggregatePartial
-        ├── group by: []
-        ├── aggregate functions: [count(), sum(number), sum(money)]
-        ├── estimated rows: 1.00
-        └── TableScan
-            ├── table: default.default.t
-            ├── scan id: 0
-            ├── output columns: [number (#0), money (#2)]
-            ├── read rows: 3000
-            ├── read size: <slt:ignore>
-            ├── partitions total: 2
-            ├── partitions scanned: 2
-            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-            ├── push downs: [filters: [], limit: NONE]
-            └── estimated rows: 3000.00
+└── DummyTableScan
 
 statement ok
 drop table t

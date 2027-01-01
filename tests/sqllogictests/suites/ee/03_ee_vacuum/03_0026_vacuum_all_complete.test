@@ -1,0 +1,931 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+## Comprehensive end-to-end safety and correctness coverage for VACUUM ALL:
+## 1. Orphaned virtual column sidecars (`_vb_v2/`) cleanup & idempotency
+## 2. Virtual column sidecar (`_vb_v2/`) protection across CLONE + TAG after TRUNCATE
+## 3. Dropped INVERTED / VECTOR / SPATIAL indexes + recreating ASYNC SPATIAL INDEX before REFRESH
+## 4. CREATE OR REPLACE for INVERTED / VECTOR / SPATIAL indexes
+## 5. Active SPATIAL index (`_i_s/`) and historical table snapshot statistics (`_ts/`) GC
+## 6. CLONE + TAG protection across ANALYZE `_ts/` and all 3 table index types
+## 7. Table-level `data_retention_period_in_hours` overriding session `data_retention_time_in_days = 0`
+## 8. Column-oriented table (`segment_format = 'column_oriented'`), empty table, dropped table, dropped DB
+
+statement ok
+DROP DATABASE IF EXISTS db_03_vacuum_all_complete
+
+statement ok
+DROP DATABASE IF EXISTS db_03_vacuum_all_drop
+
+statement ok
+CREATE DATABASE db_03_vacuum_all_complete
+
+statement ok
+CREATE DATABASE db_03_vacuum_all_drop
+
+statement ok
+USE db_03_vacuum_all_complete
+
+statement ok
+SET data_retention_time_in_days = 0
+
+statement ok
+SET enable_table_snapshot_stats = 1
+
+statement ok
+SET vector_index_build_threshold = 0
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+SET enable_experimental_table_ref = 1
+
+statement ok
+CREATE OR REPLACE STAGE stage_vacuum_all_complete URL = 's3://testbucket/vacuum_all_complete/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+statement ok
+REMOVE @stage_vacuum_all_complete
+
+# ----------------------------------------------------------------------
+# Case 1: Orphaned `_vb_v2/` sidecars reclaimed cleanly & idempotently
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_vc (id INT, v VARIANT) 's3://testbucket/vacuum_all_complete/t_vc/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true
+
+statement ok
+INSERT INTO t_vc VALUES (1, '{"a":1, "b":2}'), (2, '{"a":3, "b":4}')
+
+statement ok
+INSERT INTO t_vc VALUES (3, '{"a":5, "b":6, "c":7}'), (4, '{"a":8, "b":9, "c":10}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v2/%'
+----
+2
+
+statement ok
+DELETE FROM t_vc WHERE id >= 3
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc
+
+# ----------------------------------------------------------------------
+# Case 2: Virtual column (`_vb_v2/`) protection across CLONE + TAG
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_vc_src (id INT, v VARIANT) storage_format = 'parquet' enable_virtual_column = true
+
+statement ok
+INSERT INTO t_vc_src VALUES (1, '{"k":"alpha"}'), (2, '{"k":"beta"}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_src
+
+statement ok
+ALTER TABLE t_vc_src CREATE TAG vc_tag_v1
+
+statement ok
+CREATE TABLE t_vc_clone CLONE t_vc_src
+
+statement ok
+CREATE TABLE t_vc_clone_refreshed CLONE t_vc_src
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_clone_refreshed OVERWRITE
+
+# Clone refresh on an inherited source block must place its new `_vb_v2/` sidecar under the
+# clone's own storage prefix (matching its segment_location) rather than the source block's prefix.
+query I
+SELECT count()
+FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_clone_refreshed')
+WHERE split_part(block_location, '/', 2) <> split_part(virtual_location, '/', 2)
+  AND split_part(segment_location, '/', 2) = split_part(virtual_location, '/', 2)
+----
+1
+
+statement ok
+TRUNCATE TABLE t_vc_src
+
+# ----------------------------------------------------------------------
+# Case 3: Dropped INVERTED / VECTOR / SPATIAL indexes + recreating ASYNC SPATIAL
+# (including partial spatial refresh on multi-geometry tables)
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_idx (
+    id INT,
+    body VARCHAR,
+    emb VECTOR(4),
+    geom GEOMETRY,
+    geom2 GEOMETRY,
+    INVERTED INDEX idx_inv (body),
+    VECTOR INDEX idx_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
+    SPATIAL INDEX idx_spa (geom),
+    SPATIAL INDEX idx_spa2 (geom2)
+) 's3://testbucket/vacuum_all_complete/t_idx/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+statement ok
+INSERT INTO t_idx VALUES
+    (1, 'databend vacuum all inverted index', [0.1, 0.2, 0.3, 0.4], TO_GEOMETRY('POINT(10 10)'), TO_GEOMETRY('POINT(10 10)')),
+    (2, 'databend vector and spatial index', [0.5, 0.6, 0.7, 0.8], TO_GEOMETRY('POINT(20 20)'), TO_GEOMETRY('POINT(80 80)'))
+
+statement ok
+INSERT INTO t_idx VALUES
+    (3, 'second batch full text search', [0.2, 0.4, 0.6, 0.8], TO_GEOMETRY('POINT(30 30)'), TO_GEOMETRY('POINT(90 90)')),
+    (4, 'another geometry row', [0.9, 0.1, 0.2, 0.3], TO_GEOMETRY('POINT(40 40)'), TO_GEOMETRY('POINT(95 95)'))
+
+query B
+SELECT count() > 0 FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_i_v2/%'
+----
+1
+
+query B
+SELECT count() > 0 FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_v_v2/%'
+----
+1
+
+query B
+SELECT count() > 0 FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_s/%'
+----
+1
+
+statement ok
+DROP INVERTED INDEX idx_inv ON t_idx
+
+statement ok
+DROP VECTOR INDEX idx_vec ON t_idx
+
+statement ok
+DROP SPATIAL INDEX idx_spa ON t_idx
+
+statement ok
+DROP SPATIAL INDEX idx_spa2 ON t_idx
+
+# ----------------------------------------------------------------------
+# Case 4: CREATE OR REPLACE for INVERTED, VECTOR, and SPATIAL indexes
+# Change options/columns so Meta generates new versions & tombstones (2 -> 1 after VACUUM ALL).
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_replace_idx (
+    id INT,
+    body VARCHAR,
+    emb VECTOR(4),
+    geom GEOMETRY,
+    geom2 GEOMETRY,
+    INVERTED INDEX idx_r_inv (body),
+    VECTOR INDEX idx_r_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
+    SPATIAL INDEX idx_r_spa (geom)
+) 's3://testbucket/vacuum_all_complete/t_replace_idx/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+statement ok
+INSERT INTO t_replace_idx VALUES
+    (1, 'replace alpha token', [1.0, 0.0, 0.0, 0.0], TO_GEOMETRY('POINT(10 10)'), TO_GEOMETRY('POINT(10 10)')),
+    (2, 'replace beta token', [0.0, 1.0, 0.0, 0.0], TO_GEOMETRY('POINT(50 50)'), TO_GEOMETRY('POINT(50 50)'))
+
+statement ok
+CREATE OR REPLACE INVERTED INDEX idx_r_inv ON t_replace_idx(body) tokenizer = 'whitespace'
+
+statement ok
+REFRESH INVERTED INDEX idx_r_inv ON t_replace_idx
+
+statement ok
+CREATE OR REPLACE VECTOR INDEX idx_r_vec ON t_replace_idx(emb) m = 10 ef_construct = 64 distance = 'cosine'
+
+statement ok
+REFRESH VECTOR INDEX idx_r_vec ON t_replace_idx
+
+statement ok
+CREATE OR REPLACE SPATIAL INDEX idx_r_spa ON t_replace_idx(geom2)
+
+statement ok
+REFRESH SPATIAL INDEX idx_r_spa ON t_replace_idx
+
+query I
+SELECT count(DISTINCT split_part(name, '/', 5)) FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_i_v2/%'
+----
+2
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_v_v2/%'
+----
+2
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_s/%'
+----
+2
+
+# ----------------------------------------------------------------------
+# Case 5: Active SPATIAL (`_i_s/`) & historical table stats (`_ts/`) GC
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_spatial_active (
+    id INT,
+    geom GEOMETRY,
+    SPATIAL INDEX idx_geo (geom)
+) 's3://testbucket/vacuum_all_complete/t_spatial_active/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+statement ok
+INSERT INTO t_spatial_active VALUES (1, TO_GEOMETRY('POINT(10 10)')), (2, TO_GEOMETRY('POINT(11 11)'))
+
+statement ok
+INSERT INTO t_spatial_active VALUES (3, TO_GEOMETRY('POINT(50 50)')), (4, TO_GEOMETRY('POINT(51 51)'))
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_spatial_active/%/_i_s/%'
+----
+2
+
+statement ok
+DELETE FROM t_spatial_active WHERE id <= 2
+
+statement ok
+CREATE TABLE t_stats (id INT, k INT) 's3://testbucket/vacuum_all_complete/t_stats/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+statement ok
+INSERT INTO t_stats VALUES (1, 10), (2, 20)
+
+statement ok
+ANALYZE TABLE t_stats
+
+statement ok
+ALTER TABLE t_stats CREATE TAG stats_tag_v1
+
+statement ok
+INSERT INTO t_stats VALUES (3, 30), (4, 40)
+
+statement ok
+ANALYZE TABLE t_stats
+
+statement ok
+INSERT INTO t_stats VALUES (5, 50), (6, 60)
+
+statement ok
+ANALYZE TABLE t_stats
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_stats/%/_ts/%'
+----
+3
+
+# ----------------------------------------------------------------------
+# Case 6: CLONE + TAG protection across ANALYZE `_ts/` + all 3 index types
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_clone_src (
+    id INT,
+    body VARCHAR,
+    emb VECTOR(4),
+    geom GEOMETRY,
+    INVERTED INDEX idx_clone_inv (body),
+    VECTOR INDEX idx_clone_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
+    SPATIAL INDEX idx_clone_spa (geom)
+)
+
+statement ok
+INSERT INTO t_clone_src VALUES
+    (1, 'alpha clone token', [1.0, 0.0, 0.0, 0.0], TO_GEOMETRY('POINT(10 10)')),
+    (2, 'beta clone token', [0.0, 1.0, 0.0, 0.0], TO_GEOMETRY('POINT(80 80)'))
+
+statement ok
+ANALYZE TABLE t_clone_src
+
+statement ok
+ALTER TABLE t_clone_src CREATE TAG tag_v1
+
+statement ok
+CREATE TABLE t_clone CLONE t_clone_src
+
+statement ok
+ALTER TABLE t_clone CREATE TAG clone_tag_v1
+
+statement ok
+INSERT INTO t_clone_src VALUES (3, 'gamma new row', [0.0, 0.0, 1.0, 0.0], TO_GEOMETRY('POINT(90 90)'))
+
+statement ok
+ANALYZE TABLE t_clone_src
+
+# Drop all 3 indexes on source only: t_clone still defines them so VACUUM ALL must keep them alive.
+statement ok
+DROP INVERTED INDEX idx_clone_inv ON t_clone_src
+
+statement ok
+DROP VECTOR INDEX idx_clone_vec ON t_clone_src
+
+statement ok
+DROP SPATIAL INDEX idx_clone_spa ON t_clone_src
+
+# ----------------------------------------------------------------------
+# Case 7: Table-level `data_retention_period_in_hours = 24` overrides session 0
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_ret (
+    id INT,
+    body VARCHAR,
+    v VARIANT,
+    INVERTED INDEX idx_ret (body)
+) 's3://testbucket/vacuum_all_complete/t_ret/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true data_retention_period_in_hours = 24
+
+statement ok
+INSERT INTO t_ret VALUES (1, 'keep retention token', '{"x":1}')
+
+statement ok
+INSERT INTO t_ret VALUES (2, 'drop batch token', '{"x":2, "y":3}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_ret
+
+statement ok
+DELETE FROM t_ret WHERE id = 2
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_ret
+
+statement ok
+DROP INVERTED INDEX idx_ret ON t_ret
+
+# ----------------------------------------------------------------------
+# Case 8: Column-oriented table, empty table, dropped table, dropped DB
+# ----------------------------------------------------------------------
+statement ok
+CREATE TABLE t_col_seg (id INT, val VARCHAR) segment_format = 'column_oriented' storage_format = 'parquet'
+
+statement ok
+INSERT INTO t_col_seg VALUES (1, 'a'), (2, 'b')
+
+statement ok
+INSERT INTO t_col_seg VALUES (3, 'c')
+
+statement ok
+CREATE TABLE t_empty (id INT, v VARIANT) storage_format = 'parquet' enable_virtual_column = true
+
+statement ok
+CREATE TABLE t_dropped (id INT, body VARCHAR, INVERTED INDEX idx_d (body))
+
+statement ok
+INSERT INTO t_dropped VALUES (1, 'dropped table payload')
+
+statement ok
+DROP INVERTED INDEX idx_d ON t_dropped
+
+statement ok
+DROP TABLE t_dropped
+
+statement ok
+CREATE TABLE db_03_vacuum_all_drop.t_in_dropped_db (id INT, body VARCHAR, INVERTED INDEX idx_db (body))
+
+statement ok
+INSERT INTO db_03_vacuum_all_drop.t_in_dropped_db VALUES (1, 'dropped db payload')
+
+statement ok
+DROP INVERTED INDEX idx_db ON db_03_vacuum_all_drop.t_in_dropped_db
+
+statement ok
+DROP DATABASE db_03_vacuum_all_drop
+
+# ======================================================================
+# Run VACUUM ALL (first pass)
+# ======================================================================
+statement ok
+VACUUM ALL
+
+# Verify Case 1: `_vb_v2/` reclaimed 2 -> 1, idempotent on second pass.
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v2/%'
+----
+1
+
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc
+----
+0
+
+query IT
+SELECT id, v['a'] FROM t_vc ORDER BY id
+----
+1 1
+2 3
+
+# Verify Case 2: clone & tag still read Variant virtual columns even after source TRUNCATE.
+query IT
+SELECT id, v['k']::VARCHAR FROM t_vc_clone ORDER BY id
+----
+1 alpha
+2 beta
+
+query IT
+SELECT id, v['k']::VARCHAR FROM t_vc_src AT (TAG => vc_tag_v1) ORDER BY id
+----
+1 alpha
+2 beta
+
+query I
+SELECT count() FROM t_vc_src
+----
+0
+
+query I
+SELECT count() FROM fuse_virtual_column_parquet_meta('db_03_vacuum_all_complete', 't_vc_clone_refreshed')
+----
+1
+
+query IT
+SELECT id, v['k']::VARCHAR FROM t_vc_clone_refreshed ORDER BY id
+----
+1 alpha
+2 beta
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_clone_refreshed OVERWRITE
+
+# Verify Case 3: dropped index files (`_i_i_v2/`, `_i_v_v2/`, `_i_s/`) and tombstones reclaimed.
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_i_v2/%'
+----
+0
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_v_v2/%'
+----
+0
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_s/%'
+----
+0
+
+query I
+SELECT count() FROM fuse_vacuum_drop_inverted_index('db_03_vacuum_all_complete', 't_idx')
+----
+0
+
+# Recreating an ASYNC SPATIAL INDEX on t_idx after its old `_i_s/` files were removed must NOT
+# fail queries before REFRESH (SpatialIndexPruner skips missing deleted files gracefully).
+statement ok
+CREATE ASYNC SPATIAL INDEX idx_spa_new ON t_idx(geom)
+
+query I
+SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 25 25, 5 25, 5 5))')) ORDER BY id
+----
+1
+2
+
+# Multi-geometry partial refresh: refreshing only `geom2` writes new `_i_s/` files without `geom`,
+# while BlockMeta.spatial_stats still lists both columns. Querying unrefreshed `geom` alone or
+# together with `geom2` must skip missing R-Tree columns instead of throwing an Arrow schema error.
+statement ok
+DROP SPATIAL INDEX idx_spa_new ON t_idx
+
+statement ok
+CREATE SPATIAL INDEX idx_spa2_new ON t_idx(geom2)
+
+statement ok
+REFRESH SPATIAL INDEX idx_spa2_new ON t_idx
+
+statement ok
+CREATE ASYNC SPATIAL INDEX idx_spa_new ON t_idx(geom)
+
+query I
+SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 25 25, 5 25, 5 5))')) ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 25 25, 5 25, 5 5))')) AND ST_INTERSECTS(geom2, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+----
+1
+
+statement ok
+REFRESH SPATIAL INDEX idx_spa_new ON t_idx
+
+query B
+SELECT count() > 0 FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_s/%'
+----
+1
+
+query I
+SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 25 25, 5 25, 5 5))')) ORDER BY id
+----
+1
+2
+
+# Verify Case 4: CREATE OR REPLACE reclaimed all old versions (2 -> 1) and all 3 index queries work.
+query I
+SELECT count(DISTINCT split_part(name, '/', 5)) FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_i_v2/%'
+----
+1
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_v_v2/%'
+----
+1
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_s/%'
+----
+1
+
+query I
+SELECT count() FROM fuse_vacuum_drop_inverted_index('db_03_vacuum_all_complete', 't_replace_idx')
+----
+0
+
+query I
+SELECT id FROM t_replace_idx WHERE match(body, 'alpha')
+----
+1
+
+query I
+SELECT id FROM t_replace_idx ORDER BY cosine_distance(emb, [1.0, 0.0, 0.0, 0.0]::VECTOR(4)) LIMIT 1
+----
+1
+
+query I
+SELECT id FROM t_replace_idx WHERE ST_INTERSECTS(geom2, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+----
+1
+
+# Verify Case 5: active spatial `_i_s/` (2 -> 1) and table stats `_ts/` (3 -> 2 while `stats_tag_v1` pins #1).
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_spatial_active/%/_i_s/%'
+----
+1
+
+query I
+SELECT count() FROM t_spatial_active WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((45 45, 55 45, 55 55, 45 55, 45 45))'))
+----
+2
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_stats/%/_ts/%'
+----
+2
+
+query II
+SELECT count(), sum(k) FROM t_stats
+----
+6 210
+
+# Verify Case 6: clone inverted/vector/spatial indexes and tagged snapshot survived VACUUM ALL.
+query I
+SELECT id FROM t_clone WHERE match(body, 'alpha')
+----
+1
+
+query I
+SELECT id FROM t_clone ORDER BY cosine_distance(emb, [1.0, 0.0, 0.0, 0.0]::VECTOR(4)) LIMIT 1
+----
+1
+
+query I
+SELECT id FROM t_clone WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+----
+1
+
+query I
+SELECT count() FROM t_clone_src AT (TAG => tag_v1)
+----
+2
+
+query I
+SELECT count() FROM t_clone_src
+----
+3
+
+# Verify Case 7: table-level `data_retention_period_in_hours = 24` protected `_vb_v2/` & `_i_i_v2/`.
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_vb_v2/%'
+----
+2
+
+query B
+SELECT count() > 0 FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_i_i_v2/%'
+----
+1
+
+# Verify Case 8: column-oriented table & empty table intact.
+query IT
+SELECT id, val FROM t_col_seg ORDER BY id
+----
+1 a
+2 b
+3 c
+
+query I
+SELECT count() FROM t_empty
+----
+0
+
+# ======================================================================
+# Release remaining clone/tag/retention holds and run VACUUM ALL again
+# ======================================================================
+statement ok
+DROP TABLE t_vc_clone
+
+statement ok
+ALTER TABLE t_vc_src DROP TAG vc_tag_v1
+
+statement ok
+DROP INVERTED INDEX idx_clone_inv ON t_clone
+
+statement ok
+DROP VECTOR INDEX idx_clone_vec ON t_clone
+
+statement ok
+DROP SPATIAL INDEX idx_clone_spa ON t_clone
+
+statement ok
+ALTER TABLE t_stats DROP TAG stats_tag_v1
+
+statement ok
+ALTER TABLE t_clone_src DROP TAG tag_v1
+
+statement ok
+ANALYZE TABLE t_clone
+
+statement ok
+ALTER TABLE t_ret SET OPTIONS (data_retention_period_in_hours = 0)
+
+statement ok
+VACUUM ALL
+
+# Idempotency on t_vc, full release on t_vc_src, t_clone_src, and t_ret.
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v2/%'
+----
+1
+
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_src
+----
+0
+
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_clone_refreshed
+----
+0
+
+query I
+SELECT count() FROM fuse_virtual_column_parquet_meta('db_03_vacuum_all_complete', 't_vc_clone_refreshed')
+----
+1
+
+query IT
+SELECT id, v['k']::VARCHAR FROM t_vc_clone_refreshed ORDER BY id
+----
+1 alpha
+2 beta
+
+query I
+SELECT count() FROM fuse_vacuum_drop_inverted_index('db_03_vacuum_all_complete', 't_clone_src')
+----
+0
+
+# Sidecars written under `data_retention_period_in_hours = 24` carry a 24h
+# `segment_block_timestamp` writer lease (`h`-prefixed), so they remain protected
+# until that lease elapses while dropped `_i_i_v2/` responds immediately to the new retention.
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_vb_v2/%'
+----
+2
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_i_i_v2/%'
+----
+0
+
+query I
+SELECT count() FROM t_clone
+----
+2
+
+# Dropping `stats_tag_v1` allows the second VACUUM ALL to reclaim the tagged `_ts/` file (2 -> 1).
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_stats/%/_ts/%'
+----
+1
+
+# Only `clone_tag_v1` on `t_clone` still points to `t_clone_src`'s first `_ts/` file (never cached);
+# planning a filtered query at that tag invokes `column_statistics_provider` -> `read_table_snapshot_statistics`,
+# proving `extend_clone_descendant_tag_references` physically kept the `_ts/` file.
+query I
+SELECT id FROM t_clone AT (TAG => clone_tag_v1) WHERE id = 1
+----
+1
+
+# Cross-clone spatial replace + drop: when source drops its only spatial index while a clone
+# replaces its spatial index on a different column (generating a distinct version `V2 != V1`),
+# source must retain both `_i_s/` and its own spatial tombstone until the clone drops its spatial
+# index. Corner points (0,0) and (100,100) give bbox [0..100, 0..100] around an empty interior
+# [40..60, 40..60], so EXPLAIN spatial pruning (`1 to 0` vs `1 to 1`) falsifiably proves physical
+# `_i_s/` survival in Phase 1 and physical `_i_s/` reclamation in Phase 2.
+statement ok
+CREATE TABLE t_spa_clone_src (
+    id INT,
+    geom GEOMETRY,
+    geom2 GEOMETRY,
+    SPATIAL INDEX idx_spa_c (geom)
+)
+
+statement ok
+INSERT INTO t_spa_clone_src VALUES
+    (1, TO_GEOMETRY('POINT(0 0)'), TO_GEOMETRY('POINT(10 10)')),
+    (2, TO_GEOMETRY('POINT(100 100)'), TO_GEOMETRY('POINT(80 80)'))
+
+statement ok
+CREATE TABLE t_spa_clone CLONE t_spa_clone_src
+
+statement ok
+DROP SPATIAL INDEX idx_spa_c ON t_spa_clone_src
+
+statement ok
+CREATE OR REPLACE SPATIAL INDEX idx_spa_c ON t_spa_clone(geom2)
+
+statement ok
+VACUUM ALL
+
+# Unrefreshed `geom2` query on `t_spa_clone` must succeed while inherited `<src>/_i_s/` only has `geom`.
+query I
+SELECT id FROM t_spa_clone WHERE ST_INTERSECTS(geom2, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+----
+1
+
+# Phase 1 proof: a probe clone with an unrefreshed spatial index on `geom` still prunes the block
+# via R-Tree (`partitions scanned: 0`, `spatial pruning: 1 to 0`), proving `<src>/_i_s/` survived.
+statement ok
+CREATE TABLE t_spa_probe CLONE t_spa_clone_src
+
+statement ok
+CREATE ASYNC SPATIAL INDEX idx_probe ON t_spa_probe(geom)
+
+query T
+EXPLAIN SELECT id FROM t_spa_probe WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((40 40, 60 40, 60 60, 40 60, 40 40))'))
+----
+TableScan
+├── table: default.db_03_vacuum_all_complete.t_spa_probe
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <<slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>, spatial pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(st_intersects(t_spa_probe.geom (#1), 'POLYGON((40 40,60 40,60 60,40 60,40 40))'))], limit: NONE]
+└── estimated rows: 0.40
+
+statement ok
+DROP TABLE t_spa_probe
+
+# Phase 2: once `t_spa_clone` drops its spatial index (and `t_spa_probe` is unbound in Phase 1),
+# `t_spa_clone_src`'s retained tombstone sweeps `<src>/_i_s/`.
+statement ok
+DROP SPATIAL INDEX idx_spa_c ON t_spa_clone
+
+statement ok
+VACUUM ALL
+
+# Phase 2 proof: recreating an unrefreshed `ASYNC SPATIAL INDEX` on `t_spa_clone_src(geom)` now
+# hits missing `_i_s/` and cannot R-Tree prune (`partitions scanned: 1`, `spatial pruning: 1 to 1`),
+# while queries still succeed without 404.
+statement ok
+CREATE ASYNC SPATIAL INDEX idx_spa_c2 ON t_spa_clone_src(geom)
+
+query T
+EXPLAIN SELECT id FROM t_spa_clone_src WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((40 40, 60 40, 60 60, 40 60, 40 40))'))
+----
+TableScan
+├── table: default.db_03_vacuum_all_complete.t_spa_clone_src
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 2
+├── read size: <slt:ignore>
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: [segments: <<slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>, spatial pruning: 1 to 1 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(st_intersects(t_spa_clone_src.geom (#1), 'POLYGON((40 40,60 40,60 60,40 60,40 40))'))], limit: NONE]
+└── estimated rows: 0.40
+
+query I
+SELECT id FROM t_spa_clone_src WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((-5 -5, 5 -5, 5 5, -5 5, -5 -5))'))
+----
+1
+
+statement ok
+DROP TABLE t_spa_clone
+
+statement ok
+DROP TABLE t_spa_clone_src
+
+# Metadata-only `_vb_v2` detachment and reclamation after `enable_virtual_column = false`
+# without rewriting base Parquet blocks.
+statement ok
+CREATE TABLE t_vc_disable_reclaim (
+    id INT,
+    v VARIANT
+) 's3://testbucket/vacuum_all_complete/t_vc_disable_reclaim/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' ENABLE_VIRTUAL_COLUMN = true DATA_RETENTION_PERIOD_IN_HOURS = 0 APPROX_DISTINCT_COLUMNS = 'id'
+
+statement ok
+INSERT INTO t_vc_disable_reclaim VALUES
+    (1, PARSE_JSON('{"a":"x","b":10}')),
+    (2, PARSE_JSON('{"a":"y","b":20}'))
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_disable_reclaim
+
+query II
+SELECT
+    count(),
+    (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size > 0)
+FROM list_stage(location => '@stage_vacuum_all_complete')
+WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'
+----
+1 1
+
+statement ok
+ALTER TABLE t_vc_disable_reclaim SET OPTIONS (enable_virtual_column = false)
+
+# Metadata-only detach clears `virtual_block_meta` on the head snapshot without deleting `_vb_v2`
+# while the historical snapshot is still retained, then `VACUUM TABLE` prunes the expired snapshot
+# and reclaims `_vb_v2` without rewriting the base Parquet block.
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_disable_reclaim
+----
+0
+
+statement ok
+VACUUM TABLE t_vc_disable_reclaim
+
+query IIII
+SELECT
+    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'),
+    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_b/%'),
+    (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size IS NOT NULL),
+    (SELECT count() FROM system.tables WHERE database = 'db_03_vacuum_all_complete' AND name = 't_vc_disable_reclaim' AND virtual_column_size IS NOT NULL)
+----
+0 1 0 0
+
+# Second run is a clean idempotent no-op, HLL stats remain intact, and queries fall back to base VARIANT.
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_disable_reclaim
+----
+0
+
+query I
+SELECT APPROX_COUNT_DISTINCT(id) FROM t_vc_disable_reclaim
+----
+2
+
+query IT
+SELECT id, v['a']::STRING FROM t_vc_disable_reclaim ORDER BY id
+----
+1 x
+2 y
+
+statement ok
+DROP TABLE t_vc_disable_reclaim
+
+# Cleanup
+statement ok
+REMOVE @stage_vacuum_all_complete
+
+statement ok
+DROP STAGE stage_vacuum_all_complete
+
+statement ok
+DROP DATABASE db_03_vacuum_all_complete
+
+statement ok
+UNSET data_retention_time_in_days
+
+statement ok
+UNSET enable_table_snapshot_stats
+
+statement ok
+UNSET vector_index_build_threshold
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+UNSET enable_experimental_clone_table
+
+statement ok
+UNSET enable_experimental_table_ref

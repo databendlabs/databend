@@ -69,6 +69,10 @@ impl SnapshotCache {
         self.snapshots.evict(location)
     }
 
+    pub fn evict_stats(&self, location: &str) -> bool {
+        self.stats.evict(location)
+    }
+
     pub fn with_policy(&self, policy: CachePolicy) -> Self {
         SnapshotCache {
             snapshots: self.snapshots.with_policy(policy),

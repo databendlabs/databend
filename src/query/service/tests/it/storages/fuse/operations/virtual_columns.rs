@@ -22,15 +22,10 @@ use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::VirtualColumnVacuumResult;
-use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
 use databend_common_storages_fuse::operations::do_vacuum_virtual_column;
-use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::statistics::merge_statistics;
 use databend_query::pipelines::PipelineBuildResult;
-use databend_query::pipelines::executor::ExecutorSettings;
-use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::sessions::QueryContext;
-use databend_query::sessions::TableContextSettings;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
@@ -46,31 +41,13 @@ async fn setup_table_with_virtual_columns(num_blocks: usize) -> anyhow::Result<T
     fixture.create_variant_table().await?;
     append_variant_sample_data(num_blocks, &fixture).await?;
 
-    let ctx = fixture.new_query_ctx().await?;
-    let table = fixture.latest_default_table().await?;
-    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-
-    let results = prepare_refresh_virtual_column(ctx.clone(), fuse_table, None, true, None).await?;
-    if !results.is_empty() {
-        let mut build_res = PipelineBuildResult::create();
-        commit_refresh_virtual_column(
-            ctx.clone(),
-            fuse_table,
-            &mut build_res.main_pipeline,
-            results,
-        )
+    fixture
+        .execute_command(&format!(
+            "REFRESH VIRTUAL COLUMN ON {}.{} OVERWRITE",
+            fixture.default_db_name(),
+            fixture.default_table_name()
+        ))
         .await?;
-        let settings = ctx.get_settings();
-        build_res.set_max_threads(settings.get_max_threads()? as usize);
-        let settings = ExecutorSettings::try_create(ctx.clone())?;
-        if build_res.main_pipeline.is_complete_pipeline()? {
-            let mut pipelines = build_res.sources_pipelines;
-            pipelines.push(build_res.main_pipeline);
-            let executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
-            ctx.set_executor(executor.get_inner())?;
-            executor.execute().await?;
-        }
-    }
     Ok(fixture)
 }
 
@@ -118,37 +95,13 @@ async fn test_fuse_do_refresh_virtual_column() -> anyhow::Result<()> {
         ))
         .await?;
 
-    let table_ctx = fixture.new_query_ctx().await?;
-
-    let table = fixture.latest_default_table().await?;
-    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-
-    let results =
-        prepare_refresh_virtual_column(table_ctx.clone(), fuse_table, None, true, None).await?;
-
-    assert!(!results.is_empty());
-
-    let mut build_res = PipelineBuildResult::create();
-    let _ = commit_refresh_virtual_column(
-        table_ctx.clone(),
-        fuse_table,
-        &mut build_res.main_pipeline,
-        results,
-    )
-    .await?;
-
-    let settings = table_ctx.get_settings();
-    build_res.set_max_threads(settings.get_max_threads()? as usize);
-    let settings = ExecutorSettings::try_create(table_ctx.clone())?;
-
-    if build_res.main_pipeline.is_complete_pipeline()? {
-        let mut pipelines = build_res.sources_pipelines;
-        pipelines.push(build_res.main_pipeline);
-
-        let complete_executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
-        table_ctx.set_executor(complete_executor.get_inner())?;
-        complete_executor.execute().await?;
-    }
+    fixture
+        .execute_command(&format!(
+            "REFRESH VIRTUAL COLUMN ON {}.{} OVERWRITE",
+            fixture.default_db_name(),
+            fixture.default_table_name()
+        ))
+        .await?;
 
     let table = fixture.latest_default_table().await?;
     let table_schema = table.schema();
@@ -369,16 +322,13 @@ async fn wait_for_table_lock_waiter(
     )
 }
 
-// Pause VACUUM VIRTUAL COLUMN after collecting snapshot references while holding
-// the table lock, launch REFRESH VIRTUAL COLUMN concurrently, wait until refresh
-// is observably queued on the table lock in Meta, let vacuum finish its `_vb_v2`
-// sweep and release the lock, and verify with caches bypassed that every
-// committed `_vb_v2` sidecar exists.
+// REFRESH VIRTUAL COLUMN does not acquire the table lock: it can run concurrently while
+// VACUUM VIRTUAL COLUMN (or DML) holds the table lock, and `h`-prefixed sidecar leases
+// preserve every committed `_vb_v2` sidecar across the concurrent vacuum sweep.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep()
 -> anyhow::Result<()> {
     use databend_common_catalog::lock::LockTableOption;
-    use databend_common_catalog::table_context::TableContextQueryIdentity;
     use databend_common_storages_fuse::operations::cleanup_vacuum_virtual_column_files;
     use databend_query::sessions::TableContextTableAccess;
     use databend_query::sessions::TableContextTableManagement;
@@ -421,28 +371,15 @@ async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep(
         .get_snapshot_referenced_segments(vacuum_ctx.clone(), |_| {})
         .await?;
 
-    // 2. Start REFRESH VIRTUAL COLUMN concurrently and wait until its lock revision
-    //    is registered in Meta behind `vacuum_ctx`.
+    // 2. REFRESH VIRTUAL COLUMN completes without waiting on the table lock, even while
+    //    vacuum still holds it, and vacuum's `_vb_v2` sweep preserves the committed sidecar.
     let refresh_ctx = fixture.new_query_ctx().await?;
-    let refresh_query_id = refresh_ctx.get_id();
     let refresh_sql = format!("REFRESH VIRTUAL COLUMN FOR {db}.t_vac_race");
-    // Use Databend's GlobalIORuntime so worker threads inherit TestFixture's
-    // named GlobalInstance registry (unlike plain #[tokio::test] worker threads).
-    let refresh_handle = databend_common_base::runtime::GlobalIORuntime::instance()
-        .spawn(async move { execute_command(refresh_ctx, &refresh_sql).await });
-
-    wait_for_table_lock_waiter(&vacuum_ctx, table_id, &refresh_query_id).await?;
-    assert!(
-        !refresh_handle.is_finished(),
-        "refresh must remain blocked while vacuum holds the table lock"
-    );
+    execute_command(refresh_ctx, &refresh_sql).await?;
 
     // 3. Vacuum runs its `_vb_v2` sweep and releases the table lock.
     cleanup_vacuum_virtual_column_files(vacuum_ctx.clone(), &fuse_before).await?;
     drop(lock_guard);
-
-    // 4. Refresh now completes and publishes its snapshot; every committed sidecar must exist.
-    refresh_handle.await??;
 
     let verify_ctx = fixture.new_query_ctx().await?;
     verify_ctx.evict_table_from_cache("default", &db, "t_vac_race")?;
@@ -477,16 +414,17 @@ async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep(
     Ok(())
 }
 
-// Verify both REFRESH VIRTUAL COLUMN and VACUUM VIRTUAL COLUMN pin their target
-// by table ID across lock acquisition: replacing the table name via RENAME TABLE
-// while the maintenance statement waits on the original table lock must abort
-// with "Maintenance target changed" without touching the replacement table's
-// snapshot or files.
+// Verify both REFRESH VIRTUAL COLUMN (via pinned target ID at authorization) and VACUUM
+// VIRTUAL COLUMN (via table ID across lock acquisition) abort with "Maintenance target
+// changed" when the table name is replaced by RENAME TABLE without touching the replacement
+// table's snapshot or files.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fuse_refresh_and_vacuum_abort_on_concurrent_table_rename_replacement()
 -> anyhow::Result<()> {
     use databend_common_catalog::lock::LockTableOption;
     use databend_common_catalog::table_context::TableContextQueryIdentity;
+    use databend_common_sql::Planner;
+    use databend_query::interpreters::InterpreterFactory;
     use databend_query::sessions::TableContextTableAccess;
     use databend_query::sessions::TableContextTableManagement;
 
@@ -546,33 +484,49 @@ async fn test_fuse_refresh_and_vacuum_abort_on_concurrent_table_rename_replaceme
             .write(&rep_orphan, vec![0u8; 8])
             .await?;
 
-        // Hold target's table lock, park maintenance on target_id, then swap replacement into target's name.
-        let holder_ctx = fixture.new_query_ctx().await?;
-        let guard = holder_ctx
-            .clone()
-            .acquire_table_lock_by_id("default", target_id, &LockTableOption::LockWithRetry)
-            .await?;
-        assert!(guard.is_some());
-
-        let maint_ctx = fixture.new_query_ctx().await?;
-        let maint_qid = maint_ctx.get_id();
+        let swap_tables = || async {
+            fixture
+                .execute_command(&format!("RENAME TABLE {db}.{target} TO {db}.{moved}"))
+                .await?;
+            fixture
+                .execute_command(&format!("RENAME TABLE {db}.{replacement} TO {db}.{target}"))
+                .await
+        };
         let sql = sql_template.replace("{tbl}", &format!("{db}.{target}"));
-        let maint_handle = databend_common_base::runtime::GlobalIORuntime::instance()
-            .spawn(async move { execute_command(maint_ctx, &sql).await });
+        let err = if idx == 0 {
+            // REFRESH VIRTUAL COLUMN does not acquire a table lock; authorize first so its
+            // target table ID is pinned, then rename/replace before executing.
+            let maint_ctx = fixture.new_query_ctx().await?;
+            let (plan, _) = Planner::new(maint_ctx.clone()).plan_sql(&sql).await?;
+            let interp = InterpreterFactory::get(maint_ctx.clone(), &plan).await?;
+            swap_tables().await?;
+            interp
+                .execute(maint_ctx)
+                .await
+                .err()
+                .expect("refresh must abort when target table ID changes before execution")
+        } else {
+            // Hold target's table lock, park VACUUM on target_id, then swap replacement into target's name.
+            let holder_ctx = fixture.new_query_ctx().await?;
+            let guard = holder_ctx
+                .clone()
+                .acquire_table_lock_by_id("default", target_id, &LockTableOption::LockWithRetry)
+                .await?;
+            assert!(guard.is_some());
 
-        wait_for_table_lock_waiter(&holder_ctx, target_id, &maint_qid).await?;
+            let maint_ctx = fixture.new_query_ctx().await?;
+            let maint_qid = maint_ctx.get_id();
+            let maint_handle = databend_common_base::runtime::GlobalIORuntime::instance()
+                .spawn(async move { execute_command(maint_ctx, &sql).await });
 
-        fixture
-            .execute_command(&format!("RENAME TABLE {db}.{target} TO {db}.{moved}"))
-            .await?;
-        fixture
-            .execute_command(&format!("RENAME TABLE {db}.{replacement} TO {db}.{target}"))
-            .await?;
-        drop(guard);
+            wait_for_table_lock_waiter(&holder_ctx, target_id, &maint_qid).await?;
+            swap_tables().await?;
+            drop(guard);
 
-        let err = maint_handle
-            .await?
-            .expect_err("maintenance must abort when target table ID changes across lock");
+            maint_handle
+                .await?
+                .expect_err("vacuum must abort when target table ID changes across lock")
+        };
         assert!(
             err.message().contains("Maintenance target changed"),
             "unexpected error: {err}"

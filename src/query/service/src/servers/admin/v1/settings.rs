@@ -18,6 +18,7 @@ use databend_common_exception::Result;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
 use databend_common_settings::is_rbac_upgrade_setting;
+use databend_common_settings::is_retired_setting;
 use fastrace::func_name;
 use poem::IntoResponse;
 use poem::web::Json;
@@ -65,7 +66,12 @@ async fn set_setting_impl(tenant: &str, key: &str, value: String) -> Result<Vec<
 
     check_admin_setting_mutation(key)?;
     let settings = Settings::create(Tenant::new_or_err(tenant, func_name!())?);
-    settings.set_global_setting(key.to_string(), value).await?;
+    if is_retired_setting(key) {
+        log::warn!("Ignoring retired setting via admin API: {}", key);
+        settings.load_changes().await?;
+    } else {
+        settings.set_global_setting(key.to_string(), value).await?;
+    }
 
     Ok(settings
         .into_iter()

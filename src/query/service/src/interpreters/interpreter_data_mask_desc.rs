@@ -23,7 +23,7 @@ use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_sql::plans::DescDatamaskPolicyPlan;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_data_mask_feature::get_datamask_handler;
+use databend_enterprise_features::data_mask::get_datamask_handler;
 use log::warn;
 
 use crate::interpreters::Interpreter;

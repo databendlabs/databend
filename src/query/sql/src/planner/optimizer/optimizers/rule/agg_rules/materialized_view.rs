@@ -538,7 +538,7 @@ fn try_rewrite_aggregate_input(
             .collect();
         let input = SExpr::create_unary(
             Arc::new(EvalScalar { items }.into()),
-            Arc::new(s_expr.child(0)?.clone()),
+            s_expr.unary_child_arc(),
         );
         let matcher = ViewMatcher::new(QueryInfo::new(
             table_index,

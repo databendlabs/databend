@@ -37,8 +37,6 @@ use crate::plans::Operator;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
-use crate::plans::Sort;
-use crate::plans::Window;
 use crate::plans::WindowFuncType;
 use crate::plans::WindowGroup;
 
@@ -96,15 +94,21 @@ impl Rule for RulePushDownFilterWindowTopN {
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
         let func_ctx = self.ctx.get_table_ctx().get_function_context()?;
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
         let window_expr = s_expr.child(0)?;
         if matches!(window_expr.plan().rel_op(), RelOp::WindowGroup) {
             return self.apply_window_group(s_expr, filter, window_expr, &func_ctx, state);
         }
 
-        let window: Window = window_expr.plan().clone().try_into()?;
+        let RelOperator::Window(window) = window_expr.plan() else {
+            return Ok(());
+        };
         let sort_expr = window_expr.child(0)?;
-        let mut sort: Sort = sort_expr.plan().clone().try_into()?;
+        let RelOperator::Sort(sort) = sort_expr.plan() else {
+            return Ok(());
+        };
 
         if !is_ranking_function(&window.function) || sort.window_partition.is_none() {
             return Ok(());
@@ -112,7 +116,7 @@ impl Rule for RulePushDownFilterWindowTopN {
 
         let predicates = filter
             .predicates
-            .into_iter()
+            .iter()
             .filter_map(|predicate| extract_top_n(window.index, predicate, &func_ctx))
             .collect::<Vec<_>>();
 
@@ -140,6 +144,7 @@ impl Rule for RulePushDownFilterWindowTopN {
             return Ok(());
         }
 
+        let mut sort = sort.clone();
         sort.window_partition.as_mut().unwrap().top = Some(top_n);
 
         let mut result = SExpr::create_unary(
@@ -165,12 +170,14 @@ impl RulePushDownFilterWindowTopN {
     fn apply_window_group(
         &self,
         s_expr: &SExpr,
-        filter: Filter,
+        filter: &Filter,
         window_expr: &SExpr,
         func_ctx: &FunctionContext,
         state: &mut TransformResult,
     ) -> Result<()> {
-        let mut window_group: WindowGroup = window_expr.plan().clone().try_into()?;
+        let RelOperator::WindowGroup(window_group) = window_expr.plan() else {
+            return Ok(());
+        };
         let mut top_n_windows = Vec::new();
 
         for (index, window) in window_group.windows.iter().enumerate() {
@@ -181,7 +188,7 @@ impl RulePushDownFilterWindowTopN {
             let predicates = filter
                 .predicates
                 .iter()
-                .filter_map(|predicate| extract_top_n(window.index, predicate.clone(), func_ctx))
+                .filter_map(|predicate| extract_top_n(window.index, predicate, func_ctx))
                 .collect::<Vec<_>>();
             if let Some(top_n) = predicates.into_iter().min() {
                 top_n_windows.push((index, top_n));
@@ -190,7 +197,7 @@ impl RulePushDownFilterWindowTopN {
 
         let Some((index, top_n)) = top_n_windows
             .into_iter()
-            .filter(|(index, _)| can_truncate_window_group(&window_group, *index))
+            .filter(|(index, _)| can_truncate_window_group(window_group, *index))
             .min_by_key(|(_, top_n)| *top_n)
         else {
             return Ok(());
@@ -216,6 +223,7 @@ impl RulePushDownFilterWindowTopN {
             return Ok(());
         }
 
+        let mut window_group = window_group.clone();
         window_group.windows[index].top = Some(top_n);
         let mut result = s_expr.replace_children(vec![Arc::new(
             window_expr.replace_plan(Arc::new(window_group.into())),
@@ -244,7 +252,7 @@ fn can_truncate_window_group(window_group: &WindowGroup, index: usize) -> bool {
 
 fn extract_top_n(
     column: Symbol,
-    predicate: ScalarExpr,
+    predicate: &ScalarExpr,
     func_ctx: &FunctionContext,
 ) -> Option<usize> {
     let ScalarExpr::FunctionCall(call) = predicate else {

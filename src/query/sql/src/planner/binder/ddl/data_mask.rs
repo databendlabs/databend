@@ -15,8 +15,12 @@
 use databend_common_ast::ast::*;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_functions::aggregates::AGGR_REGISTRY;
 
 use crate::binder::Binder;
+use crate::planner::semantic::AstPool;
+use crate::planner::semantic::CoreDefinition;
+use crate::planner::semantic::masking_policy_signature;
 use crate::plans::CreateDatamaskPolicyPlan;
 use crate::plans::DescDatamaskPolicyPlan;
 use crate::plans::DropDatamaskPolicyPlan;
@@ -44,12 +48,35 @@ impl Binder {
             )));
         }
 
+        // With the strict syntax, the body reads only the parameters, by name
+        // as they are stored, see `CreateDatamaskReq::from`, lowered as where
+        // it is applied. The compatible syntax is checked as before the strict
+        // one existed: by the types above only.
+        let strict = !self
+            .ctx
+            .get_settings()
+            .get_enable_compatible_masking_policy()?;
+        if strict {
+            let signature =
+                masking_policy_signature(policy.args.iter().map(|arg| arg.arg_name.to_lowercase()));
+            let ast_pool = AstPool::new();
+            CoreDefinition::lower(
+                &ast_pool,
+                &policy.body,
+                signature,
+                self.ctx.get_function_context()?.week_start as u64,
+                &AGGR_REGISTRY,
+            )?
+            .validate(&format!("masking policy {name}"))?;
+        }
+
         let tenant = self.ctx.get_tenant();
         let plan = CreateDatamaskPolicyPlan {
             if_not_exists: *if_not_exists,
             tenant,
             name: name.to_string(),
             policy: policy.clone(),
+            strict,
         };
         Ok(Plan::CreateDatamaskPolicy(Box::new(plan)))
     }

@@ -20,9 +20,6 @@ use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 use derive_visitor::Visitor;
 use derive_visitor::VisitorMut;
-use dictionary::CreateDictionaryStmt;
-use dictionary::DropDictionaryStmt;
-use dictionary::ShowCreateDictionaryStmt;
 use itertools::Itertools;
 
 use super::merge_into::MergeIntoStmt;
@@ -216,6 +213,7 @@ pub enum Statement {
     RenameTable(RenameTableStmt),
     TruncateTable(TruncateTableStmt),
     OptimizeTable(OptimizeTableStmt),
+    OptimizeTables(OptimizeTablesStmt),
     VacuumTable(VacuumTableStmt),
     VacuumTables(VacuumTablesStmt),
     VacuumAll(VacuumAllStmt),
@@ -225,13 +223,6 @@ pub enum Statement {
     AnalyzeTable(AnalyzeTableStmt),
     ExistsTable(ExistsTableStmt),
     ShowStatistics(ShowStatisticsStmt),
-
-    // Dictionaries
-    CreateDictionary(CreateDictionaryStmt),
-    DropDictionary(DropDictionaryStmt),
-    ShowCreateDictionary(ShowCreateDictionaryStmt),
-    ShowDictionaries(ShowDictionariesStmt),
-    RenameDictionary(RenameDictionaryStmt),
 
     // Columns
     ShowColumns(ShowColumnsStmt),
@@ -266,6 +257,9 @@ pub enum Statement {
     // VirtualColumns
     RefreshVirtualColumn(RefreshVirtualColumnStmt),
     ShowVirtualColumns(ShowVirtualColumnsStmt),
+
+    // StoredColumns
+    RefreshStoredColumn(RefreshStoredColumnStmt),
 
     // User
     ShowUsers {
@@ -453,7 +447,6 @@ pub enum Statement {
     CreateCatalogStmt(enter),
     NotificationWebhookOptions(enter),
     UDFDefinition(enter),
-    CreateDictionaryStmt(enter),
     Connection(enter),
     CreateConnectionStmt(enter),
     AlterTableStmt(enter),
@@ -480,7 +473,6 @@ struct SecretMasker(SqlSecrets);
     CreateCatalogStmt(enter),
     NotificationWebhookOptions(enter),
     UDFDefinition(enter),
-    CreateDictionaryStmt(enter),
     Connection(enter),
     CreateConnectionStmt(enter),
     AlterTableStmt(enter),
@@ -513,10 +505,6 @@ impl MayHoldSecrets {
     }
 
     fn enter_udf_definition(&mut self, _: &UDFDefinition) {
-        self.0 = true;
-    }
-
-    fn enter_create_dictionary_stmt(&mut self, _: &CreateDictionaryStmt) {
         self.0 = true;
     }
 
@@ -667,10 +655,6 @@ impl SecretMasker {
         }
     }
 
-    fn enter_create_dictionary_stmt(&mut self, stmt: &mut CreateDictionaryStmt) {
-        self.mask_secret_options(&mut stmt.source_options);
-    }
-
     fn enter_connection(&mut self, connection: &mut Connection) {
         self.mask_all(&mut connection.conns);
     }
@@ -803,7 +787,7 @@ impl Statement {
     pub fn allowed_in_multi_statement(&self) -> bool {
         match self {
             Statement::OptimizeTable(stmt) => {
-                matches!(stmt.action, OptimizeTableAction::Compact { .. })
+                matches!(stmt.actions[..], [OptimizeTableAction::Compact { .. }])
             }
             Statement::Query(..)
             | Statement::Explain { .. }
@@ -856,6 +840,7 @@ impl Statement {
             | Statement::ShowTablesStatus(..)
             | Statement::ShowDropTables(..)
             | Statement::VacuumTable(..)
+            | Statement::OptimizeTables(..)
             | Statement::VacuumTables(..)
             | Statement::VacuumAll(..)
             | Statement::VacuumDropTable(..)
@@ -863,8 +848,6 @@ impl Statement {
             | Statement::VacuumVirtualColumn(..)
             | Statement::AnalyzeTable(..)
             | Statement::ExistsTable(..)
-            | Statement::ShowCreateDictionary(..)
-            | Statement::ShowDictionaries(..)
             | Statement::ShowColumns(..)
             | Statement::ShowViews(..)
             | Statement::DescribeView(..)
@@ -874,6 +857,7 @@ impl Statement {
             | Statement::DescribeStream(..)
             | Statement::RefreshTableIndex(..)
             | Statement::RefreshVirtualColumn(..)
+            | Statement::RefreshStoredColumn(..)
             | Statement::ShowVirtualColumns(..)
             | Statement::ShowUsers { .. }
             | Statement::DescribeUser { .. }
@@ -928,7 +912,6 @@ impl Statement {
             | Statement::CreateStage(..)
             | Statement::AlterStage(..)
             | Statement::CreateSequence(..)
-            | Statement::CreateDictionary(..)
             | Statement::ExternalAccess(..)
             | Statement::CreateConnection(..)
             | Statement::CreatePipe(..)
@@ -945,7 +928,6 @@ impl Statement {
             | Statement::CreateMaterializedView(..)
             | Statement::RefreshMaterializedView(..)
             | Statement::DropSequence(..)
-            | Statement::DropDictionary(..)
             | Statement::TruncateTable(..)
             | Statement::AttachTable(..)
             | Statement::RenameTable(..)
@@ -953,7 +935,6 @@ impl Statement {
             | Statement::DropCatalog(..)
             | Statement::UndropDatabase(..)
             | Statement::UndropTable(..)
-            | Statement::RenameDictionary(..)
             | Statement::CreateStream(..)
             | Statement::DropStream(..)
             | Statement::CreateTableIndex(..)
@@ -1248,6 +1229,7 @@ impl Display for Statement {
             Statement::RenameTable(stmt) => write!(f, "{stmt}")?,
             Statement::TruncateTable(stmt) => write!(f, "{stmt}")?,
             Statement::OptimizeTable(stmt) => write!(f, "{stmt}")?,
+            Statement::OptimizeTables(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumTable(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumTables(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumAll(stmt) => write!(f, "{stmt}")?,
@@ -1256,11 +1238,6 @@ impl Display for Statement {
             Statement::VacuumVirtualColumn(stmt) => write!(f, "{stmt}")?,
             Statement::AnalyzeTable(stmt) => write!(f, "{stmt}")?,
             Statement::ExistsTable(stmt) => write!(f, "{stmt}")?,
-            Statement::CreateDictionary(stmt) => write!(f, "{stmt}")?,
-            Statement::DropDictionary(stmt) => write!(f, "{stmt}")?,
-            Statement::ShowCreateDictionary(stmt) => write!(f, "{stmt}")?,
-            Statement::ShowDictionaries(stmt) => write!(f, "{stmt}")?,
-            Statement::RenameDictionary(stmt) => write!(f, "{stmt}")?,
             Statement::CreateView(stmt) => write!(f, "{stmt}")?,
             Statement::AlterView(stmt) => write!(f, "{stmt}")?,
             Statement::DropView(stmt) => write!(f, "{stmt}")?,
@@ -1281,6 +1258,7 @@ impl Display for Statement {
             Statement::DropTableIndex(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshTableIndex(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshVirtualColumn(stmt) => write!(f, "{stmt}")?,
+            Statement::RefreshStoredColumn(stmt) => write!(f, "{stmt}")?,
             Statement::ShowVirtualColumns(stmt) => write!(f, "{stmt}")?,
             Statement::ShowUsers { show_options } => {
                 write!(f, "SHOW USERS")?;

@@ -35,9 +35,6 @@ FROM (
 ----
 2250908738650
 
-statement ok
-set enable_backpressure_spiller = 1
-
 query I
 SELECT SUM(a)
 FROM (
@@ -51,7 +48,4 @@ unset force_window_data_spill;
 
 statement ok
 unset max_threads;
-
-statement ok
-unset enable_backpressure_spiller;
 

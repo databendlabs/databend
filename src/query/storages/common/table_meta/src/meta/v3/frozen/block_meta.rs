@@ -72,6 +72,7 @@ impl From<BlockMeta> for crate::meta::BlockMeta {
             spatial_index_location: None,
             spatial_stats: None,
             vector_stats: None,
+            packed_vector_stats: None,
             virtual_path_statistics: None,
             column_groups: Vec::new(),
             virtual_block_meta: None,

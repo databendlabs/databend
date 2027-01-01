@@ -19,9 +19,6 @@ statement ok
 set force_join_data_spill = 1;
 
 statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 0;
-
-statement ok
 create or replace table rf_spill_build(k UInt64 not null) row_per_block = 1000 as
 select number + 5000 as k from numbers(10);
 
@@ -82,9 +79,6 @@ drop table rf_spill_build;
 
 statement ok
 drop table rf_spill_probe;
-
-statement ok
-unset join_spilling_buffer_threshold_per_proc_mb;
 
 statement ok
 unset force_join_data_spill;

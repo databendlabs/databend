@@ -30,15 +30,17 @@ pub use decorrelate::UnnestResult;
 pub(crate) use decorrelate::function_call;
 pub(crate) use decorrelate::match_scalar_aggregate;
 pub use filter::DeduplicateJoinConditionOptimizer;
-pub use filter::EquivalentConstantsVisitor;
 pub use filter::InferFilterOptimizer;
 pub use filter::JoinProperty;
 pub use filter::NormalizeDisjunctiveFilterOptimizer;
 pub use filter::PullUpFilterOptimizer;
+pub use filter::rewrite_filter_constants;
 pub use join::FinalizeSpatialJoinOptimizer;
 pub use join::SimplifyOuterJoinOptimizer;
 pub use join::SingleToInnerOptimizer;
 pub use runtime_filter::RuntimeFilterOptimizer;
 
 mod eliminate_eval_scalar;
+mod fold_scalar_subquery;
 pub use eliminate_eval_scalar::EliminateEvalScalarOptimizer;
+pub use fold_scalar_subquery::FoldScalarSubqueryOptimizer;

@@ -17,6 +17,9 @@ databend_common_tracing::register_module_tag!("[OPTIMIZER]");
 pub(crate) mod cost;
 pub mod ir;
 mod mutation;
+mod mutation_locality;
+#[cfg(test)]
+mod mutation_locality_test;
 #[allow(clippy::module_inception)]
 mod optimizer;
 mod optimizer_api;

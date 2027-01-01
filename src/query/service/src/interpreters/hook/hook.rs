@@ -197,7 +197,11 @@ impl HookOperator {
                     },
                     table,
                     table_id,
-                    written_segments: ctx.written_segment_locations().list().into_iter().collect(),
+                    written_segments: ctx
+                        .written_segment_locations()
+                        .get(table_id)
+                        .into_iter()
+                        .collect(),
                     enable_auto_analyze: ctx.get_enable_auto_analyze(),
                 };
                 ctx.txn_mgr()
@@ -299,7 +303,7 @@ async fn create_deferred_table_hook_task(
     )?;
     ctx.set_compaction_num_block_hint(&hook.table, hook.compaction_num_block_hint);
     ctx.written_segment_locations()
-        .extend(hook.written_segments);
+        .extend(hook.table_id, hook.written_segments);
     ctx.set_enable_auto_analyze(hook.enable_auto_analyze);
     Ok(TableHookTask {
         ctx,

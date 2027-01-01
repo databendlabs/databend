@@ -25,7 +25,7 @@ use crate::Pool;
 
 /// Raw column chunks. Readers keep them only in the disk cache (`disk_cache_column_data`), whose
 /// data pool they fill: in memory, `Array` serves re-reads decoded. The memory side is off by
-/// default and no reader fills it; `data_cache_in_memory_bytes` is no longer read.
+/// default and no reader fills it.
 pub struct Data;
 
 impl CacheDef for Data {

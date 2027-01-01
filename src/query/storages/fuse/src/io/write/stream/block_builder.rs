@@ -48,6 +48,7 @@ use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::pack_vector_statistics;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -377,8 +378,12 @@ impl StreamBlockBuilder {
         }
         let virtual_column_state =
             if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
-                let virtual_column_state = virtual_column_builder
-                    .finalize(&self.properties.write_settings, &block_location)?;
+                let virtual_column_state = virtual_column_builder.finalize_for_table(
+                    &self.properties.write_settings,
+                    &block_location,
+                    &self.properties.meta_locations,
+                    Some(self.properties.table_meta_timestamps),
+                )?;
                 Some(virtual_column_state)
             } else {
                 None
@@ -392,16 +397,33 @@ impl StreamBlockBuilder {
                     .as_ref()
                     .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
             });
+        let (col_metas, block_raw_data) =
+            self.block_writer.finish(&self.properties.source_schema)?;
+        let file_size = block_raw_data.len();
         let (vector_index_state, vector_stats) =
             if let Some(ref mut vector_index_builder) = self.vector_index_builder {
+                let threshold = self
+                    .properties
+                    .ctx
+                    .get_settings()
+                    .get_vector_index_build_threshold()? as usize;
                 let result = vector_index_builder.finalize_block(
                     &self.properties.meta_locations,
                     self.properties.table_meta_timestamps,
+                    |rows| {
+                        self.properties.block_thresholds.should_build_vector_index(
+                            threshold,
+                            rows,
+                            self.block_size,
+                            file_size,
+                        )
+                    },
                 )?;
                 (result.files, result.statistics)
             } else {
                 (Vec::new(), None)
             };
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(vector_stats);
 
         let vector_index_size = (!vector_index_state.is_empty())
             .then(|| vector_index_state.iter().map(|(meta, _)| meta.size).sum());
@@ -413,7 +435,7 @@ impl StreamBlockBuilder {
                 let spatial_index_location = self
                     .properties
                     .meta_locations
-                    .block_spatial_index_location();
+                    .block_spatial_index_location(self.properties.table_meta_timestamps);
                 let spatial_result = spatial_index_builder.finalize(&spatial_index_location)?;
                 (spatial_result.index_state, spatial_result.spatial_stats)
             } else {
@@ -422,10 +444,6 @@ impl StreamBlockBuilder {
         let spatial_index_size = spatial_index_state.as_ref().map(|v| v.size);
         let spatial_index_location = spatial_index_state.as_ref().map(|v| v.location.clone());
 
-        let (col_metas, block_raw_data) =
-            self.block_writer.finish(&self.properties.source_schema)?;
-
-        let file_size = block_raw_data.len();
         let mut inverted_index_size = None;
         let mut inverted_index_metas = Vec::with_capacity(written_inverted.len());
         for inverted in &written_inverted {
@@ -459,6 +477,7 @@ impl StreamBlockBuilder {
             spatial_index_location,
             spatial_stats,
             vector_stats,
+            packed_vector_stats,
             create_on: Some(Utc::now()),
             ngram_filter_index_size: bloom_index_state
                 .as_ref()
@@ -568,7 +587,7 @@ impl StreamBlockProperties {
             .map(|v| v.column_id())
             .collect::<HashSet<_>>();
 
-        let inverted_index_builders = create_inverted_index_builders(table)?;
+        let inverted_index_builders = create_inverted_index_builders(table, true)?;
 
         // Recluster/compact/refresh materialize virtual columns and reuse the
         // path frequencies collected by VirtualColumnBuilder. Other mutations

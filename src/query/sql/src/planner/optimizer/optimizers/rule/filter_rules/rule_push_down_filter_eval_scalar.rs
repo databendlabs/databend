@@ -22,11 +22,11 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::EvalScalar;
 use crate::plans::Filter;
 use crate::plans::FunctionCall;
 use crate::plans::LambdaFunc;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::VisitorMut;
@@ -103,8 +103,13 @@ impl Rule for RulePushDownFilterEvalScalar {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
-        let eval_scalar: EvalScalar = s_expr.child(0)?.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
+        let eval_scalar_expr = s_expr.child(0)?;
+        let RelOperator::EvalScalar(eval_scalar) = eval_scalar_expr.plan() else {
+            return Ok(());
+        };
         if eval_scalar.depends_on_other_rows() {
             return Ok(());
         }
@@ -127,16 +132,19 @@ impl Rule for RulePushDownFilterEvalScalar {
             }
         }
 
-        let mut result = s_expr.child(0)?.child(0)?.clone();
+        let mut input = eval_scalar_expr.unary_child_arc();
 
         if !pushed_down_predicates.is_empty() {
             let pushed_down_filter = Filter {
                 predicates: pushed_down_predicates,
             };
-            result = SExpr::create_unary(Arc::new(pushed_down_filter.into()), Arc::new(result));
+            input = Arc::new(SExpr::create_unary(
+                Arc::new(pushed_down_filter.into()),
+                input,
+            ));
         }
 
-        result = SExpr::create_unary(Arc::new(eval_scalar.into()), Arc::new(result));
+        let mut result = SExpr::create_unary(eval_scalar_expr.plan.clone(), input);
 
         if !remaining_predicates.is_empty() {
             let remaining_filter = Filter {

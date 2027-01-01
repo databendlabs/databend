@@ -88,6 +88,10 @@ pub enum SnapshotVersion {
     V2(PhantomData<v2::TableSnapshot>),
     V3(PhantomData<v3::TableSnapshot>),
     V4(PhantomData<v4::TableSnapshot>),
+    /// [`v4::TableSnapshot::UNMATERIALIZED_STORED_VERSION`]: the layout of version 4, marking
+    /// a table that may hold blocks lacking a metadata-only `STORED` column so older binaries
+    /// without `StoredColumnFallback` fail closed instead of reading NULLs.
+    V5(PhantomData<v4::TableSnapshot>),
 }
 
 impl SnapshotVersion {
@@ -98,6 +102,7 @@ impl SnapshotVersion {
             SnapshotVersion::V2(a) => Self::ver(a),
             SnapshotVersion::V3(a) => Self::ver(a),
             SnapshotVersion::V4(a) => Self::ver(a),
+            SnapshotVersion::V5(_) => v4::TableSnapshot::UNMATERIALIZED_STORED_VERSION,
         }
     }
 
@@ -194,8 +199,11 @@ mod converters {
                 2 => Ok(SnapshotVersion::V2(testify_version::<_, 2>(PhantomData))),
                 3 => Ok(SnapshotVersion::V3(testify_version::<_, 3>(PhantomData))),
                 4 => Ok(SnapshotVersion::V4(testify_version::<_, 4>(PhantomData))),
+                v4::TableSnapshot::UNMATERIALIZED_STORED_VERSION => {
+                    Ok(SnapshotVersion::V5(PhantomData))
+                }
                 _ => Err(ErrorCode::Internal(format!(
-                    "unknown snapshot segment version {value}, versions supported: 0, 1, 2, 3, 4"
+                    "unknown snapshot segment version {value}, versions supported: 0, 1, 2, 3, 4, 5"
                 ))),
             }
         }

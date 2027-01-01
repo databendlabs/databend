@@ -93,6 +93,9 @@ impl StatementSettingsCollector {
 }
 
 impl Visitor for StatementSettingsCollector {
+    type Error = !;
+    type Break = ();
+
     fn visit_statement(&mut self, stmt: &Statement) -> std::result::Result<VisitControl, !> {
         self.collect_statement(stmt);
         Ok(VisitControl::Continue)
@@ -295,7 +298,7 @@ mod tests {
     fn test_copy_option_is_collected_separately_from_hint() {
         let collector = scan(
             "COPY /*+ SET_VAR(disable_variant_check=0) */ INTO t \
-             FROM 'fs:///tmp/data.json' \
+             FROM 's3://bucket/data.json' \
              FILE_FORMAT = (TYPE = NDJSON) DISABLE_VARIANT_CHECK = true",
         );
 

@@ -23,15 +23,15 @@ use databend_common_base::headers::HEADER_SESSION;
 use databend_common_base::headers::HEADER_SESSION_ID;
 use databend_common_meta_app::tenant::Tenant;
 use http::HeaderMap;
-use jwt_simple::prelude::Deserialize;
-use jwt_simple::prelude::Serialize;
 use log::info;
 use log::warn;
 use poem::Request;
 use poem::Response;
 use poem::web::cookie::Cookie;
 use poem::web::cookie::CookieJar;
+use serde::Deserialize;
 use serde::Deserializer;
+use serde::Serialize;
 use serde::Serializer;
 use uuid::Uuid;
 

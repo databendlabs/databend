@@ -1,0 +1,128 @@
+statement ok
+create or replace database db_09_0076
+
+statement ok
+use db_09_0076
+
+statement ok
+create or replace table t (a int not null, s string not null) row_per_block = 10000
+
+statement ok
+insert into t select number, concat(repeat('x', 100), (number % 10)::string) from numbers(10000)
+
+query T
+settings (enable_encoded_columns = 0) explain analyze select s from t where a = 5
+----
+<slt:ignore>bytes scanned: 1.15 MiB<slt:ignore>
+
+query T
+settings (enable_encoded_columns = 1) explain analyze select s from t where a = 5
+----
+<slt:ignore>bytes scanned: 1.15 MiB<slt:ignore>
+
+# The size of the blocks written does not depend on the encoding of the scanned columns, also
+# when the scan keeps a dictionary with more values than the rows that are left.
+statement ok
+create or replace table src (a int not null, s string not null) row_per_block = 10000
+
+statement ok
+insert into src select number, concat(repeat('x', 100), (number % 1000)::string) from numbers(10000)
+
+statement ok
+create or replace table keys (k int not null)
+
+statement ok
+insert into keys select number * 100 from numbers(100)
+
+statement ok
+create or replace table plain_all like src
+
+statement ok
+create or replace table plain_joined like src
+
+statement ok
+create or replace table encoded_all like src
+
+statement ok
+create or replace table encoded_joined like src
+
+statement ok
+set enable_encoded_columns = 0
+
+statement ok
+insert into plain_all select * from src
+
+statement ok
+insert into plain_joined select src.* from src join keys on a = k
+
+statement ok
+set enable_encoded_columns = 1
+
+statement ok
+insert into encoded_all select * from src
+
+statement ok
+insert into encoded_joined select src.* from src join keys on a = k
+
+statement ok
+unset enable_encoded_columns
+
+query B
+select (select sum(block_size) from fuse_block('db_09_0076', 'plain_all')) = (select sum(block_size) from fuse_block('db_09_0076', 'encoded_all'))
+----
+1
+
+query B
+select (select sum(block_size) from fuse_block('db_09_0076', 'plain_joined')) = (select sum(block_size) from fuse_block('db_09_0076', 'encoded_joined'))
+----
+1
+
+# A null row has no bytes besides its 16 byte view and its validity bit.
+statement ok
+create or replace table nullable_src (n string) row_per_block = 10000
+
+statement ok
+insert into nullable_src select if(number % 3 = 0, null, concat(repeat('y', 100), (number % 1000)::string)) from numbers(10000)
+
+statement ok
+create or replace table nullable_copy like nullable_src
+
+statement ok
+settings (enable_encoded_columns = 1) insert into nullable_copy select * from nullable_src
+
+query II
+select block_size, (select sum(octet_length(n)) + 16 * 10000 + 10000 / 8 from nullable_src)::bigint from fuse_block('db_09_0076', 'nullable_copy')
+----
+847116 847116
+
+# The bytes unloaded are those of the rows, not of the dictionary they were scanned with.
+statement ok
+create or replace stage stage_09_0076
+
+query II
+select count(*), sum(octet_length(s)) + 16 * count(*) from src join keys on a = k
+----
+100 11880
+
+query III
+settings (enable_encoded_columns = 1) copy into @stage_09_0076 from (select s from src join keys on a = k) file_format = (type = parquet)
+----
+100 11880 <slt:ignore>
+
+# A string of at most 12 bytes is inlined in its 16 byte view and adds no bytes to it.
+statement ok
+create or replace table short_src (s string not null) row_per_block = 10000
+
+statement ok
+insert into short_src select concat('k', (number % 10)::string) from numbers(10000)
+
+query III
+settings (enable_encoded_columns = 1) copy into @stage_09_0076/short/ from short_src file_format = (type = parquet)
+----
+10000 160000 <slt:ignore>
+
+statement ok
+drop stage stage_09_0076
+
+statement ok
+drop database db_09_0076

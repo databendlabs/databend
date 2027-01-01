@@ -1,0 +1,73 @@
+{
+  "module": "FuseCommit",
+  "constants": {
+    "N": 3,
+    "MaxRetries": 2,
+    "CheckExists": true,
+    "LostReply": false,
+    "DetectOwnCommit": false
+  },
+  "invariants": [
+    "TypeOK",
+    "RowsMatchCommits",
+    "NoDuplicateRows",
+    "ErrorMeansNotCommitted",
+    "OkMeansCommitted"
+  ],
+  "matrix": {
+    "N": [
+      2,
+      3
+    ],
+    "MaxRetries": [
+      1,
+      2
+    ]
+  },
+  "cases": {
+    "finding_lost_reply_reports_error_after_commit": {
+      "constants": {
+        "N": 2,
+        "LostReply": true
+      },
+      "violation": "ErrorMeansNotCommitted"
+    },
+    "candidate_fix_detect_own_commit": {
+      "constants": {
+        "LostReply": true,
+        "DetectOwnCommit": true
+      }
+    },
+    "mutation_no_segment_existence_check": {
+      "constants": {
+        "CheckExists": false
+      },
+      "violation": "NoDuplicateRows"
+    },
+    "witness_rebased_commit": {
+      "witness": "NeverRebasedCommit"
+    },
+    "witness_unresolvable_conflict": {
+      "witness": "NeverUnresolvable"
+    }
+  },
+  "scope": [
+    "One table that starts with segments {1,2}, each holding one row, and N in {2,3} writers. Each writer runs one statement: an append (one new segment and row), a compaction of two segments into one, or a DELETE of one row (its segment is rewritten without the row, or removed if it becomes empty). The kind and the segments are chosen nondeterministically at the start.",
+    "Segments are modeled as a set; the order of segments in a snapshot and statistics are not modeled. Block-level conflicts are covered by the segment check, since a mutation names the segments it removed or replaced.",
+    "update_table_meta is one atomic CAS on the table version. MaxRetries in {1,2} bounds the backoff; an exhausted budget aborts with TABLE_VERSION_MISMATCHED.",
+    "LostReply (environment, off by default): Meta applies the CAS, the reply is lost, and the meta client's own retry of the same request (grpc_client.rs transaction, retried on Unavailable, Internal and Cancelled) fails the version check, so CommitSink sees TABLE_VERSION_MISMATCHED. Each writer loses at most one reply.",
+    "Not modeled: INSERT OVERWRITE, truncate and ALTER (prev_snapshot_id), change tracking, copied files, stream offsets, the commit gate lock of maintenance commits, and LVT checks of clone groups (see tla/vacuum_commit for timestamps)."
+  ],
+  "source_map": {
+    "Start": "src/query/storages/fuse/src/operations/common/processors/sink_commit.rs::CommitSink::read_meta; generators/append_generator.rs, generators/mutation_generator.rs (CommitMeta and ConflictResolveContext)",
+    "TryCommit,TryCommitLost": "sink_commit.rs::CommitSink::async_process (State::TryCommit); src/query/storages/fuse/src/operations/commit.rs::FuseTable::update_table_meta",
+    "Backoff": "sink_commit.rs::CommitSink::is_error_recoverable, no_side_effects_in_meta_store (State::TryCommit error arms)",
+    "Refresh": "sink_commit.rs::CommitSink::async_process (State::RefreshTable) and process (State::GenerateSnapshot); generators/append_generator.rs::do_generate_new_snapshot; generators/mutation_generator.rs::do_generate_new_snapshot; generators/conflict_resolve_context.rs::is_modified_segments_exists_in_latest; TableSnapshot::ensure_segments_unique"
+  },
+  "audit": [
+    "fc-01 (current code, no lost reply): all invariants hold for N in {2,3} and MaxRetries in {1,2}.",
+    "fc-02 (finding, LostReply): ErrorMeansNotCommitted violated. After an applied commit whose reply was lost, the refreshed table already holds the writer's snapshot: an append fails ensure_segments_unique, a mutation fails with UnresolvableConflict, or the budget runs out, and the statement reports an error although its change is committed. A client that retries the INSERT then writes the rows twice. Not fixed in this PR.",
+    "fc-03 (candidate fix, model only): checking, after each version mismatch, whether the writer's own snapshot is in the table's history (for example by walking prev_snapshot_id back from the latest snapshot while timestamps are not older than the own snapshot) makes all invariants hold, including when the reply of the last allowed attempt is lost.",
+    "fc-04 (mutation): without is_modified_segments_exists_in_latest a rebased mutation reapplies its change to segments that a concurrent compaction already rewrote, and the same rows end up in two segments (NoDuplicateRows)."
+  ]
+}

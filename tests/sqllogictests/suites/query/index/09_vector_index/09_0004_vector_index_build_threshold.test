@@ -1,0 +1,70 @@
+# run-with-settings: enable_block_stream_write=0
+# run-with-settings: enable_block_stream_write=1
+
+statement ok
+DROP DATABASE IF EXISTS test_vector_index_build_threshold
+
+statement ok
+CREATE DATABASE test_vector_index_build_threshold
+
+statement ok
+USE test_vector_index_build_threshold
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET vector_index_build_threshold = 10000
+
+# A wide block can be full by file size alone (80% of 4096 bytes).
+statement ok
+CREATE TABLE t_wide(id Int NOT NULL, embedding Vector(768) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2') file_size=4096
+
+statement ok
+INSERT INTO t_wide
+SELECT number, array_transform(range(0, 768), x -> sin(x + number::Int64 * 768))::Vector(768)
+FROM numbers(64)
+
+query BB
+SELECT count_if(row_count < 10000 AND file_size >= 3277) > 0,
+       count_if((vector_index_size IS NOT NULL) = (file_size >= 3277)) = count()
+FROM fuse_block('test_vector_index_build_threshold', 't_wide')
+----
+1 1
+
+# REFRESH must admit the same blocks, even with LIMIT.
+statement ok
+CREATE TABLE t_async(id Int NOT NULL, embedding Vector(768) NOT NULL) file_size=4096
+
+statement ok
+INSERT INTO t_async SELECT * FROM t_wide
+
+statement ok
+CREATE ASYNC VECTOR INDEX idx ON t_async(embedding) distance='l2'
+
+query I
+REFRESH VECTOR INDEX idx ON t_async LIMIT 1
+----
+1
+
+statement ok
+REFRESH VECTOR INDEX idx ON t_async
+
+query BB
+SELECT count_if(row_count < 10000 AND file_size >= 3277) > 0,
+       count_if((vector_index_size IS NOT NULL) = (file_size >= 3277)) = count()
+FROM fuse_block('test_vector_index_build_threshold', 't_async')
+----
+1 1
+
+query I
+REFRESH VECTOR INDEX idx ON t_async
+----
+0
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_vector_index_build_threshold

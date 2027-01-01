@@ -151,7 +151,7 @@ impl RuleEliminateSelfJoin {
                         non_equi_conditions.append(&mut left.non_equi_conditions);
                     }
                     None => {
-                        relations.push(Arc::new(s_expr.child(0)?.clone()));
+                        relations.push(s_expr.left_child_arc());
                     }
                 }
 
@@ -162,7 +162,7 @@ impl RuleEliminateSelfJoin {
                         non_equi_conditions.append(&mut right.non_equi_conditions);
                     }
                     None => {
-                        relations.push(Arc::new(s_expr.child(1)?.clone()));
+                        relations.push(s_expr.right_child_arc());
                     }
                 }
 

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::Result;
+use databend_common_sql::optimizer::Optimizer;
 use databend_common_sql::optimizer::OptimizerContext;
 use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::optimizer::optimizers::operator::PullUpFilterOptimizer;
@@ -164,7 +165,7 @@ impl Extractor {
 /// without the cost-based join reordering in between.
 async fn optimize_before(opt_ctx: Arc<OptimizerContext>, s_expr: &SExpr) -> Result<SExpr> {
     let expr = RuleStatsAggregateOptimizer::new(opt_ctx.clone())
-        .optimize_async(s_expr.clone())
+        .optimize(s_expr.clone())
         .await?;
     let expr = RuleNormalizeAggregateOptimizer::new().optimize_sync(expr)?;
     let expr = PullUpFilterOptimizer::new(opt_ctx.clone()).optimize_sync(expr)?;

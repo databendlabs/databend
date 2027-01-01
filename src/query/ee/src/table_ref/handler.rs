@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
@@ -28,9 +27,9 @@ use databend_common_sql::plans::CreateTableTagPlan;
 use databend_common_sql::plans::DropTableTagPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::check_table_ref_access;
-use databend_enterprise_table_ref_handler::TableRefHandler;
-use databend_enterprise_table_ref_handler::TableRefHandlerWrapper;
 use databend_meta_client::types::MatchSeq;
+use databend_query::ee_features::TableRefHandler;
+use databend_query::ee_features::set_table_ref_handler;
 use databend_storages_common_table_meta::meta::is_uuid_v7;
 
 pub struct RealTableRefHandler {}
@@ -140,9 +139,7 @@ impl TableRefHandler for RealTableRefHandler {
 
 impl RealTableRefHandler {
     pub fn init() -> Result<()> {
-        let handler = RealTableRefHandler {};
-        let wrapper = TableRefHandlerWrapper::new(Box::new(handler));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_table_ref_handler(Arc::new(RealTableRefHandler {}));
         Ok(())
     }
 

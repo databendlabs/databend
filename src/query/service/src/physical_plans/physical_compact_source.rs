@@ -16,55 +16,108 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_ast::ast::FormatTreeNode;
+use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::Projection;
+use databend_common_catalog::table::CompactionLimits;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
+use databend_common_expression::RemoteExpr;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::StreamContext;
-use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockCompactMutator;
+use databend_common_storages_fuse::operations::CompactBlockPartInfo;
+use databend_common_storages_fuse::operations::CompactBlocksPlan;
+use databend_common_storages_fuse::operations::CompactIndexMerger;
 use databend_common_storages_fuse::operations::CompactLazyPartInfo;
 use databend_common_storages_fuse::operations::CompactSource as FuseCompactSource;
 use databend_common_storages_fuse::operations::CompactTransform;
+use databend_common_storages_fuse::operations::PlanOutcome;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
+use databend_common_storages_fuse::operations::TransformCompactIndexJoin;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
+use databend_common_storages_fuse::operations::TtlDrop;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
-use crate::interpreters::common::check_expected_table_id;
+use crate::interpreters::common::MaintenanceTtl;
+use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::CommitType;
 use crate::physical_plans::Exchange;
-use crate::physical_plans::PhysicalPlanBuilder;
+use crate::physical_plans::format::PhysicalFormat;
+use crate::physical_plans::format::SimplePhysicalFormat;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
+use crate::physical_plans::physical_plan::PhysicalPlanCast;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
+use crate::sessions::TableContext;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextSettings;
+
+#[derive(Clone, Debug, Default)]
+pub struct CompactExplainInfo {
+    pub touched_segments: usize,
+    pub stopped_at_limit: bool,
+    pub coordination: String,
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CompactSource {
     pub meta: PhysicalPlanMeta,
     pub parts: Partitions,
     pub table_info: TableInfo,
-    pub column_ids: HashSet<ColumnId>,
     pub table_meta_timestamps: TableMetaTimestamps,
+    pub ttl: Option<RemoteExpr<String>>,
+    #[serde(skip, default)]
+    pub explain: CompactExplainInfo,
+}
+
+impl CompactSource {
+    fn eager_stats(&self) -> (usize, ProgressValues) {
+        let mut blocks = 0;
+        let mut total = ProgressValues::default();
+        for part in &self.parts.partitions {
+            let Ok(CompactBlockPartInfo::CompactTaskInfo(task)) =
+                CompactBlockPartInfo::from_part(part)
+            else {
+                continue;
+            };
+            blocks += task.blocks.len();
+            for block in &task.blocks {
+                total.rows += block.row_count as usize;
+                total.bytes += block.block_size as usize;
+            }
+        }
+        (blocks, total)
+    }
+
+    /// The blocks that the compaction in `plan` rewrites and their size. It is not known if
+    /// the workers choose the blocks themselves.
+    pub fn workload(plan: &PhysicalPlan) -> (usize, ProgressValues) {
+        if let Some(source) = CompactSource::from_physical_plan(plan) {
+            return source.eager_stats();
+        }
+        plan.children()
+            .next()
+            .map_or((0, ProgressValues::default()), Self::workload)
+    }
 }
 
 #[typetag::serde]
@@ -82,13 +135,43 @@ impl IPhysicalPlan for CompactSource {
 
     fn derive(&self, children: Vec<PhysicalPlan>) -> PhysicalPlan {
         assert!(children.is_empty());
-        PhysicalPlan::new(CompactSource {
-            meta: self.meta.clone(),
-            parts: self.parts.clone(),
-            table_info: self.table_info.clone(),
-            column_ids: self.column_ids.clone(),
-            table_meta_timestamps: self.table_meta_timestamps,
-        })
+        PhysicalPlan::new(self.clone())
+    }
+
+    fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
+        let is_lazy = self.parts.partitions_type() == PartInfoType::LazyLevel;
+        let mut nodes = vec![
+            FormatTreeNode::new(format!("table: {}", self.table_info.desc.replace('\'', ""))),
+            FormatTreeNode::new(format!("mode: {}", if is_lazy { "lazy" } else { "eager" })),
+        ];
+        if is_lazy {
+            nodes.push(FormatTreeNode::new(format!("units: {}", self.parts.len())));
+        } else {
+            let (blocks, total) = self.eager_stats();
+            nodes.push(FormatTreeNode::new(format!(
+                "parts: {}, input_blocks: {}, rows: {}",
+                self.parts.len(),
+                blocks,
+                total.rows
+            )));
+        }
+        if self.explain.touched_segments > 0 {
+            nodes.push(FormatTreeNode::new(format!(
+                "touched_segments: {}, stopped_at_limit: {}",
+                self.explain.touched_segments, self.explain.stopped_at_limit
+            )));
+        }
+        nodes.push(FormatTreeNode::new(format!(
+            "ttl_filter: {}",
+            self.ttl.is_some()
+        )));
+        if !self.explain.coordination.is_empty() {
+            nodes.push(FormatTreeNode::new(format!(
+                "coordination: {}",
+                self.explain.coordination
+            )));
+        }
+        Ok(SimplePhysicalFormat::with_nodes(&self.meta, nodes, vec![]))
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -114,6 +197,14 @@ impl IPhysicalPlan for CompactSource {
             let dal = table.get_operator();
             let column_defaults =
                 Arc::new(ColumnDefaults::new(builder.ctx.clone(), table.schema()));
+            let ttl = self
+                .ttl
+                .as_ref()
+                .map(|ttl| {
+                    TtlDrop::try_create(builder.ctx.get_function_context()?, ttl, table.schema())
+                        .map(Arc::new)
+                })
+                .transpose()?;
 
             let lazy_parts = self
                 .parts
@@ -142,6 +233,7 @@ impl IPhysicalPlan for CompactSource {
                                 virtual_column_layout_policy,
                                 lazy_parts,
                                 column_defaults,
+                                ttl,
                             )
                             .await?;
 
@@ -173,7 +265,6 @@ impl IPhysicalPlan for CompactSource {
         } else {
             None
         };
-        // Add source pipe.
         builder.main_pipeline.add_source(
             |output| {
                 let source =
@@ -183,27 +274,52 @@ impl IPhysicalPlan for CompactSource {
             max_threads,
         )?;
         let storage_format = table.get_storage_format();
+        let ttl_filter = self
+            .ttl
+            .as_ref()
+            .map(|ttl| {
+                TransformTtlFilter::try_create(
+                    builder.ctx.get_function_context()?,
+                    ttl,
+                    &block_reader.schema(),
+                )
+            })
+            .transpose()?;
+        let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         builder.main_pipeline.add_block_meta_transformer(|| {
             CompactTransform::create(
                 builder.ctx.clone(),
                 block_reader.clone(),
                 storage_format,
                 stream_ctx.clone(),
+                ttl_filter.clone(),
             )
         });
-        add_aggregate_state_reaggregate_transform(
+        let reaggregates = add_aggregate_state_reaggregate_transform(
             &mut builder.main_pipeline,
             table.engine(),
             table.schema().as_ref(),
         )?;
 
-        // sort
-        let cluster_stats_gen = table.cluster_gen_for_append(
+        // Re-aggregation merges rows, so the outputs have no lineage and index them again.
+        let index_merger = if reaggregates {
+            None
+        } else {
+            CompactIndexMerger::try_create(
+                builder.ctx.clone(),
+                table,
+                self.table_meta_timestamps,
+                max_threads,
+            )?
+        };
+        let cluster_stats_gen = table.cluster_gen_for_compact(
             builder.ctx.clone(),
             &mut builder.main_pipeline,
             thresholds,
-            None,
+            index_merger.clone(),
         )?;
+        // Any free serializer can take the next block, even from the same task.
+        builder.main_pipeline.resize(max_threads, true)?;
         builder.main_pipeline.add_transform(|input, output| {
             let proc = TransformSerializeBlock::try_create(
                 builder.ctx.clone(),
@@ -214,8 +330,15 @@ impl IPhysicalPlan for CompactSource {
                 MutationKind::Compact,
                 self.table_meta_timestamps,
             )?;
-            proc.into_processor()
+            proc.with_upstream_deleted_rows(ttl_deleted_rows.clone())
+                .into_processor()
         })?;
+        if index_merger.is_some() {
+            builder.main_pipeline.try_resize(1)?;
+            builder
+                .main_pipeline
+                .add_accumulating_transformer(TransformCompactIndexJoin::default);
+        }
 
         if is_lazy {
             builder.main_pipeline.try_resize(1)?;
@@ -238,75 +361,76 @@ impl IPhysicalPlan for CompactSource {
     }
 }
 
-impl PhysicalPlanBuilder {
-    pub async fn build_compact_block(
-        &mut self,
-        compact_block: &databend_common_sql::plans::OptimizeCompactBlock,
-    ) -> Result<PhysicalPlan> {
-        let databend_common_sql::plans::OptimizeCompactBlock {
-            catalog,
-            database,
-            table,
-            expected_table_id,
+pub(crate) async fn build_compact_block_plan(
+    ctx: &Arc<dyn TableContext>,
+    tbl: &Arc<dyn Table>,
+    limit: CompactionLimits,
+    claims: SegmentClaimCoordinator,
+    claimed_segments: &HashSet<String>,
+) -> Result<PlanOutcome<(PhysicalPlan, CompactBlocksPlan)>> {
+    tbl.check_mutable_for_maintenance()?;
+    let fuse_table = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
+        ErrorCode::Unimplemented(format!(
+            "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
+            tbl.name(),
+            tbl.engine(),
+        ))
+    })?;
+
+    let table_info = tbl.get_table_info().clone();
+    let ttl = MaintenanceTtl::bind(ctx, tbl);
+    let outcome = fuse_table
+        .compact_blocks(
+            ctx.clone(),
             limit,
-        } = compact_block;
+            ttl.as_ref().map(|ttl| ttl.drop.clone()),
+            claimed_segments,
+        )
+        .await?;
+    let Some(compact_plan) = outcome.plan else {
+        return Ok(PlanOutcome::empty(outcome.skipped_claimed));
+    };
 
-        let tenant = self.ctx.get_tenant();
-        let catalog = self.ctx.get_catalog(catalog).await?;
-        let tbl = catalog.get_table(&tenant, database, table).await?;
-        check_expected_table_id(tbl.get_id(), *expected_table_id)?;
-        tbl.check_mutable_for_maintenance()?;
+    let table_meta_timestamps =
+        ctx.get_table_meta_timestamps(tbl.as_ref(), Some(compact_plan.base_snapshot.clone()))?;
+    let explain = CompactExplainInfo {
+        touched_segments: compact_plan.touched_segments.len(),
+        stopped_at_limit: compact_plan.stats.stopped_at_limit,
+        coordination: claims.explain_coordination(),
+    };
 
-        let table_info = tbl.get_table_info().clone();
+    let merge_meta = compact_plan.partitions.partitions_type() == PartInfoType::LazyLevel;
+    let mut root: PhysicalPlan = PhysicalPlan::new(CompactSource {
+        parts: compact_plan.partitions.clone(),
+        table_info: table_info.clone(),
+        table_meta_timestamps,
+        ttl: ttl.as_ref().map(|ttl| ttl.predicate.clone()),
+        explain,
+        meta: PhysicalPlanMeta::new("CompactSource"),
+    });
 
-        let Some((parts, snapshot)) = tbl.compact_blocks(self.ctx.clone(), limit.clone()).await?
-        else {
-            return Err(ErrorCode::NoNeedToCompact(format!(
-                "No need to do compact for '{database}'.'{table}'"
-            )));
-        };
-
-        let table_meta_timestamps = self
-            .ctx
-            .get_table_meta_timestamps(tbl.as_ref(), Some(snapshot.clone()))?;
-
-        let merge_meta = parts.partitions_type() == PartInfoType::LazyLevel;
-        let mut root: PhysicalPlan = PhysicalPlan::new(CompactSource {
-            parts,
-            table_info: table_info.clone(),
-            column_ids: snapshot.schema.to_leaf_column_id_set(),
-            table_meta_timestamps,
-            meta: PhysicalPlanMeta::new("ConstantTableScan"),
-        });
-
-        let is_distributed = !self.ctx.get_cluster().is_empty();
-        if is_distributed {
-            root = PhysicalPlan::new(Exchange {
-                input: root,
-                kind: FragmentKind::Merge,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("ConstantTableScan"),
-            });
-        }
-
-        root = PhysicalPlan::new(CommitSink {
-            input: root,
-            table_info,
-            snapshot: Some(snapshot),
-            commit_type: CommitType::Mutation {
-                kind: MutationKind::Compact,
-                merge_meta,
-            },
-            update_stream_meta: vec![],
-            recluster_info: None,
-            table_meta_timestamps,
-            meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: None,
-        });
-
-        root.adjust_plan_id(&mut 0);
-        Ok(root)
+    if !ctx.get_cluster().is_empty() {
+        root = Exchange::merge(root);
     }
+
+    root = PhysicalPlan::new(CommitSink {
+        input: root,
+        table_info,
+        snapshot: Some(compact_plan.base_snapshot.clone()),
+        commit_type: CommitType::Mutation {
+            kind: MutationKind::Compact,
+            merge_meta,
+        },
+        update_stream_meta: vec![],
+        recluster_info: None,
+        table_meta_timestamps,
+        meta: PhysicalPlanMeta::new("CommitSink"),
+        expected_ttl: ttl.map(|ttl| ttl.binding.definition),
+    });
+
+    root.adjust_plan_id(&mut 0);
+    Ok(PlanOutcome::planned(
+        (root, compact_plan),
+        outcome.skipped_claimed,
+    ))
 }

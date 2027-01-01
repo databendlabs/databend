@@ -37,6 +37,7 @@ use crate::plans::Filter;
 use crate::plans::Operator;
 use crate::plans::Prewhere;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::Scan;
 use crate::plans::SubqueryExpr;
@@ -164,16 +165,16 @@ impl RulePushDownPrewhere {
 
     fn add_prewhere_predicates(
         metadata: &Metadata,
-        scan: &mut Scan,
-        predicates: Vec<ScalarExpr>,
-    ) -> bool {
+        scan: &Scan,
+        predicates: &[ScalarExpr],
+    ) -> Option<Prewhere> {
         if scan.update_stream_columns {
-            return false;
+            return None;
         }
 
         let table = metadata.table(scan.table_index).table();
         if !table.support_prewhere() {
-            return false;
+            return None;
         }
 
         let mut prewhere_columns = ColumnSet::new();
@@ -185,22 +186,22 @@ impl RulePushDownPrewhere {
             .unwrap_or_default();
 
         for pred in predicates {
-            if existing_predicates.contains(&pred) {
+            if existing_predicates.contains(pred) {
                 continue;
             }
-            match Self::collect_prewhere_columns(metadata, scan.table_index, &table.schema(), &pred)
+            match Self::collect_prewhere_columns(metadata, scan.table_index, &table.schema(), pred)
             {
                 PrewherePredicateColumns::Supported(columns) => {
-                    prewhere_pred.push(pred);
+                    prewhere_pred.push(pred.clone());
                     prewhere_columns.extend(&columns);
                 }
-                PrewherePredicateColumns::HasVirtualColumn => return false,
-                PrewherePredicateColumns::Unsupported => return false,
+                PrewherePredicateColumns::HasVirtualColumn => return None,
+                PrewherePredicateColumns::Unsupported => return None,
             }
         }
 
         if prewhere_pred.is_empty() {
-            return false;
+            return None;
         }
 
         if let Some(prewhere) = scan.prewhere.as_ref() {
@@ -208,39 +209,45 @@ impl RulePushDownPrewhere {
             prewhere_columns.extend(&prewhere.prewhere_columns);
         }
 
-        scan.prewhere = Some(Prewhere {
+        Some(Prewhere {
             output_columns: scan.columns.clone(),
             prewhere_columns,
             predicates: prewhere_pred,
-        });
-
-        true
+        })
     }
 
     fn secure_prewhere_optimize(&self, s_expr: &SExpr) -> Result<SExpr> {
-        let mut scan: Scan = s_expr.plan().clone().try_into()?;
+        let RelOperator::Scan(scan) = s_expr.plan() else {
+            return Ok(s_expr.clone());
+        };
         let Some(secure_predicates) = scan
             .secure_predicates
             .as_ref()
             .filter(|predicates| !predicates.is_empty())
-            .cloned()
         else {
             return Ok(s_expr.clone());
         };
 
-        let metadata = self.metadata.read().clone();
-        if !Self::add_prewhere_predicates(&metadata, &mut scan, secure_predicates) {
+        let metadata = self.metadata.read();
+        let Some(prewhere) = Self::add_prewhere_predicates(&metadata, scan, secure_predicates)
+        else {
             return Ok(s_expr.clone());
-        }
+        };
 
+        let mut scan = scan.clone();
+        scan.prewhere = Some(prewhere);
         Ok(SExpr::create_leaf(Arc::new(scan.into())))
     }
 
     pub fn prewhere_optimize(&self, s_expr: &SExpr) -> Result<SExpr> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(s_expr.clone());
+        };
 
         let child = s_expr.child(0)?;
-        let mut scan: Scan = child.plan().clone().try_into()?;
+        let RelOperator::Scan(scan) = child.plan() else {
+            return Ok(s_expr.clone());
+        };
 
         if scan.update_stream_columns {
             return Ok(s_expr.clone());
@@ -249,7 +256,7 @@ impl RulePushDownPrewhere {
         if scan.depends_on_other_rows() {
             return Ok(s_expr.clone());
         }
-        let metadata = self.metadata.read().clone();
+        let metadata = self.metadata.read();
 
         let table = metadata.table(scan.table_index).table();
         if !table.support_prewhere() {
@@ -286,6 +293,7 @@ impl RulePushDownPrewhere {
             prewhere_columns.extend(&prewhere.prewhere_columns);
         }
 
+        let mut scan = scan.clone();
         scan.prewhere = Some(Prewhere {
             output_columns: scan.columns.clone(),
             prewhere_columns,

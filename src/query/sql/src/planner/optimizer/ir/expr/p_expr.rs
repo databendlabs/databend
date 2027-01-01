@@ -215,11 +215,6 @@ impl PExpr {
         self.state.original_group
     }
 
-    /// Record the applied rule id in current PExpr
-    pub(crate) fn set_applied_rule(&mut self, rule_id: &RuleID) {
-        self.state.applied_rules.set(rule_id, true);
-    }
-
     /// Check if a rule is applied for current PExpr
     pub(crate) fn applied_rule(&self, rule_id: &RuleID) -> bool {
         self.state.applied_rules.get(rule_id)

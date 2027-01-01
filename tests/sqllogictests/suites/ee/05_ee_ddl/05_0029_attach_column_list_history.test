@@ -1,0 +1,105 @@
+## An ATTACH table with a column list reads only the listed columns, of the current snapshot
+## and of its history, and its snapshot diagnostics, column statistics and virtual column
+## metadata show nothing of the source's other columns.
+statement ok
+DROP TABLE IF EXISTS attach_vc_target;
+
+statement ok
+DROP TABLE IF EXISTS attach_vc_source;
+
+statement ok
+CREATE TABLE attach_vc_source(id INT, v JSON, secret JSON, hidden INT)
+'s3://testbucket/attach_virtual_column_metadata/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true;
+
+statement ok
+INSERT INTO attach_vc_source VALUES
+    (1, '{"a":1}', '{"pin":1111}', 10),
+    (2, '{"a":2}', '{"pin":2222}', 20),
+    (3, '{"a":3}', '{"pin":3333}', 30);
+
+statement ok
+REFRESH VIRTUAL COLUMN ON attach_vc_source;
+
+## The source describes both JSON columns, and has statistics of `hidden`.
+query BB
+SELECT virtual_schema::STRING LIKE '%secret.pin%', virtual_schema::STRING LIKE '%v.a%'
+FROM fuse_virtual_column_segment_schema('default', 'attach_vc_source');
+----
+1 1
+
+query I
+SELECT count(*) FROM fuse_statistic('default', 'attach_vc_source') WHERE column_name = 'hidden';
+----
+1
+
+query I
+SELECT count(*) FROM table_statistics('default', 'attach_vc_source');
+----
+1
+
+statement ok
+SET VARIABLE attach_vc_sql = (
+    SELECT 'ATTACH TABLE attach_vc_target (id, v) ''s3://testbucket/attach_virtual_column_metadata/'
+           || split_part(snapshot_location, '/_ss/', 1) || ''' connection = (endpoint_url = ''http://127.0.0.1:9900'' access_key_id = ''minioadmin'' secret_access_key = ''minioadmin'')'
+    FROM fuse_snapshot('default', 'attach_vc_source')
+    ORDER BY timestamp DESC LIMIT 1
+);
+
+statement ok
+EXECUTE IMMEDIATE $attach_vc_sql;
+
+## Time travel reads the snapshot through the column list: the snapshot schema has every
+## column of the source.
+query IT
+SELECT * FROM attach_vc_target AT (TIMESTAMP => NOW()) ORDER BY id;
+----
+1 {"a":1}
+2 {"a":2}
+3 {"a":3}
+
+statement error (?s).*column hidden doesn't exist.*
+SELECT hidden FROM attach_vc_target AT (TIMESTAMP => NOW());
+
+## A snapshot dump would hold the schema and statistics of every source column.
+statement error (?s).*fuse_dump_snapshots is not supported on ATTACH table .* with a column list.*
+SELECT * FROM fuse_dump_snapshots('default', 'attach_vc_target');
+
+query I
+SELECT count(*) FROM table_statistics('default', 'attach_vc_target');
+----
+0
+
+query BB
+SELECT virtual_schema::STRING LIKE '%pin%', virtual_schema::STRING LIKE '%v.a%'
+FROM fuse_virtual_column_segment_schema('default', 'attach_vc_target');
+----
+0 1
+
+query BBB
+SELECT virtual_column_metas::STRING LIKE '%pin%',
+       coalesce(virtual_path_statistics::STRING, '') LIKE '%pin%',
+       virtual_column_metas::STRING LIKE '%v.a%'
+FROM fuse_virtual_column_block_meta('default', 'attach_vc_target');
+----
+0 0 1
+
+query I
+SELECT count(*) FROM fuse_virtual_column_parquet_meta('default', 'attach_vc_target')
+WHERE direct_columns::STRING LIKE '%pin%' OR shared_columns::STRING LIKE '%pin%';
+----
+0
+
+query T
+SELECT column_name FROM fuse_statistic('default', 'attach_vc_target')
+WHERE column_name IN ('id', 'hidden');
+----
+id
+
+statement ok
+DROP TABLE attach_vc_target;
+
+statement ok
+DROP TABLE attach_vc_source;
+
+statement ok
+UNSET VARIABLE attach_vc_sql;

@@ -63,6 +63,11 @@ pub trait FilterBuilder {
         }
     }
 
+    /// Populate by taking ownership of a pre-computed 64-bit digest buffer without copying.
+    fn add_owned_digests(&mut self, digests: Vec<u64>) {
+        self.add_digests(digests.iter());
+    }
+
     /// Build the filter with added keys.
     fn build(self) -> Result<Self::Filter, Self::Error>;
 }

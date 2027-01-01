@@ -23,7 +23,7 @@ use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_sql::plans::DescRowAccessPolicyPlan;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 use log::warn;
 
 use crate::interpreters::Interpreter;

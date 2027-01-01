@@ -16,8 +16,3 @@
 pub const OPT_KEY_AS_QUERY: &str = "as_query";
 /// Comma-separated, sorted source table IDs captured when the Dynamic Table is created.
 pub const OPT_KEY_SOURCE_TABLE_IDS: &str = "source_table_ids";
-pub const OPT_KEY_TARGET_LAG: &str = "target_lag";
-pub const OPT_KEY_REFRESH_MODE: &str = "refresh_mode";
-pub const OPT_KEY_INITIALIZE: &str = "initialize";
-pub const OPT_KEY_WAREHOUSE: &str = "warehouse";
-pub const OPT_KEY_LIFECYCLE: &str = "lifecycle";

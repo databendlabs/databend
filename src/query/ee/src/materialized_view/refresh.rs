@@ -57,7 +57,8 @@ use databend_common_sql::record_materialized_view_schema_changed;
 use databend_common_sql::validate_materialized_view_source;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::ChangesDesc;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_common_storages_fuse::operations::SnapshotSchema;
+use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_query::interpreters::InsertInterpreter;
 use databend_query::interpreters::MutationInterpreter;
@@ -274,7 +275,7 @@ impl<'a> MaterializedViewRefresh<'a> {
         }
 
         if let Some(batch_limit) = max_batch_size {
-            if let Some((batch_table, batch_seq)) = source_table
+            if let Some(batch_table) = source_table
                 .find_stream_batch_snapshot(
                     checkpoint
                         .as_ref()
@@ -284,12 +285,13 @@ impl<'a> MaterializedViewRefresh<'a> {
                     ctx.get_settings()
                         .get_enable_stream_batch_snapshot_forward_scan()?,
                     ctx.get_settings().get_s3_storage_class()?,
+                    SnapshotSchema::Historical,
                 )
                 .await?
             {
-                source_seq = batch_seq;
-                source_snapshot_location = batch_table.snapshot_loc();
-                source_table = batch_table.as_ref().clone();
+                source_table = *batch_table;
+                source_seq = source_table.get_table_info().ident.seq;
+                source_snapshot_location = source_table.snapshot_loc();
             }
         }
 

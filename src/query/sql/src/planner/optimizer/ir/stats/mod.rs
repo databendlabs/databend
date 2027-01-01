@@ -15,6 +15,7 @@
 mod cardinality;
 mod column_stat;
 mod constraint;
+mod contains;
 mod join;
 mod join_column;
 mod join_condition;

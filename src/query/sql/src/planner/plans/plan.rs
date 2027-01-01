@@ -26,11 +26,7 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::types::DataType;
 use educe::Educe;
 
-use super::CreateDictionaryPlan;
-use super::DropDictionaryPlan;
 use super::ModifyTableConnectionPlan;
-use super::RenameDictionaryPlan;
-use super::ShowCreateDictionaryPlan;
 use crate::BindContext;
 use crate::MetadataRef;
 use crate::binder::ExplainConfig;
@@ -148,16 +144,17 @@ use crate::plans::InspectWarehousePlan;
 use crate::plans::KillPlan;
 use crate::plans::ModifyTableColumnPlan;
 use crate::plans::ModifyTableCommentPlan;
+use crate::plans::OptimizeCompactBlockPlan;
 use crate::plans::OptimizeCompactSegmentPlan;
+use crate::plans::OptimizePlan;
 use crate::plans::PresignPlan;
 use crate::plans::ReclusterPlan;
 use crate::plans::RefreshDatabaseCachePlan;
 use crate::plans::RefreshDynamicTablePlan;
 use crate::plans::RefreshLineagePlan;
 use crate::plans::RefreshMaterializedViewPlan;
+use crate::plans::RefreshPlan;
 use crate::plans::RefreshTableCachePlan;
-use crate::plans::RefreshTableIndexPlan;
-use crate::plans::RefreshVirtualColumnPlan;
 use crate::plans::RemoveStagePlan;
 use crate::plans::RenameDatabasePlan;
 use crate::plans::RenameTableColumnPlan;
@@ -351,10 +348,9 @@ pub enum Plan {
     DropTableTag(Box<DropTableTagPlan>),
 
     // Optimize
+    Optimize(Box<OptimizePlan>),
     OptimizeCompactSegment(Box<OptimizeCompactSegmentPlan>),
-    OptimizeCompactBlock {
-        s_expr: Box<SExpr>,
-    },
+    OptimizeCompactBlock(Box<OptimizeCompactBlockPlan>),
 
     // Insert
     Insert(Box<Insert>),
@@ -389,11 +385,12 @@ pub enum Plan {
     // Indexes
     CreateTableIndex(Box<CreateTableIndexPlan>),
     DropTableIndex(Box<DropTableIndexPlan>),
-    RefreshTableIndex(Box<RefreshTableIndexPlan>),
 
     // Virtual Columns
-    RefreshVirtualColumn(Box<RefreshVirtualColumnPlan>),
     VacuumVirtualColumn(Box<VacuumVirtualColumnPlan>),
+
+    // Refresh of derived data: STORED columns, indexes, virtual columns
+    Refresh(Box<RefreshPlan>),
 
     // Account
     AlterUser(Box<AlterUserPlan>),
@@ -510,12 +507,6 @@ pub enum Plan {
     CreateSequence(Box<CreateSequencePlan>),
     DropSequence(Box<DropSequencePlan>),
     DescSequence(Box<DescSequencePlan>),
-
-    // Dictionary
-    CreateDictionary(Box<CreateDictionaryPlan>),
-    DropDictionary(Box<DropDictionaryPlan>),
-    ShowCreateDictionary(Box<ShowCreateDictionaryPlan>),
-    RenameDictionary(Box<RenameDictionaryPlan>),
 }
 
 #[derive(Clone, Debug)]
@@ -537,7 +528,6 @@ pub enum RewriteKind {
     ShowColumns(String, String, String),
     ShowTablesStatus,
     ShowVirtualColumns,
-    ShowDictionaries(String),
     ShowStatistics,
 
     ShowStreams(String),
@@ -576,8 +566,10 @@ impl Plan {
             Plan::Replace(_)
             | Plan::ReclusterTable(_)
             | Plan::DataMutation { .. }
+            | Plan::Optimize(_)
             | Plan::OptimizeCompactSegment(_)
-            | Plan::OptimizeCompactBlock { .. } => QueryKind::Update,
+            | Plan::OptimizeCompactBlock(_) => QueryKind::Update,
+            Plan::Refresh(p) if !p.legacy_scalar_output => QueryKind::Update,
             _ => QueryKind::Other,
         }
     }
@@ -610,7 +602,6 @@ impl Plan {
             Plan::ShowCreateDatabase(plan) => plan.schema(),
             Plan::ShowShares(plan) => plan.schema(),
             Plan::DescShare(plan) => plan.schema(),
-            Plan::ShowCreateDictionary(plan) => plan.schema(),
             Plan::ShowCreateTable(plan) => plan.schema(),
             Plan::ShowCreateMaterializedView(plan) => plan.schema(),
             Plan::DescribeTable(plan) => plan.schema(),
@@ -635,9 +626,9 @@ impl Plan {
             Plan::CopyIntoLocation(plan) => plan.schema(),
             Plan::CreateTask(plan) => plan.schema(),
             Plan::DescribeTask(plan) => plan.schema(),
-            Plan::RefreshVirtualColumn(plan) => plan.schema(),
             Plan::VacuumVirtualColumn(plan) => plan.schema(),
-            Plan::RefreshTableIndex(plan) => plan.schema(),
+            Plan::Optimize(plan) => plan.schema(),
+            Plan::Refresh(plan) => plan.schema(),
             Plan::ShowTasks(plan) => plan.schema(),
             Plan::ExecuteTask(plan) => plan.schema(),
             Plan::DescRowAccessPolicy(plan) => plan.schema(),

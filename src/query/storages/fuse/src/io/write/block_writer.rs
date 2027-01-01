@@ -20,11 +20,10 @@ use std::time::Instant;
 
 use chrono::Utc;
 use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::LimitMemGuard;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
+use databend_common_expression::BlockSize;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
@@ -58,13 +57,13 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::encode_column_hll;
+use databend_storages_common_table_meta::meta::pack_vector_statistics;
 use opendal::Buffer;
 use opendal::Operator;
 
 use crate::FuseStorageFormat;
 use crate::io::BlockStatsBuilder;
 use crate::io::BloomIndexState;
-use crate::io::FuseCaches;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::write::JsonPathStatisticsBuilder;
 use crate::io::write::SpatialIndexState;
@@ -95,6 +94,7 @@ pub fn serialize_block_with_column_stats(
     column_stats: Option<&StatisticsOfColumns>,
     block: DataBlock,
 ) -> Result<(HashMap<ColumnId, ColumnMeta>, Buffer)> {
+    GlobalIORuntime::debug_assert_not_on_io_runtime("parquet block serialize");
     let schema = Arc::new(schema.remove_virtual_computed_fields());
     match write_settings.storage_format {
         FuseStorageFormat::Parquet => {
@@ -166,6 +166,9 @@ pub struct BlockBuilder {
     pub serialize_hll: bool,
     /// Writes column group files, under the column group prefix, instead of block files.
     pub column_group_file: bool,
+    /// Reset partial blocks to level 0 so they remain compactable. Recluster preserves
+    /// the level because it tracks passes over the data.
+    pub demote_partial_level: bool,
 }
 
 impl BlockBuilder {
@@ -202,10 +205,16 @@ impl BlockBuilder {
             .map(|spec| spec.new_writer(index_context.clone()))
             .collect::<Result<Vec<_>>>()?;
 
+        let block_size = data_block.estimate_block_size(data_block.num_columns());
         let mut block_indexes = PendingBlockIndexOutput::default();
+        let mut deferred = Vec::new();
         for mut index_writer in index_writers {
             index_writer.write(&data_block)?;
-            block_indexes.merge(index_writer.finish()?)?;
+            if index_writer.needs_file_size(data_block.num_rows(), block_size) {
+                deferred.push(index_writer);
+            } else {
+                block_indexes.merge(index_writer.finish(block_size, 0)?)?;
+            }
         }
 
         let mut column_distinct_count = block_indexes
@@ -237,10 +246,6 @@ impl BlockBuilder {
             }
         }
 
-        let vector_stats = block_indexes
-            .vector
-            .as_mut()
-            .and_then(|vector| vector.statistics.take());
         let spatial_stats = block_indexes
             .spatial
             .as_mut()
@@ -250,8 +255,12 @@ impl BlockBuilder {
             if let Some(ref virtual_column_builder) = self.virtual_column_builder {
                 let mut virtual_column_builder = virtual_column_builder.clone();
                 virtual_column_builder.add_block(&data_block)?;
-                let virtual_column_state =
-                    virtual_column_builder.finalize(&self.write_settings, &block_location)?;
+                let virtual_column_state = virtual_column_builder.finalize_for_table(
+                    &self.write_settings,
+                    &block_location,
+                    &self.meta_locations,
+                    Some(self.table_meta_timestamps),
+                )?;
                 Some(virtual_column_state)
             } else {
                 None
@@ -277,14 +286,21 @@ impl BlockBuilder {
             column_min_max,
         )?;
 
-        let block_size = data_block.estimate_block_size(data_block.num_columns()) as u64;
         let (col_metas, buffer) = serialize_block_with_column_stats(
             &self.write_settings,
             &self.source_schema,
             Some(&col_stats),
             data_block,
         )?;
-        let file_size = buffer.len() as u64;
+        for writer in deferred {
+            block_indexes.merge(writer.finish(block_size, buffer.len())?)?;
+        }
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(
+            block_indexes
+                .vector
+                .as_mut()
+                .and_then(|vector| vector.statistics.take()),
+        );
         let mut inverted_index_size = None;
         let mut inverted_index_metas = Vec::with_capacity(block_indexes.inverted.len());
         for inverted in &block_indexes.inverted {
@@ -292,10 +308,20 @@ impl BlockBuilder {
             inverted_index_metas.push(inverted.to_block_index_meta());
         }
         let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
+        let mut cluster_stats = cluster_stats;
+        if self.demote_partial_level
+            && let Some(stats) = cluster_stats.as_mut()
+            && !self
+                .cluster_stats_gen
+                .block_thresholds()
+                .is_full(BlockSize::new(row_count as usize, block_size, buffer.len()))
+        {
+            stats.level = 0;
+        }
         let block_meta = BlockMeta {
             row_count,
-            block_size,
-            file_size,
+            block_size: block_size as u64,
+            file_size: buffer.len() as u64,
             col_stats,
             col_metas,
             cluster_stats,
@@ -336,6 +362,7 @@ impl BlockBuilder {
                 .map(|file| file.location.clone()),
             spatial_stats,
             vector_stats,
+            packed_vector_stats,
             compression: self.write_settings.table_compression.into(),
             inverted_index_size,
             inverted_index_metas: Some(inverted_index_metas),
@@ -504,34 +531,6 @@ impl BlockWriter {
             metrics_inc_block_index_write_milliseconds(start.elapsed().as_millis() as u64);
         }
         Ok(())
-    }
-
-    /// Rewrites a bloom index in place (ngram refresh) and drops the old one from the caches:
-    /// its meta and the filters `old_filter_keys` from memory, after the write, as a reader
-    /// may have put them back meanwhile from the file as it still was; its bytes from the disk
-    /// cache. The write and the evictions run to their end on the IO runtime when the caller
-    /// is cancelled: a rewrite that went through leaves no stale entry.
-    pub async fn rewrite_bloom_index_state(
-        dal: &Operator,
-        index_state: BloomIndexState,
-        old_filter_keys: Vec<String>,
-    ) -> Result<()> {
-        let dal = dal.clone();
-        GlobalIORuntime::instance()
-            .spawn(async move {
-                let location = index_state.location.0.clone();
-                Self::write_down_bloom_index_state(&dal, Some(index_state)).await?;
-                // Not held to the query's memory limit, which the task keeps.
-                let _unlimited = LimitMemGuard::enter_unlimited();
-                let caches = FuseCaches::instance();
-                caches.index_metas.bloom.evict(&location);
-                for key in &old_filter_keys {
-                    caches.bloom_filters.evict(key);
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("bloom index rewrite task failed: {e}")))?
     }
 
     pub(crate) async fn write_down_vector_index_files(

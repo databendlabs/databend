@@ -28,15 +28,12 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::type_check::check_cast;
-use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
-use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
@@ -45,8 +42,8 @@ use databend_common_sql::optimizer::ir::Distribution;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::plans::Join;
+use databend_common_sql::plans::JoinKeyType;
 use databend_common_sql::plans::JoinType;
-use tokio::sync::Barrier;
 
 use super::PhysicalPlanCast;
 use super::runtime_filter::PhysicalRuntimeFilters;
@@ -61,16 +58,11 @@ use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::physical_plans::runtime_filter::build_runtime_filter;
 use crate::pipelines::HashJoinStateRef;
 use crate::pipelines::PipelineBuilder;
-use crate::pipelines::processors::HashJoinBuildState;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::HashJoinState;
 use crate::pipelines::processors::transforms::BroadcastRightSyncDesc;
 use crate::pipelines::processors::transforms::HashJoinFactory;
-use crate::pipelines::processors::transforms::HashJoinProbeState;
 use crate::pipelines::processors::transforms::RuntimeFiltersDesc;
 use crate::pipelines::processors::transforms::TransformHashJoin;
-use crate::pipelines::processors::transforms::TransformHashJoinBuild;
-use crate::pipelines::processors::transforms::TransformHashJoinProbe;
 use crate::pipelines::processors::transforms::probes_all_pairs;
 use crate::sessions::QueryContext;
 
@@ -114,7 +106,7 @@ pub struct HashJoin {
     pub non_equi_conditions: Vec<RemoteExpr>,
     pub join_type: JoinType,
     pub marker_index: Option<Symbol>,
-    pub from_correlated_subquery: bool,
+    pub mark_nulls_from_key: bool,
     // Use the column of probe side to construct build side column.
     // (probe index, (is probe column nullable, is build column nullable))
     pub probe_to_build: Vec<(usize, (bool, bool))>,
@@ -154,7 +146,7 @@ impl HashJoin {
             non_equi_conditions: self.non_equi_conditions.clone(),
             join_type: self.join_type,
             marker_index: self.marker_index,
-            from_correlated_subquery: self.from_correlated_subquery,
+            mark_nulls_from_key: self.mark_nulls_from_key,
             probe_to_build: self.probe_to_build.clone(),
             output_schema: self.output_schema.clone(),
             stat_info: self.stat_info.clone(),
@@ -272,160 +264,6 @@ impl IPhysicalPlan for HashJoin {
         }
 
         let desc = Arc::new(HashJoinDesc::create(self)?);
-        let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
-
-        // Joins without anything to hash stream all pairs on this executor.
-        if desc.single_to_inner.is_none()
-            && !desc.probes_all_pairs()
-            && matches!(
-                self.join_type,
-                JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::LeftSemi
-                    | JoinType::LeftAnti
-                    | JoinType::Right
-                    | JoinType::RightSemi
-                    | JoinType::RightAnti
-            )
-            && experimental_new_join
-        {
-            return self.build_new_join_pipeline(builder, desc);
-        }
-
-        if self.broadcast_right_sync_id.is_some() {
-            return Err(ErrorCode::Internal(
-                "Broadcast RIGHT join requires experimental new hash join pipeline",
-            ));
-        }
-
-        // Create the join state with optimization flags
-        let state = self.build_state(builder)?;
-
-        if let Some((build_cache_index, _)) = &self.build_side_cache_info {
-            builder.hash_join_states.insert(
-                *build_cache_index,
-                HashJoinStateRef::OldHashJoinState(state.clone()),
-            );
-        }
-
-        // Build both phases of the Hash Join
-        self.build_right(builder, state.clone())?;
-        self.build_left(builder, state)?;
-
-        // In the case of spilling, we need to share state among multiple threads
-        // Quickly fetch all data from this round to quickly start the next round
-        builder
-            .main_pipeline
-            .resize(builder.main_pipeline.output_len(), true)
-    }
-}
-
-impl HashJoin {
-    /// When the probe streams all pairs, a side without required columns
-    /// contributes only its row count, which the build side keeps without
-    /// retaining or spilling any block. Build it from that side. The
-    /// zero-column side occupies no projected positions, so join conditions
-    /// and the output keep the same column offsets.
-    fn build_zero_column_side(&mut self) {
-        // Build-side caches consume the build state of the side the planner chose.
-        if !probes_all_pairs(
-            self.join_type,
-            !self.build_keys.is_empty(),
-            self.single_to_inner,
-        ) || !self.probe_projections.is_empty()
-            || self.build_projections.is_empty()
-            || self.build_side_cache_info.is_some()
-        {
-            return;
-        }
-        debug_assert!(self.build_keys.is_empty() && self.probe_to_build.is_empty());
-        std::mem::swap(&mut self.probe, &mut self.build);
-        std::mem::swap(&mut self.probe_projections, &mut self.build_projections);
-    }
-
-    fn build_state(&self, builder: &mut PipelineBuilder) -> Result<Arc<HashJoinState>> {
-        HashJoinState::try_create(
-            builder.ctx.clone(),
-            self.build.output_schema()?,
-            &self.build_projections,
-            HashJoinDesc::create(self)?,
-            &self.probe_to_build,
-            self.build_side_cache_info.clone(),
-        )
-    }
-
-    fn build_left(&self, builder: &mut PipelineBuilder, state: Arc<HashJoinState>) -> Result<()> {
-        self.probe.build_pipeline(builder)?;
-
-        let max_block_size = builder.settings.get_max_block_size()? as usize;
-        let barrier = Barrier::new(builder.main_pipeline.output_len());
-        let probe_state = Arc::new(HashJoinProbeState::create(
-            builder.ctx.clone(),
-            builder.func_ctx.clone(),
-            state,
-            &self.probe_projections,
-            &self.build_projections,
-            &self.probe_keys,
-            self.probe.output_schema()?,
-            &self.join_type,
-            builder.main_pipeline.output_len(),
-            barrier,
-        )?);
-
-        builder.main_pipeline.add_transform(|input, output| {
-            Ok(ProcessorPtr::create(TransformHashJoinProbe::create(
-                input,
-                output,
-                self.projections.clone(),
-                probe_state.clone(),
-                max_block_size,
-                builder.func_ctx.clone(),
-                &self.join_type,
-                !self.non_equi_conditions.is_empty(),
-            )?))
-        })?;
-
-        Ok(())
-    }
-
-    fn build_right(&self, builder: &mut PipelineBuilder, state: Arc<HashJoinState>) -> Result<()> {
-        let right_builder = builder.create_sub_pipeline_builder();
-        let mut build_res = right_builder.finalize(&self.build)?;
-
-        assert!(build_res.main_pipeline.is_pulling_pipeline()?);
-        let output_len = build_res.main_pipeline.output_len();
-        let build_state = HashJoinBuildState::try_create(
-            builder.ctx.clone(),
-            builder.func_ctx.clone(),
-            &self.build_keys,
-            &self.build_projections,
-            state,
-            output_len,
-            self.broadcast_id,
-        )?;
-        build_state.add_runtime_filter_ready()?;
-
-        let create_sink_processor = |input| {
-            Ok(ProcessorPtr::create(TransformHashJoinBuild::try_create(
-                input,
-                build_state.clone(),
-            )?))
-        };
-
-        build_res.main_pipeline.add_sink(create_sink_processor)?;
-
-        builder
-            .pipelines
-            .push(build_res.main_pipeline.finalize(None));
-        builder.pipelines.extend(build_res.sources_pipelines);
-        Ok(())
-    }
-
-    fn build_new_join_pipeline(
-        &self,
-        builder: &mut PipelineBuilder,
-        desc: Arc<HashJoinDesc>,
-    ) -> Result<()> {
         let factory = self.join_factory(builder, desc.clone())?;
 
         // States shared by all join processors at spill level 0.
@@ -433,14 +271,18 @@ impl HashJoin {
 
         // We must build the runtime filter before constructing the child nodes,
         // as we will inject some runtime filter information into the context for the child nodes to use.
-        let rf_desc = RuntimeFiltersDesc::create(&builder.ctx, self, desc, level_states.clone())?;
+        let rf_desc =
+            RuntimeFiltersDesc::create(&builder.ctx, self, desc.clone(), level_states.clone())?;
 
         // After common subexpression elimination is completed, we can delete this type of code.
         if let Some((build_cache_index, column_map)) = &self.build_side_cache_info {
-            builder.hash_join_states.insert(
-                *build_cache_index,
-                HashJoinStateRef::NewHashJoinState(level_states.basic.clone(), column_map.clone()),
-            );
+            builder
+                .hash_join_states
+                .insert(*build_cache_index, HashJoinStateRef {
+                    states: level_states.clone(),
+                    desc: desc.clone(),
+                    column_map: column_map.clone(),
+                });
         }
 
         let mut sub_query_ctx = QueryContext::create_from(&builder.ctx);
@@ -511,6 +353,30 @@ impl HashJoin {
         builder
             .main_pipeline
             .resize(builder.main_pipeline.output_len(), true)
+    }
+}
+
+impl HashJoin {
+    /// When the probe streams all pairs, a side without required columns
+    /// contributes only its row count, which the build side keeps without
+    /// retaining or spilling any block. Build it from that side. The
+    /// zero-column side occupies no projected positions, so join conditions
+    /// and the output keep the same column offsets.
+    fn build_zero_column_side(&mut self) {
+        // Build-side caches consume the build state of the side the planner chose.
+        if !probes_all_pairs(
+            self.join_type,
+            !self.build_keys.is_empty(),
+            self.single_to_inner,
+        ) || !self.probe_projections.is_empty()
+            || self.build_projections.is_empty()
+            || self.build_side_cache_info.is_some()
+        {
+            return;
+        }
+        debug_assert!(self.build_keys.is_empty() && self.probe_to_build.is_empty());
+        std::mem::swap(&mut self.probe, &mut self.build);
+        std::mem::swap(&mut self.probe_projections, &mut self.build_projections);
     }
 
     fn join_factory(
@@ -651,65 +517,6 @@ impl PhysicalPlanBuilder {
         }
     }
 
-    /// Checks if the build side is a broadcast join and unifies exchange key types
-    ///
-    /// # Arguments
-    /// * `probe_side` - The probe side physical plan
-    /// * `build_side` - The build side physical plan
-    fn unify_keys(
-        &self,
-        probe_side: &mut PhysicalPlan,
-        build_side: &mut PhysicalPlan,
-    ) -> Result<()> {
-        // Unify the data types of the left and right exchange keys
-        let Some(probe_exchange) = Exchange::from_mut_physical_plan(probe_side) else {
-            return Ok(());
-        };
-
-        let Some(build_exchange) = Exchange::from_mut_physical_plan(build_side) else {
-            return Ok(());
-        };
-
-        let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
-        for (probe_key, build_key) in probe_exchange
-            .keys
-            .iter_mut()
-            .zip(build_exchange.keys.iter_mut())
-        {
-            let probe_expr = probe_key.as_expr(&BUILTIN_FUNCTIONS);
-            let build_expr = build_key.as_expr(&BUILTIN_FUNCTIONS);
-            let common_ty = common_super_type(
-                probe_expr.data_type().clone(),
-                build_expr.data_type().clone(),
-                cast_rules,
-            )
-            .ok_or_else(|| {
-                ErrorCode::IllegalDataType(format!(
-                    "Cannot find common type for probe key {:?} and build key {:?}",
-                    probe_expr, build_expr
-                ))
-            })?;
-            *probe_key = check_cast(
-                probe_expr.span(),
-                false,
-                probe_expr,
-                &common_ty,
-                &BUILTIN_FUNCTIONS,
-            )?
-            .as_remote_expr();
-            *build_key = check_cast(
-                build_expr.span(),
-                false,
-                build_expr,
-                &common_ty,
-                &BUILTIN_FUNCTIONS,
-            )?
-            .as_remote_expr();
-        }
-
-        Ok(())
-    }
-
     /// Handles inner join column optimization
     ///
     /// # Arguments
@@ -792,7 +599,6 @@ impl PhysicalPlanBuilder {
         let mut is_null_equal = Vec::new();
         let mut probe_to_build_index = Vec::new();
 
-        let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
         for condition in join.equi_conditions.iter() {
             let original_left_condition = &condition.left;
             let original_right_condition = &condition.right;
@@ -818,29 +624,14 @@ impl PhysicalPlanBuilder {
             // Unify the data types of the left and right expressions
             let left_type = left_expr.data_type();
             let right_type = right_expr.data_type();
-            let common_ty = common_super_type(left_type.clone(), right_type.clone(), cast_rules)
-                .ok_or_else(|| {
-                    ErrorCode::IllegalDataType(format!(
-                        "Cannot find common type for {:?} and {:?}",
-                        left_type, right_type
-                    ))
-                })?;
-
-            let left_expr = check_cast(
-                left_expr.span(),
-                false,
-                left_expr,
-                &common_ty,
-                &BUILTIN_FUNCTIONS,
-            )?;
-
-            let right_expr = check_cast(
-                right_expr.span(),
-                false,
-                right_expr,
-                &common_ty,
-                &BUILTIN_FUNCTIONS,
-            )?;
+            let key_type = JoinKeyType::equality(left_type, right_type).ok_or_else(|| {
+                ErrorCode::IllegalDataType(format!(
+                    "Cannot find common type for {:?} and {:?}",
+                    left_type, right_type
+                ))
+            })?;
+            let left_expr = key_type.cast_expr(left_expr)?;
+            let right_expr = key_type.cast_expr(right_expr)?;
 
             // Fold constants
             let (left_expr, _) =
@@ -1151,7 +942,7 @@ impl PhysicalPlanBuilder {
         stat_info: PlanStatsInfo,
     ) -> Result<PhysicalPlan> {
         // Step 1: Build probe and build sides
-        let (mut probe_side, mut build_side) = self
+        let (probe_side, build_side) = self
             .build_join_sides(s_expr, left_required, right_required)
             .await?;
 
@@ -1159,14 +950,11 @@ impl PhysicalPlanBuilder {
         let (column_projections, mut pre_column_projections) =
             self.prepare_column_projections(&mut required, &mut others_required);
 
-        // Step 3: unify exchange keys
-        self.unify_keys(&mut probe_side, &mut build_side)?;
-
-        // Step 4: Prepare schemas for both sides
+        // Step 3: Prepare schemas for both sides
         let build_schema = self.prepare_build_schema(join.join_type, &build_side)?;
         let probe_schema = self.prepare_probe_schema(join.join_type, &probe_side)?;
 
-        // Step 5: Process join conditions
+        // Step 4: Process join conditions
         let (left_join_conditions, right_join_conditions, is_null_equal, mut probe_to_build_index) =
             self.process_equi_conditions(
                 join,
@@ -1176,7 +964,7 @@ impl PhysicalPlanBuilder {
                 &mut pre_column_projections,
             )?;
 
-        // Step 6: Prepare projections and cache info
+        // Step 5: Prepare projections and cache info
         let (probe_projections, mut build_projections, build_side_cache_info) = self
             .prepare_projections_and_cache(
                 join,
@@ -1186,7 +974,7 @@ impl PhysicalPlanBuilder {
                 &mut probe_to_build_index,
             )?;
 
-        // Step 7: Create merged fields
+        // Step 6: Create merged fields
         let (merged_fields, probe_fields, build_fields, probe_to_build) = self
             .create_merged_fields(
                 &probe_schema,
@@ -1196,17 +984,17 @@ impl PhysicalPlanBuilder {
                 &mut probe_to_build_index,
             )?;
 
-        // Step 8: Create merged schema for non-equi conditions
+        // Step 7: Create merged schema for non-equi conditions
         let merged_schema = DataSchemaRefExt::create(merged_fields);
 
-        // Step 9: Create output schema
+        // Step 8: Create output schema
         let (_merged_fields_unused, output_schema, projections) =
             self.create_output_schema(join, probe_fields, build_fields, &column_projections)?;
 
-        // Step 10: Process non-equi conditions
+        // Step 9: Process non-equi conditions
         let non_equi_conditions = self.process_non_equi_conditions(join, &merged_schema)?;
 
-        // Step 11: Build runtime filter
+        // Step 10: Build runtime filter
         let runtime_filter = build_runtime_filter(
             self.ctx.clone(),
             &self.metadata,
@@ -1218,7 +1006,7 @@ impl PhysicalPlanBuilder {
         )
         .await?;
 
-        // Step 12: Create and return the HashJoin
+        // Step 11: Create and return the HashJoin
         let build_side_data_distribution = s_expr.build_side_child().get_data_distribution()?;
         let broadcast_id = if !self.in_recursive_cte
             && build_side_data_distribution.as_ref().is_some_and(|e| {
@@ -1267,7 +1055,7 @@ impl PhysicalPlanBuilder {
             non_equi_conditions,
             marker_index: join.marker_index,
             meta: PhysicalPlanMeta::new("HashJoin"),
-            from_correlated_subquery: join.from_correlated_subquery,
+            mark_nulls_from_key: join.mark_nulls_from_key,
             probe_to_build,
             output_schema,
             stat_info: Some(stat_info),
@@ -1322,7 +1110,7 @@ mod tests {
             non_equi_conditions: vec![],
             join_type: JoinType::Cross,
             marker_index: None,
-            from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             probe_to_build: vec![],
             output_schema: DataSchemaRefExt::create(vec![DataField::new("build", int64_type())]),
             stat_info: None,

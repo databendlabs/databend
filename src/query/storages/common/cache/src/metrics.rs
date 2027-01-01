@@ -21,10 +21,8 @@
 //! reads in-cache counts under the shard read locks; a reclaim on another thread only tries
 //! those locks and skips the busy shards.
 //!
-//! The collector runs under the global metrics registry's lock, so it must not touch a metric:
-//! the first use of one registers it, which takes that lock again. It reads
-//! `CacheManager::composition`, which leaves out the access, hit and miss counts; those are
-//! exported by their own families.
+//! The collector reads `CacheManager::composition`, which leaves out the access, hit and miss
+//! counts; those are exported by their own families.
 //!
 //! Gauges, per kind in memory and on disk, labelled by `cache_name` and `pool` (`meta`, `index`,
 //! `data`, or `disk`): `cache_items`, `cache_resident_bytes` (charged, including values evicted

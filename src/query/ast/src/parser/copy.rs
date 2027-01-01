@@ -139,8 +139,16 @@ fn copy_into_location(i: Input) -> IResult<Statement> {
                 file_format: Default::default(),
                 options: Default::default(),
             };
+            let mut header = None;
             for opt in opts {
-                copy_stmt.apply_option(opt);
+                match opt {
+                    CopyIntoLocationOption::Header(v) => header = Some(v),
+                    opt => copy_stmt.apply_option(opt),
+                }
+            }
+            // `HEADER` may precede `FILE_FORMAT`, so it is applied last.
+            if let Some(header) = header {
+                copy_stmt.apply_option(CopyIntoLocationOption::Header(header));
             }
             CopyIntoLocation(copy_stmt)
         },
@@ -211,6 +219,18 @@ fn copy_into_table_option(i: Input) -> IResult<CopyIntoTableOption> {
         map(
             rule! { COLUMN_MATCH_MODE ~ "=" ~ #ident },
             |(_, _, mode)| CopyIntoTableOption::ColumnMatchMode(mode.to_string()),
+        ),
+        // Snowflake `MATCH_BY_COLUMN_NAME = { CASE_SENSITIVE | CASE_INSENSITIVE | NONE }`.
+        map(
+            rule! { MATCH_BY_COLUMN_NAME ~ "=" ~ ( NONE | Ident ) },
+            |(_, _, mode)| {
+                let mode = if mode.kind == NONE {
+                    "POSITION".to_string()
+                } else {
+                    mode.text().to_string()
+                };
+                CopyIntoTableOption::ColumnMatchMode(mode)
+            },
         ),
         map(
             rule! { DISABLE_VARIANT_CHECK ~ "=" ~ #literal_bool },
@@ -298,6 +318,9 @@ fn copy_into_location_option(i: Input) -> IResult<CopyIntoLocationOption> {
             rule! {  OVERWRITE ~ "=" ~ #literal_bool },
             |(_, _, include_query_id)| CopyIntoLocationOption::OverWrite(include_query_id),
         ),
+        map(rule! { HEADER ~ "=" ~ #literal_bool }, |(_, _, header)| {
+            CopyIntoLocationOption::Header(header)
+        }),
         map(rule! { #file_format_clause }, |options| {
             CopyIntoLocationOption::FileFormat(options)
         }),

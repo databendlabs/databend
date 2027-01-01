@@ -24,6 +24,16 @@ pub struct ReadSettings {
     pub parquet_fast_read_bytes: u64,
 }
 
+impl Default for ReadSettings {
+    fn default() -> Self {
+        Self {
+            max_gap_size: 256 * 1024,
+            max_range_size: 8 * 1024 * 1024,
+            parquet_fast_read_bytes: 0,
+        }
+    }
+}
+
 impl ReadSettings {
     pub fn from_ctx(ctx: &Arc<dyn TableContext>) -> Result<ReadSettings> {
         Ok(ReadSettings {

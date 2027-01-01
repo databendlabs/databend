@@ -19,7 +19,6 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Join;
 use crate::plans::JoinType;
 use crate::plans::Limit;
 use crate::plans::RelOp;
@@ -69,7 +68,9 @@ impl Rule for RulePushDownLimitOuterJoin {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         if limit.limit.is_some() {
             let push_down_limit = Limit {
                 before_exchange: false,
@@ -80,29 +81,31 @@ impl Rule for RulePushDownLimitOuterJoin {
                 lazy_columns: Default::default(),
             };
             let child = s_expr.child(0)?;
-            let join: Join = child.plan().clone().try_into()?;
+            let RelOperator::Join(join) = child.plan() else {
+                return Ok(());
+            };
             match join.join_type {
                 JoinType::Left => {
-                    let child = child.replace_children(vec![
+                    let child = child.replace_children([
                         Arc::new(SExpr::create_unary(
                             Arc::new(RelOperator::Limit(push_down_limit)),
-                            Arc::new(child.child(0)?.clone()),
+                            child.left_child_arc(),
                         )),
-                        Arc::new(child.child(1)?.clone()),
+                        child.right_child_arc(),
                     ]);
-                    let mut result = s_expr.replace_children(vec![Arc::new(child)]);
+                    let mut result = s_expr.replace_children([Arc::new(child)]);
                     result.set_applied_rule(&self.id);
                     state.add_result(result)
                 }
                 JoinType::Right => {
-                    let child = Arc::new(child.replace_children(vec![
-                        Arc::new(child.child(0)?.clone()),
+                    let child = Arc::new(child.replace_children([
+                        child.left_child_arc(),
                         Arc::new(SExpr::create_unary(
                             Arc::new(RelOperator::Limit(push_down_limit)),
-                            Arc::new(child.child(1)?.clone()),
+                            child.right_child_arc(),
                         )),
                     ]));
-                    let mut result = s_expr.replace_children(vec![child]);
+                    let mut result = s_expr.replace_children([child]);
                     result.set_applied_rule(&self.id);
                     state.add_result(result)
                 }

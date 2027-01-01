@@ -27,7 +27,7 @@ copy into '@test_stage_internal/a''b' from (select 1) file_format=(type=csv)
 query TITTT
 LIST @test_stage_internal PATTERN='a''b.*'
 ----
-a'b/<slt:ignore> 4 NULL <slt:ignore> NULL
+a'b/<slt:ignore> 4 <slt:ignore> <slt:ignore> NULL
 
 statement ok
 REMOVE @test_stage_internal PATTERN='a''b.*'
@@ -147,15 +147,18 @@ FROM system.stages WHERE name = 'alter_stage_internal';
 1
 
 statement ok
-CREATE STAGE alter_stage_external url='fs:///';
+CREATE STAGE alter_stage_external url='s3://testbucket/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
-ALTER STAGE alter_stage_external SET URL = 'fs:///tmp/';
+ALTER STAGE alter_stage_external SET URL = 's3://testbucket/05_0016/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 query T
 SELECT url FROM system.stages WHERE name = 'alter_stage_external';
 ----
-fs:///tmp/
+s3://testbucket/05_0016/
+
+statement error local filesystem locations are not supported
+ALTER STAGE alter_stage_external SET URL = 'fs:///tmp/'
 
 statement ok
 ALTER STAGE IF EXISTS missing_stage SET COMMENT = 'noop';

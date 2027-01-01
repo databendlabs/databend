@@ -115,9 +115,13 @@ impl IPhysicalPlan for ReplaceInto {
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
         let table = FuseTable::try_from_table(table.as_ref())?;
-        let schema = DataSchema::from(table.schema()).into();
-        let cluster_stats_gen =
-            table.get_cluster_stats_gen(builder.ctx.clone(), 0, self.block_thresholds, schema)?;
+        let stored_schema = table.schema().remove_virtual_computed_fields();
+        let cluster_stats_gen = table.get_cluster_stats_gen(
+            builder.ctx.clone(),
+            0,
+            self.block_thresholds,
+            DataSchema::from(&stored_schema).into(),
+        )?;
 
         // connect to broadcast processor and append transform
         let serialize_block_transform = TransformSerializeBlock::try_create(
@@ -130,7 +134,19 @@ impl IPhysicalPlan for ReplaceInto {
             self.table_meta_timestamps,
         )?;
         let mut block_builder = serialize_block_transform.get_block_builder();
-        block_builder.source_schema = table.schema_with_stream();
+        let stored_schema_with_stream: databend_common_expression::TableSchemaRef = table
+            .schema_with_stream()
+            .remove_virtual_computed_fields()
+            .into();
+        if table.change_tracking_enabled() {
+            block_builder.cluster_stats_gen = table.get_cluster_stats_gen(
+                builder.ctx.clone(),
+                0,
+                self.block_thresholds,
+                DataSchema::from(stored_schema_with_stream.as_ref()).into(),
+            )?;
+        }
+        block_builder.source_schema = stored_schema_with_stream;
 
         if !self.need_insert {
             if segment_partition_num == 0 {

@@ -45,7 +45,7 @@ use databend_common_sql::plans::RefreshLineagePlan;
 use databend_common_sql::plans::RefreshLineageSelector;
 use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_storages_common_table_meta::table::OPT_KEY_AS_QUERY;
 use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_SOURCE_TABLE_IDS;

@@ -25,7 +25,6 @@ use databend_common_exception::Result;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::infer_schema_type;
-use databend_common_meta_app::storage::StorageParams;
 use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::table::OPT_KEY_AS_QUERY;
 use databend_storages_common_table_meta::table::OPT_KEY_CLUSTER_TYPE;
@@ -115,10 +114,6 @@ impl Binder {
                     None => None,
                 };
 
-            let is_blocking_fs = matches!(
-                storage_params.as_ref().unwrap_or(&config.storage.params),
-                StorageParams::Fs(_)
-            );
             // we should persist the storage format and compression type instead of using the default value
             if !options.contains_key(OPT_KEY_STORAGE_FORMAT) {
                 let default_storage_format =
@@ -133,13 +128,7 @@ impl Binder {
             }
             if !options.contains_key(OPT_KEY_TABLE_COMPRESSION) {
                 let default_compression = match config.query.common.default_compression.as_str() {
-                    "" | "auto" => {
-                        if is_blocking_fs {
-                            "lz4"
-                        } else {
-                            "zstd"
-                        }
-                    }
+                    "" | "auto" => "zstd",
                     _ => config.query.common.default_compression.as_str(),
                 };
                 options.insert(

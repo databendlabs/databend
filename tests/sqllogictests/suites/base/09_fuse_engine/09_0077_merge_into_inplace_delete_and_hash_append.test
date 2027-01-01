@@ -1,0 +1,371 @@
+## Coverage for:
+## 1. Zero-IO full-block DELETE fast paths on MutationInPlace (unconditional, multi-clause
+##    payload-only DELETE, CDC leading payload-only DELETE + UPDATE, target-column DELETE on
+##    turbo blocks, and change_tracking = true CHANGES() parity).
+## 2. Shared EvaluatedPatchDelta across turbo_patch fallbacks (mixed UPDATE + DELETE in one block,
+##    cluster-key re-sort fallback with non-deterministic RHS expressions).
+## 3. Per-lane hash-distributed compaction in PipelineBuilder::build_mutation_append.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0077_merge_inplace_perf
+
+statement ok
+CREATE DATABASE db_09_0077_merge_inplace_perf
+
+statement ok
+USE db_09_0077_merge_inplace_perf
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+SET enable_compact_after_write = 0
+
+# 1a. Unconditional full-block DELETE (matched-only and mixed with NOT MATCHED INSERT).
+statement ok
+CREATE TABLE del_uncond (id INT NOT NULL, val STRING NOT NULL)
+
+statement ok
+INSERT INTO del_uncond VALUES (1, 'a1'), (2, 'a2')
+
+statement ok
+INSERT INTO del_uncond VALUES (3, 'b3'), (4, 'b4'), (5, 'b5')
+
+statement ok
+INSERT INTO del_uncond VALUES (6, 'c6'), (7, 'c7')
+
+statement ok
+CREATE TABLE del_uncond_src (id INT NOT NULL, val STRING NOT NULL)
+
+statement ok
+INSERT INTO del_uncond_src VALUES (1, 'x'), (2, 'x'), (4, 'x'), (8, 'n8')
+
+statement ok
+SET VARIABLE del_blk_0 = (SELECT coalesce(sum(value::UINT64), 0) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_counter_total')
+
+statement ok
+SET VARIABLE del_rows_0 = (SELECT coalesce(sum(value::UINT64), 0) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_rows_counter_total')
+
+query II
+MERGE INTO del_uncond t
+USING del_uncond_src s
+ON t.id = s.id
+WHEN MATCHED THEN DELETE
+WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)
+----
+1 3
+
+query IT
+SELECT id, val FROM del_uncond ORDER BY id
+----
+3 b3
+5 b5
+6 c6
+7 c7
+8 n8
+
+# Block {1, 2} deleted completely -> remaining blocks: {3, 5}, {6, 7}, {8} = 3 blocks.
+query I
+SELECT block_count FROM fuse_snapshot('db_09_0077_merge_inplace_perf', 'del_uncond') LIMIT 1
+----
+3
+
+query BB
+SELECT
+    (SELECT coalesce(sum(value::UINT64), 0) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_counter_total') - $del_blk_0 >= 1,
+    (SELECT coalesce(sum(value::UINT64), 0) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_rows_counter_total') - $del_rows_0 >= 2
+----
+1 1
+
+# 1b. Multi-clause payload-only conditional DELETE (full-block delete, partial delete, zero-match block).
+statement ok
+CREATE TABLE del_multi_cond (id INT NOT NULL, val STRING NOT NULL)
+
+statement ok
+INSERT INTO del_multi_cond VALUES (1, 'a'), (2, 'b')
+
+statement ok
+INSERT INTO del_multi_cond VALUES (3, 'c'), (4, 'd')
+
+statement ok
+INSERT INTO del_multi_cond VALUES (5, 'e'), (6, 'f')
+
+statement ok
+CREATE TABLE del_multi_cond_src (id INT NOT NULL, f1 INT NOT NULL, f2 INT NOT NULL)
+
+statement ok
+INSERT INTO del_multi_cond_src VALUES (1, 1, 0), (2, 0, 1), (3, 1, 0), (4, 0, 0), (5, 0, 0), (6, 0, 0)
+
+query I
+MERGE INTO del_multi_cond t
+USING del_multi_cond_src s
+ON t.id = s.id
+WHEN MATCHED AND s.f1 = 1 THEN DELETE
+WHEN MATCHED AND s.f2 = 1 THEN DELETE
+----
+3
+
+query IT
+SELECT id, val FROM del_multi_cond ORDER BY id
+----
+4 d
+5 e
+6 f
+
+query I
+SELECT block_count FROM fuse_snapshot('db_09_0077_merge_inplace_perf', 'del_multi_cond') LIMIT 1
+----
+2
+
+# 1c. CDC leading payload-only DELETE followed by UPDATE:
+#     Block 1 ({1, 2}) has 100% s.op = 'D' -> zero-IO full-block delete;
+#     Block 2 ({3, 4, 5}) has mixed s.op = 'D' and s.op = 'U' -> turbo fallback reusing EvaluatedPatchDelta.
+statement ok
+CREATE TABLE cdc_target (id INT NOT NULL, ck INT NOT NULL, val STRING NOT NULL) CLUSTER BY (ck)
+
+statement ok
+INSERT INTO cdc_target VALUES (1, 10, 'v1'), (2, 20, 'v2')
+
+statement ok
+INSERT INTO cdc_target VALUES (3, 30, 'v3'), (4, 40, 'v4'), (5, 50, 'v5')
+
+statement ok
+CREATE TABLE cdc_src (id INT NOT NULL, op STRING NOT NULL, ck INT NOT NULL, val STRING NOT NULL)
+
+statement ok
+INSERT INTO cdc_src VALUES
+    (1, 'D', 0, ''),
+    (2, 'D', 0, ''),
+    (3, 'D', 0, ''),
+    (4, 'U', 99, 'v4_new'),
+    (6, 'I', 60, 'v6_new')
+
+query III
+MERGE INTO cdc_target t
+USING cdc_src s
+ON t.id = s.id
+WHEN MATCHED AND s.op = 'D' THEN DELETE
+WHEN MATCHED THEN UPDATE SET t.ck = s.ck, t.val = s.val
+WHEN NOT MATCHED THEN INSERT (id, ck, val) VALUES (s.id, s.ck, s.val)
+----
+1 1 3
+
+query IIT
+SELECT id, ck, val FROM cdc_target ORDER BY id
+----
+4 99 v4_new
+5 50 v5
+6 60 v6_new
+
+query I
+SELECT block_count FROM fuse_snapshot('db_09_0077_merge_inplace_perf', 'cdc_target') LIMIT 1
+----
+2
+
+# Duplicate source rows matching the same target row (one 'D' and one 'U') must still fail with 1135
+# even when every target row in the block is covered by source rows.
+statement ok
+CREATE TABLE cdc_dup_target (id INT NOT NULL, val STRING NOT NULL)
+
+statement ok
+INSERT INTO cdc_dup_target VALUES (1, 'v1'), (2, 'v2')
+
+statement ok
+CREATE TABLE cdc_dup_src (id INT NOT NULL, op STRING NOT NULL, val STRING NOT NULL)
+
+statement ok
+INSERT INTO cdc_dup_src VALUES (1, 'D', ''), (1, 'U', 'conflict'), (2, 'D', '')
+
+statement error 1135
+MERGE INTO cdc_dup_target t
+USING cdc_dup_src s
+ON t.id = s.id
+WHEN MATCHED AND s.op = 'D' THEN DELETE
+WHEN MATCHED THEN UPDATE SET t.val = s.val
+
+query IT
+SELECT id, val FROM cdc_dup_target ORDER BY id
+----
+1 v1
+2 v2
+
+# 1d. Target-column DELETE on a turbo-eligible wide block:
+#     Block 1 has every row expired -> deleted without full-block decode or upload.
+statement ok
+CREATE TABLE turbo_target_del (id INT NOT NULL, status STRING NOT NULL, payload STRING NOT NULL)
+
+statement ok
+INSERT INTO turbo_target_del VALUES (1, 'expired', repeat('x', 500)), (2, 'expired', repeat('y', 500))
+
+statement ok
+INSERT INTO turbo_target_del VALUES (3, 'expired', repeat('z', 500)), (4, 'active', 'keep')
+
+statement ok
+CREATE TABLE turbo_target_del_src (id INT NOT NULL, new_p STRING NOT NULL)
+
+statement ok
+INSERT INTO turbo_target_del_src VALUES (1, 'u1'), (2, 'u2'), (3, 'u3'), (4, 'keep_v2')
+
+query II
+MERGE INTO turbo_target_del t
+USING turbo_target_del_src s
+ON t.id = s.id
+WHEN MATCHED AND t.status = 'expired' THEN DELETE
+WHEN MATCHED THEN UPDATE SET t.payload = s.new_p
+----
+1 3
+
+query ITT
+SELECT id, status, payload FROM turbo_target_del ORDER BY id
+----
+4 active keep_v2
+
+query I
+SELECT block_count FROM fuse_snapshot('db_09_0077_merge_inplace_perf', 'turbo_target_del') LIMIT 1
+----
+1
+
+# 1e. Change-tracking table: zero-IO full-block DELETE emits exact CHANGES() rows.
+statement ok
+CREATE TABLE ct_inplace_del (id INT NOT NULL, val STRING NOT NULL) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct_inplace_del VALUES (1, 'a'), (2, 'b')
+
+statement ok
+INSERT INTO ct_inplace_del VALUES (3, 'c'), (4, 'd')
+
+statement ok
+CREATE TABLE ct_inplace_src (id INT NOT NULL, op STRING NOT NULL, val STRING NOT NULL)
+
+statement ok
+INSERT INTO ct_inplace_src VALUES (1, 'D', ''), (2, 'D', ''), (3, 'U', 'c_v2')
+
+statement ok
+SET VARIABLE ct_snap = (SELECT snapshot_id FROM fuse_snapshot('db_09_0077_merge_inplace_perf', 'ct_inplace_del') ORDER BY timestamp DESC LIMIT 1)
+
+query II
+MERGE INTO ct_inplace_del t
+USING ct_inplace_src s
+ON t.id = s.id
+WHEN MATCHED AND s.op = 'D' THEN DELETE
+WHEN MATCHED THEN UPDATE SET t.val = s.val
+----
+1 2
+
+query ITTB
+SELECT id, val, change$action, change$is_update
+FROM ct_inplace_del CHANGES(INFORMATION => DEFAULT) AT (SNAPSHOT => $ct_snap)
+ORDER BY id, change$action
+----
+1 a DELETE 0
+2 b DELETE 0
+3 c DELETE 1
+3 c_v2 INSERT 1
+
+# 2. Cluster-key fallback from turbo_patch with non-deterministic uuid() evaluates once and re-sorts.
+statement ok
+CREATE TABLE fallback_uuid (id INT NOT NULL, ck INT NOT NULL, tok STRING NOT NULL) CLUSTER BY (ck)
+
+statement ok
+INSERT INTO fallback_uuid VALUES (1, 10, 'init1'), (2, 20, 'init2'), (3, 30, 'init3')
+
+query I
+MERGE INTO fallback_uuid t
+USING (SELECT 1::INT AS id, 50::INT AS new_ck) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET t.ck = s.new_ck, t.tok = uuid()
+----
+1
+
+query IIB
+SELECT id, ck, length(tok) = 36 FROM fallback_uuid ORDER BY ck
+----
+2 20 0
+3 30 0
+1 50 1
+
+# 3. Per-lane hash-distributed compaction in PipelineBuilder::build_mutation_append
+#    (node-count-independent partition purity checks here; exact single-node compacted block
+#    count and zero cluster overlap are verified in suites/mode/standalone/).
+statement ok
+SET max_threads = 4
+
+statement ok
+SET max_block_size = 100
+
+statement ok
+CREATE TABLE hash_append_compact (
+    id INT NOT NULL,
+    p INT NOT NULL,
+    c INT NOT NULL
+) PARTITION BY (p) CLUSTER BY (c) WRITE_DISTRIBUTION_MODE = 'hash' ROW_PER_BLOCK = 200 BLOCK_PER_SEGMENT = 1000
+
+query I
+MERGE INTO hash_append_compact t
+USING (
+    SELECT
+        number::INT AS id,
+        (number % 4)::INT AS p,
+        ((number % 4) * 100000 + (10000 - number))::INT AS c
+    FROM numbers(1600)
+) s
+ON t.id = s.id
+WHEN NOT MATCHED THEN INSERT (id, p, c) VALUES (s.id, s.p, s.c)
+----
+1600
+
+query I
+SELECT count(*) FROM hash_append_compact
+----
+1600
+
+query I
+SELECT count_if(partition_values != 1)
+FROM (
+    SELECT _block_name, count(DISTINCT p) AS partition_values
+    FROM hash_append_compact
+    GROUP BY _block_name
+)
+----
+0
+
+# Mixed in-place MERGE INTO (WHEN MATCHED + WHEN NOT MATCHED) also preserves per-lane hash compaction.
+query II
+MERGE INTO hash_append_compact t
+USING (
+    SELECT
+        (1598 + number)::INT AS id,
+        (number % 4)::INT AS p,
+        ((number % 4) * 100000 + 50000 + (10000 - number))::INT AS c
+    FROM numbers(1602)
+) s
+ON t.id = s.id
+WHEN MATCHED THEN DELETE
+WHEN NOT MATCHED THEN INSERT (id, p, c) VALUES (s.id, s.p, s.c)
+----
+1600 2
+
+query I
+SELECT count(*) FROM hash_append_compact
+----
+3198
+
+query I
+SELECT count_if(partition_values != 1)
+FROM (
+    SELECT _block_name, count(DISTINCT p) AS partition_values
+    FROM hash_append_compact
+    GROUP BY _block_name
+)
+----
+0
+
+statement ok
+UNSET max_block_size
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE db_09_0077_merge_inplace_perf

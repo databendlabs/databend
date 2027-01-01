@@ -41,6 +41,19 @@ pub struct Exchange {
     pub allow_adjust_parallelism: bool,
 }
 
+impl Exchange {
+    pub(crate) fn merge(input: PhysicalPlan) -> PhysicalPlan {
+        PhysicalPlan::new(Self {
+            meta: PhysicalPlanMeta::new("Exchange"),
+            input,
+            kind: FragmentKind::Merge,
+            keys: vec![],
+            ignore_exchange: false,
+            allow_adjust_parallelism: true,
+        })
+    }
+}
+
 #[typetag::serde]
 impl IPhysicalPlan for Exchange {
     fn as_any(&self) -> &dyn Any {

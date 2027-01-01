@@ -20,7 +20,6 @@ use std::fmt::Display;
 use std::hash::DefaultHasher;
 use std::hash::Hasher;
 use std::ops::ControlFlow;
-use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -412,6 +411,7 @@ impl BloomIndex {
         };
         let (expr, domains) = Self::rewrite_expr_all(
             indexes,
+            &first.func_ctx,
             expr,
             eq_scalar_map,
             like_scalar_map,
@@ -447,6 +447,7 @@ impl BloomIndex {
     ) -> Result<(Expr<String>, HashMap<String, Domain>)> {
         Self::rewrite_expr_all(
             std::slice::from_ref(self),
+            &self.func_ctx,
             expr,
             eq_scalar_map,
             like_scalar_map,
@@ -458,6 +459,7 @@ impl BloomIndex {
 
     fn rewrite_expr_all(
         indexes: &[BloomIndex],
+        func_ctx: &FunctionContext,
         expr: Expr<String>,
         eq_scalar_map: &HashMap<Scalar, u64>,
         like_scalar_map: &NgramLikeScalarMap,
@@ -499,6 +501,7 @@ impl BloomIndex {
         let visitor = RewriteVisitor {
             new_col_id: 1,
             indexes,
+            func_ctx,
             data_schema,
             eq_scalar_map,
             like_scalar_map,
@@ -793,11 +796,13 @@ impl BloomIndex {
 
     /// Find all columns that can be use for index in the expression.
     pub fn filter_index_field(
+        func_ctx: &FunctionContext,
         expr: &Expr<String>,
         bloom_fields: Vec<TableField>,
         ngram_fields: Vec<TableField>,
     ) -> Result<BloomIndexResult> {
         let mut visitor = Visitor(ShortListVisitor {
+            func_ctx,
             bloom_fields,
             ngram_fields,
             bloom_founds: Vec::new(),
@@ -826,9 +831,6 @@ impl BloomIndex {
     pub fn build_filter_bloom_name(version: u64, field: &TableField) -> Result<String> {
         let index_version = BlockBloomFilterIndexVersion::try_from(version)?;
         match index_version {
-            BlockBloomFilterIndexVersion::V0(_) => Err(ErrorCode::DeprecatedIndexFormat(
-                "bloom filter index version(v0) is deprecated",
-            )),
             BlockBloomFilterIndexVersion::V2(_) | BlockBloomFilterIndexVersion::V3(_) => {
                 Ok(format!("Bloom({})", field.name()))
             }
@@ -1138,8 +1140,8 @@ impl BloomIndexBuilder {
                 }
             };
 
-            let column = BloomIndex::calculate_digest_by_type(&data_type, &column)?;
-            index_column.builder.add_digests(column.deref());
+            let digests = BloomIndex::calculate_digest_by_type(&data_type, &column)?;
+            index_column.builder.add_owned_digests(digests);
         }
         for index_column in self.ngram_columns.iter_mut() {
             let field_type = &block.data_type(index_column.index);
@@ -1605,6 +1607,9 @@ trait EqVisitor {
 struct RewriteVisitor<'a> {
     new_col_id: usize,
     indexes: &'a [BloomIndex],
+    /// The session's context, so that the inverse cast of a constant agrees with the
+    /// cast the filter applies to the column (`DATE` to `TIMESTAMP` depends on the time zone).
+    func_ctx: &'a FunctionContext,
     data_schema: TableSchemaRef,
     eq_scalar_map: &'a HashMap<Scalar, u64>,
     like_scalar_map: &'a NgramLikeScalarMap,
@@ -1759,7 +1764,7 @@ impl EqVisitor for RewriteVisitor<'_> {
         if ConstantFolder::<String>::fold_with_domain(
             Cow::Borrowed(cast),
             self.domains,
-            &FunctionContext::default(),
+            self.func_ctx,
             &BUILTIN_FUNCTIONS,
         )
         .1
@@ -1768,11 +1773,7 @@ impl EqVisitor for RewriteVisitor<'_> {
             return Ok(ControlFlow::Break(None));
         }
 
-        let Some(s) = cast_const(
-            &FunctionContext::default(),
-            src_type.to_owned(),
-            constant.clone(),
-        ) else {
+        let Some(s) = cast_const(self.func_ctx, src_type.to_owned(), constant.clone()) else {
             return Ok(ControlFlow::Break(None));
         };
         if s.is_null() {
@@ -1794,7 +1795,9 @@ impl EqVisitor for RewriteVisitor<'_> {
     }
 }
 
-struct ShortListVisitor {
+struct ShortListVisitor<'a> {
+    /// See `RewriteVisitor::func_ctx`.
+    func_ctx: &'a FunctionContext,
     bloom_fields: Vec<TableField>,
     ngram_fields: Vec<TableField>,
     bloom_founds: Vec<TableField>,
@@ -1803,7 +1806,7 @@ struct ShortListVisitor {
     ngram_scalars: Vec<(usize, Scalar)>,
 }
 
-impl ShortListVisitor {
+impl ShortListVisitor<'_> {
     fn found_field<'a>(fields: &'a [TableField], name: &str) -> Option<(usize, &'a TableField)> {
         fields
             .iter()
@@ -1812,7 +1815,7 @@ impl ShortListVisitor {
     }
 }
 
-impl EqVisitor for ShortListVisitor {
+impl EqVisitor for ShortListVisitor<'_> {
     fn enter_target(
         &mut self,
         _: Span,
@@ -1867,11 +1870,7 @@ impl EqVisitor for ShortListVisitor {
                 return Ok(ControlFlow::Break(None));
             };
 
-            let Some(s) = cast_const(
-                &FunctionContext::default(),
-                src_type.to_owned(),
-                constant.clone(),
-            ) else {
+            let Some(s) = cast_const(self.func_ctx, src_type.to_owned(), constant.clone()) else {
                 return Ok(ControlFlow::Break(None));
             };
 
@@ -1889,11 +1888,7 @@ impl EqVisitor for ShortListVisitor {
                 return Ok(ControlFlow::Break(None));
             }
 
-            let Some(s) = cast_const(
-                &FunctionContext::default(),
-                src_type.to_owned(),
-                constant.clone(),
-            ) else {
+            let Some(s) = cast_const(self.func_ctx, src_type.to_owned(), constant.clone()) else {
                 return Ok(ControlFlow::Break(None));
             };
 
@@ -2192,8 +2187,13 @@ mod tests {
                 arr_c(Int64Type::from_data(ids), i64_ty.clone()),
                 col_ref.clone(),
             );
-            let found =
-                BloomIndex::filter_index_field(&e, schema.fields().clone(), vec![]).unwrap();
+            let found = BloomIndex::filter_index_field(
+                &FunctionContext::default(),
+                &e,
+                schema.fields().clone(),
+                vec![],
+            )
+            .unwrap();
             let eq: HashMap<_, _> = found
                 .bloom_scalars
                 .iter()
@@ -2234,8 +2234,13 @@ mod tests {
         });
         let or_expr =
             check_function(None, "or", &[], vec![miss, flag_ref], &BUILTIN_FUNCTIONS).unwrap();
-        let found_or =
-            BloomIndex::filter_index_field(&or_expr, schema_or.fields().clone(), vec![]).unwrap();
+        let found_or = BloomIndex::filter_index_field(
+            &FunctionContext::default(),
+            &or_expr,
+            schema_or.fields().clone(),
+            vec![],
+        )
+        .unwrap();
         let eq_or: HashMap<_, _> = found_or
             .bloom_scalars
             .iter()
@@ -2286,7 +2291,13 @@ mod tests {
                 display_name: "m".into(),
             }),
         );
-        let map_found = BloomIndex::filter_index_field(&map_expr, vec![map_field], vec![]).unwrap();
+        let map_found = BloomIndex::filter_index_field(
+            &FunctionContext::default(),
+            &map_expr,
+            vec![map_field],
+            vec![],
+        )
+        .unwrap();
         assert!(map_found.bloom_fields.is_empty() && map_found.bloom_scalars.is_empty());
 
         let cast = Expr::Cast(Cast {

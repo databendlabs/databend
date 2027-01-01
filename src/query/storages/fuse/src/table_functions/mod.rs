@@ -38,7 +38,7 @@ mod fuse_virtual_column_parquet_meta;
 mod fuse_virtual_column_segment_schema;
 mod set_cache_capacity;
 
-pub use authorization::check_shared_table_select;
+pub use authorization::check_table_select;
 pub use clustering_information::ClusteringInformationFunc;
 pub use clustering_information::ClusteringInformationResponse;
 pub use clustering_information::get_clustering_information;
@@ -64,6 +64,8 @@ pub use fuse_time_travel_size::FuseTimeTravelSize;
 pub use fuse_time_travel_size::FuseTimeTravelSizeFunc;
 pub use fuse_vacuum_drop_aggregating_index::FuseVacuumDropAggregatingIndex;
 pub use fuse_vacuum_drop_inverted_index::FuseVacuumDropInvertedIndex;
+pub use fuse_vacuum_drop_inverted_index::VacuumedDroppedIndex;
+pub use fuse_vacuum_drop_inverted_index::vacuum_dropped_table_indexes;
 pub use fuse_vacuum_temporary_table::FuseVacuumTemporaryTable;
 pub use fuse_vacuum_temporary_table::vacuum_inactive_temp_tables;
 pub use fuse_virtual_column_block_meta::FuseVirtualColumnBlockMetaFunc;

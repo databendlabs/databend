@@ -62,14 +62,8 @@ inventory::submit! {
 impl CovarianceBuilder {
     fn route<const TYPE: u8>() -> NameRoute {
         let (names, metadata) = match TYPE {
-            COVAR_POP => (
-                &["covar_pop", "var_pop", "variance_pop"][..],
-                Self::COVAR_POP_METADATA,
-            ),
-            COVAR_SAMP => (
-                &["covar_samp", "var_samp", "variance_samp"][..],
-                Self::COVAR_SAMP_METADATA,
-            ),
+            COVAR_POP => (&["covar_pop"][..], Self::COVAR_POP_METADATA),
+            COVAR_SAMP => (&["covar_samp"][..], Self::COVAR_SAMP_METADATA),
             _ => unreachable!(),
         };
         NameRoute::new(

@@ -9,7 +9,7 @@ t1
 === show tables from b ===
 t
 === show columns ===
-Error: APIError: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for table 'a.t'
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for table 'a.t'
 ida1	int	YES		NULL	NULL
 idb	int	YES		NULL	NULL
-Error: APIError: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for table 'b.t1'
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for table 'b.t1'

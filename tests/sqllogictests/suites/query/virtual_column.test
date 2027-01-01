@@ -1248,8 +1248,410 @@ select id, data['p11']::int from t_parallel_plan where data['common']::int = 11
 statement ok
 drop table t_parallel_plan
 
+# Authoritative 0-path (`S1`: `virtual_path_statistics = []`, `virtual_column_metas IS NULL`)
+# state machine coverage:
+statement ok
+set enable_auto_analyze = 0
+
+# 1. Foreground writes (INSERT / in-place UPDATE) stamp 0-path blocks directly so
+#    REFRESH VIRTUAL COLUMN skips them in O(1) without advancing snapshots.
+statement ok
+create or replace table t_s1_foreground(id int not null, tag int not null, data variant) storage_format = 'parquet' enable_virtual_column = true
+
+statement ok
+insert into t_s1_foreground values
+  (1, 10, '[1, 2, 3]'),
+  (2, 20, '{}'),
+  (3, 30, '"scalar"'),
+  (4, 40, null)
+
+query II
+select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
+from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_foreground')
+----
+1 1
+
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_foreground')
+----
+1
+
+query I
+refresh virtual column on t_s1_foreground
+----
+0
+
+# Idempotent refresh on `S1` must not commit an empty snapshot.
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_foreground')
+----
+1
+
+# In-place UPDATE touching only non-VARIANT column `tag` preserves `S1`.
+statement ok
+update t_s1_foreground set tag = 25 where id = 2
+
+query II
+select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
+from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_foreground')
+----
+1 1
+
+query I
+refresh virtual column on t_s1_foreground
+----
+0
+
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_foreground')
+----
+2
+
+# Updating the VARIANT column with an extractable object transitions the block so
+# the next REFRESH VIRTUAL COLUMN materializes `_vb_v2` once and converges again.
+statement ok
+update t_s1_foreground set data = parse_json('{"k": 77}') where id = 2
+
+query I
+refresh virtual column on t_s1_foreground
+----
+1
+
+query I
+refresh virtual column on t_s1_foreground
+----
+0
+
+query III
+select id, tag, data['k']::int from t_s1_foreground order by id
+----
+1 10 NULL
+2 25 77
+3 30 NULL
+4 40 NULL
+
+statement ok
+drop table t_s1_foreground
+
+# 2. Legacy whole-segment pathless table converges to `S1` on first REFRESH (returning 0),
+#    skips with zero commits on subsequent REFRESH and no-op OVERWRITE, and materializes
+#    newly added object-default VARIANT columns under OVERWRITE.
+statement ok
+create or replace table t_s1_legacy_whole(id int, data variant) row_per_block = 1 storage_format = 'parquet' enable_virtual_column = false
+
+statement ok
+insert into t_s1_legacy_whole values (1, '[10, 20]'), (2, '{}')
+
+statement ok
+insert into t_s1_legacy_whole values (3, null), (4, '42')
+
+query II
+select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics is null)
+from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_legacy_whole')
+----
+4 4
+
+statement ok
+alter table t_s1_legacy_whole set options(enable_virtual_column = true)
+
+# Snapshot count before first refresh: 2 inserts = 2 snapshots.
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_legacy_whole')
+----
+2
+
+query I
+refresh virtual column on t_s1_legacy_whole
+----
+0
+
+query II
+select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
+from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_legacy_whole')
+----
+4 4
+
+# First refresh committed 1 metadata-only snapshot (2 -> 3).
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_legacy_whole')
+----
+3
+
+# Second refresh and no-op OVERWRITE both return 0 and commit zero snapshots (stays 3).
+query I
+refresh virtual column on t_s1_legacy_whole
+----
+0
+
+query I
+refresh virtual column on t_s1_legacy_whole overwrite
+----
+0
+
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_legacy_whole')
+----
+3
+
+# Adding a NULL-default VARIANT column keeps `S1` skipped on ordinary REFRESH;
+# adding an object-default VARIANT column materializes on OVERWRITE and converges.
+statement ok
+alter table t_s1_legacy_whole add column v_null variant
+
+query I
+refresh virtual column on t_s1_legacy_whole
+----
+0
+
+statement ok
+alter table t_s1_legacy_whole add column v_def variant default parse_json('{"added": 9}')
+
+query I
+refresh virtual column on t_s1_legacy_whole overwrite
+----
+4
+
+query I
+refresh virtual column on t_s1_legacy_whole
+----
+0
+
+query II
+select id, v_def['added']::int from t_s1_legacy_whole order by id
+----
+1 9
+2 9
+3 9
+4 9
+
+statement ok
+drop table t_s1_legacy_whole
+
+# 3. Legacy mixed segment (>8 blocks) + pathless segment: converges on first REFRESH,
+#    and preserves `S1` across REFRESH INVERTED INDEX, DELETE, and COMPACT.
+statement ok
+create or replace table t_s1_mixed_lifecycle(id int, note string, data variant) row_per_block = 1 storage_format = 'parquet' enable_virtual_column = false
+
+statement ok
+create inverted index idx_note on t_s1_mixed_lifecycle(note)
+
+# Segment 1: 9 pathless blocks + 1 tail object block (10 blocks total).
+statement ok
+insert into t_s1_mixed_lifecycle values
+  (0, 'hello world', '[1]'),
+  (1, 'hello bend', '[2]'),
+  (2, 'hello fuse', '{}'),
+  (3, 'hello meta', null),
+  (4, 'hello json', '[4]'),
+  (5, 'hello array', '[5]'),
+  (6, 'hello skip', '{}'),
+  (7, 'hello zero', null),
+  (8, 'hello tail', '[8]'),
+  (9, 'hello path', '{"rare": 123}')
+
+# Segment 2: 2 pathless blocks.
+statement ok
+insert into t_s1_mixed_lifecycle values
+  (10, 'extra one', '[10]'),
+  (11, 'extra two', '{}')
+
+statement ok
+alter table t_s1_mixed_lifecycle set options(enable_virtual_column = true)
+
+query I
+refresh virtual column on t_s1_mixed_lifecycle
+----
+10
+
+query III
+select
+  count(),
+  count() filter (where virtual_column_metas is not null),
+  count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
+from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_mixed_lifecycle')
+----
+12 1 11
+
+# Immediate re-run is a pure metadata skip (0 blocks, snapshot count unchanged).
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_mixed_lifecycle')
+----
+3
+
+query I
+refresh virtual column on t_s1_mixed_lifecycle
+----
+0
+
+query I
+select count() from fuse_snapshot('test_virtual_column', 't_s1_mixed_lifecycle')
+----
+3
+
+# REFRESH INVERTED INDEX, DELETE, and COMPACT must all preserve `S1` without
+# regressing any surviving pathless block back to `S0`.
+statement ok
+refresh inverted index idx_note on t_s1_mixed_lifecycle
+
+query I
+refresh virtual column on t_s1_mixed_lifecycle
+----
+0
+
+statement ok
+delete from t_s1_mixed_lifecycle where id = 0
+
+query I
+refresh virtual column on t_s1_mixed_lifecycle
+----
+0
+
+statement ok
+optimize table test_virtual_column.t_s1_mixed_lifecycle compact segment
+
+query I
+refresh virtual column on t_s1_mixed_lifecycle
+----
+0
+
+query II
+select id, data['rare']::int from t_s1_mixed_lifecycle where data['rare']::int = 123
+----
+9 123
+
+statement ok
+drop table t_s1_mixed_lifecycle
+
+# Validity-only (`null_only`) virtual column reads for `IS [NOT] NULL` across scalar,
+# JSON `null` (`IS NOT NULL` = true), missing key (`false`), object, sparse shared,
+# and multi-type `Coalesce` paths (in prewhere, filter, and projection).
+statement ok
+create table t_vc_null_only (
+    id int,
+    data variant
+) enable_virtual_column = true virtual_column_max_direct_columns = 2;
+
+statement ok
+insert into t_vc_null_only values
+    (1, parse_json('{"hot_a":"s1","hot_b":10,"mixed":"str_v","obj":{"k":1},"sparse":99}')),
+    (2, parse_json('{"hot_a":null,"hot_b":20,"mixed":42,"obj":{}}')),
+    (3, parse_json('{"hot_b":30,"obj":{"s":"v"}}')),
+    (4, parse_json('{"hot_b":40}'));
+
+statement ok
+refresh virtual column on t_vc_null_only;
+
+query I rowsort
+select id from t_vc_null_only where data['hot_a'] is not null;
+----
+1
+2
+
+query I rowsort
+select id from t_vc_null_only where data['hot_a'] is null;
+----
+3
+4
+
+query I rowsort
+select id from t_vc_null_only where data['mixed'] is not null;
+----
+1
+2
+
+query I rowsort
+select id from t_vc_null_only where data['sparse'] is not null;
+----
+1
+
+query IBBBB rowsort
+select
+    id,
+    data['hot_a'] is not null,
+    data['mixed'] is not null,
+    data['obj'] is not null,
+    data['sparse'] is null
+from t_vc_null_only;
+----
+1 1 1 1 0
+2 1 1 1 1
+3 0 0 1 1
+4 0 0 0 1
+
+# When the Variant value itself is also projected, full JSONB bytes are still materialized.
+query IT rowsort
+select id, data['hot_a'] from t_vc_null_only where data['hot_a'] is not null;
+----
+1 "s1"
+2 null
+
+statement ok
+drop table t_vc_null_only;
+
+# Metadata-only `_vb_v2` detach on managed tables when `enable_virtual_column = false`.
+statement ok
+create table t_vc_detach_managed (
+    id int,
+    data variant
+) enable_virtual_column = true data_retention_period_in_hours = 0 approx_distinct_columns = 'id';
+
+statement ok
+insert into t_vc_detach_managed values
+    (1, parse_json('{"a":"x","b":10}')),
+    (2, parse_json('{"a":"y","b":20}'));
+
+statement ok
+refresh virtual column on t_vc_detach_managed;
+
+query I
+select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_vc_detach_managed') where virtual_column_size > 0;
+----
+1
+
+statement ok
+alter table t_vc_detach_managed set options (enable_virtual_column = false);
+
+# Metadata-only detach commits a new head snapshot without `virtual_block_meta` while preserving
+# historical `_vb_v2` files until `VACUUM TABLE` prunes the prior snapshot.
+query I
+vacuum virtual column from t_vc_detach_managed;
+----
+0
+
+query IIII
+select
+    (select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_vc_detach_managed') where virtual_column_size is not null),
+    (select count() from fuse_segment('test_virtual_column', 't_vc_detach_managed') where virtual_block_count > 0),
+    (select count() from system.tables where database = 'test_virtual_column' and name = 't_vc_detach_managed' and virtual_column_size is not null),
+    (select approx_count_distinct(id) from t_vc_detach_managed);
+----
+0 0 0 2
+
+# Base Parquet block location is untouched (zero base-block rewrites across snapshots).
+query I
+select count(distinct block_location) from fuse_block('test_virtual_column', 't_vc_detach_managed');
+----
+1
+
+query I
+vacuum virtual column from t_vc_detach_managed;
+----
+0
+
+query IT rowsort
+select id, data['a']::string from t_vc_detach_managed;
+----
+1 x
+2 y
+
+statement ok
+drop table t_vc_detach_managed;
+
 statement ok
 unset max_threads
+
+statement ok
+unset enable_auto_analyze
 
 statement ok
 unset enable_compact_after_write

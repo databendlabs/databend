@@ -22,6 +22,7 @@ use crate::optimizer::ir::TopNSet;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::SortItem;
+use crate::plans::same_hash_partitioning;
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RequiredProperty {
@@ -131,11 +132,9 @@ impl Distribution {
                 | Distribution::GlobalHash(_),
             ) => true,
 
-            (Distribution::NodeToNodeHash(keys), Distribution::NodeToNodeHash(other_keys)) => {
-                keys == other_keys
-            }
-            (Distribution::GlobalHash(keys), Distribution::GlobalHash(other_keys)) => {
-                keys == other_keys
+            (Distribution::NodeToNodeHash(keys), Distribution::NodeToNodeHash(other_keys))
+            | (Distribution::GlobalHash(keys), Distribution::GlobalHash(other_keys)) => {
+                same_hash_partitioning(keys, other_keys)
             }
             (Distribution::GlobalHash(_), Distribution::Broadcast) => true,
             _ => false,

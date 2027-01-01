@@ -8,13 +8,12 @@ publish = { workspace = true }
 edition = { workspace = true }
 
 [features]
-default = ["simd", "jemalloc"]
+default = ["jemalloc"]
 memory-profiling = [
     "databend-query/memory-profiling",
     "databend-common-base/memory-profiling",
 ]
 python-udf = ["databend-query/python-udf"]
-simd = ["databend-query/simd"]
 jemalloc = ["databend-common-base/jemalloc", "databend-query/jemalloc"]
 
 [dependencies]
@@ -31,7 +30,6 @@ databend-enterprise-query = { workspace = true }
 databend-meta-ver = { workspace = true }
 databend-query = { workspace = true }
 databend-storages-common-table-meta = { workspace = true }
-limits-rs = { workspace = true }
 log = { workspace = true }
 opendal = { workspace = true }
 serde = { workspace = true }
@@ -39,18 +37,16 @@ serde_json = { workspace = true }
 serfig = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+limits-rs = { workspace = true }
+
 [dev-dependencies]
+databend-query = { workspace = true, features = ["test-util", "mock-s3"] }
 tempfile = { workspace = true }
 
 [[bin]]
 name = "databend-query"
 path = "query/ee_main.rs"
-doctest = false
-test = false
-
-[[bin]]
-name = "databend-query-oss"
-path = "query/oss_main.rs"
 doctest = false
 test = false
 

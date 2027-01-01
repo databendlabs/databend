@@ -399,6 +399,7 @@ impl SendPartInfoSink {
                 Ordering::SeqCst,
             );
             parts.push(FuseTable::projection_part(
+                Some(&self.schema),
                 block_meta,
                 &Some(block_meta_index.to_owned()),
                 column_nodes,

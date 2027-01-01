@@ -1,0 +1,9 @@
+=== 1. Optimized bounded-DB scan ===
+st_vis	id
+st_vis	val
+t_vis	id
+t_vis	val
+4
+=== 2. Preloaded unbounded LIKE scan ===
+ee_st_col_vis_db	st_vis	2
+ee_st_col_vis_db	t_vis	2

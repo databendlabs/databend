@@ -73,15 +73,12 @@ pub fn visit_expr<K: ExprKind, V: ExprVisitor<K>>(
         VisitAction::Replace(new_expr) => return Ok(Some(new_expr)),
     }
 
-    let mut children: Option<Vec<_>> = None;
-    for (index, child) in expr.children.iter().enumerate() {
+    let mut index = 0;
+    let rewritten = expr.map_children(|child| {
         visitor.before_child(index);
-        if let Some(new_child) = visit_expr(visitor, child)? {
-            children.get_or_insert_with(|| expr.children.clone())[index] = Arc::new(new_child);
-        }
-    }
-
-    let rewritten = children.map(|children| expr.replace_children(children));
+        index += 1;
+        visit_expr(visitor, child)
+    })?;
     match visitor.post_visit(rewritten.as_ref().unwrap_or(expr))? {
         VisitAction::Replace(new_expr) => Ok(Some(new_expr)),
         _ => Ok(rewritten),
@@ -124,35 +121,21 @@ where
     }
 
     // Visit children
-    let mut children = Vec::with_capacity(expr.arity());
-    let mut children_changed = false;
-
-    for child in expr.children.iter() {
+    let mut children: Option<Vec<_>> = None;
+    for (index, child) in expr.children.iter().enumerate() {
         if let Some(new_child) = visit_expr_async(visitor, child).await? {
-            children.push(Arc::new(new_child));
-            children_changed = true;
-        } else {
-            children.push(child.clone());
+            children.get_or_insert_with(|| expr.children.clone())[index] = Arc::new(new_child);
         }
     }
 
-    // Create new expression if children changed
-    let current_expr = if children_changed {
-        expr.replace_children(children)
-    } else {
-        expr.clone()
-    };
-
     // Post-order visit
-    match visitor.post_visit(&current_expr).await? {
+    let rewritten = children.map(|children| expr.replace_children(children));
+    match visitor
+        .post_visit(rewritten.as_ref().unwrap_or(expr))
+        .await?
+    {
         VisitAction::Replace(new_expr) => Ok(Some(new_expr)),
-        _ => {
-            if children_changed {
-                Ok(Some(current_expr))
-            } else {
-                Ok(None)
-            }
-        }
+        _ => Ok(rewritten),
     }
 }
 

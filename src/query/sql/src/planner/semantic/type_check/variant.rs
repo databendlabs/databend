@@ -40,10 +40,11 @@ use super::CoreExprArena;
 use super::CoreExprArgs;
 use super::CoreExprId;
 use super::TypeChecker;
+use super::core_expr::is_script_var_ref;
 use crate::BaseTableColumn;
 use crate::ColumnBinding;
 use crate::ColumnEntry;
-use crate::binder::NameResolutionResult;
+use crate::binder::ResolvedRef;
 use crate::binder::VirtualColumnName;
 use crate::binder::wrap_cast;
 use crate::plans::BoundColumnRef;
@@ -84,6 +85,9 @@ impl<'a> CoreExprArena<'a> {
                 MapAccessor::DotNumber { key } => Literal::UInt64(*key),
                 MapAccessor::Bracket { key } => {
                     let expr = self.lower_call_expr(current_span, "get", [expr, key.as_ref()])?;
+                    if is_script_var_ref(key) {
+                        self.script_var_ref_calls.push(expr);
+                    }
                     return Ok(if paths.is_empty() {
                         expr
                     } else {
@@ -283,8 +287,7 @@ where A: super::TypeCheckAdapter
     /// - `get_by_keypath(v, '{"a","b"}')` / `get_by_keypath_string(v, ...)`.
     ///
     /// Once the base has been resolved, failed pushdown is handled here by rebuilding the
-    /// original function chain from that scalar. `None` is reserved for calls that are not
-    /// recognized as static Variant access and have not resolved any argument.
+    /// original function chain from that scalar. `None` leaves all arguments to the caller.
     pub(super) fn try_resolve_variant_function(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -293,6 +296,10 @@ where A: super::TypeCheckAdapter
         args: &CoreExprArgs,
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
         let access = StaticVariantAccess::from_function_call(arena, func_name, args)?;
+        // Binding only the base would skip arguments that refer to grouping key outputs.
+        if self.matches_grouping_keys(arena, access.base) {
+            return None;
+        }
         let target = if access.string_result {
             PushdownTarget::string()
         } else {
@@ -882,9 +889,15 @@ where A: super::TypeCheckAdapter
                 let inner_field_name = fields_name.get(idx).unwrap();
                 let inner_name = display_tuple_field_name(inner_field_name);
                 names.push(inner_name);
-                let inner_type = fields_type.get(idx).unwrap();
+                // A field of a NULL tuple is NULL, both as an inner column
+                // (`Metadata::add_table`) and through `get`.
+                let inner_type = if table_data_type.is_nullable() {
+                    fields_type[idx].wrap_nullable()
+                } else {
+                    fields_type[idx].clone()
+                };
                 index_with_types.push_back((idx + 1, inner_type.clone()));
-                *table_data_type = inner_type.clone();
+                *table_data_type = inner_type;
             } else {
                 // other data types use `get` function.
                 break;
@@ -892,16 +905,15 @@ where A: super::TypeCheckAdapter
         }
 
         let inner_column_ident = Identifier::from_name(span, names.join(":"));
-        match self.bind_context.resolve_name(
+        match self.bind_context.find_column(
             column.database_name.as_deref(),
             column.table_name.as_deref(),
             &inner_column_ident,
-            self.aliases,
-            self.name_resolution_ctx,
+            self.column_names(),
         ) {
             Ok(result) => {
                 let (scalar, data_type) = match result {
-                    NameResolutionResult::Column(column) => {
+                    ResolvedRef::Column(column) => {
                         let data_type = *column.data_type.clone();
                         (BoundColumnRef { span, column }.into(), data_type)
                     }

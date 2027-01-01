@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn test_similarity_matches_scalar() {
-        // Around the SIMD widths and the remainder loops, and the 768 of Cohere.
+        // Cover SIMD boundaries, remainder loops and common embedding dimensions.
         for dim in [0, 1, 15, 16, 17, 31, 32, 33, 63, 768, 1000] {
             let v1: Vec<f32> = (0..dim)
                 .map(|i| ((i * 7 % 13) as f32 - 6.0) / 7.3)

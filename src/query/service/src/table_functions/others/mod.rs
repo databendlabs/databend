@@ -13,7 +13,5 @@
 // limitations under the License.
 
 mod license_info;
-mod udf;
 
 pub use license_info::LicenseInfoTable;
-pub use udf::UdfEchoTable;

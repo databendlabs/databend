@@ -8,6 +8,8 @@
 # run-with-settings: enable_cascading_grouping_sets=0
 # run-with-settings: optimizer_skip_list=HierarchicalGroupingSetsToUnion
 # run-with-settings: grouping_sets_to_union=0
+#
+# Checklist `cte_readers`, see README.md.
 
 statement ok
 CREATE OR REPLACE DATABASE grouping_sets_cte_local_plan
@@ -60,6 +62,8 @@ CREATE TABLE d(p INT NOT NULL, name STRING NOT NULL)
 
 statement ok
 INSERT INTO d SELECT number, concat('n', number::STRING) FROM numbers(40)
+
+## Plans that run on one node
 
 # The rewrite reads the CTE twice, and the second read keeps only the keys.
 query II
@@ -133,6 +137,8 @@ SELECT (
 ) AS c1, c1 + 1
 ----
 120 121
+
+## Cleanup
 
 statement ok
 UNSET max_block_size

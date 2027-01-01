@@ -1,0 +1,77 @@
+#################################################################################################################
+# COPY INTO a table whose engine keeps no load history (here MEMORY, the same rule applies to ICEBERG)
+#################################################################################################################
+
+statement ok
+create or replace database test_copy_non_fuse;
+
+statement ok
+use test_copy_non_fuse;
+
+statement ok
+create table t(c int) engine = memory;
+
+# Without load history, files loaded before cannot be skipped, so FORCE is required.
+statement error 1006.*requires FORCE = TRUE
+copy into t from @data/csv/numbers.csv file_format = (type = CSV);
+
+statement error 1006.*requires FORCE = TRUE
+copy into t from @data/csv/numbers.csv file_format = (type = CSV) purge = true;
+
+statement error 1006.*requires FORCE = TRUE
+copy into t from (select $1 from @data/csv/numbers.csv) file_format = (type = CSV);
+
+query ?????
+copy into t from @data/csv/numbers.csv file_format = (type = CSV) force = true;
+----
+csv/numbers.csv 18 0 NULL NULL
+
+query I
+select count(*) from t;
+----
+18
+
+# Each forced COPY loads the file again.
+query ?????
+copy into t from (select $1 from @data/csv/numbers.csv) file_format = (type = CSV) force = true;
+----
+csv/numbers.csv 18 0 NULL NULL
+
+query II
+select count(*), sum(c) from t;
+----
+36 342
+
+# A failed COPY changes nothing, not even the rows of a file read before the error: a
+# one-row file, and a large file whose last row is not a number.
+statement ok
+create or replace stage s_copy_non_fuse_abort;
+
+statement ok
+copy into @s_copy_non_fuse_abort/good from (select 7) file_format = (type = CSV) single = true;
+
+statement ok
+copy into @s_copy_non_fuse_abort/large from (select if(number = 199999, 'x', number::string) from numbers(200000)) file_format = (type = CSV) single = true;
+
+statement error 1046
+copy into t from @s_copy_non_fuse_abort file_format = (type = CSV) force = true;
+
+query II
+select count(*), sum(c) from t;
+----
+36 342
+
+# So does a failed INSERT whose first blocks reached the table sink.
+statement error 1006
+insert into t select if(number = 199999, 'x', number::string)::int from numbers(200000);
+
+query II
+select count(*), sum(c) from t;
+----
+36 342
+
+statement ok
+drop stage s_copy_non_fuse_abort;
+
+statement ok
+drop database test_copy_non_fuse;

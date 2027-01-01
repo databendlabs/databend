@@ -40,7 +40,12 @@ pub struct TransferLeaderResponse {
 }
 
 impl<SP: SpawnApi> HttpService<SP> {
-    pub async fn trigger_snapshot(meta_handle: Arc<MetaHandle<SP>>) -> poem::Result<Response> {
+    pub async fn trigger_snapshot(
+        meta_handle: Arc<MetaHandle<SP>>,
+        token: &str,
+    ) -> poem::Result<Response> {
+        info!("Received trigger_snapshot request, token name: {}", token);
+
         meta_handle
             .handle_trigger_snapshot()
             .await
@@ -52,6 +57,7 @@ impl<SP: SpawnApi> HttpService<SP> {
     pub async fn trigger_transfer_leader(
         meta_handle: Arc<MetaHandle<SP>>,
         query: Option<TransferLeaderQuery>,
+        token: &str,
     ) -> poem::Result<Response> {
         let metrics = meta_handle
             .handle_raft_metrics()
@@ -69,9 +75,9 @@ impl<SP: SpawnApi> HttpService<SP> {
             .collect::<Vec<_>>();
 
         info!(
-            "id={} Received trigger_transfer_leader request: {:?}, \
+            "id={} Received trigger_transfer_leader request: {:?}, token name: {}, \
             this node: current_leader={:?} voter_ids={:?}",
-            id, query, current_leader, voter_ids
+            id, query, token, current_leader, voter_ids
         );
 
         let to = query.and_then(|q| q.to);

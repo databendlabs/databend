@@ -71,21 +71,18 @@ impl Optimizer for EliminateSelfJoinOptimizer {
         let start = Instant::now();
         let mut prepare =
             PrepareSelfJoin(EagerAggregationRewriter::new(self.opt_ctx.get_metadata()));
-        let s_expr_after_eager_aggregation = s_expr
-            .accept(&mut prepare)?
-            .unwrap_or_else(|| s_expr.clone());
+        let s_expr_after_eager_aggregation = s_expr.accept(&mut prepare)?;
 
         static RULES_ELIMINATE_SELF_JOIN: &[RuleID] = &[RuleID::EliminateSelfJoin];
         let optimizer =
             RecursiveRuleOptimizer::new(self.opt_ctx.clone(), RULES_ELIMINATE_SELF_JOIN);
-        let s_expr_after_eliminate_self_join: SExpr =
-            optimizer.optimize_sync(s_expr_after_eager_aggregation.clone())?;
+        let Some(s_expr_after_eliminate_self_join) =
+            optimizer.rewrite(s_expr_after_eager_aggregation.as_ref().unwrap_or(&s_expr))?
+        else {
+            return Ok(s_expr);
+        };
 
         let duration = start.elapsed();
-
-        if s_expr_after_eliminate_self_join == s_expr_after_eager_aggregation {
-            return Ok(s_expr);
-        }
 
         // EliminateSelfJoinOptimizer should ideally run before Dphyp in the optimizer pipeline.
         // However, due to issues with the current EagerAggregation implementation, running it

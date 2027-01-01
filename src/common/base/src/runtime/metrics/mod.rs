@@ -51,3 +51,4 @@ pub use sample::HistogramCount;
 pub use sample::MetricSample;
 pub use sample::MetricValue;
 pub use sample::SummaryCount;
+pub use sample::merge_metric_samples;

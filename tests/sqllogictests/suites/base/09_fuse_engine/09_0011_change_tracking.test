@@ -119,8 +119,8 @@ select a, _origin_version is null, _origin_block_id is null, _origin_block_row_n
 1 0 0 0
 2 0 0 1
 3 0 0 1
-5 0 0 0
-6 0 0 0
+5 1 1 NULL
+6 1 1 NULL
 
 statement error 1065
 select change$is_update from t
@@ -134,7 +134,7 @@ select a, _origin_version is null, _origin_block_id is null, _origin_block_row_n
 1 0 0 0
 2 0 0 1
 3 0 0 1
-5 0 0 0
+5 1 1 NULL
 6 1 1 NULL
 7 1 1 NULL
 
@@ -154,7 +154,7 @@ select a, _origin_version is null, _origin_block_id is null, _origin_block_row_n
 ----
 0 1 1 NULL
 3 0 0 1
-5 0 0 0
+5 1 1 NULL
 6 1 1 NULL
 7 1 1 NULL
 8 0 0 0

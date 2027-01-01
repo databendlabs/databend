@@ -31,8 +31,6 @@ use databend_common_meta_app::principal::UDTFServer;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
-use databend_common_meta_app::schema::CreateDictionaryReply;
-use databend_common_meta_app::schema::CreateDictionaryReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -42,7 +40,6 @@ use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::DatabaseId;
 use databend_common_meta_app::schema::DeleteLockRevReq;
-use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::DropSequenceReply;
@@ -53,14 +50,12 @@ use databend_common_meta_app::schema::DropTableReply;
 use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
-use databend_common_meta_app::schema::GetDictionaryReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
 use databend_common_meta_app::schema::GetSequenceReply;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
-use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
@@ -70,7 +65,6 @@ use databend_common_meta_app::schema::LockMeta;
 use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
-use databend_common_meta_app::schema::RenameDictionaryReq;
 use databend_common_meta_app::schema::RenameTableReply;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
@@ -89,7 +83,6 @@ use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_storages_paimon::PaimonCatalog as PaimonStorageCatalog;
 use databend_common_users::GrantObjectVisibilityChecker;
@@ -263,17 +256,30 @@ impl Catalog for PaimonCatalog {
         tenant: &Tenant,
         db_names: &[DatabaseNameIdent],
     ) -> Result<Vec<Arc<dyn Database>>> {
-        let res = self
+        let sys_dbs = self.immutable_catalog.list_databases(tenant).await?;
+        let sys_db_names: Vec<_> = sys_dbs
+            .iter()
+            .map(|sys_db| sys_db.get_db_info().name_ident.database_name())
+            .collect();
+
+        let ext_db_names: Vec<_> = db_names
+            .iter()
+            .filter(|db_name| !sys_db_names.contains(&db_name.database_name()))
+            .cloned()
+            .collect();
+
+        let mut dbs = self
             .immutable_catalog
             .mget_databases(tenant, db_names)
-            .await
-            .or_unknown_database()?;
-        if let Some(dbs) = res {
-            if !dbs.is_empty() {
-                return Ok(dbs);
-            }
+            .await?;
+        if !ext_db_names.is_empty() {
+            dbs.extend(
+                self.paimon_catalog
+                    .mget_databases(tenant, &ext_db_names)
+                    .await?,
+            );
         }
-        self.paimon_catalog.mget_databases(tenant, db_names).await
+        Ok(dbs)
     }
 
     async fn mget_database_names_by_ids(
@@ -338,9 +344,7 @@ impl Catalog for PaimonCatalog {
             .await
             .or_unknown_database()?;
         if let Some(tables) = res {
-            if !tables.is_empty() {
-                return Ok(tables);
-            }
+            return Ok(tables);
         }
         self.paimon_catalog
             .mget_tables(tenant, db_name, table_names)
@@ -527,32 +531,6 @@ impl Catalog for PaimonCatalog {
 
     async fn drop_sequence(&self, req: DropSequenceReq) -> Result<DropSequenceReply> {
         self.paimon_catalog.drop_sequence(req).await
-    }
-
-    async fn create_dictionary(&self, req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        self.paimon_catalog.create_dictionary(req).await
-    }
-
-    async fn drop_dictionary(
-        &self,
-        dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        self.paimon_catalog.drop_dictionary(dict_ident).await
-    }
-
-    async fn get_dictionary(&self, req: DictionaryNameIdent) -> Result<Option<GetDictionaryReply>> {
-        self.paimon_catalog.get_dictionary(req).await
-    }
-
-    async fn list_dictionaries(
-        &self,
-        req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        self.paimon_catalog.list_dictionaries(req).await
-    }
-
-    async fn rename_dictionary(&self, req: RenameDictionaryReq) -> Result<()> {
-        self.paimon_catalog.rename_dictionary(req).await
     }
 
     async fn get_autoincrement_next_value(

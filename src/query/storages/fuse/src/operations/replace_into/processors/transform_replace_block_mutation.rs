@@ -25,16 +25,12 @@ use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 
-use crate::operations::common::MutationLogs;
-use crate::operations::replace_into::mutator::PreparedReplaceMutation;
-use crate::operations::replace_into::mutator::ReplaceBatchCompletion;
 use crate::operations::replace_into::mutator::ReplaceBlockMutationTask;
 
 enum State {
     Consume,
-    Prepare(ReplaceBlockMutationTask),
-    Build(PreparedReplaceMutation, ReplaceBatchCompletion),
-    Output(DataBlock, ReplaceBatchCompletion),
+    Running(ReplaceBlockMutationTask),
+    Output(DataBlock),
 }
 
 pub struct TransformReplaceBlockMutation {
@@ -72,19 +68,17 @@ impl Processor for TransformReplaceBlockMutation {
             return Ok(Event::Finished);
         }
         match &self.state {
-            State::Prepare(_) => return Ok(Event::Async),
-            State::Build(_, _) => return Ok(Event::Async),
-            State::Output(_, _) => {
+            State::Running(task) if task.is_sync() => return Ok(Event::Sync),
+            State::Running(task) if !task.is_done() => return Ok(Event::Async),
+            State::Running(_) => self.state = State::Consume,
+            State::Output(_) => {
                 if !self.output.can_push() {
                     return Ok(Event::NeedConsume);
                 }
-                let State::Output(data, completion) =
-                    std::mem::replace(&mut self.state, State::Consume)
-                else {
+                let State::Output(data) = std::mem::replace(&mut self.state, State::Consume) else {
                     unreachable!()
                 };
                 self.output.push_data(Ok(data));
-                completion.complete();
                 return Ok(Event::NeedConsume);
             }
             State::Consume => {}
@@ -94,7 +88,7 @@ impl Processor for TransformReplaceBlockMutation {
             let data = self.input.pull_data().ok_or_else(|| {
                 ErrorCode::Internal("replace block worker input reported data but returned none")
             })??;
-            self.state = State::Prepare(ReplaceBlockMutationTask::try_from(data)?);
+            self.state = State::Running(ReplaceBlockMutationTask::try_from(data)?);
             return Ok(Event::Async);
         }
         if self.input.is_finished() {
@@ -106,50 +100,82 @@ impl Processor for TransformReplaceBlockMutation {
     }
 
     fn process(&mut self) -> Result<()> {
-        Err(ErrorCode::Internal(
-            "replace block worker has no synchronous work",
-        ))
+        let State::Running(task) = &mut self.state else {
+            return Err(ErrorCode::Internal(
+                "replace block worker has no synchronous work",
+            ));
+        };
+        if let Some(logs) = task.step_sync()? {
+            self.state = State::Output(DataBlock::empty_with_meta(Box::new(logs)));
+        } else if task.is_done() {
+            self.state = State::Consume;
+        }
+        Ok(())
     }
 
     async fn async_process(&mut self) -> Result<()> {
-        match std::mem::replace(&mut self.state, State::Consume) {
-            State::Prepare(task) => {
-                let (mutation, completion) = task.prepare().await?;
-                match mutation {
-                    Some(mutation) if mutation.needs_build() => {
-                        self.state = State::Build(mutation, completion);
-                    }
-                    Some(mutation) => {
-                        let (entry, logical_deleted_rows) = mutation.finish().await?;
-                        self.state = State::Output(
-                            DataBlock::empty_with_meta(Box::new(MutationLogs {
-                                entries: vec![entry],
-                                logical_updated_rows: 0,
-                                logical_deleted_rows,
-                            })),
-                            completion,
-                        );
-                    }
-                    None => completion.complete(),
-                }
-            }
-            State::Build(mutation, completion) => {
-                let (entry, logical_deleted_rows) = mutation.finish().await?;
-                self.state = State::Output(
-                    DataBlock::empty_with_meta(Box::new(MutationLogs {
-                        entries: vec![entry],
-                        logical_updated_rows: 0,
-                        logical_deleted_rows,
-                    })),
-                    completion,
-                );
-            }
-            _ => {
-                return Err(ErrorCode::Internal(
-                    "replace block worker has no async work",
-                ));
-            }
+        let State::Running(task) = &mut self.state else {
+            return Err(ErrorCode::Internal(
+                "replace block worker has no async work",
+            ));
+        };
+        if let Some(logs) = task.step_async().await? {
+            self.state = State::Output(DataBlock::empty_with_meta(Box::new(logs)));
+        } else if task.is_done() {
+            self.state = State::Consume;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_pipeline::core::port::connect;
+
+    use super::*;
+
+    fn create_worker() -> (
+        TransformReplaceBlockMutation,
+        Arc<OutputPort>,
+        Arc<InputPort>,
+    ) {
+        let (input, output) = (InputPort::create(), OutputPort::create());
+        let (up, down) = (OutputPort::create(), InputPort::create());
+        unsafe {
+            connect(&input, &up);
+            connect(&down, &output);
+        }
+        (
+            TransformReplaceBlockMutation {
+                input,
+                output,
+                state: State::Consume,
+            },
+            up,
+            down,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_replace_worker_boundaries_empty_early_finish_and_invalid_state() -> Result<()> {
+        let (mut worker, up, down) = create_worker();
+        down.set_need_data();
+        assert!(matches!(worker.event()?, Event::NeedData));
+        assert!(worker.process().is_err());
+        assert!(worker.async_process().await.is_err());
+        up.finish();
+        assert!(matches!(worker.event()?, Event::Finished));
+        assert!(down.is_finished());
+
+        let (mut worker, up, down) = create_worker();
+        down.finish();
+        assert!(matches!(worker.event()?, Event::Finished));
+        assert!(up.is_finished());
+
+        let (mut worker, up, down) = create_worker();
+        down.set_need_data();
+        up.push_data(Ok(DataBlock::empty()));
+        assert!(worker.event().is_err());
         Ok(())
     }
 }

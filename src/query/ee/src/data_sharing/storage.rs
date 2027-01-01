@@ -45,10 +45,6 @@ pub async fn resolve_share_storage_params(
         )));
     }
 
-    if matches!(provider_storage, StorageParams::Fs(_)) && connection.storage_params.is_empty() {
-        return Ok(provider_storage);
-    }
-
     let location = provider_storage.url().ok_or_else(|| {
         ErrorCode::InvalidOperation(format!(
             "Provider storage type '{}' cannot be resolved from a data sharing connection",

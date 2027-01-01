@@ -1,0 +1,91 @@
+# A join input already partitioned by an uncast key must be partitioned again when the other
+# input is shuffled by the key cast to a non-integer type: equal Int32 and Decimal keys do not
+# hash equally.
+statement ok
+CREATE OR REPLACE DATABASE shuffle_key_cast
+
+statement ok
+USE shuffle_key_cast
+
+statement ok
+SET disable_join_reorder = 1
+
+statement ok
+SET enforce_shuffle_join = 1
+
+statement ok
+CREATE OR REPLACE TABLE t1(a INT)
+
+statement ok
+CREATE OR REPLACE TABLE t2(c INT)
+
+statement ok
+CREATE OR REPLACE TABLE t3(d DECIMAL(10, 2))
+
+statement ok
+INSERT INTO t1 SELECT number FROM numbers(400)
+
+statement ok
+INSERT INTO t1 SELECT number + 400 FROM numbers(300)
+
+statement ok
+INSERT INTO t1 SELECT number + 700 FROM numbers(300)
+
+statement ok
+INSERT INTO t2 SELECT number FROM numbers(500)
+
+statement ok
+INSERT INTO t2 SELECT number + 500 FROM numbers(500)
+
+statement ok
+INSERT INTO t3 SELECT number FROM numbers(300)
+
+statement ok
+INSERT INTO t3 SELECT number + 300 FROM numbers(300)
+
+statement ok
+INSERT INTO t3 SELECT number + 600 FROM numbers(400)
+
+query I
+SELECT count(*) FROM (
+    SELECT t1.a, t3.d FROM t1 JOIN t2 ON t1.a = t2.c JOIN t3 ON t1.a = t3.d LIMIT 100000
+)
+----
+1000
+
+# A cast to a wider or nullable integer keeps how a key hashes: the input partitioned by u1.a
+# is not partitioned again, and equal keys, negative ones included, meet on one node.
+statement ok
+CREATE OR REPLACE TABLE u1(a INT NOT NULL)
+
+statement ok
+CREATE OR REPLACE TABLE u2(b INT NOT NULL)
+
+statement ok
+CREATE OR REPLACE TABLE u3(c BIGINT NULL)
+
+statement ok
+INSERT INTO u1 SELECT number - 500 FROM numbers(1000)
+
+statement ok
+INSERT INTO u2 SELECT number - 500 FROM numbers(1000)
+
+statement ok
+INSERT INTO u3 SELECT number - 500 FROM numbers(1000)
+
+statement ok
+INSERT INTO u3 VALUES (NULL)
+
+query I
+SELECT count(*) FROM u1 JOIN u2 ON u1.a = u2.b JOIN u3 ON u1.a = u3.c
+----
+1000
+
+# Compare and shuffle by the same canonical integer key after removing an integer/string round trip.
+query I
+SELECT count(*) FROM u1 JOIN u2 ON u1.a = u2.b JOIN u3 ON u1.a = CAST(u3.c AS STRING)
+----
+1000
+
+statement ok
+DROP DATABASE shuffle_key_cast

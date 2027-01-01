@@ -189,6 +189,142 @@ select k from t order by k desc limit 4
 196
 195
 
+# Restore the boundary on the second scan and reuse the combined predicate
+# on the third. The first key ties; rows at the boundary must survive.
+statement ok
+create or replace table phrases(s string not null, id int not null) row_per_block = 7
+
+statement ok
+insert into phrases select if(number % 3 = 0, '', if(number % 3 = 1, 'a', 'b')), number from numbers(84)
+
+query TI
+select s, id from phrases where s <> '' order by s, id desc limit 2
+----
+a 82
+a 79
+
+query TI
+select s, id from phrases where s <> '' order by s, id desc limit 2
+----
+a 82
+a 79
+
+query TI
+select s, id from phrases where s <> '' order by s, id desc limit 2
+----
+a 82
+a 79
+
+query I
+select count(*) from phrases where s <> ''
+----
+56
+
+# The same for other key types. The filter reads the sort key, so the bound
+# joins it. The first key ties across rows; the second query restores the bound.
+statement ok
+create or replace table typed(
+    i int not null, d decimal(10, 2) not null, dt date not null, ts timestamp not null,
+    n int null, f double not null, id int not null
+) row_per_block = 7
+
+statement ok
+insert into typed select number % 5, (number % 5) / 4, to_date(19000 + number % 5),
+    to_timestamp(1700000000 + number % 5), if(number % 4 = 0, null, number % 5), number % 5, number
+from numbers(84)
+
+query II
+select i, id from typed where i <> 3 and id % 3 <> 0 order by i desc, id limit 3
+----
+4 4
+4 14
+4 19
+
+query II
+select i, id from typed where i <> 3 and id % 3 <> 0 order by i desc, id limit 3
+----
+4 4
+4 14
+4 19
+
+query II
+select i, id from typed where i <> 3 and id % 3 <> 0 order by i desc, id limit 3
+----
+4 4
+4 14
+4 19
+
+query RI
+select d, id from typed where d <> 0.5 and id % 3 <> 0 order by d, id desc limit 3
+----
+0.00 80
+0.00 70
+0.00 65
+
+query RI
+select d, id from typed where d <> 0.5 and id % 3 <> 0 order by d, id desc limit 3
+----
+0.00 80
+0.00 70
+0.00 65
+
+query TI
+select dt, id from typed where dt <> to_date(19002) and id % 3 <> 0 order by dt desc, id limit 2
+----
+2022-01-12 4
+2022-01-12 14
+
+query TI
+select dt, id from typed where dt <> to_date(19002) and id % 3 <> 0 order by dt desc, id limit 2
+----
+2022-01-12 4
+2022-01-12 14
+
+query TI
+select ts, id from typed where ts <> to_timestamp(1700000002) and id % 3 <> 0 order by ts, id limit 2
+----
+2023-11-14 22:13:20.000000 5
+2023-11-14 22:13:20.000000 10
+
+query TI
+select ts, id from typed where ts <> to_timestamp(1700000002) and id % 3 <> 0 order by ts, id limit 2
+----
+2023-11-14 22:13:20.000000 5
+2023-11-14 22:13:20.000000 10
+
+# A nullable key ordered NULLS LAST; its NULL rows are never candidates.
+query II
+select n, id from typed where n <> 2 and id % 3 <> 0 order by n desc nulls last, id limit 3
+----
+4 14
+4 19
+4 29
+
+query II
+select n, id from typed where n <> 2 and id % 3 <> 0 order by n desc nulls last, id limit 3
+----
+4 14
+4 19
+4 29
+
+# Float keys keep the original filter.
+query RI
+select f, id from typed where f <> 1 and id % 3 <> 0 order by f desc, id limit 2
+----
+4.0 4
+4.0 14
+
+query RI
+select f, id from typed where f <> 1 and id % 3 <> 0 order by f desc, id limit 2
+----
+4.0 4
+4.0 14
+
+query I
+select count(*) from typed where id % 3 <> 0
+----
+56
+
 statement ok
 unset enable_condition_cache
 

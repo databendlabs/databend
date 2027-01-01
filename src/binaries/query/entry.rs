@@ -45,7 +45,6 @@ use databend_query::GlobalServices;
 use databend_query::clusters::ClusterDiscovery;
 use databend_query::history_tables::GlobalHistoryLog;
 use databend_query::servers::HttpHandler;
-use databend_query::servers::HttpHandlerKind;
 use databend_query::servers::MySQLHandler;
 use databend_query::servers::MySQLTlsConfig;
 use databend_query::servers::Server;
@@ -215,14 +214,14 @@ pub async fn start_services(conf: &InnerConfig) -> Result<(), MainError> {
         let hostname = conf.query.common.http_handler_host.clone();
         let listening = format!("{}:{}", hostname, conf.query.common.http_handler_port);
 
-        let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+        let mut srv = HttpHandler::create();
         let listening = srv
             .start(listening.parse().with_context(make_error)?)
             .await
             .with_context(make_error)?;
         shutdown_handle.add_service("DatabendHTTPHandler", srv);
 
-        let http_handler_usage = HttpHandlerKind::Query.usage(listening);
+        let http_handler_usage = HttpHandler::usage(listening);
         info!(
             "Listening for Databend HTTP API:  {}, Usage: {}",
             listening, http_handler_usage
@@ -292,14 +291,7 @@ pub async fn start_services(conf: &InnerConfig) -> Result<(), MainError> {
     }
 
     println!();
-    println!(
-        "Meta: {}",
-        if conf.meta.is_embedded_meta().with_context(make_error)? {
-            format!("embedded at {}", conf.meta.embedded_dir)
-        } else {
-            format!("connected to endpoints {:#?}", conf.meta.endpoints)
-        }
-    );
+    println!("Meta: connected to endpoints {:#?}", conf.meta.endpoints);
 
     println!();
     println!("Memory:");
@@ -393,7 +385,7 @@ pub async fn start_services(conf: &InnerConfig) -> Result<(), MainError> {
 
     println!(
         "    http: {}",
-        HttpHandlerKind::Query.usage(
+        HttpHandler::usage(
             format!(
                 "{}:{}",
                 conf.query.common.http_handler_host, conf.query.common.http_handler_port

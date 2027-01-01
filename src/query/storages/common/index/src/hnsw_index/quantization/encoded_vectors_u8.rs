@@ -33,12 +33,10 @@ use crate::hnsw_index::quantization::encoded_vectors::EncodedVectors;
 use crate::hnsw_index::quantization::encoded_vectors::VectorParameters;
 use crate::hnsw_index::quantization::encoded_vectors::calibration_vectors;
 use crate::hnsw_index::quantization::encoded_vectors::validate_vector_parameters;
-use crate::hnsw_index::quantization::quantile::find_min_max_from_iter;
 use crate::hnsw_index::quantization::quantile::find_quantile_interval;
 
-// Ported from qdrant `lib/quantization/src/encoded_vectors_u8.rs`. Deviation: a
-// constant range is widened in `alpha_offset_from_min_max`, qdrant quantizes it
-// with `alpha = 0`.
+// Ported from qdrant `lib/quantization/src/encoded_vectors_u8.rs`, with one offset
+// per dimension (see `Metadata::offsets`) and constant ranges widened.
 
 pub const ALIGNMENT: usize = 16;
 
@@ -55,18 +53,138 @@ type ScoreKernel = unsafe extern "C" fn(*const u8, *const u8, u32) -> f32;
 pub struct EncodedQueryU8 {
     offset: f32,
     encoded_query: Vec<u8>,
+    /// Dot and L2: the dimensions whose query value is beyond the codes, and by how
+    /// many codes. Their products with the vector codes make the scores exact there.
+    clamped: Vec<(usize, f32)>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Metadata {
     actual_dim: usize,
+    /// The step of the codes, shared by every dimension.
     alpha: f32,
-    offset: f32,
+    /// Offset of each of the `actual_dim` dimensions (0 for padding): dimension `i`
+    /// decodes as `alpha * code + offsets[i]`. Per-dimension offsets let `alpha` fit
+    /// each dimension instead of the union of their ranges; dot products stay integer
+    /// sums, as the offsets fold into the query and vector offsets.
+    #[serde(default)]
+    offsets: Vec<f32>,
+    /// The shared offset of metadata written before `offsets`. Never written, so
+    /// binaries that require it fail to load newer metadata.
+    #[serde(default, skip_serializing)]
+    offset: Option<f32>,
     multiplier: f32,
     vector_parameters: VectorParameters,
+    /// `get_shift`, computed once from `offsets`.
+    #[serde(skip)]
+    shift: f32,
+    /// Codes of metadata written before `offsets` are floored (see
+    /// [`f32_to_u8_floored`]), and so are its queries; newer codes are rounded.
+    #[serde(skip)]
+    floored: bool,
 }
 
 impl Metadata {
+    fn new(
+        actual_dim: usize,
+        alpha: f32,
+        offsets: Vec<f32>,
+        vector_parameters: &VectorParameters,
+    ) -> Self {
+        debug_assert_eq!(offsets.len(), actual_dim);
+        let multiplier = match vector_parameters.distance_type {
+            // (alpha*x + o) * (alpha*y + o) = alpha^2*x*y + alpha*o*x + alpha*o*y + o^2
+            // multiplier is applied to xy term only, so we need to multiply score by alpha^2
+            DistanceType::Dot => alpha * alpha,
+            // |(alpha*x + o) - (alpha*y + o)| = alpha*|x - y|
+            // multiplier is applied to |x - y| term only, so we need to multiply score by alpha
+            DistanceType::L1 => alpha,
+            // ((alpha*x + o) - (alpha*y + o))^2 = alpha^2*(x - y)^2 = alpha^2*x^2 - 2*alpha^2*xy + alpha^2*y^2
+            // multiplier is applied to (x - y)^2 term only, so we need to multiply score by -2*alpha^2
+            DistanceType::L2 => -2.0 * alpha * alpha,
+        };
+        let multiplier = if vector_parameters.invert {
+            -multiplier
+        } else {
+            multiplier
+        };
+        let mut metadata = Metadata {
+            actual_dim,
+            alpha,
+            offsets,
+            offset: None,
+            multiplier,
+            vector_parameters: vector_parameters.clone(),
+            shift: 0.0,
+            floored: false,
+        };
+        metadata.shift = metadata.compute_shift();
+        metadata
+    }
+
+    /// Restores the unwritten fields: legacy `offsets`, and `shift`.
+    fn after_load(mut self) -> Result<Self> {
+        if self.offsets.len() != self.actual_dim {
+            let Some(offset) = self.offset else {
+                return Err(ErrorCode::StorageOther(format!(
+                    "SQ8 metadata has {} offsets for {} dimensions",
+                    self.offsets.len(),
+                    self.actual_dim
+                )));
+            };
+            self.offsets = vec![offset; self.actual_dim];
+            self.floored = true;
+        }
+        self.shift = self.compute_shift();
+        Ok(self)
+    }
+
+    /// Appends the codes of `vector` and of the padding up to `actual_dim`.
+    fn encode_into(&self, vector: &[f32], codes: &mut Vec<u8>) {
+        let code = |value: f32, offset: f32| match self.floored {
+            true => f32_to_u8_floored(value, self.alpha, offset),
+            false => f32_to_u8(value, self.alpha, offset),
+        };
+        let (offsets, padding) = self.offsets.split_at(vector.len().min(self.offsets.len()));
+        for (&value, &offset) in vector.iter().zip(offsets) {
+            codes.push(code(value, offset));
+        }
+        for &offset in padding {
+            let placeholder = match self.vector_parameters.distance_type {
+                DistanceType::Dot => 0.0,
+                DistanceType::L1 | DistanceType::L2 => offset,
+            };
+            codes.push(code(placeholder, offset));
+        }
+    }
+
+    /// The dimensions of `vector` beyond the codes, with the codes beyond: a value
+    /// is `alpha * (code + excess) + offset`.
+    fn clamped(&self, vector: &[f32], codes: &[u8]) -> Vec<(usize, f32)> {
+        if self.alpha <= 0.0 {
+            return vec![];
+        }
+        let codes = vector.iter().zip(&self.offsets).zip(codes);
+        codes
+            .enumerate()
+            .filter_map(|(i, ((&value, &offset), &code))| {
+                let exact = (value - offset) / self.alpha;
+                (exact.is_finite() && !(0.0..=127.0).contains(&exact))
+                    .then(|| (i, exact - f32::from(code)))
+            })
+            .collect()
+    }
+
+    /// The `alpha * sum(codes[i] * offsets[i])` term of a dot product.
+    fn offset_dot(&self, codes: &[u8]) -> f32 {
+        codes
+            .iter()
+            .zip(&self.offsets)
+            .map(|(&code, &offset)| f32::from(code) * offset)
+            .sum::<f32>()
+            * self.alpha
+    }
+
     #[inline]
     fn postprocess_score(&self, score: f32, query_offset: f32, vector_offset: f32) -> f32 {
         self.multiplier * score + query_offset + vector_offset
@@ -83,12 +201,17 @@ impl Metadata {
         self.postprocess_score(score, query_offset, vector_2_offset)
     }
 
+    #[inline]
     fn get_shift(&self) -> f32 {
+        self.shift
+    }
+
+    fn compute_shift(&self) -> f32 {
         // Dotprod after shifting produces a number which is not related to vector and query
-        // (x - a)(y - a) = xy - ax - ay + a^2
-        // this a^2 is returned here
+        // (x + o)(y + o) = xy + ox + oy + o^2
+        // the sum of o^2 over the dimensions is returned here
         let shift = match self.vector_parameters.distance_type {
-            DistanceType::Dot => self.actual_dim as f32 * self.offset * self.offset,
+            DistanceType::Dot => self.offsets.iter().map(|offset| offset * offset).sum(),
             // L2 is computed from squared code differences. The common quantizer offset cancels
             // before squaring, so adding an absolute offset^2 shift would make scores depend on
             // translating all vectors and the query by the same constant.
@@ -104,7 +227,9 @@ impl Metadata {
 
 impl EncodedVectorsU8<HugePageBytes> {
     pub(crate) fn memory_size(&self) -> usize {
-        std::mem::size_of::<Self>() + self.encoded_vectors.capacity()
+        std::mem::size_of::<Self>()
+            + self.encoded_vectors.capacity()
+            + self.metadata.offsets.capacity() * std::mem::size_of::<f32>()
     }
 }
 
@@ -130,62 +255,34 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
             return Ok(EncodedVectorsU8 {
                 encoded_vectors: storage_builder.build(),
                 score_kernel: select_score_kernel(vector_parameters.distance_type, actual_dim),
-                metadata: Metadata {
-                    actual_dim,
-                    alpha: 0.0,
-                    offset: 0.0,
-                    multiplier: 0.0,
-                    vector_parameters: vector_parameters.clone(),
-                },
+                metadata: Metadata::new(actual_dim, 0.0, vec![0.0; actual_dim], vector_parameters),
             });
         }
 
         debug_assert!(validate_vector_parameters(orig_data.clone(), vector_parameters).is_ok());
+        let dim = vector_parameters.dim;
         let (calibration_data, calibration_count) = calibration_vectors(orig_data.clone(), keep);
-        let (alpha, offset) = if calibration_count == 0 {
-            (0.0, 0.0)
-        } else {
-            Self::find_alpha_offset_size_dim(calibration_data.clone())
-        };
-        let (alpha, offset) = if let Some(quantile) = quantile {
-            if let Some((min, max)) = find_quantile_interval(
-                calibration_data,
-                vector_parameters.dim,
+        let quantile_interval = match quantile {
+            Some(quantile) => find_quantile_interval(
+                calibration_data.clone(),
+                dim,
                 calibration_count,
                 quantile,
                 stopped,
-            )? {
-                Self::alpha_offset_from_min_max(min, max)
-            } else {
-                (alpha, offset)
-            }
+            )?,
+            None => None,
+        };
+        let (alpha, mut offsets) = if calibration_count == 0 {
+            (0.0, vec![0.0; dim])
+        } else if let Some((min, max)) = quantile_interval {
+            // A quantile clips one interval shared by every dimension.
+            let (alpha, offset) = Self::alpha_offset_from_min_max(min, max);
+            (alpha, vec![offset; dim])
         } else {
-            (alpha, offset)
+            Self::alpha_offsets_per_dim(calibration_data, dim)
         };
-
-        let multiplier = match vector_parameters.distance_type {
-            // (alpha*x - offset) * (alpha*y - offset) = alpha^2*x*y - alpha*offset*x - alpha*offset*y + offset^2
-            // multiplier is applied to xy term only, so we need to multiply score by alpha^2
-            DistanceType::Dot => alpha * alpha,
-            // |(alpha*x - offset) - (alpha*y - offset)| = alpha*|x - y|
-            // multiplier is applied to |x - y| term only, so we need to multiply score by alpha
-            DistanceType::L1 => alpha,
-            // ((alpha*x - offset) - (alpha*y - offset))^2 = alpha^2*(x - y)^2 = alpha^2*x^2 - 2*alpha^2*xy + alpha^2*y^2
-            // multiplier is applied to (x - y)^2 term only, so we need to multiply score by -2*alpha^2
-            DistanceType::L2 => -2.0 * alpha * alpha,
-        };
-        let multiplier = if vector_parameters.invert {
-            -multiplier
-        } else {
-            multiplier
-        };
-        let metadata = Metadata {
-            actual_dim,
-            alpha,
-            offset,
-            multiplier,
-            vector_parameters: vector_parameters.clone(),
-        };
+        offsets.resize(actual_dim, 0.0);
+        let metadata = Metadata::new(actual_dim, alpha, offsets, vector_parameters);
 
         for vector in orig_data {
             if stopped.load(Ordering::Relaxed) {
@@ -194,28 +291,13 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
 
             let mut encoded_vector = Vec::with_capacity(actual_dim + std::mem::size_of::<f32>());
             encoded_vector.extend_from_slice(&f32::default().to_ne_bytes());
-            for &value in vector.as_ref() {
-                let encoded = Self::f32_to_u8(value, alpha, offset);
-                encoded_vector.push(encoded);
-            }
-            if vector_parameters.dim % ALIGNMENT != 0 {
-                for _ in 0..(ALIGNMENT - vector_parameters.dim % ALIGNMENT) {
-                    let placeholder = match vector_parameters.distance_type {
-                        DistanceType::Dot => 0.0,
-                        DistanceType::L1 | DistanceType::L2 => offset,
-                    };
-                    let encoded = Self::f32_to_u8(placeholder, alpha, offset);
-                    encoded_vector.push(encoded);
-                }
-            }
+            metadata.encode_into(vector.as_ref(), &mut encoded_vector);
+            let codes = &encoded_vector[std::mem::size_of::<f32>()..];
             let vector_offset = match vector_parameters.distance_type {
-                DistanceType::Dot => {
-                    let elements_sum = encoded_vector.iter().map(|&x| f32::from(x)).sum::<f32>();
-                    elements_sum * alpha * offset
-                }
+                DistanceType::Dot => metadata.offset_dot(codes),
                 DistanceType::L1 => 0.0,
                 DistanceType::L2 => {
-                    let elements_sqr_sum = encoded_vector
+                    let elements_sqr_sum = codes
                         .iter()
                         .map(|&x| f32::from(x) * f32::from(x))
                         .sum::<f32>();
@@ -256,6 +338,10 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
                 score as f32
             }
         };
+        // Dot and L2 score the dot product of the codes: add the clamped excess.
+        let score = query.clamped.iter().fold(score, |score, &(i, excess)| {
+            score + excess * f32::from(unsafe { *v_ptr.add(i) })
+        });
         self.metadata
             .postprocess_score(score, query.offset, vector_offset)
     }
@@ -288,11 +374,35 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         self.encoded_vectors.get_vector_data(i as usize, size)
     }
 
-    fn find_alpha_offset_size_dim<'a>(
-        orig_data: impl Iterator<Item = impl AsRef<[f32]> + 'a> + Clone,
-    ) -> (f32, f32) {
-        let (min, max) = find_min_max_from_iter(orig_data);
-        Self::alpha_offset_from_min_max(min, max)
+    /// The step shared by every dimension, fitting the widest in 127 codes, and the
+    /// offset of each dimension, centering it on code 63: a constant dimension then
+    /// decodes exactly, with no bias shared by the block.
+    fn alpha_offsets_per_dim<'a>(
+        data: impl Iterator<Item = impl AsRef<[f32]> + 'a>,
+        dim: usize,
+    ) -> (f32, Vec<f32>) {
+        let mut min = vec![f32::MAX; dim];
+        let mut max = vec![f32::MIN; dim];
+        for vector in data {
+            for ((&value, min), max) in vector.as_ref().iter().zip(&mut min).zip(&mut max) {
+                *min = min.min(value);
+                *max = max.max(value);
+            }
+        }
+        let width = min
+            .iter()
+            .zip(&max)
+            .map(|(min, max)| max - min)
+            .fold(0.0, f32::max);
+        // All dimensions constant: widen to 1, as `alpha_offset_from_min_max`.
+        let width = if width > 0.0 { width } else { 1.0 };
+        let alpha = width / 127.0;
+        let offsets = min
+            .iter()
+            .zip(&max)
+            .map(|(min, max)| (min + max) / 2.0 - 63.0 * alpha)
+            .collect();
+        (alpha, offsets)
     }
 
     fn alpha_offset_from_min_max(min: f32, max: f32) -> (f32, f32) {
@@ -309,11 +419,6 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         (alpha, offset)
     }
 
-    fn f32_to_u8(i: f32, alpha: f32, offset: f32) -> u8 {
-        let i = (i - offset) / alpha;
-        i.clamp(0.0, 127.0) as u8
-    }
-
     #[inline]
     fn get_vec_ptr(&self, i: u32) -> (f32, *const u8) {
         unsafe {
@@ -327,7 +432,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get_quantized_vector(&self, i: u32) -> (f32, &[u8]) {
         let (offset, v_ptr) = self.get_vec_ptr(i);
         let vector_data_size = self.metadata.actual_dim;
@@ -341,23 +446,8 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         actual_dim + std::mem::size_of::<f32>()
     }
 
-    #[allow(dead_code)]
-    pub fn get_multiplier(&self) -> f32 {
-        self.metadata.multiplier
-    }
-
-    #[allow(dead_code)]
-    pub fn get_diff(&self) -> f32 {
-        self.metadata.get_shift()
-    }
-
     pub fn get_actual_dim(vector_parameters: &VectorParameters) -> usize {
         vector_parameters.dim + (ALIGNMENT - vector_parameters.dim % ALIGNMENT) % ALIGNMENT
-    }
-
-    #[allow(dead_code)]
-    pub fn vectors_count(&self) -> usize {
-        self.metadata.vector_parameters.count
     }
 }
 
@@ -374,7 +464,7 @@ impl<TStorage: EncodedStorage> EncodedVectors<EncodedQueryU8> for EncodedVectors
 
     fn load(data: &[u8], meta: &[u8], vector_parameters: &VectorParameters) -> Result<Self> {
         let contents = std::str::from_utf8(meta)?;
-        let metadata: Metadata = serde_json::from_str(contents)?;
+        let metadata = serde_json::from_str::<Metadata>(contents)?.after_load()?;
         let quantized_vector_size = Self::get_quantized_vector_size(vector_parameters);
         let encoded_vectors =
             TStorage::from_slice(data, quantized_vector_size, vector_parameters.count)?;
@@ -391,46 +481,45 @@ impl<TStorage: EncodedStorage> EncodedVectors<EncodedQueryU8> for EncodedVectors
     }
 
     fn encode_query(&self, query: &[f32]) -> EncodedQueryU8 {
-        let dim = query.len();
-        let mut query: Vec<_> = query
-            .iter()
-            .map(|&v| Self::f32_to_u8(v, self.metadata.alpha, self.metadata.offset))
-            .collect();
-        if dim % ALIGNMENT != 0 {
-            for _ in 0..(ALIGNMENT - dim % ALIGNMENT) {
-                let placeholder = match self.metadata.vector_parameters.distance_type {
-                    DistanceType::Dot => 0.0,
-                    DistanceType::L1 | DistanceType::L2 => self.metadata.offset,
-                };
-                let encoded =
-                    Self::f32_to_u8(placeholder, self.metadata.alpha, self.metadata.offset);
-                query.push(encoded);
-            }
+        let metadata = &self.metadata;
+        let mut encoded_query = Vec::with_capacity(metadata.actual_dim);
+        metadata.encode_into(query, &mut encoded_query);
+        // A query value beyond the codes is clamped; its excess is added back so the
+        // score is exact there. A query far from a block often is beyond its codes.
+        let mut clamped = metadata.clamped(query, &encoded_query);
+        let mut codes: Vec<f32> = encoded_query.iter().map(|&code| f32::from(code)).collect();
+        for &(i, excess) in &clamped {
+            codes[i] += excess;
         }
-        let offset = match self.metadata.vector_parameters.distance_type {
+        let alpha = metadata.alpha;
+        let offset = match metadata.vector_parameters.distance_type {
             DistanceType::Dot => {
-                query.iter().map(|&x| f32::from(x)).sum::<f32>()
-                    * self.metadata.alpha
-                    * self.metadata.offset
+                codes
+                    .iter()
+                    .zip(&metadata.offsets)
+                    .map(|(c, o)| c * o)
+                    .sum::<f32>()
+                    * alpha
             }
             DistanceType::L1 => 0.0,
-            DistanceType::L2 => {
-                query
-                    .iter()
-                    .map(|&x| f32::from(x) * f32::from(x))
-                    .sum::<f32>()
-                    * self.metadata.alpha
-                    * self.metadata.alpha
-            }
+            DistanceType::L2 => codes.iter().map(|c| c * c).sum::<f32>() * alpha * alpha,
         };
-        let offset = if self.metadata.vector_parameters.invert {
+        let mut offset = if metadata.vector_parameters.invert {
             -offset
         } else {
             offset
         };
+        // In L1, a clamped code is at the end of the codes: the excess adds to the
+        // distance of every vector.
+        if metadata.vector_parameters.distance_type == DistanceType::L1 {
+            let excess = clamped.iter().map(|(_, excess)| excess.abs()).sum::<f32>();
+            offset += metadata.multiplier * excess;
+            clamped.clear();
+        }
         EncodedQueryU8 {
             offset,
-            encoded_query: query,
+            encoded_query,
+            clamped,
         }
     }
 
@@ -450,6 +539,19 @@ impl<TStorage: EncodedStorage> EncodedVectors<EncodedQueryU8> for EncodedVectors
         self.metadata
             .postprocess_internal_score(score as f32, query_offset, vector_offset)
     }
+}
+
+/// The code of `i`, rounded: values decode to the middle of their step, so the
+/// error averages 0 and is at most `alpha / 2`. Floored codes biased Dot scores.
+fn f32_to_u8(i: f32, alpha: f32, offset: f32) -> u8 {
+    let i = (i - offset) / alpha;
+    i.round().clamp(0.0, 127.0) as u8
+}
+
+/// The code of `i`, floored, as in metadata written before `offsets`.
+fn f32_to_u8_floored(i: f32, alpha: f32, offset: f32) -> u8 {
+    let i = (i - offset) / alpha;
+    i.clamp(0.0, 127.0) as u8
 }
 
 /// Largest `actual_dim` for the VNNI kernels: up to it, a dot product of codes
@@ -860,9 +962,6 @@ mod tests {
         let null_row = 7;
         data[null_row * dim..(null_row + 1) * dim].fill(0.0);
         let keep: Vec<bool> = (0..count).map(|row| row != null_row).collect();
-        let query: Vec<f32> = (0..dim)
-            .map(|i| 0.5 + (i * 53 % 101) as f32 / 100.0)
-            .collect();
         let params = VectorParameters {
             dim,
             count,
@@ -887,39 +986,29 @@ mod tests {
             &AtomicBool::new(false),
         )?;
 
-        // The range of the real vectors, not one stretched down to the placeholder.
+        // The ranges of the real vectors, not ones stretched down to the placeholder.
         assert!(
-            (kept.metadata.offset - 0.5).abs() < 0.02,
-            "{}",
-            kept.metadata.offset
-        );
-        assert!(all.metadata.offset.abs() < 0.02, "{}", all.metadata.offset);
-        assert!(kept.metadata.alpha < all.metadata.alpha);
-
-        // Hence the real vectors are scored more precisely.
-        let exact = |vector: &[f32]| -> f32 {
-            vector
-                .iter()
-                .zip(&query)
-                .map(|(a, b)| (a - b) * (a - b))
-                .sum()
-        };
-        let error = |encoded: &EncodedVectorsU8<Vec<u8>>| -> f32 {
-            let encoded_query = encoded.encode_query(&query);
-            data.chunks(dim)
-                .enumerate()
-                .filter(|(row, _)| *row != null_row)
-                .map(|(row, vector)| {
-                    (-encoded.score_point(&encoded_query, row as u32) - exact(vector)).abs()
-                })
-                .sum()
-        };
-        assert!(
-            error(&kept) < error(&all),
+            kept.metadata.alpha < all.metadata.alpha,
             "{} vs {}",
-            error(&kept),
-            error(&all)
+            kept.metadata.alpha,
+            all.metadata.alpha
         );
+
+        // Hence a finer step: every real value decodes within half of it.
+        let alpha = kept.metadata.alpha;
+        for (row, vector) in data.chunks(dim).enumerate() {
+            if row == null_row {
+                continue;
+            }
+            let (_, codes) = kept.get_quantized_vector(row as u32);
+            for ((&value, &code), &offset) in vector.iter().zip(codes).zip(&kept.metadata.offsets) {
+                let decoded = alpha * f32::from(code) + offset;
+                assert!(
+                    (decoded - value).abs() <= alpha / 2.0 + 1e-6,
+                    "row {row}: {value} decodes to {decoded}"
+                );
+            }
+        }
 
         // No real vector: no score matters, and the zero range must not fail.
         let none = EncodedVectorsU8::encode(
@@ -930,7 +1019,253 @@ mod tests {
             None,
             &AtomicBool::new(false),
         )?;
-        assert_eq!((none.metadata.alpha, none.metadata.offset), (0.0, 0.0));
+        assert_eq!(none.metadata.alpha, 0.0);
+        assert!(none.metadata.offsets.iter().all(|&offset| offset == 0.0));
+        Ok(())
+    }
+
+    /// Dimensions over same-width intervals at different places share the step of one
+    /// interval, not of their union, and scores stay within its error.
+    #[test]
+    fn test_per_dimension_offsets() -> Result<()> {
+        // Dimension `i` in `[i, i + 1]`, and 20 dimensions are padded to 32.
+        let (dim, count) = (20, 50);
+        let data: Vec<f32> = (0..dim * count)
+            .map(|i| (i % dim) as f32 + (i * 37 % 101) as f32 / 100.0)
+            .collect();
+        // Between two vectors, so within the interval of every dimension.
+        let query: Vec<f32> = data[..dim]
+            .iter()
+            .zip(&data[dim..2 * dim])
+            .map(|(a, b)| (a + b) / 2.0)
+            .collect();
+        for (distance_type, invert) in [
+            (DistanceType::Dot, false),
+            (DistanceType::L1, true),
+            (DistanceType::L2, true),
+        ] {
+            let params = VectorParameters {
+                dim,
+                count,
+                distance_type,
+                invert,
+            };
+            let vectors = EncodedVectorsU8::encode(
+                data.chunks(dim),
+                std::iter::repeat_n(true, count),
+                Vec::new(),
+                &params,
+                None,
+                &AtomicBool::new(false),
+            )?;
+            let alpha = vectors.metadata.alpha;
+            assert!(alpha <= 1.0 / 127.0 + 1e-6, "{alpha}");
+            assert!(vectors.metadata.offsets[dim..].iter().all(|&o| o == 0.0));
+
+            // Rounded codes: query and vector values are each off by at most `alpha / 2`.
+            let encoded_query = vectors.encode_query(&query);
+            for (row, vector) in data.chunks(dim).enumerate() {
+                let pairs = || query.iter().zip(vector);
+                let (exact, bound) = match distance_type {
+                    DistanceType::Dot => (
+                        pairs().map(|(q, v)| q * v).sum::<f32>(),
+                        pairs().map(|(q, v)| (q + v + alpha) * alpha).sum::<f32>(),
+                    ),
+                    DistanceType::L1 => (
+                        -pairs().map(|(q, v)| (q - v).abs()).sum::<f32>(),
+                        2.0 * alpha * dim as f32,
+                    ),
+                    DistanceType::L2 => (
+                        -pairs().map(|(q, v)| (q - v) * (q - v)).sum::<f32>(),
+                        pairs()
+                            .map(|(q, v)| (4.0 * (q - v).abs() + 4.0 * alpha) * alpha)
+                            .sum::<f32>(),
+                    ),
+                };
+                let score = vectors.score_point(&encoded_query, row as u32);
+                assert!(
+                    (score - exact).abs() <= bound + 1e-3,
+                    "{distance_type:?} row {row}: {score} vs {exact}, bound {bound}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A query beyond the codes of some dimensions, as one far from a block, scores as
+    /// its exact values there, not as the clamped ones.
+    #[test]
+    fn test_query_beyond_codes() -> Result<()> {
+        // Dimension 0 in `[2, 3]`, the others constant: the codes span `[2, 3]` and
+        // `[-0.5, 0.5]`. The query is beyond them in dimensions 0 and 1.
+        let (dim, count) = (4, 2);
+        let data = [2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0];
+        let query = [-1.0, 1.0, 0.0, 0.0];
+        for (distance_type, invert, exact) in [
+            (DistanceType::Dot, false, [-2.0, -3.0]),
+            (DistanceType::L1, true, [-4.0, -5.0]),
+            (DistanceType::L2, true, [-10.0, -17.0]),
+        ] {
+            let params = VectorParameters {
+                dim,
+                count,
+                distance_type,
+                invert,
+            };
+            let vectors = EncodedVectorsU8::encode(
+                data.chunks(dim),
+                std::iter::repeat_n(true, count),
+                Vec::new(),
+                &params,
+                None,
+                &AtomicBool::new(false),
+            )?;
+            let encoded_query = vectors.encode_query(&query);
+            for (row, exact) in exact.into_iter().enumerate() {
+                let score = vectors.score_point(&encoded_query, row as u32);
+                assert!(
+                    (score - exact).abs() < 0.05,
+                    "{distance_type:?} row {row}: {score} vs {exact}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Rounded codes decode to the middle of their step; floored ones biased the Dot
+    /// scores of normalized vectors with a shared mean by about 8 times their spread.
+    #[test]
+    fn test_dot_scores_have_no_rounding_bias() -> Result<()> {
+        use rand::Rng as _;
+        use rand::SeedableRng as _;
+
+        let (dim, count) = (128, 500);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let mean: Vec<f32> = (0..dim).map(|_| rng.gen_range(0.0..0.1)).collect();
+        let mut vector = || {
+            let v: Vec<f32> = mean.iter().map(|m| m + rng.gen_range(-1.0..1.0)).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / norm).collect::<Vec<f32>>()
+        };
+        let data: Vec<f32> = (0..count).flat_map(|_| vector()).collect();
+        let queries: Vec<Vec<f32>> = (0..200).map(|_| vector()).collect();
+        let params = VectorParameters {
+            dim,
+            count,
+            distance_type: DistanceType::Dot,
+            invert: false,
+        };
+        let encoded = EncodedVectorsU8::encode(
+            data.chunks(dim),
+            std::iter::repeat_n(true, count),
+            Vec::new(),
+            &params,
+            None,
+            &AtomicBool::new(false),
+        )?;
+        let mut errors = Vec::new();
+        for query in &queries {
+            let encoded_query = encoded.encode_query(query);
+            for (row, vector) in data.chunks(dim).enumerate() {
+                let exact = query.iter().zip(vector).map(|(x, y)| x * y).sum::<f32>();
+                errors.push(encoded.score_point(&encoded_query, row as u32) - exact);
+            }
+        }
+        let bias = errors.iter().sum::<f32>() / errors.len() as f32;
+        let spread = (errors.iter().map(|e| (e - bias) * (e - bias)).sum::<f32>()
+            / errors.len() as f32)
+            .sqrt();
+        assert!(bias.abs() < 0.1 * spread, "bias {bias}, spread {spread}");
+        Ok(())
+    }
+
+    /// Metadata with one shared `offset` still loads and encodes queries as before.
+    /// Metadata with `offsets` has no `offset`, so older binaries fail to load it.
+    #[test]
+    fn test_load_shared_offset_metadata() -> Result<()> {
+        let (dim, count) = (20, 50);
+        let data: Vec<f32> = (0..dim * count)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        let query: Vec<f32> = (0..dim).map(|i| (i as f32 - 10.0) / 7.0).collect();
+        for (distance_type, invert) in [
+            (DistanceType::Dot, false),
+            (DistanceType::L1, true),
+            (DistanceType::L2, true),
+        ] {
+            let params = VectorParameters {
+                dim,
+                count,
+                distance_type,
+                invert,
+            };
+            let vectors = EncodedVectorsU8::encode(
+                data.chunks(dim),
+                std::iter::repeat_n(true, count),
+                Vec::new(),
+                &params,
+                None,
+                &AtomicBool::new(false),
+            )?;
+            let meta = vectors.build_meta()?;
+
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            struct SharedOffsetMetadata {
+                alpha: f32,
+                offset: f32,
+                multiplier: f32,
+            }
+            assert!(serde_json::from_slice::<SharedOffsetMetadata>(&meta).is_err());
+
+            // The same codes with every offset equal, written as one `offset`.
+            let (actual_dim, alpha, offset) = (
+                vectors.metadata.actual_dim,
+                vectors.metadata.alpha,
+                0.25_f32,
+            );
+            let mut json = serde_json::to_value(&vectors.metadata)?;
+            let object = json.as_object_mut().unwrap();
+            object.remove("offsets");
+            object.insert("offset".to_string(), offset.into());
+            let old = EncodedVectorsU8::<Vec<u8>>::load(
+                &vectors.build_data()?,
+                &serde_json::to_vec(&json)?,
+                &params,
+            )?;
+            assert_eq!(old.metadata.offsets, vec![offset; actual_dim]);
+
+            // Query codes before `offsets`: floored, as the codes. The offset takes the
+            // query values beyond the codes exactly, not the padding.
+            let placeholder = match distance_type {
+                DistanceType::Dot => 0.0,
+                DistanceType::L1 | DistanceType::L2 => offset,
+            };
+            let values = || {
+                query
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat_n(placeholder, actual_dim - dim))
+            };
+            let codes: Vec<u8> = values()
+                .map(|value| f32_to_u8_floored(value, alpha, offset))
+                .collect();
+            let encoded_query = old.encode_query(&query);
+            assert_eq!(encoded_query.encoded_query, codes);
+            if distance_type == DistanceType::Dot {
+                let shift = actual_dim as f32 * offset * offset;
+                let real_codes = values().zip(&codes).enumerate().map(|(i, (value, &code))| {
+                    let exact = (value - offset) / alpha;
+                    match i >= dim || (0.0..=127.0).contains(&exact) {
+                        true => f32::from(code),
+                        false => exact,
+                    }
+                });
+                let query_offset = real_codes.sum::<f32>() * alpha * offset;
+                assert!((old.metadata.get_shift() - shift).abs() < 1e-4);
+                assert!((encoded_query.offset - query_offset).abs() < 1e-4);
+            }
+        }
         Ok(())
     }
 
@@ -960,20 +1295,41 @@ mod tests {
         )?;
         assert!(encoded.metadata.alpha > 0.0, "{}", encoded.metadata.alpha);
 
-        // The constant itself is exact, a query at another value is at a distance.
+        // The constant is exact; a query elsewhere is at a distance. Query and vector
+        // codes are each off by at most `alpha / 2`, so at most `alpha` a dimension.
         let same = encoded.encode_query(&[0.5; 4]);
         assert!(encoded.score_point(&same, 0).abs() < 1e-6);
         let other = encoded.encode_query(&[0.9; 4]);
         let distance = -encoded.score_point(&other, 0);
-        assert!((distance - 4.0 * 0.4 * 0.4).abs() < 0.02, "{distance}");
-
-        // A query beyond the widened range is clamped, and still at a distance.
-        let far = encoded.encode_query(&[5.0; 4]);
+        let alpha = encoded.metadata.alpha;
+        let bound = 4.0 * (2.0 * 0.4 + alpha) * alpha + 1e-4;
         assert!(
-            -encoded.score_point(&far, 0) > 0.9,
-            "{}",
-            encoded.score_point(&far, 0)
+            (distance - 4.0 * 0.4 * 0.4).abs() <= bound,
+            "{distance}, bound {bound}"
         );
+
+        // A query beyond the widened range scores exactly.
+        let far = encoded.encode_query(&[5.0; 4]);
+        let distance = -encoded.score_point(&far, 0);
+        assert!((distance - 4.0 * 4.5 * 4.5).abs() < 1e-2, "{distance}");
+
+        // The constant decodes exactly: with Dot, a query beyond the codes scores
+        // its exact product, where code 63.5 rounded to 64 added `alpha / 2` a value.
+        let params = VectorParameters {
+            distance_type: DistanceType::Dot,
+            invert: false,
+            ..params
+        };
+        let encoded = EncodedVectorsU8::encode(
+            data.chunks(dim),
+            keep.iter().copied(),
+            Vec::new(),
+            &params,
+            None,
+            &AtomicBool::new(false),
+        )?;
+        let score = encoded.score_point(&encoded.encode_query(&[3.0; 4]), 0);
+        assert!((score - 4.0 * 3.0 * 0.5).abs() < 1e-3, "{score}");
         Ok(())
     }
 

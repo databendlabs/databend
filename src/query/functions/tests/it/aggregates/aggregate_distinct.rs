@@ -123,6 +123,9 @@ fn run_aggregate_distinct_cases(file: &mut impl Write, simulator: impl Aggregati
         "stddev",
         "stddev_pop",
         "stddev_samp",
+        "var_pop",
+        "var_samp",
+        "variance",
         "skewness",
         "kurtosis",
         "histogram",
@@ -206,10 +209,6 @@ fn run_aggregate_distinct_cases(file: &mut impl Write, simulator: impl Aggregati
     for name in [
         "covar_pop",
         "covar_samp",
-        "var_pop",
-        "var_samp",
-        "variance_pop",
-        "variance_samp",
         "quantile_tdigest_weighted",
         "median_tdigest_weighted",
     ] {
@@ -282,6 +281,9 @@ fn test_semantic_distinct_resolves_visible_target_name() -> Result<()> {
         ("stddev", "stddev_distinct"),
         ("stddev_pop", "stddev_pop_distinct"),
         ("stddev_samp", "stddev_samp_distinct"),
+        ("var_pop", "var_pop_distinct"),
+        ("var_samp", "var_samp_distinct"),
+        ("variance", "variance_distinct"),
         ("skewness", "skewness_distinct"),
         ("kurtosis", "kurtosis_distinct"),
         ("histogram", "histogram_distinct"),
@@ -668,10 +670,6 @@ fn test_multi_arg_distinct_merge_and_replay() -> Result<()> {
     for base in [
         "covar_pop",
         "covar_samp",
-        "var_pop",
-        "var_samp",
-        "variance_pop",
-        "variance_samp",
         "quantile_tdigest_weighted",
         "median_tdigest_weighted",
     ] {

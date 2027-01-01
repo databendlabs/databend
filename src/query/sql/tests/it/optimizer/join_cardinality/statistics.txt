@@ -35,8 +35,6 @@ right rows     : 3
 input stat    : right.k min=1, max=2, ndv=Some(2), null=1
 join          : RIGHT MARK cardinality=4.000
 stat          : l.k (#0) min=1, max=3, ndv=3.000, null=1.000, histogram=none
-stat          : r.k (#1) min=1, max=2, ndv=0.400, null=0.200, histogram=none
-stat          : 1 (#2) min=1, max=1, ndv=1.000, null=0.000, histogram=none
 
 === intersect_all_null_key_uses_null_safe_equality ===
 description: INTERSECT supplies a real null-safe equality key, so an all-NULL left input is matched by NULL rows on the right.
@@ -49,7 +47,6 @@ right rows     : 10
 input stat    : right.k min=1, max=3, ndv=Some(3), null=2
 join          : RIGHT SEMI cardinality=4.000
 stat          : l.k (#0) all_null=true, null=4.000, histogram=none
-stat          : r.k (#1) all_null=true, null=4.000, histogram=none
 
 === intersect_nullable_key_combines_value_and_null_matches ===
 description: A null-safe equality from INTERSECT combines ordinary value matches with NULL-to-NULL matches when estimating matched rows.
@@ -62,7 +59,6 @@ right rows     : 4
 input stat    : right.k min=1, max=1, ndv=Some(1), null=3
 join          : RIGHT SEMI cardinality=3.000
 stat          : l.k (#0) min=1, max=1, ndv=0.000, null=3.000, histogram=rows=0.000, ndv=0.000, buckets=[1..1:0.000/1.000]
-stat          : r.k (#1) min=1, max=1, ndv=1.000, null=3.000, histogram=none
 
 === intersect_null_only_match_drops_value_histogram ===
 description: When INTERSECT matches only NULL, the preserved key becomes AllNull and does not retain its input value histogram.
@@ -76,7 +72,6 @@ right rows     : 2
 input stat    : right.k min=2, max=2, ndv=Some(1), null=1
 join          : LEFT SEMI cardinality=1.000
 stat          : l.k (#0) all_null=true, null=1.000, histogram=none
-stat          : r.k (#1) all_null=true, null=1.000, histogram=none
 
 === intersect_multi_key_null_only_match_preserves_all_null ===
 description: A null-only match on one null-safe INTERSECT key keeps the shared key AllNull even when another key has ordinary value bounds.
@@ -90,8 +85,6 @@ input stat    : right.a all_null=true, ndv=Some(0), null=2
 input stat    : right.b min=1, max=1, ndv=Some(1), null=1
 join          : LEFT SEMI cardinality=1.000
 stat          : l.k (#0) all_null=true, null=1.000, histogram=none
-stat          : r.a (#1) all_null=true, null=1.000, histogram=none
-stat          : r.b (#2) min=1, max=1, ndv=1.000, null=1.000, histogram=none
 
 === intersect_missing_peer_statistics_uses_null_safe_fallback ===
 description: An incomplete null-safe equality keeps the preserved-side INTERSECT cardinality without inventing a matched value distribution.
@@ -188,7 +181,6 @@ input stat    : right.k min=1, max=5, ndv=Some(5), null=0
 join          : LEFT SEMI cardinality=5.000
 stat          : l.k (#0) min=1, max=5, ndv=5.000, null=0.000, histogram=rows=5.000, ndv=5.000, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000]
 stat          : l.payload (#1) min=1, max=10, ndv=5.000, null=0.000, histogram=none
-stat          : r.k (#2) min=1, max=5, ndv=5.000, null=0.000, histogram=none
 
 === inner_non_key_contraction ===
 description: A selective join reduces non-key NDV and NULL rows using matched input rows before join fanout, then drops the non-key histogram.
@@ -505,7 +497,6 @@ right rows     : 10
 input stat    : right.c min=5, max=5, ndv=Some(1), null=0
 join          : LEFT SEMI cardinality=100.000
 stat          : l.k (#0) min=1, max=100, ndv=100.000, null=0.000, histogram=none
-stat          : r.c (#1) min=5, max=5, ndv=1.000, null=0.000, histogram=none
 
 === right_semi_only_modeled_non_equi ===
 description: A non-equi RIGHT SEMI join estimates right rows matching at least one left peer instead of preserving the full right input.
@@ -517,7 +508,6 @@ right ddl      : CREATE TABLE r(c INT NOT NULL)
 right rows     : 10
 input stat    : right.c min=5, max=5, ndv=Some(1), null=0
 join          : RIGHT SEMI cardinality=10.000
-stat          : l.k (#0) min=1, max=100, ndv=10.000, null=0.000, histogram=none
 stat          : r.c (#1) min=5, max=5, ndv=1.000, null=0.000, histogram=none
 
 === left_anti_only_modeled_non_equi ===
@@ -531,7 +521,6 @@ right rows     : 10
 input stat    : right.c min=5, max=5, ndv=Some(1), null=0
 join          : LEFT ANTI cardinality=10.000
 stat          : l.k (#0) min=1, max=100, ndv=10.000, null=0.000, histogram=none
-stat          : r.c (#1) min=5, max=5, ndv=1.000, null=0.000, histogram=none
 
 === right_anti_only_modeled_non_equi ===
 description: A non-equi RIGHT ANTI join subtracts modeled right matches while retaining the conservative reserve for uncertain overlap.
@@ -543,7 +532,6 @@ right ddl      : CREATE TABLE r(c INT NOT NULL)
 right rows     : 10
 input stat    : right.c min=5, max=5, ndv=Some(1), null=0
 join          : RIGHT ANTI cardinality=1.000
-stat          : l.k (#0) min=1, max=100, ndv=1.000, null=0.000, histogram=none
 stat          : r.c (#1) min=5, max=5, ndv=0.651 (upper=1.000), null=0.000, histogram=none
 
 === asof_residual_uses_matched_pair_upper_bound ===
@@ -616,8 +604,6 @@ input stat    : right.k2 min=1, max=2, ndv=Some(2), null=0
 join          : LEFT SEMI cardinality=2.000
 stat          : l.k1 (#0) min=1, max=4, ndv=2.000, null=0.000, histogram=rows=2.000, ndv=2.000, buckets=[1..1:0.500/1.000, 2..2:0.500/1.000, 3..3:0.500/1.000, 4..4:0.500/1.000]
 stat          : l.k2 (#1) min=1, max=2, ndv=2.000, null=0.000, histogram=rows=2.000, ndv=2.000, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000]
-stat          : r.k1 (#2) min=1, max=4, ndv=2.000, null=0.000, histogram=none
-stat          : r.k2 (#3) min=1, max=2, ndv=2.000, null=0.000, histogram=none
 
 === left_anti_two_key_combined_histogram_uncertainty ===
 description: ANTI combines matched and confirmed rows from all equality conditions before applying its conservative overlap reserve.
@@ -635,8 +621,6 @@ input hist    : right.k1 present
 join          : LEFT ANTI cardinality=10.000
 stat          : l.k1 (#0) min=a, max=z, ndv=10.000, null=0.000, histogram=none
 stat          : l.k2 (#1) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : r.k1 (#2) min=a, max=z, ndv=10.000, null=0.000, histogram=none
-stat          : r.k2 (#3) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 
 === left_outer_nullable_key ===
 description: A left outer join excludes key NULLs from its inner estimate but preserves the outer-side NULL statistics.

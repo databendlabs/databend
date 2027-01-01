@@ -57,6 +57,8 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::QuerySpecificValues;
+use databend_common_management::RoleApi;
+use databend_common_meta_app::principal::OwnershipInfo;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::tenant::Tenant;
@@ -68,6 +70,7 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
+use databend_common_users::UserApiProvider;
 use databend_storages_common_session::ResolvedTempTables;
 use databend_storages_common_session::SessionState;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -79,6 +82,7 @@ use crate::clusters::Cluster;
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::access_log::ObjectDomain;
 use crate::interpreters::common::LineageOrigin;
+use crate::meta_service_error;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
@@ -86,8 +90,8 @@ use crate::servers::flight::v1::packets::NodePerfCounters;
 use crate::sessions::BuildInfoRef;
 use crate::sessions::Session;
 use crate::sessions::query_affect::QueryAffect;
+use crate::sessions::query_status::QueryStatus;
 use crate::sessions::runtime_filter_state::RuntimeFilterState;
-use crate::spillers;
 use crate::storages::Table;
 
 pub struct MemoryUpdater {
@@ -135,6 +139,8 @@ pub struct QueryContextShared {
     query_lineage: Arc<RwLock<Option<QueryLineage>>>,
     lineage_origin: Arc<RwLock<LineageOrigin>>,
     lineage_suppressed: AtomicBool,
+    /// Set for a replayed submission: planning must not run SQL of its own.
+    nested_execution_forbidden: AtomicBool,
     pending_lineage_logs: Arc<RwLock<Vec<String>>>,
     pub(super) audited_named_objects: Mutex<HashMap<ObjectDomain, HashSet<String>>>,
     /// The coordinator's role for audit attribution only, never for authorization.
@@ -153,11 +159,12 @@ pub struct QueryContextShared {
     pub(super) catalog_manager: Arc<CatalogManager>,
     pub(super) data_operator: DataOperator,
     executor: Arc<RwLock<Weak<QueryPipelineExecutor>>>,
-    /// Round-scoped retryable abort (e.g. `RECLUSTER_RANGE_BUCKET_OVERFLOW`)
+    /// Round-scoped retryable abort (e.g. `RECLUSTER_LINEAGE_FALLBACK`)
     /// delivered before `set_executor` attaches; never poisons `aborting`.
     pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
     /// Monotonic generation for isolating distributed exchange rounds under one query.
     exchange_generation: AtomicUsize,
+    pub(super) round_scoped_remote_errors: AtomicBool,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -179,7 +186,7 @@ pub struct QueryContextShared {
     pub(super) enable_sort_spill: Arc<AtomicBool>,
     pub(super) enable_auto_analyze: Arc<AtomicBool>,
     // Status info.
-    pub(super) status: Arc<RwLock<String>>,
+    pub(super) status: QueryStatus,
 
     // Client User-Agent
     pub(super) user_agent: Arc<RwLock<String>>,
@@ -196,7 +203,7 @@ pub struct QueryContextShared {
     pub(super) table_meta_timestamps: Arc<Mutex<HashMap<u64, TableMetaTimestamps>>>,
 
     pub(super) cluster_spill_progress: Arc<RwLock<HashMap<String, SpillProgress>>>,
-    pub(super) spilled_files: Arc<RwLock<HashMap<spillers::Location, spillers::Layout>>>,
+    pub(super) spilled_files: Arc<RwLock<HashSet<String>>>,
     pub(super) unload_callbacked: AtomicBool,
     pub(super) mem_stat: Arc<RwLock<Option<Arc<MemStat>>>>,
     pub(super) node_memory_usage: Arc<RwLock<HashMap<String, Arc<MemoryUpdater>>>>,
@@ -239,6 +246,10 @@ pub struct QueryContextShared {
     /// Cached full visibility checker (ignore_ownership=false, Object::All).
     /// Shared across all QueryContext instances within this query.
     pub(super) visibility_checker_cache: tokio::sync::OnceCell<Arc<GrantObjectVisibilityChecker>>,
+
+    /// All ownerships of the tenant, listed at most once in a query: the privilege check of a
+    /// statement and the visibility checker can both need them.
+    ownerships_cache: tokio::sync::OnceCell<Arc<Vec<OwnershipInfo>>>,
 
     /// Sequence visibility checker shared by the query: `nextval` asks for it per VALUES row
     /// and per block, and building it lists all sequence ownerships.
@@ -288,6 +299,7 @@ impl QueryContextShared {
             query_lineage: Arc::new(RwLock::new(None)),
             lineage_origin: Arc::new(RwLock::new(LineageOrigin::default())),
             lineage_suppressed: AtomicBool::new(false),
+            nested_execution_forbidden: AtomicBool::new(false),
             audited_named_objects: Mutex::default(),
             remote_audit_role: OnceLock::new(),
             pending_lineage_logs: Arc::new(RwLock::new(Vec::new())),
@@ -301,6 +313,7 @@ impl QueryContextShared {
             executor: Arc::new(RwLock::new(Weak::new())),
             pending_round_error: Arc::new(Mutex::new(None)),
             exchange_generation: AtomicUsize::new(0),
+            round_scoped_remote_errors: AtomicBool::new(false),
             stage_attachment: Arc::new(RwLock::new(None)),
             created_time,
             query_created_time,
@@ -313,7 +326,7 @@ impl QueryContextShared {
             num_fragmented_block_hint: Default::default(),
             enable_sort_spill: Arc::new(AtomicBool::new(true)),
             enable_auto_analyze: Arc::new(AtomicBool::new(false)),
-            status: Arc::new(RwLock::new("null".to_string())),
+            status: Default::default(),
             user_agent: Arc::new(RwLock::new("null".to_string())),
             join_spill_progress: Arc::new(Progress::create()),
             agg_spill_progress: Arc::new(Progress::create()),
@@ -347,6 +360,7 @@ impl QueryContextShared {
             recursive_cte_tables: Arc::new(RwLock::new(HashMap::new())),
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
+            ownerships_cache: Default::default(),
             sequence_visibility_checker_cache: Default::default(),
             row_fetch_semaphores: Default::default(),
             #[cfg(feature = "python-udf")]
@@ -539,6 +553,26 @@ impl QueryContextShared {
         self.session.get_current_tenant()
     }
 
+    /// All ownerships of the tenant, listed once in the query.
+    pub async fn list_ownerships(&self) -> Result<Arc<Vec<OwnershipInfo>>> {
+        self.ownerships_cache
+            .get_or_try_init(|| async {
+                let ownerships = UserApiProvider::instance()
+                    .role_api(&self.get_tenant())
+                    .list_ownerships()
+                    .await
+                    .map_err(meta_service_error)?;
+                Ok(Arc::new(ownerships.into_iter().map(|o| o.data).collect()))
+            })
+            .await
+            .cloned()
+    }
+
+    /// Whether the query has listed all ownerships of the tenant.
+    pub fn ownerships_listed(&self) -> bool {
+        self.ownerships_cache.initialized()
+    }
+
     pub fn get_settings(&self) -> Arc<Settings> {
         self.session.get_settings()
     }
@@ -707,7 +741,7 @@ impl QueryContextShared {
                             })?;
                         // Only the full source belongs in the ordinary table cache.
                         let database_id =
-                            db_id.map(|id| ((catalog.name(), source_database_name), id));
+                            db_id.map(|id| ((catalog.name(), source_database_name.clone()), id));
                         self.cache_resolved_table(meta_key, source, database_id)?
                     }
                 };
@@ -729,14 +763,7 @@ impl QueryContextShared {
             }
         };
 
-        let mut stream_info = stream.get_table_info().to_owned();
-        stream_info.meta.schema = source_table.schema();
-
-        Ok(StreamTable::create(
-            stream_info,
-            max_batch_size,
-            Some(source_table),
-        ))
+        Ok(stream.bind_source(source_table, source_database_name, max_batch_size))
     }
 
     pub fn evict_table_from_cache(&self, catalog: &str, database: &str, table: &str) -> Result<()> {
@@ -869,6 +896,15 @@ impl QueryContextShared {
         self.lineage_suppressed.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn forbid_nested_execution(&self) {
+        self.nested_execution_forbidden
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_nested_execution_forbidden(&self) -> bool {
+        self.nested_execution_forbidden.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {
         *self.pending_lineage_logs.write() = logs;
     }
@@ -952,8 +988,10 @@ impl QueryContextShared {
     }
 
     pub fn get_status_info(&self) -> String {
-        let status = self.status.read();
-        status.clone()
+        self.status.render(
+            self.scan_progress.get_values(),
+            self.write_progress.get_values(),
+        )
     }
 
     pub fn get_query_cache_metrics(&self) -> &DataCacheMetrics {
@@ -979,7 +1017,15 @@ impl QueryContextShared {
             self.add_query_profiles(&executor.fetch_profiling(false));
         }
 
-        self.query_profiles.read().values().cloned().collect()
+        self.query_profiles
+            .read()
+            .values()
+            .cloned()
+            .map(|mut p| {
+                p.annotate_variant_optimization_hint();
+                p
+            })
+            .collect()
     }
 
     pub fn add_query_profiles(&self, profiles: &HashMap<u32, PlanProfile>) {

@@ -195,24 +195,6 @@ impl<'a> Reader<'a> {
         Ok((result, bytes))
     }
 
-    /// Parameters used to compress the data.
-    #[allow(dead_code)]
-    pub fn parameters(&self) -> Parameters {
-        Parameters {
-            length: U64::new(self.len as u64),
-            base_bits: self.base_bits,
-            delta_bits: self.delta_bits,
-            chunk_len_log2: self.chunk_len_log2,
-        }
-    }
-
-    /// The number of values in the decompressed data.
-    #[inline]
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
     /// Get the value at the given index.
     #[inline]
     pub fn get(&self, index: usize) -> Option<u64> {

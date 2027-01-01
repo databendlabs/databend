@@ -1,0 +1,29 @@
+# The WHERE of SHOW ... WHERE is a condition of its own: an OR in it does not widen the
+# conditions SHOW adds, such as the database of SHOW TABLES.
+statement ok
+create or replace database show_where_or_a
+
+statement ok
+create or replace database show_where_or_b
+
+statement ok
+create table show_where_or_a.t_a(id int)
+
+statement ok
+create table show_where_or_b.t_b(id int)
+
+query T
+show tables from show_where_or_a where name = 'missing' or name like 't_%'
+----
+t_a
+
+query T
+show tables from show_where_or_a where 1 = 0 or 1 = 1
+----
+t_a
+
+statement ok
+drop database show_where_or_a
+
+statement ok
+drop database show_where_or_b

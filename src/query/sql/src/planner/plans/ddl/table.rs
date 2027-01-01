@@ -42,6 +42,7 @@ use databend_storages_common_table_meta::table::ClusterType;
 use crate::plans::IndexUserDictionary;
 use crate::plans::MaintenanceTarget;
 use crate::plans::Plan;
+use crate::plans::ScalarExpr;
 
 pub type TableOptions = BTreeMap<String, String>;
 
@@ -317,7 +318,8 @@ pub struct AddTableColumnPlan {
     pub field: TableField,
     pub comment: String,
     pub option: AddColumnOption,
-    pub is_deterministic: bool,
+    /// Bound default requiring evaluation or per-row materialization for existing rows.
+    pub bound_default: Option<ScalarExpr>,
     pub is_nextval: bool,
     pub is_autoincrement: bool,
 }

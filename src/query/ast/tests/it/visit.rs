@@ -40,9 +40,13 @@ fn test_visit2_collect_identifiers_and_break() {
     }
 
     impl Visitor for CollectOnce {
+        type Error = std::convert::Infallible;
         type Break = String;
 
-        fn visit_identifier(&mut self, ident: &Identifier) -> Result<VisitControl<String>, !> {
+        fn visit_identifier(
+            &mut self,
+            ident: &Identifier,
+        ) -> Result<VisitControl<String>, Self::Error> {
             self.idents.push(ident.name.clone());
             if ident.name.eq_ignore_ascii_case("t2") {
                 return Ok(VisitControl::Break(ident.name.clone()));
@@ -69,12 +73,18 @@ fn test_visit2_skip_children_for_map_accessor() {
     }
 
     impl Visitor for SkipMapAccess {
-        fn visit_map_accessor(&mut self, accessor: &MapAccessor) -> Result<VisitControl, !> {
+        type Error = std::convert::Infallible;
+        type Break = ();
+
+        fn visit_map_accessor(
+            &mut self,
+            accessor: &MapAccessor,
+        ) -> Result<VisitControl, Self::Error> {
             self.visited.push(format!("map:{accessor:?}"));
             Ok(VisitControl::SkipChildren)
         }
 
-        fn visit_identifier(&mut self, ident: &Identifier) -> Result<VisitControl, !> {
+        fn visit_identifier(&mut self, ident: &Identifier) -> Result<VisitControl, Self::Error> {
             self.visited.push(ident.name.clone());
             Ok(VisitControl::Continue)
         }
@@ -100,6 +110,7 @@ fn test_visit2_mut_rewrite_and_error() {
 
     impl VisitorMut for Rewriter {
         type Error = String;
+        type Break = ();
 
         fn visit_function_call(&mut self, call: &mut FunctionCall) -> Result<VisitControl, String> {
             self.seen_calls += 1;
@@ -143,6 +154,7 @@ fn test_visit2_mut_rewrite_insert_and_replace_source_queries() {
 
     impl VisitorMut for RenameIdents {
         type Error = String;
+        type Break = ();
 
         fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl, String> {
             match ident.name.as_str() {
@@ -179,6 +191,7 @@ fn test_visit2_mut_rewrite_temporal_clause_identifiers_and_exprs() {
 
     impl VisitorMut for RenameIdents {
         type Error = String;
+        type Break = ();
 
         fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl, String> {
             match ident.name.as_str() {
@@ -210,6 +223,7 @@ fn test_visit2_mut_rewrite_window_frame_bounds() {
 
     impl VisitorMut for RenameIdents {
         type Error = String;
+        type Break = ();
 
         fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl, String> {
             match ident.name.as_str() {
@@ -241,7 +255,10 @@ fn test_visit2_read_group_by_variants() {
     }
 
     impl Visitor for CollectIdents {
-        fn visit_identifier(&mut self, ident: &Identifier) -> Result<VisitControl, !> {
+        type Error = std::convert::Infallible;
+        type Break = ();
+
+        fn visit_identifier(&mut self, ident: &Identifier) -> Result<VisitControl, Self::Error> {
             self.idents.push(ident.name.clone());
             Ok(VisitControl::Continue)
         }
@@ -267,6 +284,7 @@ fn test_visit2_mut_rewrite_select_hint_literals() {
 
     impl VisitorMut for RewriteHintLiteral {
         type Error = String;
+        type Break = ();
 
         fn visit_expr(
             &mut self,
@@ -300,6 +318,7 @@ fn test_visit2_mut_rewrite_unpivot_identifiers() {
 
     impl VisitorMut for RenameIdents {
         type Error = String;
+        type Break = ();
 
         fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl, String> {
             match ident.name.as_str() {
@@ -332,7 +351,10 @@ fn test_visit2_unset_workload_group_quotas_skips_quota_keys() {
     }
 
     impl Visitor for CollectIdents {
-        fn visit_identifier(&mut self, ident: &Identifier) -> Result<VisitControl, !> {
+        type Error = std::convert::Infallible;
+        type Break = ();
+
+        fn visit_identifier(&mut self, ident: &Identifier) -> Result<VisitControl, Self::Error> {
             self.idents.push(ident.name.clone());
             Ok(VisitControl::Continue)
         }
@@ -355,6 +377,7 @@ fn test_visit2_mut_rewrite_with_cte_aliases() {
 
     impl VisitorMut for RenameIdents {
         type Error = String;
+        type Break = ();
 
         fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl, String> {
             match ident.name.as_str() {
@@ -383,6 +406,7 @@ fn test_visit2_mut_rewrite_create_table_components() {
 
     impl VisitorMut for RenameIdents {
         type Error = String;
+        type Break = ();
 
         fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl, String> {
             match ident.name.as_str() {
@@ -416,6 +440,7 @@ fn test_visit2_mut_rewrite_alter_table_add_column_components() {
 
     impl VisitorMut for RenameIdents {
         type Error = String;
+        type Break = ();
 
         fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl, String> {
             match ident.name.as_str() {

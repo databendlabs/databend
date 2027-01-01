@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+use std::collections::VecDeque;
+
 use databend_common_ast::Span;
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
+use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::OrderByExpr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -25,6 +31,7 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::aggregates::AGGR_REGISTRY;
 use smallvec::smallvec;
 
+use super::AstPool;
 use super::CoreDisplayExprArg;
 use super::CoreDisplayExprArgs;
 use super::CoreExpr;
@@ -42,6 +49,8 @@ use super::literal::infer_literal_data_type;
 use super::scalar_fold::BoundScalar;
 use super::scalar_rewrite::binary_op_core_function;
 use super::scalar_rewrite::can_lower_binary_op;
+use super::string::LikePatternKind;
+use super::string::like_pattern_kind;
 use super::variant::json_op_core_function;
 use super::with_semantic_span;
 use crate::NameResolutionContext;
@@ -50,18 +59,40 @@ use crate::plans::ScalarExpr;
 use crate::plans::SubqueryComparisonOp;
 use crate::plans::SubqueryType;
 
+pub(super) fn is_script_var_ref(expr: &Expr) -> bool {
+    matches!(expr, Expr::ColumnRef {
+        column: ColumnRef {
+            database: None,
+            column: ColumnID::Name(ident),
+            ..
+        },
+        ..
+    } if ident.is_script_var_ref())
+}
+
 impl<'a> CoreExprArena<'a> {
-    pub(super) fn new(week_start: u64, name_resolution_ctx: &NameResolutionContext) -> Self {
-        Self::with_aggregate_function_registry(week_start, &AGGR_REGISTRY, name_resolution_ctx)
+    pub(super) fn new(
+        ast_pool: &'a AstPool,
+        week_start: u64,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Self {
+        Self::with_aggregate_function_registry(
+            ast_pool,
+            week_start,
+            &AGGR_REGISTRY,
+            name_resolution_ctx,
+        )
     }
 
     /// An arena for expressions that `adapter` type checks with
-    /// `name_resolution_ctx`.
+    /// `name_resolution_ctx`, in a statement whose pool is `ast_pool`.
     pub(crate) fn for_adapter<A: TypeCheckAdapter>(
+        ast_pool: &'a AstPool,
         adapter: &A,
         name_resolution_ctx: &NameResolutionContext,
     ) -> Result<Self> {
         Ok(Self::with_aggregate_function_registry(
+            ast_pool,
             adapter.function_context()?.week_start as u64,
             adapter.aggregate_function_registry(),
             name_resolution_ctx,
@@ -69,18 +100,30 @@ impl<'a> CoreExprArena<'a> {
     }
 
     pub(super) fn with_aggregate_function_registry(
+        ast_pool: &'a AstPool,
         week_start: u64,
         aggregate_function_registry: &'static AggregateRegistry,
         name_resolution_ctx: &NameResolutionContext,
     ) -> Self {
         Self {
+            ast_pool,
             nodes: Vec::new(),
+            name_envs: Vec::new(),
+            node_envs: HashMap::new(),
             week_start,
             reads_session_context: false,
             context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
+            script_var_ref_calls: Vec::new(),
+            script_var_values: HashMap::new(),
         }
+    }
+
+    /// The pool that the binders of the subqueries in the nodes move the ASTs
+    /// they build into.
+    pub(crate) fn ast_pool(&self) -> &'a AstPool {
+        self.ast_pool
     }
 
     #[recursive::recursive]
@@ -89,6 +132,7 @@ impl<'a> CoreExprArena<'a> {
             Expr::ColumnRef { span, column } => self.alloc(CoreExpr::ColumnRef {
                 span: *span,
                 column,
+                resolved: None,
             }),
             Expr::Literal { span, value } => self.literal(*span, value.clone()),
             Expr::IsNull {
@@ -484,6 +528,81 @@ impl<'a> CoreExprArena<'a> {
         Ok(self.call(span, func_name, args))
     }
 
+    /// Lower LIKE and bracket access calls on resolved script variable references
+    /// again as with a literal, as `:var` lowers. Unresolved ones are kept.
+    pub(super) fn lower_script_values(&mut self) {
+        let calls = std::mem::take(&mut self.script_var_ref_calls);
+        for call in calls {
+            let CoreExpr::Call {
+                span,
+                func_name,
+                args,
+            } = self.get(call)
+            else {
+                continue;
+            };
+            let (span, func_name) = (*span, *func_name);
+            let (base, key, escape) = match args.as_slice() {
+                [base, key] => (*base, *key, None),
+                [base, key, escape] => (*base, *key, Some(*escape)),
+                _ => continue,
+            };
+            let CoreExpr::Literal { value, .. } = self.get(key) else {
+                self.script_var_ref_calls.push(call);
+                continue;
+            };
+            let escape = match escape.map(|escape| self.get(escape)) {
+                None => None,
+                Some(CoreExpr::Literal {
+                    value: Scalar::String(escape),
+                    ..
+                }) => Some(escape.as_str()),
+                Some(_) => continue,
+            };
+            let lowered = match (func_name, value) {
+                ("like", Scalar::String(pattern)) => match like_pattern_kind(pattern, escape) {
+                    LikePatternKind::Other => continue,
+                    kind => self.like_pattern(span, kind, base, base),
+                },
+                ("get", Scalar::String(name)) => {
+                    let path = Literal::String(name.clone());
+                    self.access(span, base, path)
+                }
+                ("get", Scalar::Number(number)) => {
+                    let Some(index) = number
+                        .integer_to_i128()
+                        .and_then(|index| u64::try_from(index).ok())
+                    else {
+                        continue;
+                    };
+                    self.access(span, base, Literal::UInt64(index))
+                }
+                _ => continue,
+            };
+            self.nodes.swap(call.index, lowered.index);
+        }
+    }
+
+    /// `base[path]`, merged into `base` if it is an access too.
+    fn access(&mut self, span: Span, base: CoreExprId, path: Literal) -> CoreExprId {
+        let (expr_span, expr, mut paths) = match self.get(base) {
+            CoreExpr::MapAccess {
+                expr_span,
+                expr,
+                paths,
+                ..
+            } => (*expr_span, *expr, paths.clone()),
+            _ => (span, base, VecDeque::new()),
+        };
+        paths.push_back((span, path));
+        self.alloc(CoreExpr::MapAccess {
+            span,
+            expr_span,
+            expr,
+            paths,
+        })
+    }
+
     pub(super) fn call(
         &mut self,
         span: Span,
@@ -506,6 +625,10 @@ impl<'a> CoreExprArena<'a> {
     pub(super) fn get(&self, id: CoreExprId) -> &CoreExpr<'a> {
         &self.nodes[id.index]
     }
+
+    pub(super) fn get_mut(&mut self, id: CoreExprId) -> &mut CoreExpr<'a> {
+        &mut self.nodes[id.index]
+    }
 }
 
 impl<'a, A> TypeChecker<'a, A>
@@ -522,23 +645,10 @@ where A: TypeCheckAdapter
             .map(BoundScalar::into_pair)
     }
 
-    /// Shared entry for binding, including grouping-key input memoization.
-    /// Ordinary scalars carry facts from their children and cached input forms;
-    /// specialized producers derive facts from their bound result.
+    /// Shared entry for binding. Ordinary scalars carry facts from their
+    /// children; specialized producers derive facts from their bound result.
     #[recursive::recursive]
     pub(super) fn resolve_core_bound(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-    ) -> Result<BoundScalar> {
-        if let Some(position) = self.grouping_key_input_scope() {
-            return self.resolve_grouping_key_input_node(arena, id, position);
-        }
-        self.resolve_core_bound_node(arena, id)
-    }
-
-    /// Bind below the input memo boundary, still matching enclosing scopes.
-    pub(super) fn resolve_core_bound_node(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
@@ -565,21 +675,14 @@ where A: TypeCheckAdapter
                 if let Some(result) = self.try_resolve_call(arena, *span, func_name, args) {
                     return result.map(|pair| self.bind_derived_pair(pair));
                 }
-                let is_grouping = func_name.eq_ignore_ascii_case("grouping");
-                let bound_args = if is_grouping {
-                    self.resolve_grouping_arguments(arena, args)?
-                } else {
-                    args.iter()
-                        .map(|arg| self.resolve_core_bound(arena, *arg))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let result = self.resolve_call(*span, func_name, bound_args)?;
-                if !is_grouping {
-                    return Ok(result);
+                if func_name.eq_ignore_ascii_case("grouping") {
+                    return self.resolve_grouping(arena, *span, func_name, args);
                 }
-                let mut scalar = result.scalar;
-                self.rewrite_grouped_output(&mut scalar)?;
-                return Ok(self.bind_derived(scalar, result.data_type));
+                let bound_args = args
+                    .iter()
+                    .map(|arg| self.resolve_core_bound(arena, *arg))
+                    .collect::<Result<Vec<_>>>()?;
+                return self.resolve_call(*span, func_name, bound_args);
             }
             CoreExpr::ScalarFunction {
                 span,
@@ -601,8 +704,9 @@ where A: TypeCheckAdapter
                 target_type,
             } => {
                 // The pushdown binds the base of the access directly, which
-                // would skip matching the access itself to a grouping key.
-                if !self.matches_grouping_keys()
+                // would skip matching the access itself to a grouping key, and
+                // checking that the column it reads is grouped.
+                if !self.in_active_grouping_scope()
                     && let Some(result) = self.try_resolve_variant_cast_pushdown(
                         arena,
                         *span,
@@ -662,10 +766,9 @@ where A: TypeCheckAdapter
                 args,
             } => {
                 self.check_set_returning_function(*span)?;
-                let alias_first = self.bind_context.expr_context.prefer_resolve_alias();
                 let original_context = self
                     .bind_context
-                    .replace_expr_context(ExprContext::InSetReturningFunction { alias_first });
+                    .replace_expr_context(ExprContext::InSetReturningFunction);
                 let arguments_result = self.resolve_expr_args(arena, args);
                 self.bind_context.expr_context = original_context;
                 let (arguments, _) = arguments_result?;
@@ -695,7 +798,10 @@ where A: TypeCheckAdapter
                 )?;
                 Ok(Box::new((agg_func.into(), data_type)))
             }
-            CoreExpr::ColumnRef { span, column } => self.resolve_column_ref(*span, column),
+            CoreExpr::ColumnRef { span, column, .. } => self
+                .with_name_env(arena.name_env(id), |checker| {
+                    checker.resolve_column_ref(arena, id, *span, column)
+                }),
             CoreExpr::SpecialFunction { span, function } => function
                 .resolve(self, arena, *span)
                 .map_err(|err| with_semantic_span(err, *span)),
@@ -706,7 +812,9 @@ where A: TypeCheckAdapter
                 ast_args,
                 has_window,
                 filter,
-            } => self.resolve_udf_call(arena, *span, name, args, ast_args, *has_window, *filter),
+            } => self.with_name_env(arena.name_env(id), |checker| {
+                checker.resolve_udf_call(arena, *span, name, args, ast_args, *has_window, *filter)
+            }),
             CoreExpr::LambdaFunction {
                 span,
                 func_name,
@@ -721,9 +829,10 @@ where A: TypeCheckAdapter
                 lambda_params,
                 *lambda_expr,
             ),
-            CoreExpr::SearchFunction { span, function } => {
-                self.resolve_core_search_function(arena, *span, function)
-            }
+            CoreExpr::SearchFunction { span, function } => self
+                .with_name_env(arena.name_env(id), |checker| {
+                    checker.resolve_core_search_function(arena, *span, function)
+                }),
             CoreExpr::AsyncFunction { span, function } => self
                 .resolve_async_function(arena, *span, function)
                 .map_err(|err| with_semantic_span(err, *span)),
@@ -744,8 +853,15 @@ where A: TypeCheckAdapter
                     .map(|child_expr| self.resolve_core(arena, child_expr))
                     .transpose()?
                     .map(|resolved| *resolved);
-                self.resolve_subquery(*span, *typ, subquery, child_expr, compare_op.clone())
-                    .map_err(|err| with_semantic_span(err, *span))
+                self.resolve_subquery(
+                    arena.ast_pool(),
+                    *span,
+                    *typ,
+                    subquery,
+                    child_expr,
+                    compare_op.clone(),
+                )
+                .map_err(|err| with_semantic_span(err, *span))
             }
             CoreExpr::AggregateWindowFunction {
                 display_name,
@@ -856,13 +972,15 @@ mod tests {
     fn assert_sql_lowers_to(sql: &str, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         check(&arena, root);
     }
 
     fn assert_expr_lowers_to(expr: &Expr, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(expr).unwrap();
         check(&arena, root);
     }
@@ -870,7 +988,8 @@ mod tests {
     fn assert_sql_lower_error_contains(sql: &str, expected: &str) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let err = match arena.lower_ast_expr(&expr) {
             Ok(_) => panic!("expected lower to fail for `{sql}`"),
             Err(err) => err,

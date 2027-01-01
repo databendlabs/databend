@@ -402,16 +402,7 @@ setting binary_output_format to 'UTF-8-LOSSY'."
         out_buf: &mut Vec<u8>,
     ) {
         let v = unsafe { column.index_unchecked(row_index) };
-        let start = out_buf.len();
-        if serde_json::to_writer(&mut *out_buf, &RawJsonb::new(v)).is_err() {
-            // Match RawJsonb::to_string's fallback, discarding any partial output.
-            out_buf.truncate(start);
-            if v.is_empty() {
-                out_buf.extend_from_slice(b"null");
-            } else {
-                out_buf.extend_from_slice(String::from_utf8_lossy(v).as_bytes());
-            }
-        }
+        RawJsonb::new(v).write_string_to(out_buf);
     }
 
     fn write_geometry(

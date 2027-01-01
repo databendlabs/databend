@@ -32,7 +32,7 @@ use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::io::read::snapshot_history;
 use databend_common_storages_fuse::table_functions::SimpleTableFunc;
-use databend_common_storages_fuse::table_functions::check_shared_table_select;
+use databend_common_storages_fuse::table_functions::check_table_select;
 use databend_common_storages_fuse::table_functions::string_literal;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use futures::stream::StreamExt;
@@ -96,7 +96,7 @@ impl SimpleTableFunc for TableStatisticsFunc {
                 .get_table(&tenant_id, &self.args.database_name, table_name)
                 .await
             {
-                check_shared_table_select(
+                check_table_select(
                     ctx.as_ref(),
                     CATALOG_DEFAULT,
                     &self.args.database_name,
@@ -140,7 +140,7 @@ impl SimpleTableFunc for TableStatisticsFunc {
                         .get_table(&tenant_id, &self.args.database_name, &table_name)
                         .await
                     {
-                        if let Err(err) = check_shared_table_select(
+                        if let Err(err) = check_table_select(
                             ctx.as_ref(),
                             CATALOG_DEFAULT,
                             &self.args.database_name,
@@ -256,6 +256,11 @@ pub async fn get_fuse_table_snapshot(
 pub async fn get_fuse_table_statistics(
     table: Arc<dyn databend_common_catalog::table::Table>,
 ) -> Result<Option<String>> {
+    // A snapshot holds the schema and the statistics of every column of the source table, the
+    // ones the column list of an ATTACH table excludes included: such a table shows none.
+    if FuseTable::has_attached_column_list(&table.schema()) {
+        return Ok(None);
+    }
     // Try to convert to FuseTable
     if let Some(table_snapshot) = get_fuse_table_snapshot(table).await? {
         // Convert snapshot to JSON, but filter out segments field

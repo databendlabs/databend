@@ -17,8 +17,10 @@ CREATE TABLE sample_table
 );
 EOF
 
+aws_s3 cp "$TESTS_DATA_DIR"/csv/sample.csv s3://testbucket/03_0000_computed_column/sample.csv
+
 copy_from_test_csv=(
-  "copy into sample_table from 'fs://${TESTS_DATA_DIR}/csv/sample.csv' FILE_FORMAT = (field_delimiter = ',' record_delimiter = '\n' type = CSV) ON_ERROR = ABORT"
+  "copy into sample_table from 's3://testbucket/03_0000_computed_column/sample.csv' ${S3_CONNECTION} FILE_FORMAT = (field_delimiter = ',' record_delimiter = '\n' type = CSV) ON_ERROR = ABORT"
 )
 
 echo "---test csv field with computed columns"

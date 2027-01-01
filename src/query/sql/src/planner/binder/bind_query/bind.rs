@@ -31,6 +31,7 @@ use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::TableType;
 use databend_common_ast::ast::With;
+use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::VisitorMut;
@@ -62,6 +63,9 @@ struct CTERefCounter {
 }
 
 impl Visitor for CTERefCounter {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -212,34 +216,28 @@ impl Binder {
         let default_nulls_first = settings.get_nulls_first();
 
         for order in query.order_by.iter() {
-            match order.expr {
-                Expr::ColumnRef { .. } => {
-                    let scalar = scalar_binder.bind(&order.expr)?.0;
-                    match scalar {
-                        ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) => {
-                            let asc = order.asc.unwrap_or(true);
-                            let order_by_item = SortItem {
-                                index: column.index,
-                                asc,
-                                nulls_first: order
-                                    .nulls_first
-                                    .unwrap_or_else(|| default_nulls_first(asc)),
-                            };
-                            order_by_items.push(order_by_item);
-                        }
-                        _ => {
-                            return Err(ErrorCode::Internal("scalar should be BoundColumnRef")
-                                .set_span(order.expr.span()));
-                        }
-                    }
-                }
-                _ => {
-                    return Err(
-                        ErrorCode::SemanticError("can only order by column".to_string())
-                            .set_span(order.expr.span()),
-                    );
-                }
-            }
+            // A script variable reference may bind to a value, which is no column.
+            let column = match &order.expr {
+                Expr::ColumnRef { .. } => match scalar_binder.bind(&order.expr)?.0 {
+                    ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) => Some(column),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(column) = column else {
+                return Err(
+                    ErrorCode::SemanticError("can only order by column".to_string())
+                        .set_span(order.expr.span()),
+                );
+            };
+            let asc = order.asc.unwrap_or(true);
+            order_by_items.push(SortItem {
+                index: column.index,
+                asc,
+                nulls_first: order
+                    .nulls_first
+                    .unwrap_or_else(|| default_nulls_first(asc)),
+            });
         }
         let sort_plan = Sort {
             items: order_by_items,
@@ -340,8 +338,16 @@ impl Binder {
         let catalog = self.ctx.get_current_catalog();
         let create_table_stmt = CreateTableStmt {
             create_option: CreateOption::Create,
-            catalog: Some(Identifier::from_name(Span::None, catalog.clone())),
-            database: Some(Identifier::from_name(Span::None, database.clone())),
+            catalog: Some(self.name_resolution_ctx.resolved_identifier(
+                Span::None,
+                &catalog,
+                NamePosition::Ident,
+            )?),
+            database: Some(self.name_resolution_ctx.resolved_identifier(
+                Span::None,
+                &database,
+                NamePosition::Ident,
+            )?),
             table: table_identifier,
             source,
             engine: Some(engine),
@@ -390,10 +396,13 @@ pub struct TableNameReplacer {
 }
 
 impl VisitorMut for TableNameReplacer {
+    type Error = ErrorCode;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_reference: &mut TableReference,
-    ) -> std::result::Result<VisitControl, !> {
+    ) -> Result<VisitControl> {
         if let TableReference::Table {
             span, table, alias, ..
         } = table_reference
@@ -417,14 +426,22 @@ impl VisitorMut for TableNameReplacer {
                 }
                 table.table.name.clone_from(new_name);
                 // Temporary CTE tables live in the session namespace, not in the view.
-                table.catalog = Some(Identifier::from_name(*span, self.catalog.clone()));
-                table.database = Some(Identifier::from_name(*span, self.database.clone()));
+                table.catalog = Some(self.name_resolution_ctx.resolved_identifier(
+                    *span,
+                    &self.catalog,
+                    NamePosition::Ident,
+                )?);
+                table.database = Some(self.name_resolution_ctx.resolved_identifier(
+                    *span,
+                    &self.database,
+                    NamePosition::Ident,
+                )?);
             }
         }
         Ok(VisitControl::Continue)
     }
 
-    fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
+    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
         if let Expr::ColumnRef { column, .. } = expr
             && self.cte_resolution == CteResolution::IgnoreQualifier
             && let Some(table_identifier) = &mut column.table
@@ -433,7 +450,11 @@ impl VisitorMut for TableNameReplacer {
         {
             // The table reference now names the session temporary table, so a
             // database-qualified column must follow it there.
-            *database = Identifier::from_name(database.span, self.database.clone());
+            *database = self.name_resolution_ctx.resolved_identifier(
+                database.span,
+                &self.database,
+                NamePosition::ColumnQualifier,
+            )?;
         }
         Ok(VisitControl::Continue)
     }
@@ -523,7 +544,7 @@ mod tests {
                 NameResolutionContext::default(),
                 cte_resolution,
             );
-            let Ok(_) = query.walk_mut(&mut replacer);
+            query.walk_mut(&mut replacer).unwrap();
             assert_eq!(query.to_string(), expected);
         }
     }

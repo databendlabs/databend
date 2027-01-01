@@ -1,6 +1,6 @@
 # Databend Test Helper
 
-Python library for managing Databend processes during testing.
+Python utilities for starting, configuring, and stopping local `databend-meta` clusters in integration tests and benchmarks.
 
 ## Installation
 
@@ -11,29 +11,25 @@ pip install -e .
 ## Usage
 
 ```python
-from databend_test_helper import DatabendMeta, DatabendQuery
+from pathlib import Path
+from databend_test_helper import LocalMetaCluster, LocalMetaNode, MetaNodePorts, render_meta_config
 
-# Start meta service (uses default config)
-meta = DatabendMeta()
-meta.start()
+ports = MetaNodePorts(admin=28101, grpc=28102, raft=28103)
+config_text = render_meta_config(
+    node_id=1,
+    ports=ports,
+    raft_dir=Path("node-1/raft"),
+    log_dir=Path("node-1/logs"),
+)
+node = LocalMetaNode(
+    node_id=1,
+    meta_bin=Path("./target/debug/databend-meta"),
+    ports=ports,
+    config_path=Path("node-1/databend-meta.toml"),
+    config_text=config_text,
+    stdout_path=Path("node-1/stdout.log"),
+)
 
-# Start query service (uses default config)
-query = DatabendQuery()
-query.start()
-
-# Or use custom config
-meta = DatabendMeta(config_path="custom-meta.toml")
-query = DatabendQuery(config_path="custom-query.toml")
-
-# Stop services
-query.stop()
-meta.stop()
+with LocalMetaCluster([node], Path("./.databend")) as cluster:
+    print(cluster.grpc_address())
 ```
-
-## Configuration
-
-Default configs are included:
-- `databend_test_helper/configs/databend-meta.toml`
-- `databend_test_helper/configs/databend-query.toml`
-
-The library automatically parses config files to determine ports for health checking.

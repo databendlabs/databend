@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::VecDeque;
+
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TopKSorter;
+use databend_common_expression::types::Bitmap;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use parquet::arrow::arrow_reader::RowSelection;
 
+use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::parquet_reader::topk::ParquetTopK;
 use crate::parquet_reader::utils::BatchReadPlan;
@@ -81,16 +85,50 @@ pub fn evaluate_topk(
         return Ok(None);
     }
     let block = block.filter_with_bitmap(&filter)?;
-    let filter = bitmap_to_boolean_array(filter);
-    let sel = RowSelection::from_filters(&[filter]);
-    // Update row selection.
-    match selection.as_mut() {
-        Some(selection) => {
-            *selection = selection.and_then(&sel);
-        }
-        None => {
-            *selection = Some(sel);
-        }
-    }
+    narrow_selection(selection, filter);
     Ok(Some(block))
+}
+
+/// Keep the selected rows that pass `filter`, which has one bit per selected row.
+pub fn narrow_selection(selection: &mut Option<RowSelection>, filter: Bitmap) {
+    let filter = RowSelection::from_filters(&[bitmap_to_boolean_array(filter)]);
+    *selection = Some(match selection.take() {
+        Some(selection) => selection.and_then(&filter),
+        None => filter,
+    });
+}
+
+/// Decode the columns of `predicate` and evaluate it on the selected rows. Returns [None] if no
+/// row passes.
+pub fn evaluate_predicate(
+    row_group: &InMemoryRowGroup,
+    predicate: &ParquetPredicate,
+    selection: &Option<RowSelection>,
+) -> Result<Option<(DataBlock, Bitmap)>> {
+    let num_rows = selected_rows(row_group, selection);
+    let block = read_all(
+        &DataSchema::from(predicate.schema()),
+        row_group,
+        predicate.field_levels(),
+        selection.clone(),
+        predicate.read_plan(),
+        num_rows,
+    )?;
+    let filter = predicate.evaluate_block(&block)?;
+    Ok((filter.null_count() < num_rows).then_some((block, filter)))
+}
+
+pub fn selected_rows(row_group: &InMemoryRowGroup, selection: &Option<RowSelection>) -> usize {
+    selection
+        .as_ref()
+        .map_or_else(|| row_group.row_count(), |selection| selection.row_count())
+}
+
+/// Slice a prefetched block into the batches of the reader of the other columns.
+pub fn split_batches(block: &DataBlock, batch_size: usize) -> VecDeque<DataBlock> {
+    let num_rows = block.num_rows();
+    (0..num_rows)
+        .step_by(batch_size)
+        .map(|start| block.slice(start..num_rows.min(start + batch_size)))
+        .collect()
 }

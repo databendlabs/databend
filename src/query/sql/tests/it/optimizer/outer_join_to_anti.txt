@@ -120,7 +120,7 @@ Limit
 
 optimized_plan:
 EvalScalar
-├── scalars: [outer_to_anti_left.k (#0) AS (#0), NULL AS (#3), NULL AS (#4), NULL AS (#5), NULL AS (#6), outer_to_anti_left.keep (#2) AS (#7)]
+├── scalars: [outer_to_anti_left.k (#0) AS (#0), NULL AS (#3), NULL AS (#4), NULL AS (#5), NULL AS (#7), outer_to_anti_left.keep (#2) AS (#8)]
 └── Limit
     ├── limit: [10]
     ├── offset: [0]
@@ -307,7 +307,7 @@ Limit
 
 optimized_plan:
 EvalScalar
-├── scalars: [NULL AS (#0), NULL AS (#1), NULL AS (#2), outer_to_anti_right.k (#3) AS (#3), NULL AS (#6), outer_to_anti_right.payload (#5) AS (#7)]
+├── scalars: [NULL AS (#0), NULL AS (#1), NULL AS (#2), outer_to_anti_right.k (#3) AS (#3), NULL AS (#7), outer_to_anti_right.payload (#5) AS (#8)]
 └── Limit
     ├── limit: [10]
     ├── offset: [0]

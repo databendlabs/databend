@@ -17,7 +17,6 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::ops::Range;
 
-use arrow_array::ArrayRef;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use enum_as_inner::EnumAsInner;
@@ -676,6 +675,18 @@ impl DataBlock {
         self.columns().iter().map(|entry| entry.memory_size()).sum()
     }
 
+    /// [`Self::memory_size`], with encoded columns counted as decoded, see
+    /// [`Column::stored_memory_size`].
+    pub fn stored_memory_size(&self) -> usize {
+        self.columns()
+            .iter()
+            .map(|entry| match entry {
+                BlockEntry::Const(scalar, _, _) => scalar.as_ref().memory_size(),
+                BlockEntry::Column(column) => column.stored_memory_size(),
+            })
+            .sum()
+    }
+
     #[inline]
     pub fn profile_statistics(&self) -> BlockProfileStatistics {
         self.get_meta()
@@ -738,24 +749,6 @@ impl DataBlock {
             },
             meta: self.meta.clone(),
         }
-    }
-
-    pub fn split_by_rows(&self, max_rows_per_block: usize) -> (Vec<Self>, Option<Self>) {
-        let mut res = Vec::with_capacity(self.num_rows / max_rows_per_block);
-        let mut offset = 0;
-        let mut remain_rows = self.num_rows;
-        while remain_rows >= max_rows_per_block {
-            let cut = self.slice(offset..(offset + max_rows_per_block));
-            res.push(cut);
-            offset += max_rows_per_block;
-            remain_rows -= max_rows_per_block;
-        }
-        let remain = if remain_rows > 0 {
-            Some(self.slice(offset..(offset + remain_rows)))
-        } else {
-            None
-        };
-        (res, remain)
     }
 
     pub fn split_by_rows_no_tail(&self, max_rows_per_block: usize) -> Vec<Self> {
@@ -902,43 +895,6 @@ impl DataBlock {
         self.meta
     }
 
-    // If default_vals[i].is_some(), then DataBlock.column[i] = num_rows * default_vals[i].
-    // Else, DataBlock.column[i] = self.column.
-    // For example, Schema.field is [a,b,c] and default_vals is [Some("a"), None, Some("c")],
-    // then the return block column will be ["a"*num_rows, chunk.column[0], "c"*num_rows].
-    pub fn create_with_opt_default_value(
-        arrays: Vec<ArrayRef>,
-        schema: &DataSchema,
-        default_vals: &[Option<Scalar>],
-        num_rows: usize,
-    ) -> Result<DataBlock> {
-        let mut chunk_idx: usize = 0;
-        let schema_fields = schema.fields();
-
-        let mut entries = Vec::with_capacity(default_vals.len());
-        for (i, default_val) in default_vals.iter().enumerate() {
-            let field = &schema_fields[i];
-            let data_type = field.data_type();
-
-            let entry = match default_val {
-                Some(default_val) => BlockEntry::new_const_column(
-                    data_type.clone(),
-                    default_val.to_owned(),
-                    num_rows,
-                ),
-                None => {
-                    let value = Value::from_arrow_rs(arrays[chunk_idx].clone(), data_type)?;
-                    chunk_idx += 1;
-                    BlockEntry::new(value, || (data_type.clone(), num_rows))
-                }
-            };
-
-            entries.push(entry);
-        }
-
-        Ok(DataBlock::new(entries, num_rows))
-    }
-
     pub fn create_with_default_value(
         schema: &DataSchema,
         default_vals: &[Scalar],
@@ -1066,6 +1022,16 @@ impl DataBlock {
         }
 
         DataBlock::new(columns, self.num_rows)
+    }
+
+    /// Decodes the encoded columns, see [`Column::decode_owned`].
+    pub fn decode_owned(self) -> DataBlock {
+        let num_rows = self.num_rows;
+        let entries = self.entries.into_iter().map(|entry| match entry {
+            BlockEntry::Column(column) => BlockEntry::Column(column.decode_owned()),
+            entry => entry,
+        });
+        DataBlock::from_iter(entries, num_rows)
     }
 }
 

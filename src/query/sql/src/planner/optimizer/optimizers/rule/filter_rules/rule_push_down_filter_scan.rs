@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::FunctionContext;
 
 use crate::ColumnEntry;
 use crate::MetadataRef;
@@ -24,12 +25,12 @@ use crate::binder::ColumnBindingBuilder;
 use crate::match_op;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::SExpr;
-use crate::optimizer::optimizers::operator::EquivalentConstantsVisitor;
+use crate::optimizer::optimizers::operator::rewrite_filter_constants;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::BoundColumnRef;
-use crate::plans::Filter;
+use crate::plans::RelOperator;
 use crate::plans::Scan;
 use crate::plans::SubqueryExpr;
 use crate::plans::VisitorMut;
@@ -38,16 +39,18 @@ pub struct RulePushDownFilterScan {
     id: RuleID,
     matchers: Vec<Matcher>,
     metadata: MetadataRef,
+    func_ctx: FunctionContext,
 }
 
 impl RulePushDownFilterScan {
-    pub fn new(metadata: MetadataRef) -> Self {
+    pub fn new(metadata: MetadataRef, func_ctx: FunctionContext) -> Self {
         Self {
             id: RuleID::PushDownFilterScan,
             // Input:  Filter -> Scan
             // Output: Preserve the original plan structure, but write Filter.predicates into Scan.push_down_predicates.
             matchers: vec![match_op!(Filter -> Scan)],
             metadata,
+            func_ctx,
         }
     }
 
@@ -138,7 +141,6 @@ impl RulePushDownFilterScan {
         let is_source_of_view = table_entries.iter().any(|t| t.is_source_of_view());
 
         let mut filtered_predicates = vec![];
-        let mut visitor = EquivalentConstantsVisitor::default();
         for predicate in predicates {
             let used_columns = predicate.used_columns();
             let mut contain_derived_column = false;
@@ -153,17 +155,16 @@ impl RulePushDownFilterScan {
                 }
             }
             if !contain_derived_column {
-                let mut predicate = Self::replace_predicate_column(
+                filtered_predicates.push(Self::replace_predicate_column(
                     predicate,
                     table_entries,
                     &column_entries,
                     is_source_of_view,
-                )?;
-                visitor.visit(&mut predicate)?;
-                filtered_predicates.push(predicate);
+                )?);
             }
         }
 
+        rewrite_filter_constants(&mut filtered_predicates, &self.func_ctx, |_| true);
         Ok(filtered_predicates)
     }
 }
@@ -174,16 +175,21 @@ impl Rule for RulePushDownFilterScan {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
         let child = s_expr.child(0)?;
 
-        let mut scan: Scan = child.plan().clone().try_into()?;
+        let RelOperator::Scan(scan) = child.plan() else {
+            return Ok(());
+        };
         // New predicates would filter the input of the scan's predicates.
         if scan.depends_on_other_rows() {
             return Ok(());
         }
 
-        let add_filters = self.find_push_down_predicates(&filter.predicates, &scan)?;
+        let add_filters = self.find_push_down_predicates(&filter.predicates, scan)?;
+        let mut scan = scan.clone();
         match scan.push_down_predicates.as_mut() {
             Some(existing_filters) => {
                 // Add `add_filters` to existing_filters if it's not already there.
@@ -199,7 +205,7 @@ impl Rule for RulePushDownFilterScan {
 
         let scan_expr = SExpr::create_leaf(Arc::new(scan.into()));
 
-        let mut result = SExpr::create_unary(Arc::new(filter.into()), Arc::new(scan_expr));
+        let mut result = SExpr::create_unary(s_expr.plan.clone(), Arc::new(scan_expr));
         result.set_applied_rule(&self.id);
         state.add_result(result);
         Ok(())

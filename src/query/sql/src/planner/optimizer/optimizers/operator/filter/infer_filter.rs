@@ -22,18 +22,15 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use databend_common_expression::conversion::common_super_type_with_conversion;
+use databend_common_expression::conversion::convert_constant_exact;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::Decimal;
 use databend_common_expression::types::NumberDataType;
-use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::i256;
 
+use super::normalize_comparison::normalize_comparison;
 use crate::ColumnSet;
 use crate::Symbol;
-use crate::optimizer::optimizers::operator::filter::check_float_range;
-use crate::optimizer::optimizers::operator::filter::check_int_range;
-use crate::optimizer::optimizers::operator::filter::check_uint_range;
-use crate::optimizer::optimizers::operator::filter::remove_trivial_type_cast;
 use crate::plans::ComparisonOp;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
@@ -73,30 +70,8 @@ impl<'a> InferFilterOptimizer<'a> {
 
     pub fn optimize(&mut self, predicates: Vec<ScalarExpr>) -> Result<Vec<ScalarExpr>> {
         let mut predicates = predicates;
-        // Remove trivial type cast.
-        for predicate in predicates.iter_mut() {
-            if let ScalarExpr::FunctionCall(func) = predicate {
-                if ComparisonOp::try_from_func_name(&func.func_name).is_some() {
-                    let (left, right) = remove_trivial_type_cast(
-                        func.arguments[0].clone(),
-                        func.arguments[1].clone(),
-                    );
-                    let mut changed = false;
-                    if left != func.arguments[0] {
-                        func.arguments[0] = left;
-                        changed = true;
-                    }
-                    if right != func.arguments[1] {
-                        func.arguments[1] = right;
-                        changed = true;
-                    }
-                    // A comparison is not always null only where an argument is: comparing a
-                    // variant with a number casts the variant with `TRY_CAST`.
-                    if changed {
-                        func.refresh_return_type()?;
-                    }
-                }
-            }
+        for predicate in &mut predicates {
+            normalize_comparison(predicate);
         }
 
         // Borrow the inputs until inference succeeds. An unexpected domain mismatch
@@ -105,69 +80,47 @@ impl<'a> InferFilterOptimizer<'a> {
         // than clones, their scalar expressions below.
         let mut remaining_indexes = vec![];
         for (index, predicate) in predicates.iter().enumerate() {
-            if let ScalarExpr::FunctionCall(func) = predicate {
-                if let Some(op) = ComparisonOp::try_from_func_name(&func.func_name) {
-                    match (
-                        func.arguments[0].has_one_column_ref(),
-                        func.arguments[1].has_one_column_ref(),
-                    ) {
-                        (true, true) => {
-                            if op == ComparisonOp::Equal {
-                                if !self.add_equal_expr(&func.arguments[0], &func.arguments[1]) {
-                                    remaining_indexes.push(index);
-                                }
-                            } else {
-                                remaining_indexes.push(index);
-                            }
-                        }
-                        (true, false)
-                            if let ScalarExpr::ConstantExpr(constant)
-                            | ScalarExpr::TypedConstantExpr(constant, _) =
-                                &func.arguments[1] =>
-                        {
-                            if matches!(constant.value, Scalar::Null) {
-                                self.is_falsy = true;
-                                continue;
-                            }
-                            let (is_adjusted, constant) =
-                                adjust_constant(constant, func.arguments[0].data_type().as_ref());
-                            if is_adjusted {
-                                if !self.add_expr_predicate(&func.arguments[0], Predicate {
-                                    op,
-                                    constant,
-                                }) {
-                                    return Ok(predicates);
-                                }
-                            } else {
-                                remaining_indexes.push(index);
-                            }
-                        }
-                        (false, true)
-                            if let ScalarExpr::ConstantExpr(constant)
-                            | ScalarExpr::TypedConstantExpr(constant, _) =
-                                &func.arguments[0] =>
-                        {
-                            if matches!(constant.value, Scalar::Null) {
-                                self.is_falsy = true;
-                                continue;
-                            }
-                            let (is_adjusted, constant) =
-                                adjust_constant(constant, func.arguments[1].data_type().as_ref());
-                            if is_adjusted {
-                                if !self.add_expr_predicate(&func.arguments[1], Predicate {
-                                    op: op.reverse(),
-                                    constant,
-                                }) {
-                                    return Ok(predicates);
-                                }
-                            } else {
-                                remaining_indexes.push(index);
-                            }
-                        }
-                        _ => remaining_indexes.push(index),
+            let ScalarExpr::FunctionCall(func) = predicate else {
+                remaining_indexes.push(index);
+                continue;
+            };
+            let Some(op) = ComparisonOp::try_from_func_name(&func.func_name) else {
+                remaining_indexes.push(index);
+                continue;
+            };
+            let [left, right] = func.arguments.as_slice() else {
+                remaining_indexes.push(index);
+                continue;
+            };
+            let (expr, constant, op) = match (left, right) {
+                (expr, ScalarExpr::ConstantExpr(c) | ScalarExpr::TypedConstantExpr(c, _)) => {
+                    (expr, c, op)
+                }
+                (ScalarExpr::ConstantExpr(c) | ScalarExpr::TypedConstantExpr(c, _), expr) => {
+                    (expr, c, op.reverse())
+                }
+                _ => {
+                    if op != ComparisonOp::Equal
+                        || !left.has_one_column_ref()
+                        || !right.has_one_column_ref()
+                        || !self.add_equal_expr(left, right)
+                    {
+                        remaining_indexes.push(index);
                     }
-                } else {
-                    remaining_indexes.push(index);
+                    continue;
+                }
+            };
+            if !expr.has_one_column_ref() {
+                remaining_indexes.push(index);
+            } else if constant.value.is_null() {
+                self.is_falsy = true;
+            } else if let Some(value) = constraint_bound(&constant.value, &expr.data_type()) {
+                let constant = ConstantExpr {
+                    span: constant.span,
+                    value,
+                };
+                if !self.add_expr_predicate(expr, Predicate { op, constant }) {
+                    return Ok(predicates);
                 }
             } else {
                 remaining_indexes.push(index);
@@ -503,6 +456,13 @@ impl<'a> InferFilterOptimizer<'a> {
             }
 
             fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
+                // Logical SQL equality `a = b` does not preserve physical representation
+                // (`Interval` `'1 month'` vs `'30 days'`, `Variant` `25` vs `25.00`, `-0.0` vs `+0.0`),
+                // so never derive `same_stored_value(b, ...)` from `same_stored_value(a, ...)`.
+                if function.func_name == "same_stored_value" {
+                    self.can_replace = false;
+                    return Ok(());
+                }
                 for argument in &mut function.arguments {
                     self.visit(argument)?;
                 }
@@ -538,7 +498,13 @@ impl<'a> InferFilterOptimizer<'a> {
                     }
                 }
                 // We only derive new predicates when the predicate contains columns only from one side of the join.
-                if has_left && !has_right || !has_left && has_right {
+                // The derived predicate must stay on one side too: replacing `l.a` by `r.a` and
+                // `l.b` by `l.c` turns `l.a >= l.b` into `r.a >= l.c`, which spans both sides.
+                let new_columns = new_predicate.used_columns();
+                if (has_left && !has_right || !has_left && has_right)
+                    && (new_columns.is_subset(join_prop.left_columns)
+                        || new_columns.is_subset(join_prop.right_columns))
+                {
                     can_replace = true;
                 }
             } else if replace.column_set.len() == 1 {
@@ -931,138 +897,18 @@ impl<'a> JoinProperty<'a> {
     }
 }
 
-/// `adjust_scalar` of the value of `constant`, keeping its span: the adjusted constant is the
-/// same value converted.
-fn adjust_constant(constant: &ConstantExpr, data_type: &DataType) -> (bool, ConstantExpr) {
-    let (is_adjusted, adjusted) = adjust_scalar(constant.value.clone(), data_type);
-    (is_adjusted, ConstantExpr {
-        span: constant.span,
-        ..adjusted
-    })
-}
-
-pub fn adjust_scalar(scalar: Scalar, data_type: &DataType) -> (bool, ConstantExpr) {
-    match data_type {
-        DataType::Number(NumberDataType::UInt8)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::UInt8))) => {
-            let (ok, v) = check_uint_range(u8::MAX as u64, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::UInt8(v as u8)),
-                });
-            }
+// Inference also accepts one-column expressions and non-representable Decimal
+// bounds. Such bounds constrain a range without proving a stored column value.
+fn constraint_bound(scalar: &Scalar, data_type: &DataType) -> Option<Scalar> {
+    match (data_type.remove_nullable_ref(), scalar) {
+        (DataType::Number(_), Scalar::Number(_)) => convert_constant_exact(scalar, data_type),
+        (DataType::Decimal(_), Scalar::Decimal(_) | Scalar::Number(_)) => {
+            common_super_type_with_conversion(data_type, scalar.as_ref().infer_data_type())
+                .is_some_and(|conversion| conversion.is_safe_for_equality_inference())
+                .then(|| scalar.clone())
         }
-        DataType::Number(NumberDataType::UInt16)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::UInt16))) => {
-            let (ok, v) = check_uint_range(u16::MAX as u64, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::UInt16(v as u16)),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::UInt32)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::UInt32))) => {
-            let (ok, v) = check_uint_range(u32::MAX as u64, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::UInt32(v as u32)),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::UInt64)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::UInt64))) => {
-            let (ok, v) = check_uint_range(u64::MAX, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::UInt64(v)),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::Int8)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::Int8))) => {
-            let (ok, v) = check_int_range(i8::MIN as i64, i8::MAX as i64, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Int8(v as i8)),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::Int16)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::Int16))) => {
-            let (ok, v) = check_int_range(i16::MIN as i64, i16::MAX as i64, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Int16(v as i16)),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::Int32)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::Int32))) => {
-            let (ok, v) = check_int_range(i32::MIN as i64, i32::MAX as i64, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Int32(v as i32)),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::Int64)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::Int64))) => {
-            let (ok, v) = check_int_range(i64::MIN, i64::MAX, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Int64(v)),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::Float32)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::Float32))) => {
-            let (ok, v) = check_float_range(f32::MIN as f64, f32::MAX as f64, &scalar);
-            if ok && (v as f32) as f64 == v {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Float32(OrderedFloat(v as f32))),
-                });
-            }
-        }
-        DataType::Number(NumberDataType::Float64)
-        | DataType::Nullable(deref!(DataType::Number(NumberDataType::Float64))) => {
-            let (ok, v) = check_float_range(f64::MIN, f64::MAX, &scalar);
-            if ok {
-                return (true, ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Float64(OrderedFloat(v))),
-                });
-            }
-        }
-        DataType::Decimal(_) | DataType::Nullable(deref!(DataType::Decimal(_)))
-            if matches!(scalar, Scalar::Decimal(_) | Scalar::Number(_))
-                && common_super_type_with_conversion(
-                    data_type,
-                    scalar.as_ref().infer_data_type(),
-                )
-                .is_some_and(|conversion| conversion.is_safe_for_equality_inference()) =>
-        {
-            // Do not round or rescale constants to the expression's Decimal type.
-            return (true, ConstantExpr {
-                span: None,
-                value: scalar,
-            });
-        }
-        _ => (),
+        _ => None,
     }
-    (false, ConstantExpr {
-        span: None,
-        value: scalar,
-    })
 }
 
 #[cfg(test)]
@@ -1070,6 +916,7 @@ mod tests {
     use databend_common_ast::Span;
     use databend_common_expression::types::DecimalScalar;
     use databend_common_expression::types::DecimalSize;
+    use databend_common_expression::types::NumberScalar;
     use itertools::Itertools;
 
     use super::*;
@@ -1539,13 +1386,13 @@ mod tests {
             };
             let ty = DataType::Number(data_type);
             let col = column(0, ty.clone());
-            let max = adjust_scalar(Scalar::Number(NumberScalar::Float64(max.into())), &ty)
-                .1
-                .value;
-            let below_max =
-                adjust_scalar(Scalar::Number(NumberScalar::Float64(below_max.into())), &ty)
-                    .1
-                    .value;
+            let max =
+                constraint_bound(&Scalar::Number(NumberScalar::Float64(max.into())), &ty).unwrap();
+            let below_max = constraint_bound(
+                &Scalar::Number(NumberScalar::Float64(below_max.into())),
+                &ty,
+            )
+            .unwrap();
             let predicates = [
                 filter(&col, ComparisonOp::GTE, max),
                 filter(&col, ComparisonOp::LTE, below_max),
@@ -1567,14 +1414,14 @@ mod tests {
         }
         let float32 = DataType::Number(NumberDataType::Float32);
         assert!(
-            !adjust_scalar(
-                Scalar::Number(NumberScalar::Float64(f64::from_bits(1).into())),
+            constraint_bound(
+                &Scalar::Number(NumberScalar::Float64(f64::from_bits(1).into())),
                 &float32
             )
-            .0
+            .is_none()
         );
         let value = Scalar::Number(NumberScalar::Float64(0.1.into()));
-        assert!(!adjust_scalar(value.clone(), &float32).0);
+        assert!(constraint_bound(&value, &float32).is_none());
         let col = column(0, float32);
         let cast: ScalarExpr = CastExpr {
             span: None,
@@ -1584,10 +1431,46 @@ mod tests {
         }
         .into();
         let constant: ScalarExpr = ConstantExpr { span: None, value }.into();
-        assert_eq!(
-            remove_trivial_type_cast(cast.clone(), constant.clone()),
-            (cast, constant)
+        let original = comparison(cast, ComparisonOp::Equal, constant);
+        let mut predicate = original.clone();
+        normalize_comparison(&mut predicate);
+        assert_eq!(predicate, original);
+    }
+
+    #[test]
+    fn test_normalize_reversed_comparison_is_idempotent() {
+        let ty = DataType::Number(NumberDataType::Int32);
+        let col = column(0, ty.clone());
+        let cast = ScalarExpr::CastExpr(CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(col.clone()),
+            target_type: Box::new(DataType::Number(NumberDataType::Int64).wrap_nullable()),
+        });
+        let mut predicate = comparison(
+            ConstantExpr {
+                span: None,
+                value: int(5),
+            }
+            .into(),
+            ComparisonOp::LT,
+            cast,
         );
+        let expected = comparison(
+            col,
+            ComparisonOp::GT,
+            ScalarExpr::TypedConstantExpr(
+                ConstantExpr {
+                    span: None,
+                    value: Scalar::Number(NumberScalar::Int32(5)),
+                },
+                ty.wrap_nullable(),
+            ),
+        );
+        for _ in 0..2 {
+            normalize_comparison(&mut predicate);
+            assert_eq!(predicate, expected);
+        }
     }
 
     #[test]
@@ -1606,18 +1489,18 @@ mod tests {
                 value: int(5),
             }
             .into();
-            assert_eq!(
-                remove_trivial_type_cast(cast.clone(), constant.clone()),
-                (cast, constant)
-            );
+            let original = comparison(cast, ComparisonOp::Equal, constant);
+            let mut predicate = original.clone();
+            normalize_comparison(&mut predicate);
+            assert_eq!(predicate, original);
         }
-        assert!(!adjust_scalar(int(256), &DataType::Number(NumberDataType::UInt8)).0);
+        assert!(constraint_bound(&int(256), &DataType::Number(NumberDataType::UInt8)).is_none());
         assert!(
-            !adjust_scalar(
-                Scalar::Number(NumberScalar::UInt64(u64::MAX)),
+            constraint_bound(
+                &Scalar::Number(NumberScalar::UInt64(u64::MAX)),
                 &DataType::Number(NumberDataType::Int64)
             )
-            .0
+            .is_none()
         );
     }
 
@@ -1628,28 +1511,29 @@ mod tests {
             DecimalSize::new(3, 2).unwrap(),
         ));
         let column_type = DataType::Decimal(DecimalSize::new(18, 2).unwrap());
-        let (ok, constant) = adjust_scalar(small_literal.clone(), &column_type);
-        assert!(ok);
-        assert_eq!(constant.value, small_literal);
-        assert!(adjust_scalar(int(5), &column_type).0);
+        assert_eq!(
+            constraint_bound(&small_literal, &column_type),
+            Some(small_literal)
+        );
+        assert!(constraint_bound(&int(5), &column_type).is_some());
         // The common Decimal precision is capped at 38, so rescaling may lose digits.
         let tiny_literal = Scalar::Decimal(DecimalScalar::Decimal128(
             1,
             DecimalSize::new(38, 38).unwrap(),
         ));
         assert!(
-            !adjust_scalar(
-                tiny_literal,
+            constraint_bound(
+                &tiny_literal,
                 &DataType::Decimal(DecimalSize::new(38, 0).unwrap())
             )
-            .0
+            .is_none()
         );
         assert!(
-            !adjust_scalar(
-                Scalar::Number(NumberScalar::Float64(0.1.into())),
+            constraint_bound(
+                &Scalar::Number(NumberScalar::Float64(0.1.into())),
                 &column_type
             )
-            .0
+            .is_none()
         );
     }
 
@@ -1700,7 +1584,7 @@ mod tests {
         ];
         for value in values {
             let ty = value.as_ref().infer_data_type();
-            assert!(adjust_scalar(value.clone(), &ty).0);
+            assert!(constraint_bound(&value, &ty).is_some());
             let col = column(0, ty);
             let predicates = [
                 filter(&col, ComparisonOp::GTE, value.clone()),
@@ -1831,5 +1715,39 @@ mod tests {
             ]),
             vec![None]
         );
+    }
+
+    #[test]
+    fn test_does_not_infer_same_stored_value_across_logical_equality() {
+        let a = column(0, DataType::Interval);
+        let b = column(1, DataType::Interval);
+        let one_month = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::default_value(&DataType::Interval),
+            },
+            DataType::Interval,
+        );
+        let same_stored = ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "same_stored_value".to_string(), vec![], vec![
+                a.clone(),
+                one_month,
+            ])
+            .unwrap(),
+        );
+        let predicates = vec![comparison(a, ComparisonOp::Equal, b), same_stored.clone()];
+        let optimized = InferFilterOptimizer::new(None)
+            .optimize(predicates)
+            .unwrap();
+        let stored_calls = optimized
+            .iter()
+            .filter(|pred| {
+                matches!(
+                    pred,
+                    ScalarExpr::FunctionCall(func) if func.func_name == "same_stored_value"
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stored_calls, vec![&same_stored]);
     }
 }

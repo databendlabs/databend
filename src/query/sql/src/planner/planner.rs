@@ -49,7 +49,6 @@ use sha2::Sha256;
 use super::context_values::resolve_context_values;
 use super::execution::RecordingQueryExecutor;
 use super::semantic::AggregateRewriter;
-use super::semantic::DistinctToGroupBy;
 use super::statement_settings::apply_statement_settings;
 use crate::Binder;
 use crate::CountSetOps;
@@ -165,6 +164,16 @@ impl Planner {
         self.parse_sql_inner(sql, None)
     }
 
+    /// Like `parse_sql`, for a statement built rather than parsed.
+    pub fn prepare_stmt(&self, mut stmt: Statement) -> Result<PlanExtras> {
+        self.ctx.attach_query_kind(get_query_kind(&stmt));
+        self.replace_stmt(&mut stmt)?;
+        Ok(PlanExtras {
+            format: None,
+            statement: stmt,
+        })
+    }
+
     fn parse_sql_inner(&self, sql: &str, params: Option<&serde_json::Value>) -> Result<PlanExtras> {
         let settings = self.ctx.get_settings();
         let sql_dialect = settings.get_sql_dialect()?;
@@ -174,13 +183,18 @@ impl Planner {
             true => {
                 let options = prqlc::Options::default();
                 match prqlc::compile(sql, &options) {
+                    // Neither the SQL nor the diagnostic is logged: both quote the
+                    // statement, which may hold credentials.
                     Ok(res) => {
-                        info!("PRQL to SQL conversion successful: {}", res);
+                        info!("PRQL to SQL conversion successful");
                         prql_converted = true;
                         res
                     }
                     Err(e) => {
-                        warn!("PRQL to SQL conversion failed, fallback to raw SQL parsing: {e}");
+                        warn!(
+                            "PRQL to SQL conversion failed ({} diagnostics), fallback to raw SQL parsing",
+                            e.inner.len()
+                        );
                         sql.to_string()
                     }
                 }
@@ -482,7 +496,7 @@ impl Planner {
 
     /// Whether to optimize a statement for distributed execution: it runs on a cluster of more
     /// than one node, and neither the caller nor `enforce_local` keeps it on this node.
-    fn enable_distributed_optimization(
+    pub(super) fn enable_distributed_optimization(
         &self,
         force_disable_distributed_optimization: bool,
     ) -> Result<bool> {
@@ -511,13 +525,13 @@ impl Planner {
         let name_resolution_ctx =
             NameResolutionContext::try_from(self.ctx.get_settings().as_ref())?;
 
+        self.definition_scope.read_literal_script_var_refs(stmt);
         let mut variable_normalizer =
             VariableNormalizer::new(&name_resolution_ctx, self.ctx.clone());
 
         stmt.drive_mut(&mut variable_normalizer);
         variable_normalizer.render_error()?;
 
-        stmt.drive_mut(&mut DistinctToGroupBy::default());
         stmt.drive_mut(&mut AggregateRewriter::default());
         let mut set_ops_counter = CountSetOps::default();
         stmt.drive_mut(&mut set_ops_counter);
@@ -580,6 +594,7 @@ pub fn get_query_kind(stmt: &Statement) -> QueryKind {
         | Statement::Delete(_)
         | Statement::MergeInto(_)
         | Statement::OptimizeTable(_)
+        | Statement::OptimizeTables(_)
         | Statement::Update(_) => QueryKind::Update,
         _ => QueryKind::Other,
     }

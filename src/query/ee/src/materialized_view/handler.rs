@@ -15,7 +15,6 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
@@ -23,8 +22,8 @@ use databend_common_exception::Result;
 use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_storages_fuse::FuseTable;
-use databend_enterprise_materialized_view::MaterializedViewHandler;
-use databend_enterprise_materialized_view::MaterializedViewHandlerWrapper;
+use databend_enterprise_features::materialized_view::MaterializedViewHandler;
+use databend_enterprise_features::materialized_view::set_materialized_view_handler;
 use databend_meta_client::types::SeqV;
 use databend_query::locks::CoordinationManager;
 use databend_query::sessions::TableContextTableAccess;
@@ -104,9 +103,7 @@ impl MaterializedViewHandler for RealMaterializedViewHandler {
 
 impl RealMaterializedViewHandler {
     pub fn init() -> Result<()> {
-        GlobalInstance::set(Arc::new(MaterializedViewHandlerWrapper::new(Box::new(
-            Self,
-        ))));
+        set_materialized_view_handler(Arc::new(Self));
         Ok(())
     }
 }

@@ -124,7 +124,14 @@ impl ProcedureMgr {
         let dropped = self
             .kv_api
             .remove_id_value(name_ident, |id| {
-                vec![ProcedureIdToNameIdent::new_generic(name_ident.tenant(), id).to_string_key()]
+                let tenant = name_ident.tenant();
+                let owner = TenantOwnershipObjectIdent::new(tenant, OwnershipObject::Procedure {
+                    procedure_id: *id,
+                });
+                vec![
+                    ProcedureIdToNameIdent::new_generic(tenant, id).to_string_key(),
+                    owner.to_string_key(),
+                ]
             })
             .await?;
         Ok(dropped)

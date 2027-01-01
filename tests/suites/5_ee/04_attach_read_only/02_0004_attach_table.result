@@ -30,7 +30,7 @@ ATTACH
 <<<<
 #### delete should fail
 >>>> delete from table_to where a=1;
-Error: APIError: QueryFailed: [3905]Modification not permitted: Table 'default'.'table_to' is READ ONLY, preventing any changes or updates.
+Error: QueryFailed: [3905]Modification not permitted: Table 'default'.'table_to' is READ ONLY, preventing any changes or updates.
 <<<<
 #### select after deletion
 >>>> select * from table_to order by a;
@@ -60,7 +60,7 @@ attach_tbl	ATTACH TABLE (c2,c4) `default`.`attach_tbl`
 <<<<
 >>>> drop table if exists attach_tbl
 attaching non-exists column
-Error: APIError: QueryFailed: [2004]Columns [c_not_exist] do not exist in the table being attached to
+Error: QueryFailed: [2004]Columns [c_not_exist] do not exist in the table being attached to
 #############################
 ## access renamed columns ###
 #############################
@@ -105,7 +105,7 @@ c2_new
 >>>> alter table base DROP COLUMN c4
 select the dropped column will fail
 >>>> select c4 from attach_tbl
-Error: APIError: QueryFailed: [1065]error: 
+Error: QueryFailed: [1065]error: 
   --> SQL:1:8
   |
 1 | select c4 from attach_tbl
@@ -119,7 +119,7 @@ c2_new
 >>>> alter table base DROP COLUMN c2_new
 but if all the include columns are dropped, select ALL should fail as well
 >>>> select * from attach_tbl
-Error: APIError: QueryFailed: [4000]no effective columns found in ATTACH table 'default'.'attach_tbl'
+Error: QueryFailed: [4000]no effective columns found in ATTACH table 'default'.'attach_tbl'
 <<<<
 >>>> drop table if exists attach_tbl;
 >>>> drop connection my_conn;

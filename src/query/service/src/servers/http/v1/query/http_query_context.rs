@@ -180,6 +180,20 @@ impl HttpQueryContext {
         Ok(())
     }
 
+    /// Whether `try_set_worksheet_session` would drop the state, temporary
+    /// tables included, of the worksheet session this request names.
+    pub(crate) fn resets_worksheet_session(
+        &self,
+        http_session_conf: &Option<HttpSessionConf>,
+    ) -> bool {
+        self.client_session
+            .as_ref()
+            .is_some_and(|client_session| client_session.typ == ClientSessionType::IDOnly)
+            && http_session_conf
+                .as_ref()
+                .is_some_and(|conf| conf.internal.is_none())
+    }
+
     pub async fn try_set_worksheet_session(
         &self,
         http_session_conf: &Option<HttpSessionConf>,

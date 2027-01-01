@@ -1,0 +1,140 @@
+## In-place vs copy-on-write column HLL statistics parity (`fuse_statistic()` NDV)
+## across UPDATE ... FROM, MatchedOnly MERGE INTO, MixedMatched MERGE INTO, and pure-delete MERGE INTO.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0075_in_place_hll
+
+statement ok
+CREATE DATABASE db_09_0075_in_place_hll
+
+statement ok
+USE db_09_0075_in_place_hll
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE hll_cow (id BIGINT NOT NULL, v BIGINT NOT NULL)
+
+statement ok
+CREATE TABLE hll_ip (id BIGINT NOT NULL, v BIGINT NOT NULL)
+
+statement ok
+INSERT INTO hll_cow SELECT number, number % 10 FROM numbers(500)
+
+statement ok
+INSERT INTO hll_ip SELECT number, number % 10 FROM numbers(500)
+
+statement ok
+CREATE TABLE hll_upd1 AS SELECT number AS id, (1000 + number)::BIGINT AS v FROM numbers(200)
+
+# 1. UPDATE ... FROM: both CoW (=0) and in-place (=1) must increment NDV for v.
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+UPDATE hll_cow SET v = s.v FROM hll_upd1 s WHERE hll_cow.id = s.id
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+UPDATE hll_ip SET v = s.v FROM hll_upd1 s WHERE hll_ip.id = s.id
+
+query TB
+SELECT column_name, distinct_count > 100 FROM fuse_statistic('db_09_0075_in_place_hll', 'hll_cow') WHERE column_name = 'v'
+----
+v 1
+
+query TB
+SELECT column_name, distinct_count > 100 FROM fuse_statistic('db_09_0075_in_place_hll', 'hll_ip') WHERE column_name = 'v'
+----
+v 1
+
+# 2. MatchedOnly MERGE INTO: updating v to another 200 new distinct values.
+statement ok
+CREATE TABLE hll_upd2 AS SELECT (200 + number)::BIGINT AS id, (2000 + number)::BIGINT AS v FROM numbers(200)
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+MERGE INTO hll_cow t USING hll_upd2 s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+MERGE INTO hll_ip t USING hll_upd2 s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v
+
+query TB
+SELECT column_name, distinct_count > 350 FROM fuse_statistic('db_09_0075_in_place_hll', 'hll_cow') WHERE column_name = 'v'
+----
+v 1
+
+query TB
+SELECT column_name, distinct_count > 350 FROM fuse_statistic('db_09_0075_in_place_hll', 'hll_ip') WHERE column_name = 'v'
+----
+v 1
+
+# 3. MixedMatched MERGE INTO: updating remaining 100 rows + inserting 200 brand-new rows.
+statement ok
+CREATE TABLE hll_mix AS
+SELECT (400 + number)::BIGINT AS id, (3000 + number)::BIGINT AS v FROM numbers(300)
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+MERGE INTO hll_cow t USING hll_mix s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+MERGE INTO hll_ip t USING hll_mix s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+
+query TB
+SELECT column_name, distinct_count > 650 FROM fuse_statistic('db_09_0075_in_place_hll', 'hll_cow') WHERE column_name = 'v'
+----
+v 1
+
+query TB
+SELECT column_name, distinct_count > 650 FROM fuse_statistic('db_09_0075_in_place_hll', 'hll_ip') WHERE column_name = 'v'
+----
+v 1
+
+# 4. Pure-delete MERGE INTO: both modes delete cleanly without corrupting statistics.
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+MERGE INTO hll_cow t USING (SELECT number AS id FROM numbers(50)) s ON t.id = s.id
+WHEN MATCHED THEN DELETE
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+MERGE INTO hll_ip t USING (SELECT number AS id FROM numbers(50)) s ON t.id = s.id
+WHEN MATCHED THEN DELETE
+
+query II
+SELECT (SELECT count(*) FROM hll_cow), (SELECT count(*) FROM hll_ip)
+----
+650 650
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_09_0075_in_place_hll

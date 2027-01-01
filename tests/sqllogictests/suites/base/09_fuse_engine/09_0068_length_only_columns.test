@@ -10,6 +10,9 @@ statement ok
 use test_length_only
 
 statement ok
+set enable_encoded_columns = 0
+
+statement ok
 create or replace table t(id int, s string, n string null) row_per_block = 10000
 
 statement ok
@@ -423,7 +426,7 @@ select count(*) from t where s = 'k3' or s = ''
 13524
 
 statement ok
-unset enable_encoded_columns
+set enable_encoded_columns = 0
 
 # The condition cache, filled then read.
 statement ok
@@ -900,6 +903,9 @@ settings (enable_encoded_columns = 1) select sum(if(s = '', 1, octet_length(s)))
 
 statement ok
 unset enable_condition_cache
+
+statement ok
+unset enable_encoded_columns
 
 statement ok
 drop database test_length_only

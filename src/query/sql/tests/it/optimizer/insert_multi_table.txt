@@ -66,7 +66,7 @@ Scan
 ├── order by: []
 └── limit: NONE
 
-when_0: t.k (#0) = CAST(1 AS Int64 NULL)
+when_0: t.k (#0) = 1
 cbo: false, distributed: true
 planned_source:
 Scan
@@ -75,7 +75,7 @@ Scan
 ├── order by: []
 └── limit: NONE
 
-when_0: t.k (#0) = CAST(1 AS Int64 NULL)
+when_0: t.k (#0) = 1
 cbo: true, distributed: false
 planned_source:
 Scan
@@ -84,7 +84,7 @@ Scan
 ├── order by: []
 └── limit: NONE
 
-when_0: t.k (#0) = CAST(1 AS Int64 NULL)
+when_0: t.k (#0) = 1
 cbo: true, distributed: true
 planned_source:
 Scan
@@ -93,7 +93,7 @@ Scan
 ├── order by: []
 └── limit: NONE
 
-when_0: t.k (#0) = CAST(1 AS Int64 NULL)
+when_0: t.k (#0) = 1
 === in_subquery ===
 description: WHEN decorrelation introduces logical nodes before source planning; branch symbols and source column order survive optimization.
 sql: INSERT ALL WHEN k IN (SELECT k FROM lookup) THEN INTO dst ELSE INTO dst2 SELECT k, v FROM t
@@ -639,7 +639,7 @@ Limit
 cbo: false, distributed: false
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -657,11 +657,11 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)
 cbo: false, distributed: true
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -679,11 +679,11 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)
 cbo: true, distributed: false
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -701,11 +701,11 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)
 cbo: true, distributed: true
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -723,4 +723,4 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)

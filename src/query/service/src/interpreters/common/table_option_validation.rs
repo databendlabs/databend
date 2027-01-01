@@ -48,6 +48,7 @@ use databend_common_storages_fuse::FUSE_OPT_KEY_ROW_AVG_DEPTH_THRESHOLD;
 use databend_common_storages_fuse::FUSE_OPT_KEY_ROW_PER_BLOCK;
 use databend_common_storages_fuse::FUSE_OPT_KEY_ROW_PER_PAGE;
 use databend_common_storages_fuse::FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE;
+use databend_common_storages_fuse::FUSE_OPT_KEY_VECTOR_BLOCK_SIZE;
 use databend_common_storages_fuse::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use databend_common_storages_fuse::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use databend_common_storages_fuse::MAX_RECLUSTER_DEPTH;
@@ -106,6 +107,7 @@ pub static CREATE_FUSE_OPTIONS: LazyLock<HashSet<&'static str>> = LazyLock::new(
     r.insert(FUSE_OPT_KEY_BLOCK_IN_MEM_SIZE_THRESHOLD);
     r.insert(FUSE_OPT_KEY_FILE_SIZE);
     r.insert(FUSE_OPT_KEY_RECLUSTER_DEPTH);
+    r.insert(FUSE_OPT_KEY_VECTOR_BLOCK_SIZE);
     r.insert(FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER);
     r.insert(FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS);
     r.insert(FUSE_OPT_KEY_DATA_RETENTION_NUM_SNAPSHOTS_TO_KEEP);
@@ -237,6 +239,7 @@ pub static UNSET_TABLE_OPTIONS_WHITE_LIST: LazyLock<HashSet<&'static str>> = Laz
     // Deprecated: no longer affects recluster, but old tables can still unset it.
     r.insert(FUSE_OPT_KEY_ROW_AVG_DEPTH_THRESHOLD);
     r.insert(FUSE_OPT_KEY_RECLUSTER_DEPTH);
+    r.insert(FUSE_OPT_KEY_VECTOR_BLOCK_SIZE);
     r.insert(FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER);
     r.insert(FUSE_OPT_KEY_FILE_SIZE);
     r.insert(FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS);
@@ -331,6 +334,20 @@ pub fn is_valid_row_per_block(
             error!("{}", error_str);
             return Err(ErrorCode::TableOptionInvalid(error_str));
         }
+    }
+    Ok(())
+}
+
+/// `vector_block_size` is in bytes of all columns.
+pub fn is_valid_vector_block_size(
+    options: &BTreeMap<String, String>,
+) -> databend_common_exception::Result<()> {
+    if let Some(value) = options.get(FUSE_OPT_KEY_VECTOR_BLOCK_SIZE) {
+        value.parse::<usize>().map_err(|e| {
+            ErrorCode::TableOptionInvalid(format!(
+                "Failed to parse value [{value}] for table option '{FUSE_OPT_KEY_VECTOR_BLOCK_SIZE}' as unsigned integer: {e}",
+            ))
+        })?;
     }
     Ok(())
 }

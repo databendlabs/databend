@@ -249,6 +249,42 @@ fn test_project_schema_from_tuple() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A field of a NULL tuple is NULL, so a projected field of a nullable tuple is nullable.
+#[test]
+fn test_inner_project_of_nullable_tuple() {
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let inner = TableDataType::Tuple {
+        fields_name: vec!["b".to_string()],
+        fields_type: vec![int.clone()],
+    };
+    let outer = TableDataType::Tuple {
+        fields_name: vec!["a".to_string(), "c".to_string()],
+        fields_type: vec![inner.wrap_nullable(), int.clone()],
+    };
+    let schema = TableSchema::new(vec![
+        TableField::new("v", outer.wrap_nullable()),
+        TableField::new("w", outer),
+    ]);
+    let path_indices = BTreeMap::from([
+        (0, vec![0, 0, 0]),
+        (1, vec![0, 1]),
+        (2, vec![1, 0, 0]),
+        (3, vec![1, 1]),
+    ]);
+    let types = schema
+        .inner_project(&path_indices)
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), field.data_type().clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(types, vec![
+        ("v:a:b".to_string(), int.wrap_nullable()),
+        ("v:c".to_string(), int.wrap_nullable()),
+        ("w:a:b".to_string(), int.wrap_nullable()),
+        ("w:c".to_string(), int),
+    ]);
+}
+
 #[test]
 fn test_schema_from_simple_type() -> anyhow::Result<()> {
     let field1 = TableField::new("a", TableDataType::Number(NumberDataType::UInt64));
@@ -741,6 +777,45 @@ fn test_leaf_columns_of() -> anyhow::Result<()> {
     assert_eq!(schema.leaf_columns_of(&"d".to_string()), vec![5, 6]);
     assert_eq!(schema.leaf_columns_of(&"e".to_string()), vec![7]);
     Ok(())
+}
+
+/// A name is a whole path segment: `t:bc` is not below `t:b`, nor `tu` below `t`.
+#[test]
+fn test_inner_column_matches_whole_segments() {
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let tuple = |names: &[&str], types: Vec<TableDataType>| TableDataType::Tuple {
+        fields_name: names.iter().map(|name| name.to_string()).collect(),
+        fields_type: types,
+    };
+    let schema = TableSchema::new(vec![
+        TableField::new(
+            "t",
+            tuple(&["b", "bc", "x"], vec![
+                tuple(&["c"], vec![int.clone()]),
+                int.clone(),
+                int.clone(),
+            ])
+            .wrap_nullable(),
+        ),
+        TableField::new("tu", tuple(&["x"], vec![int.clone()])),
+    ]);
+    let leaves = |name: &str| schema.leaf_columns_of(&name.to_string());
+    assert_eq!(leaves("t:b"), vec![0]);
+    assert_eq!(leaves("t:b:c"), vec![0]);
+    assert_eq!(leaves("t:bc"), vec![1]);
+    assert_eq!(leaves("t:x"), vec![2]);
+    assert_eq!(leaves("t:2"), vec![1]);
+    assert_eq!(leaves("tu:x"), vec![3]);
+    assert_eq!(leaves("t:bcd"), Vec::<ColumnId>::new());
+    assert_eq!(leaves("tux"), Vec::<ColumnId>::new());
+    let nullable_ancestor = |name: &str| {
+        schema
+            .inner_column(&name.to_string())
+            .map(|c| c.has_nullable_ancestor())
+    };
+    assert_eq!(nullable_ancestor("t"), Some(false));
+    assert_eq!(nullable_ancestor("t:bc"), Some(true));
+    assert_eq!(nullable_ancestor("tu:x"), Some(false));
 }
 
 #[test]

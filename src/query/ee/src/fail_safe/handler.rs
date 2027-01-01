@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
@@ -24,8 +23,8 @@ use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
-use databend_enterprise_fail_safe::FailSafeHandler;
-use databend_enterprise_fail_safe::FailSafeHandlerWrapper;
+use databend_enterprise_features::fail_safe::FailSafeHandler;
+use databend_enterprise_features::fail_safe::set_fail_safe_handler;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
@@ -61,9 +60,7 @@ impl FailSafeHandler for RealFailSafeHandler {
 
 impl RealFailSafeHandler {
     pub fn init() -> Result<()> {
-        let rm = RealFailSafeHandler {};
-        let wrapper = FailSafeHandlerWrapper::new(Box::new(rm));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_fail_safe_handler(Arc::new(RealFailSafeHandler {}));
         Ok(())
     }
 }

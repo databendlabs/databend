@@ -31,7 +31,10 @@ use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::merge_column_statistics;
 pub use databend_storages_common_table_meta::meta::reduce_cluster_statistics;
+use databend_storages_common_table_meta::meta::sub_sum_statistics;
 use databend_storages_common_table_meta::meta::validate_segment_partition_statistics;
+
+use crate::statistics::effective_cluster_level;
 
 const VIRTUAL_COLUMN_JSONB_TYPE: u8 = 0;
 
@@ -375,6 +378,10 @@ pub fn deduct_statistics_mut(l: &mut Statistics, r: &Statistics) {
                 (Some(l), Some(r)) => l.checked_sub(r),
                 _ => None,
             };
+        col_stats.sum = match (col_stats.sum.take(), &r_col_stats.sum) {
+            (Some(l), Some(r)) => sub_sum_statistics(&l, r),
+            _ => None,
+        };
         true
     });
     l.spatial_stats = None;
@@ -461,11 +468,11 @@ pub fn reduce_block_metas<T: Borrow<BlockMeta>>(
             virtual_block_count += 1;
             virtual_col_stats.push(&virtual_block_meta.virtual_column_metas);
         }
-        if thresholds.check_perfect_block(
-            b.row_count as usize,
-            b.block_size as usize,
-            b.file_size as usize,
-        ) || b.cluster_stats.as_ref().is_some_and(|v| v.level != 0)
+        if thresholds.is_full(b.size())
+            || effective_cluster_level(
+                b.cluster_stats.as_ref(),
+                cluster_key_info.map(ClusterKeyInfo::cluster_key_id),
+            ) != 0
         {
             perfect_block_count += 1;
         }

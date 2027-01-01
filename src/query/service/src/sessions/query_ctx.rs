@@ -68,7 +68,6 @@ use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::StageTableInfo;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
@@ -93,7 +92,6 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 #[cfg(feature = "storage-stage")]
@@ -111,6 +109,7 @@ use databend_common_meta_app::principal::COPY_MAX_FILES_PER_COMMIT;
 use databend_common_meta_app::principal::FileFormatParams;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::OnErrorMode;
+use databend_common_meta_app::principal::OwnershipInfo;
 use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::StageInfo;
@@ -183,7 +182,7 @@ use crate::sessions::Session;
 use crate::sessions::SessionManager;
 use crate::sessions::query_affect::QueryAffect;
 use crate::sessions::query_ctx_shared::MemoryUpdater;
-use crate::spillers;
+use crate::sessions::query_status::Work;
 use crate::sql::binder::StageResolver;
 use crate::storages::Table;
 
@@ -206,7 +205,7 @@ pub struct QueryContext {
 impl QueryContext {
     // Each table will create a new QueryContext
     // So partition_queue could be independent in each table context
-    // see `builder_join.rs` for more details
+    // see `PipelineBuilder::create_sub_pipeline_builder` for more details
     pub fn create_from(other: &QueryContext) -> Arc<QueryContext> {
         QueryContext::create_from_shared(other.shared.clone())
     }
@@ -530,6 +529,11 @@ impl QueryContext {
         self.shared.session.clone()
     }
 
+    /// All ownerships of the tenant, listed once in the query.
+    pub async fn list_ownerships(&self) -> Result<Arc<Vec<OwnershipInfo>>> {
+        self.shared.list_ownerships().await
+    }
+
     // Get one session by session id.
     pub fn get_session_by_id(self: &Arc<Self>, id: &str) -> Option<Arc<Session>> {
         SessionManager::instance().get_session_by_id(id)
@@ -611,12 +615,85 @@ impl QueryContext {
         self.shared.next_exchange_generation()
     }
 
+    /// Shows `scope` in front of the status of the query until the guard is dropped.
+    pub fn enter_status_scope(&self, scope: String) -> impl Drop + Send + use<> {
+        struct Guard(Arc<QueryContextShared>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.status.pop_scope();
+            }
+        }
+        self.shared.status.push_scope(scope);
+        Guard(self.shared.clone())
+    }
+
+    /// Announces the blocks that the query is about to read and write: the status shows how
+    /// far it is until the guard is dropped, and clients get the total for their progress bar.
+    /// `total.rows` is 0 if it is not known.
+    pub fn track_work(
+        &self,
+        blocks: usize,
+        total: ProgressValues,
+    ) -> impl Drop + Send + Sync + use<> {
+        struct Guard(Arc<QueryContextShared>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.status.set_work(None);
+            }
+        }
+        self.incr_total_scan_value(total.clone());
+        self.shared.status.set_work(Some(Work::start(
+            blocks,
+            total.rows,
+            self.get_scan_progress_value(),
+            self.get_write_progress_value(),
+        )));
+        Guard(self.shared.clone())
+    }
+
+    /// Takes back what maintenance after a write added to the total of the write.
+    pub fn restore_total_scan_value(&self, value: &ProgressValues) {
+        self.shared.total_scan_values.set(value);
+    }
+
+    pub fn enter_round_scoped_remote_errors(&self) -> impl Drop + Send + use<> {
+        struct Guard(Arc<QueryContextShared>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0
+                    .round_scoped_remote_errors
+                    .store(self.1, Ordering::Release);
+            }
+        }
+        let prev = self
+            .shared
+            .round_scoped_remote_errors
+            .swap(true, Ordering::AcqRel);
+        Guard(self.shared.clone(), prev)
+    }
+
+    pub fn is_round_scoped_remote_errors(&self) -> bool {
+        self.shared
+            .round_scoped_remote_errors
+            .load(Ordering::Acquire)
+    }
+
     pub fn reset_remote_nodes_memory_usage(&self) {
         self.shared.reset_remote_nodes_memory_usage()
     }
 
     pub(crate) fn kill<C>(&self, cause: ErrorCode<C>) {
         self.shared.kill(cause)
+    }
+
+    /// Kills this query when called, if it is still running, without keeping it alive.
+    pub(crate) fn weak_killer(&self) -> impl FnOnce(ErrorCode) + Send + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move |cause| {
+            if let Some(shared) = shared.upgrade() {
+                shared.kill(cause);
+            }
+        }
     }
 
     pub fn attach_stage(&self, attachment: StageAttachment) {
@@ -671,6 +748,17 @@ impl QueryContext {
 
     pub fn is_lineage_suppressed(&self) -> bool {
         self.shared.is_lineage_suppressed()
+    }
+
+    /// Refuse to run SQL during planning, as the binder does for table function
+    /// arguments, PIVOT values and materialized CTEs. Set for a replayed
+    /// submission, whose statement must have no side effects.
+    pub(crate) fn forbid_nested_execution(&self) {
+        self.shared.forbid_nested_execution();
+    }
+
+    pub(crate) fn is_nested_execution_forbidden(&self) -> bool {
+        self.shared.is_nested_execution_forbidden()
     }
 
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {
@@ -755,9 +843,10 @@ impl QueryContext {
         self.shared.cluster_spill_progress.write().clear();
     }
 
-    pub fn add_spill_file(&self, location: spillers::Location, layout: spillers::Layout) {
-        let mut w = self.shared.spilled_files.write();
-        w.insert(location, layout);
+    /// Counts a spill file in the statistics of the query, which deletes the file when it ends.
+    pub fn add_spill_file(&self, path: String, bytes: usize) {
+        self.incr_spill_progress(1, bytes);
+        self.shared.spilled_files.write().insert(path);
     }
 
     pub fn set_cluster_spill_progress(&self, source_target: &str, stats: SpillProgress) {
@@ -786,14 +875,9 @@ impl QueryContext {
         total
     }
 
-    pub fn get_spill_layout(&self, location: &spillers::Location) -> Option<spillers::Layout> {
+    pub fn get_spilled_files(&self) -> Vec<String> {
         let r = self.shared.spilled_files.read();
-        r.get(location).cloned()
-    }
-
-    pub fn get_spilled_files(&self) -> Vec<spillers::Location> {
-        let r = self.shared.spilled_files.read();
-        r.keys().cloned().collect()
+        r.iter().cloned().collect()
     }
 
     pub fn query_tenant_spill_prefix(&self) -> String {
@@ -1045,26 +1129,11 @@ impl QueryContext {
 
     pub fn unload_spill_meta(&self) {
         const SPILL_META_SUFFIX: &str = ".list";
-        let r = self.shared.spilled_files.read();
-        let mut remote_spill_files = r
-            .iter()
-            .map(|(k, _)| k)
-            .filter_map(|l| match l {
-                spillers::Location::Remote(r) => Some(r),
-                _ => None,
-            })
-            .cloned()
+        let mut remote_spill_files = std::mem::take(&mut *self.shared.spilled_files.write())
+            .into_iter()
             .collect::<Vec<_>>();
-
-        drop(r);
-
         if remote_spill_files.is_empty() {
             return;
-        }
-
-        {
-            let mut w = self.shared.spilled_files.write();
-            w.clear();
         }
 
         let location_prefix = self.query_tenant_spill_prefix();
@@ -1272,18 +1341,15 @@ mod tests {
         let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
 
         assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
-        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
         assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
         assert_eq!(sem_a.io.available_permits(), 2);
-        assert_eq!(sem_a.decode.available_permits(), 3);
         assert_eq!(sem_a.in_flight.available_permits(), 5);
 
-        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
-        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
-        assert!(sem_b.decode.try_acquire().is_err());
-        drop((p1, p2, p3));
+        // Two independent RowFetch operators in one query must obey one aggregate io/in-flight cap.
+        let p1 = sem_a.io.clone().try_acquire_owned().unwrap();
+        let p2 = sem_b.io.clone().try_acquire_owned().unwrap();
+        assert!(sem_b.io.try_acquire().is_err());
+        drop((p1, p2));
 
         Ok(())
     }

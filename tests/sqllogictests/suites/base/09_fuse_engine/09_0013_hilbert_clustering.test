@@ -20,7 +20,7 @@ statement ok
 CREATE OR REPLACE TABLE t_partitioned_recluster(p int, b int, c int) PARTITION BY (p) CLUSTER BY HILBERT(b, c) row_per_block=2 block_per_segment=10 recluster_depth=8
 
 statement ok
-CREATE OR REPLACE TABLE t_small_compact(b int, c int) CLUSTER BY HILBERT(b, c) row_per_block=100 block_per_segment=100 recluster_depth=8
+CREATE OR REPLACE TABLE t_small_compact(b int, c int) CLUSTER BY HILBERT(b, c) row_per_block=5 block_per_segment=100 recluster_depth=8
 
 statement ok
 CREATE OR REPLACE TABLE t_alter(a int, b int) CLUSTER BY LINEAR(a)

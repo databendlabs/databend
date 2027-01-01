@@ -19,7 +19,7 @@
 //!
 //! ```text
 //! # run-with-settings: enable_fixed_rows_sort=0
-//! # run-with-settings: enable_experimental_new_join=0, join_spilling_memory_ratio=0
+//! # run-with-settings: enable_selector_executor=0, force_join_data_spill=1
 //! ```
 //!
 //! Every directive line adds one extra pass over the whole file. Each pass
@@ -135,7 +135,7 @@ mod tests {
 statement ok
 select 1
 
-#   Run-With-Settings:  enable_experimental_new_join = 0 , sql_dialect=PostgreSQL,
+#   Run-With-Settings:  enable_selector_executor = 0 , sql_dialect=PostgreSQL,
 # unrelated comment: a=b
 ";
         let groups = parse_settings_directives(content).unwrap();
@@ -144,12 +144,12 @@ select 1
             "SET enable_fixed_rows_sort = 0".to_string()
         ]);
         assert_eq!(groups[1].set_statements(), vec![
-            "SET enable_experimental_new_join = 0".to_string(),
+            "SET enable_selector_executor = 0".to_string(),
             "SET sql_dialect = 'PostgreSQL'".to_string(),
         ]);
         assert_eq!(
             groups[1].to_string(),
-            "enable_experimental_new_join=0,sql_dialect=PostgreSQL"
+            "enable_selector_executor=0,sql_dialect=PostgreSQL"
         );
     }
 

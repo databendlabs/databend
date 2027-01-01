@@ -30,6 +30,7 @@ use databend_query::physical_plans::FuseBlockRead;
 use databend_query::physical_plans::PhysicalPlan;
 use databend_query::physical_plans::TableScan;
 use databend_query::sessions::TableContextSettings;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::TestFixture;
 use databend_storages_common_table_meta::meta::Compression;
 use futures::TryStreamExt;
@@ -41,12 +42,11 @@ use futures::TryStreamExt;
 async fn test_condition_cache_only_for_standard_tables() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     let db = fixture.default_db_name();
-    let dir = tempfile::tempdir()?;
-    let url = format!("fs://{}/", dir.path().display());
+    let location = MockS3::instance().location_sql(&MockS3::unique_root());
     for sql in [
         format!("create database {db}"),
         format!("create table {db}.standard(id int, s string)"),
-        format!("create table {db}.external(id int, s string) '{url}'"),
+        format!("create table {db}.external(id int, s string) {location}"),
         format!("insert into {db}.standard values (1, 'a'), (2, 'b'), (3, 'c')"),
         format!("insert into {db}.external values (1, 'a'), (2, 'b'), (3, 'c')"),
     ] {

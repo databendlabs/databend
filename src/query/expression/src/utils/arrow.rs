@@ -18,12 +18,18 @@ use std::io::Seek;
 use std::io::Write;
 use std::sync::Arc;
 
+use arrow_array::Array;
+use arrow_array::ArrayRef;
+use arrow_array::BooleanArray;
 use arrow_array::RecordBatch;
+use arrow_array::StructArray;
+use arrow_buffer::NullBuffer;
 use arrow_ipc::CompressionType;
 use arrow_ipc::reader::FileReaderBuilder;
 use arrow_ipc::writer::FileWriter;
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema;
+use arrow_select::nullif::nullif;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
 use databend_common_column::buffer::Buffer;
@@ -116,11 +122,41 @@ pub fn and_validities(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap
     }
 }
 
-pub fn or_validities(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap> {
-    match (lhs, rhs) {
-        (Some(lhs), None) => Some(lhs),
-        (None, Some(rhs)) => Some(rhs),
-        (None, None) => None,
-        (Some(lhs), Some(rhs)) => Some((&lhs) | (&rhs)),
+/// The field nested in `array` at `path`, each step picking a field of a struct by `select`.
+/// It is NULL where any enclosing struct is, whatever it stores there: the NULLs of the
+/// structs are applied once to the field.
+pub fn nested_struct_field<T>(
+    array: &ArrayRef,
+    path: &[T],
+    select: impl Fn(&StructArray, &T) -> Option<ArrayRef>,
+) -> Result<ArrayRef> {
+    let mut array = array.clone();
+    let mut ancestors: Option<NullBuffer> = None;
+    for step in path {
+        let parent = array
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| {
+                ErrorCode::TableSchemaMismatch(format!(
+                    "Expected struct while traversing nested column, found {}",
+                    array.data_type()
+                ))
+            })?;
+        ancestors = NullBuffer::union(ancestors.as_ref(), parent.nulls());
+        array = select(parent, step).ok_or_else(|| {
+            ErrorCode::TableSchemaMismatch(format!(
+                "Nested column not found in struct {}",
+                parent.data_type()
+            ))
+        })?;
+    }
+    match ancestors.filter(|nulls| nulls.null_count() > 0) {
+        // Only the NULL mask changes, so the data is not validated again, as `build` would
+        // down to every string. A `Null` array is NULL already.
+        Some(ancestors) => Ok(nullif(
+            array.as_ref(),
+            &BooleanArray::new(!ancestors.inner(), None),
+        )?),
+        None => Ok(array),
     }
 }

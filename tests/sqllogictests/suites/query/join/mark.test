@@ -1,0 +1,148 @@
+# run-with-settings: force_join_data_spill=1
+# run-with-settings: max_threads=4, max_block_size=2
+
+# IN, ANY and EXISTS subqueries that are not filters become mark joins. The
+# subquery is the build side of a RIGHT MARK join when it is the smaller side,
+# and the probe side of a LEFT MARK join otherwise.
+
+statement ok
+create or replace database mark_join
+
+statement ok
+use mark_join
+
+statement ok
+create or replace table outer_small(x int null)
+
+statement ok
+insert into outer_small values (1), (2), (3), (14), (null)
+
+statement ok
+create or replace table outer_large(x int null)
+
+statement ok
+insert into outer_large select number from numbers(1000)
+
+statement ok
+insert into outer_large values (null)
+
+statement ok
+create or replace table sub_small(y int null)
+
+statement ok
+insert into sub_small values (1), (null)
+
+statement ok
+create or replace table sub_small_not_null(y int null)
+
+statement ok
+insert into sub_small_not_null values (1)
+
+statement ok
+create or replace table sub_large(y int null)
+
+statement ok
+insert into sub_large select number + 100 from numbers(2000)
+
+statement ok
+insert into sub_large values (1), (null)
+
+statement ok
+create or replace table sub_large_not_null(y int null)
+
+statement ok
+insert into sub_large_not_null select number + 100 from numbers(2000)
+
+statement ok
+insert into sub_large_not_null values (1)
+
+# Uncorrelated IN, subquery built: an unmatched row is NULL when its value or a
+# subquery value is NULL, unless the subquery is empty.
+query BI
+select x in (select y from sub_small) as m, count(*) from outer_large group by m order by m nulls first
+----
+NULL 999
+1 2
+
+query BI
+select x in (select y from sub_small_not_null) as m, count(*) from outer_large group by m order by m nulls first
+----
+NULL 1
+0 999
+1 1
+
+query I
+select count(*) from outer_large where x not in (select y from sub_small)
+----
+0
+
+# Uncorrelated IN, subquery probed.
+query IB
+select x, x in (select y from sub_large) from outer_small order by x nulls first
+----
+NULL 1
+1 1
+2 NULL
+3 NULL
+14 NULL
+
+query IB
+select x, x in (select y from sub_large_not_null) from outer_small order by x nulls first
+----
+NULL NULL
+1 1
+2 0
+3 0
+14 0
+
+query BI
+select x in (select y from sub_large) as m, count(*) from outer_small group by m order by m nulls first
+----
+NULL 3
+1 2
+
+query I
+select count(*) from outer_small where x not in (select y from sub_large)
+----
+0
+
+# Row-value IN compares every column in the key.
+query IB
+select x, (x, x + 1) in (select y, y + 1 from sub_small) from outer_small order by x nulls first
+----
+NULL NULL
+1 1
+2 NULL
+3 NULL
+14 NULL
+
+query IB
+select x, (x, x + 1) in (select y, y + 1 from sub_large) from outer_small order by x nulls first
+----
+NULL NULL
+1 1
+2 NULL
+3 NULL
+14 NULL
+
+# ANY without an equality joins without keys.
+query IBB
+select x, x > any (select y from sub_small), x < all (select y from sub_small) from outer_small order by x nulls first
+----
+NULL NULL NULL
+1 NULL 0
+2 1 0
+3 1 0
+14 1 0
+
+query IBB
+select x, x > any (select y from sub_large), x < all (select y from sub_large) from outer_small order by x nulls first
+----
+NULL NULL NULL
+1 NULL 0
+2 1 0
+3 1 0
+14 1 0
+
+statement ok
+drop database mark_join

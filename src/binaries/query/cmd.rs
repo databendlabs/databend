@@ -14,8 +14,11 @@
 
 use clap::Parser;
 use clap::Subcommand;
+use databend_common_base::tls::TlsPolicy;
+use databend_common_base::tls::install_crypto_provider;
 use databend_common_config::Config;
 use databend_common_config::InnerConfig;
+use databend_common_config::RetiredCliArgs;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_version::DATABEND_COMMIT_VERSION;
@@ -40,6 +43,9 @@ pub struct Cmd {
 
     #[clap(flatten)]
     pub config: Config,
+
+    #[clap(flatten)]
+    pub retired: RetiredCliArgs,
 }
 
 impl Cmd {
@@ -53,8 +59,11 @@ impl Cmd {
         let Cmd {
             config,
             config_file,
+            retired,
             ..
         } = self;
+
+        retired.warn_if_present();
 
         let config = config.merge(&config_file).map_err(|e| {
             ErrorCode::Internal(format!(
@@ -62,6 +71,14 @@ impl Cmd {
                 config_file, e
             ))
         })?;
+
+        // Before `InnerConfig::init`, which may already reach object storage over TLS.
+        let tls_policy = TlsPolicy::try_create(
+            &config.query.tls_key_exchange_groups,
+            &config.query.tls_min_protocol_version,
+        )?;
+        install_crypto_provider(&tls_policy)?;
+
         InnerConfig::init(config, check_meta).await
     }
 }

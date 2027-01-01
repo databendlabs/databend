@@ -27,6 +27,17 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::string::StringDomain;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
+/// What the values of `_segment_name` and `_block_name` alone tell about a filter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InternalColumnPruneResult {
+    /// The filter is false for every row.
+    Pruned,
+    /// The filter has to be evaluated on the rows.
+    Keep,
+    /// The filter is true for every row.
+    FullMatch,
+}
+
 /// Only support `_segment_name` and `_block_name` now.
 pub struct InternalColumnPruner {
     func_ctx: FunctionContext,
@@ -59,30 +70,45 @@ impl InternalColumnPruner {
     }
 
     pub fn should_keep(&self, col_name: &str, value: &str) -> bool {
-        if self.input_domains.contains_key(col_name) {
-            let mut input_domains = self.input_domains.clone();
-            let domain = Domain::String(StringDomain {
-                min: value.to_string(),
-                max: Some(value.to_string()),
-            });
-            input_domains.insert(col_name.to_string(), domain);
+        self.eval(&[(col_name, value)]) != InternalColumnPruneResult::Pruned
+    }
 
-            let (folded_expr, _) = ConstantFolder::fold_with_domain(
-                Cow::Borrowed(&self.expr),
-                &input_domains,
-                &self.func_ctx,
-                &BUILTIN_FUNCTIONS,
-            );
+    /// Folds the expression with the given values of `_segment_name` and `_block_name`; the
+    /// columns not given keep their full domains.
+    pub fn eval(&self, values: &[(&str, &str)]) -> InternalColumnPruneResult {
+        if !values
+            .iter()
+            .any(|(col_name, _)| self.input_domains.contains_key(*col_name))
+        {
+            return InternalColumnPruneResult::Keep;
+        }
+        let mut input_domains = self.input_domains.clone();
+        for (col_name, value) in values {
+            if let Some(domain) = input_domains.get_mut(*col_name) {
+                *domain = Domain::String(StringDomain {
+                    min: value.to_string(),
+                    max: Some(value.to_string()),
+                });
+            }
+        }
 
-            !matches!(
-                folded_expr.as_ref(),
-                Expr::Constant(Constant {
-                    scalar: Scalar::Boolean(false),
-                    ..
-                })
-            )
-        } else {
-            true
+        let (folded_expr, _) = ConstantFolder::fold_with_domain(
+            Cow::Borrowed(&self.expr),
+            &input_domains,
+            &self.func_ctx,
+            &BUILTIN_FUNCTIONS,
+        );
+
+        match folded_expr.as_ref() {
+            Expr::Constant(Constant {
+                scalar: Scalar::Boolean(false),
+                ..
+            }) => InternalColumnPruneResult::Pruned,
+            Expr::Constant(Constant {
+                scalar: Scalar::Boolean(true),
+                ..
+            }) => InternalColumnPruneResult::FullMatch,
+            _ => InternalColumnPruneResult::Keep,
         }
     }
 }

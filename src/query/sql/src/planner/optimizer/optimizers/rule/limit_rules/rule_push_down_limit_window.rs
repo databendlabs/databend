@@ -21,7 +21,6 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Limit;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
 use crate::plans::Window as LogicalWindow;
@@ -69,7 +68,9 @@ impl Rule for RulePushDownLimitWindow {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         let Some(mut count) = limit.limit else {
             return Ok(());
         };
@@ -78,21 +79,24 @@ impl Rule for RulePushDownLimitWindow {
             return Ok(());
         }
         let window = s_expr.child(0)?;
-        let mut window_limit: LogicalWindow = window.plan().clone().try_into()?;
+        let RelOperator::Window(window_limit) = window.plan() else {
+            return Ok(());
+        };
         let limit = window_limit.limit.map_or(count, |c| c.max(count));
         if limit > self.max_limit {
             return Ok(());
         }
-        if !should_apply(window.child(0)?, &window_limit)? {
+        if !should_apply(window.child(0)?, window_limit)? {
             return Ok(());
         }
 
+        let mut window_limit = window_limit.clone();
         window_limit.limit = Some(limit);
         let sort = SExpr::create_unary(
             Arc::new(RelOperator::Window(window_limit)),
-            Arc::new(window.child(0)?.clone()),
+            window.unary_child_arc(),
         );
-        let mut result = s_expr.replace_children(vec![Arc::new(sort)]);
+        let mut result = s_expr.replace_children([Arc::new(sort)]);
         result.set_applied_rule(&self.id);
         state.add_result(result);
 

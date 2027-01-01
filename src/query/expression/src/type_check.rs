@@ -24,12 +24,14 @@ use databend_common_exception::Result;
 use itertools::Itertools;
 use smallvec::SmallVec;
 
+use crate::ArgumentShape;
 use crate::AutoCastRules;
 use crate::ColumnIndex;
 use crate::DynamicCastRule;
 use crate::ExprVisitor;
 use crate::FoldRules;
 use crate::FunctionContext;
+use crate::FunctionFamily;
 use crate::Scalar;
 use crate::auto_cast_rules::decimal_auto_cast;
 use crate::auto_cast_rules::is_auto_try_cast;
@@ -53,8 +55,8 @@ use crate::types::i256;
 use crate::visit_expr;
 
 const MAX_FUNCTION_MISMATCH_HINT_CANDIDATES: usize = 10;
-/// The candidates whose reasons of failure the error of a function call lists.
-const MAX_CANDIDATE_FAIL_REASONS: usize = 3;
+/// The candidates that the error of a function call lists.
+pub(crate) const MAX_LISTED_CANDIDATES: usize = 3;
 
 #[recursive::recursive]
 pub fn check<Index: ColumnIndex>(
@@ -101,16 +103,9 @@ pub fn check<Index: ColumnIndex>(
             name,
             args,
             params,
-        } => {
-            let mut args_expr: Vec<_> = args
-                .into_iter()
-                .map(|arg| check(arg, fn_registry))
-                .try_collect()?;
-            if name == "eq" {
-                cast_integer_literal_to_operand(&mut args_expr, fn_registry);
-            }
-            check_function(span, &name, &params, args_expr, fn_registry)
-        }
+        } => fn_registry
+            .family(&name)
+            .check_raw(span, &params, args, |_, arg| Ok(ArgumentShape::of(arg))),
         RawExpr::LambdaFunctionCall {
             span,
             name,
@@ -137,14 +132,34 @@ pub fn check<Index: ColumnIndex>(
     }
 }
 
-/// In `eq` of an integer expression and an integer literal, cast the literal to the
-/// type of the expression where it fits, so that `c = 12456` of an Int16 `c` compares
-/// Int16 values instead of casting `c` to Int32, which bloom filters on `c` cannot use.
-/// See https://github.com/datafuselabs/databend/issues/11541.
-fn cast_integer_literal_to_operand<Index: ColumnIndex>(
-    args: &mut [Expr<Index>],
-    fn_registry: &FunctionRegistry,
+impl FunctionFamily<'_> {
+    /// Check a raw call over real arguments or the binder's one-level placeholders.
+    pub fn check_raw<I: ColumnIndex>(
+        &self,
+        span: Span,
+        params: &[Scalar],
+        args: impl IntoIterator<Item = RawExpr<I>>,
+        shape: impl Fn(usize, &Expr<I>) -> Result<ArgumentShape>,
+    ) -> Result<Expr<I>> {
+        let mut args: Vec<_> = args
+            .into_iter()
+            .map(|arg| check(arg, self.registry))
+            .try_collect()?;
+        normalize_literals(self.name(), &mut args, self.registry);
+        self.check_with_shapes(span, params, args, shape)
+    }
+}
+
+/// Only normalize raw calls, not typed operands that may have been folded.
+fn normalize_literals<I: ColumnIndex>(
+    name: &str,
+    args: &mut [Expr<I>],
+    registry: &FunctionRegistry,
 ) {
+    if name != "eq" {
+        return;
+    }
+    // Keep e.g. Int16 c = 12456 usable by the bloom filter on c (#11541).
     let (operand, literal) = match args {
         [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] => {
             (operand, literal)
@@ -159,9 +174,14 @@ fn cast_integer_literal_to_operand<Index: ColumnIndex>(
         literal.span,
         literal.scalar.clone(),
         &operand_type,
-        fn_registry,
+        registry,
     ) {
-        literal.data_type = scalar.as_ref().infer_data_type();
+        let data_type = scalar.as_ref().infer_data_type();
+        literal.data_type = if literal.data_type.is_nullable() {
+            data_type.wrap_nullable()
+        } else {
+            data_type
+        };
         literal.scalar = scalar;
     }
 }
@@ -179,7 +199,7 @@ pub fn check_cast<Index: ColumnIndex>(
 
 /// The type that `check_cast` casts a value of `src_type` to, or `None` if it keeps the
 /// value. It depends on the types alone.
-fn cast_type(
+pub fn cast_type(
     span: Span,
     is_try: bool,
     src_type: &DataType,
@@ -192,9 +212,6 @@ fn cast_type(
         dest_type.clone()
     };
 
-    if src_type == &DataType::String && dest_type.remove_nullable() == DataType::StageLocation {
-        return Ok(None);
-    }
     let source_aggregate_state = match src_type.remove_nullable() {
         DataType::AggregateState(state) => Some(state),
         _ => None,
@@ -331,7 +348,6 @@ pub fn check_number<T: Number, Index: ColumnIndex>(
     }
 }
 
-#[recursive::recursive]
 pub fn check_function<Index: ColumnIndex>(
     span: Span,
     name: &str,
@@ -339,152 +355,32 @@ pub fn check_function<Index: ColumnIndex>(
     args: Vec<Expr<Index>>,
     fn_registry: &FunctionRegistry,
 ) -> Result<Expr<Index>> {
-    if let Some(original_fn_name) = fn_registry.aliases.get(name) {
-        return check_function(span, original_fn_name, params, args, fn_registry);
-    }
-
-    let candidates = fn_registry.search_candidates(name, params, &args);
-
-    if candidates.is_empty() && !fn_registry.contains(name) {
-        return Err(
-            ErrorCode::UnknownFunction(format!("function `{name}` does not exist")).set_span(span),
-        );
-    }
-
-    let auto_cast_rules = fn_registry.get_auto_cast_rules(name);
-    let dynamic_cast_rules = fn_registry.get_dynamic_cast_rules(name);
-    check_function_with_candidates(
-        span,
-        name,
-        params,
-        args,
-        &candidates,
-        auto_cast_rules,
-        dynamic_cast_rules,
-        fn_registry,
-    )
+    fn_registry.family(name).check(span, params, args)
 }
 
-/// `check_function` of the function `name` among its overloads `candidates`, in the order of
-/// their IDs, with the cast rules of the function. A candidate may be borrowed or owned.
-#[allow(clippy::too_many_arguments)]
-pub fn check_function_with_candidates<Index: ColumnIndex>(
+#[cold]
+pub(crate) fn no_matching_overload<'a>(
     span: Span,
     name: &str,
     params: &[Scalar],
-    args: Vec<Expr<Index>>,
+    types: impl Iterator<Item = &'a DataType>,
     candidates: &[impl Borrow<(FunctionID, Arc<Function>)>],
-    auto_cast_rules: AutoCastRules,
-    dynamic_cast_rules: &[DynamicCastRule],
-    fn_registry: &FunctionRegistry,
-) -> Result<Expr<Index>> {
-    // Do not check grouping
-    if name == "grouping" {
-        debug_assert!(!candidates.is_empty());
-        let (id, function) = candidates[0].borrow().clone();
-        let return_type = function.signature.return_type.clone();
-        return Ok(Expr::FunctionCall(FunctionCall {
-            span,
-            id: Box::new(id),
-            function,
-            generics: vec![],
-            args,
-            return_type,
-        }));
-    }
-
-    // The reasons of the candidates that the error lists.
-    let mut fail_reasons = SmallVec::<[_; MAX_CANDIDATE_FAIL_REASONS]>::new();
-    // The first matching candidate is taken, unless some argument is free of columns:
-    // then the candidate that leaves the fewest columns under a cast wins, the first
-    // of them on a tie, so that a constant is cast rather than a column.
-    let args_with_column = (candidates.len() > 1)
-        .then(|| {
-            args.iter()
-                .map(Expr::contains_column_ref)
-                .collect::<SmallVec<[_; 4]>>()
-        })
-        .filter(|args_with_column| args_with_column.contains(&false));
-    let mut chosen: Option<(usize, usize, CheckedSignature)> = None;
-    for (seq, (_, func)) in candidates.iter().map(Borrow::borrow).enumerate() {
-        let checked = match try_check_function(
-            &args,
-            &func.signature,
-            auto_cast_rules,
-            dynamic_cast_rules,
-            fn_registry,
-        ) {
-            Ok(checked) => checked,
-            Err(err) => {
-                if fail_reasons.len() < MAX_CANDIDATE_FAIL_REASONS {
-                    fail_reasons.push(err);
-                }
-                continue;
-            }
-        };
-        let Some(args_with_column) = &args_with_column else {
-            chosen = Some((0, seq, checked));
-            break;
-        };
-        let cast_columns = args
-            .iter()
-            .zip(&checked.arg_casts)
-            .zip(args_with_column)
-            .filter(|((arg, cast), contains_column)| {
-                **contains_column && (cast.dest_type.is_some() || arg.is_cast())
-            })
-            .count();
-        if chosen
-            .as_ref()
-            .is_none_or(|(fewest, ..)| cast_columns < *fewest)
-        {
-            chosen = Some((cast_columns, seq, checked));
-        }
-    }
-
-    if let Some((_, seq, checked)) = chosen {
-        let (id, func) = candidates[seq].borrow();
-        return Ok(Expr::FunctionCall(FunctionCall {
-            span,
-            id: Box::new(id.clone()),
-            function: func.clone(),
-            generics: checked.generics,
-            args: cast_args(args, checked.arg_casts).collect(),
-            return_type: checked.return_type,
-        }));
-    }
-
-    let mut msg =
-        format_no_matching_function_signature(name, params, args.iter().map(Expr::data_type));
+    count: usize,
+) -> ErrorCode {
+    let mut msg = format_no_matching_function_signature(name, params, types);
 
     if !candidates.is_empty() {
-        let candidates_sig: Vec<_> = candidates
+        let candidates_sig = candidates
             .iter()
-            .map(|candidate| candidate.borrow().1.signature.to_string())
-            .collect();
-
-        let max_len = candidates_sig.iter().map(|s| s.len()).max().unwrap_or(0);
-
-        let candidates_len = candidates_sig.len();
-        let take_len = candidates_len.min(MAX_CANDIDATE_FAIL_REASONS);
-        let candidates_fail_reason = candidates_sig
-            .into_iter()
-            .take(MAX_CANDIDATE_FAIL_REASONS)
-            .zip(fail_reasons)
-            .map(|(sig, err)| format!("  {sig:<max_len$}  : {}", err.message()))
+            .map(|candidate| format!("  {}", candidate.borrow().1.signature))
             .join("\n");
-
-        write!(
-            &mut msg,
-            "\n\ncandidate functions:\n{candidates_fail_reason}",
-        )
-        .unwrap();
-        if candidates_len > take_len {
-            write!(&mut msg, "\n... and {} more", candidates_len - take_len).unwrap();
+        write!(&mut msg, "\n\ncandidate functions:\n{candidates_sig}").unwrap();
+        if count > candidates.len() {
+            write!(&mut msg, "\n... and {} more", count - candidates.len()).unwrap();
         }
     };
 
-    Err(ErrorCode::SemanticError(msg).set_span(span))
+    ErrorCode::SemanticError(msg).set_span(span)
 }
 
 /// Check `call` again for `args`, which may be nullable where its arguments
@@ -553,36 +449,29 @@ pub fn check_nullable_arguments<Index: ColumnIndex>(
 
     let auto_cast_rules = fn_registry.get_auto_cast_rules(&name);
     let dynamic_cast_rules = fn_registry.get_dynamic_cast_rules(&name);
-    let mut reason = None;
     for (id, function) in own.into_iter().chain(variants) {
-        match try_check_function(
-            &args,
+        if let Some(checked) = try_check_function(
+            args.iter().map(Expr::data_type),
             &function.signature,
             auto_cast_rules,
             dynamic_cast_rules,
             fn_registry,
         ) {
-            Ok(checked) => {
-                return Ok(FunctionCall {
-                    span: call.span,
-                    id: Box::new(id),
-                    function,
-                    generics: checked.generics,
-                    args: cast_args(args, checked.arg_casts).collect(),
-                    return_type: checked.return_type,
-                }
-                .into());
+            return Ok(FunctionCall {
+                span: call.span,
+                id: Box::new(id),
+                function,
+                generics: checked.generics,
+                args: cast_args(args, checked.arg_casts).collect(),
+                return_type: checked.return_type,
             }
-            Err(err) => {
-                reason.get_or_insert(err);
-            }
+            .into());
         }
     }
     Err(ErrorCode::SemanticError(format!(
-        "{} does not take {}{}",
+        "{} does not take {}",
         call.function.signature,
         format_function_signature(&name, params, args.iter().map(Expr::data_type)),
-        reason.map_or(String::new(), |err| format!(": {}", err.message())),
     ))
     .set_span(call.span))
 }
@@ -592,23 +481,20 @@ pub fn infer_function_return_type<T>(
     name: &str,
     params: &[Scalar],
     argument_types: impl Iterator<Item = T>,
+    shape: impl Fn(usize) -> Result<ArgumentShape>,
     fn_registry: &FunctionRegistry,
 ) -> Result<DataType>
 where
     T: Borrow<DataType>,
 {
-    let arguments = argument_types
-        .enumerate()
-        .map(|(id, data_type)| {
-            Expr::ColumnRef(ColumnRef {
-                span,
-                id,
-                data_type: data_type.borrow().clone(),
-                display_name: id.to_string(),
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(check_function(span, name, params, arguments, fn_registry)?.into_data_type())
+    let arguments = argument_types.collect::<SmallVec<[_; 4]>>();
+    let resolved = fn_registry.family(name).resolve_with_shapes(
+        span,
+        params,
+        arguments.iter().map(Borrow::borrow),
+        shape,
+    )?;
+    Ok(resolved.signature.return_type)
 }
 
 fn format_function_signature(
@@ -641,13 +527,9 @@ pub fn format_function_argument_mismatch_hint<Index: ColumnIndex>(
     args: &[Expr<Index>],
     fn_registry: &FunctionRegistry,
 ) -> Option<String> {
-    let name = fn_registry
-        .aliases
-        .get(name)
-        .map(|name| name.as_str())
-        .unwrap_or(name);
-
-    let candidates = fn_registry.search_candidates(name, params, args);
+    let family = fn_registry.family(name);
+    let name = family.name();
+    let candidates = family.candidates(params, args.iter().map(Expr::data_type));
     if candidates.is_empty() {
         return None;
     }
@@ -655,10 +537,10 @@ pub fn format_function_argument_mismatch_hint<Index: ColumnIndex>(
     let auto_cast_rules = fn_registry.get_auto_cast_rules(name);
     let dynamic_cast_rules = fn_registry.get_dynamic_cast_rules(name);
     let mut concrete_candidates_sig = Vec::new();
-    for (_, func) in &candidates {
-        let Ok(checked) = try_check_function(
-            args,
-            &func.signature,
+    for candidate in &candidates {
+        let Some(checked) = try_check_function(
+            args.iter().map(Expr::data_type),
+            &candidate.1.signature,
             auto_cast_rules,
             dynamic_cast_rules,
             fn_registry,
@@ -690,7 +572,7 @@ pub fn format_function_argument_mismatch_hint<Index: ColumnIndex>(
     let candidates_sig = if concrete_candidates_sig.is_empty() {
         candidates
             .iter()
-            .map(|(_, func)| func.signature.to_string())
+            .map(|candidate| candidate.1.signature.to_string())
             .collect()
     } else {
         concrete_candidates_sig
@@ -730,46 +612,30 @@ impl Substitution {
         subst
     }
 
-    pub fn merge(mut self, other: Self, auto_cast_rules: AutoCastRules) -> Result<Self> {
+    pub fn merge(mut self, other: Self, auto_cast_rules: AutoCastRules) -> Option<Self> {
         for (idx, ty2) in other.0 {
-            if let Some(ty1) = self.0.remove(&idx) {
-                let common_ty = common_super_type(ty2.clone(), ty1.clone(), auto_cast_rules)
-                    .ok_or_else(|| {
-                        ErrorCode::from_string_no_backtrace(format!(
-                            "unable to find a common super type for `{ty1}` and `{ty2}`"
-                        ))
-                    })?;
-                self.0.insert(idx, common_ty);
-            } else {
-                self.0.insert(idx, ty2);
-            }
+            let ty = match self.0.remove(&idx) {
+                Some(ty1) => common_super_type(ty2, ty1, auto_cast_rules)?,
+                None => ty2,
+            };
+            self.0.insert(idx, ty);
         }
-
-        Ok(self)
+        Some(self)
     }
 
-    pub fn apply(&self, ty: &DataType) -> Result<DataType> {
+    pub fn apply(&self, ty: &DataType) -> Option<DataType> {
         match ty {
-            DataType::Generic(idx) => self.0.get(idx).cloned().ok_or_else(|| {
-                ErrorCode::from_string_no_backtrace(format!("unbound generic type `T{idx}`"))
-            }),
-            DataType::Nullable(deref!(ty)) => {
-                let inner_ty = self.apply(ty)?;
-                Ok(inner_ty.wrap_nullable())
-            }
-            DataType::Array(deref!(ty)) => Ok(DataType::Array(Box::new(self.apply(ty)?))),
-            DataType::Map(deref!(ty)) => {
-                let inner_ty = self.apply(ty)?;
-                Ok(DataType::Map(Box::new(inner_ty)))
-            }
-            DataType::Tuple(fields_ty) => {
-                let fields_ty = fields_ty
+            DataType::Generic(idx) => self.0.get(idx).cloned(),
+            DataType::Nullable(deref!(ty)) => Some(self.apply(ty)?.wrap_nullable()),
+            DataType::Array(deref!(ty)) => Some(DataType::Array(Box::new(self.apply(ty)?))),
+            DataType::Map(deref!(ty)) => Some(DataType::Map(Box::new(self.apply(ty)?))),
+            DataType::Tuple(fields_ty) => Some(DataType::Tuple(
+                fields_ty
                     .iter()
                     .map(|field_ty| self.apply(field_ty))
-                    .collect::<Result<_>>()?;
-                Ok(DataType::Tuple(fields_ty))
-            }
-            ty => Ok(ty.clone()),
+                    .collect::<Option<_>>()?,
+            )),
+            ty => Some(ty.clone()),
         }
     }
 }
@@ -785,59 +651,47 @@ pub struct CheckedSignature {
     pub generics: Vec<DataType>,
 }
 
-pub fn try_check_function<Index: ColumnIndex>(
-    args: &[Expr<Index>],
+pub fn try_check_function<'a>(
+    args: impl ExactSizeIterator<Item = &'a DataType> + Clone,
     sig: &FunctionSignature,
     auto_cast_rules: AutoCastRules,
     dynamic_cast_rules: &[DynamicCastRule],
     fn_registry: &FunctionRegistry,
-) -> Result<CheckedSignature> {
+) -> Option<CheckedSignature> {
     let subst = try_unify_signature(
-        args.iter().map(Expr::data_type),
+        args.clone(),
         sig.args_type.iter(),
         auto_cast_rules,
         dynamic_cast_rules,
     )?;
 
     let arg_casts = args
-        .iter()
         .zip(&sig.args_type)
         .map(|(arg, sig_type)| {
             let sig_type = subst.apply(sig_type)?;
-            let is_try = is_auto_try_cast(arg.data_type(), &sig_type);
-            let dest_type = cast_type(arg.span(), is_try, arg.data_type(), &sig_type, fn_registry)?;
-            Ok(ArgCast { is_try, dest_type })
+            let is_try = is_auto_try_cast(arg, &sig_type);
+            let dest_type = cast_type(None, is_try, arg, &sig_type, fn_registry).ok()?;
+            Some(ArgCast { is_try, dest_type })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()?;
     let return_type = subst.apply(&sig.return_type)?;
     assert!(!return_type.has_nested_nullable());
 
-    let generics = subst
-        .0
-        .keys()
-        .cloned()
-        .max()
-        .map(|max_generic_idx| {
-            (0..max_generic_idx + 1)
-                .map(|idx| {
-                    subst.0.get(&idx).cloned().ok_or_else(|| {
-                        ErrorCode::from_string_no_backtrace(format!(
-                            "unable to resolve generic T{idx}"
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .unwrap_or_else(|| Ok(vec![]))?;
+    let generics = match subst.0.keys().max() {
+        Some(max_generic_idx) => (0..=*max_generic_idx)
+            .map(|idx| subst.0.get(&idx).cloned())
+            .collect::<Option<Vec<_>>>()?,
+        None => vec![],
+    };
 
-    Ok(CheckedSignature {
+    Some(CheckedSignature {
         arg_casts,
         return_type,
         generics,
     })
 }
 
-fn cast_args<Index: ColumnIndex>(
+pub(crate) fn cast_args<Index: ColumnIndex>(
     args: impl IntoIterator<Item = Expr<Index>>,
     arg_casts: impl IntoIterator<Item = ArgCast>,
 ) -> impl Iterator<Item = Expr<Index>> {
@@ -851,40 +705,16 @@ pub fn try_unify_signature(
     dest_tys: impl IntoIterator<Item = &DataType> + ExactSizeIterator,
     auto_cast_rules: AutoCastRules,
     dynamic_cast_rules: &[DynamicCastRule],
-) -> Result<Substitution> {
+) -> Option<Substitution> {
     if src_tys.len() != dest_tys.len() {
-        return Err(ErrorCode::from_string_no_backtrace(format!(
-            "expected {} arguments, got {}",
-            dest_tys.len(),
-            src_tys.len()
-        )));
+        return None;
     }
-
-    // The substitutions of the arguments merge in order. A failure to unify an argument is
-    // reported before a conflict between the substitutions, so a conflict is kept until every
-    // argument unifies.
-    let mut subst = None;
-    let mut conflict = None;
+    let mut subst = Substitution::empty();
     for (src_ty, dest_ty) in src_tys.into_iter().zip(dest_tys) {
         let next = unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)?;
-        if conflict.is_some() {
-            continue;
-        }
-        subst = match subst {
-            None => Some(next),
-            Some(subst) => match Substitution::merge(subst, next, auto_cast_rules) {
-                Ok(merged) => Some(merged),
-                Err(err) => {
-                    conflict = Some(err);
-                    None
-                }
-            },
-        };
+        subst = subst.merge(next, auto_cast_rules)?;
     }
-    match conflict {
-        Some(err) => Err(err),
-        None => Ok(subst.unwrap_or_else(Substitution::empty)),
-    }
+    Some(subst)
 }
 
 pub fn unify(
@@ -892,27 +722,21 @@ pub fn unify(
     dest_ty: &DataType,
     auto_cast_rules: AutoCastRules,
     dynamic_cast_rules: &[DynamicCastRule],
-) -> Result<Substitution> {
+) -> Option<Substitution> {
     match (src_ty, dest_ty) {
-        (ty, _) if ty.has_generic() => Err(ErrorCode::from_string_no_backtrace(format!(
-            "source type {src_ty} must not contain generic type"
-        ))),
-        (ty, DataType::Generic(idx)) => Ok(Substitution::equation(*idx, ty.clone())),
+        (ty, _) if ty.has_generic() => None,
+        (ty, DataType::Generic(idx)) => Some(Substitution::equation(*idx, ty.clone())),
         (src_ty, dest_ty)
             if can_auto_cast_to(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules) =>
         {
-            Ok(Substitution::empty())
+            Some(Substitution::empty())
         }
-        (DataType::Nullable(src_ty), DataType::Nullable(dest_ty)) => {
+        (DataType::Nullable(src_ty), DataType::Nullable(dest_ty))
+        | (DataType::Array(src_ty), DataType::Array(dest_ty))
+        | (DataType::Map(src_ty), DataType::Map(dest_ty)) => {
             unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
         (src_ty, DataType::Nullable(dest_ty)) => {
-            unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-        }
-        (DataType::Array(src_ty), DataType::Array(dest_ty)) => {
-            unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
-        }
-        (DataType::Map(src_ty), DataType::Map(dest_ty)) => {
             unify(src_ty, dest_ty, auto_cast_rules, dynamic_cast_rules)
         }
         (DataType::Tuple(src_tys), DataType::Tuple(dest_tys))
@@ -931,10 +755,7 @@ pub fn unify(
             auto_cast_rules,
             dynamic_cast_rules,
         ),
-        _ => Err(ErrorCode::from_string_no_backtrace(format!(
-            "unable to unify `{}` with `{}`",
-            src_ty, dest_ty
-        ))),
+        _ => None,
     }
 }
 
@@ -1207,4 +1028,202 @@ pub fn convert_escape_pattern(pattern: &str, escape_char: char) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FunctionDomain;
+    use crate::types::BooleanType;
+    use crate::types::Int16Type;
+    use crate::types::NullableType;
+    use crate::types::NumberDataType;
+    use crate::types::NumberScalar;
+
+    #[test]
+    fn test_factory_order_and_diagnostics() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::FunctionFactory;
+
+        let mut registry = FunctionRegistry::empty();
+        let register_bool = |registry: &mut FunctionRegistry| {
+            registry.register_1_arg_core::<BooleanType, BooleanType, _, _>(
+                "f",
+                |_, _| FunctionDomain::Full,
+                |_, _| crate::Value::Scalar(true),
+            );
+        };
+        register_bool(&mut registry);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let register_factory = |registry: &mut FunctionRegistry| {
+            let calls = calls.clone();
+            let function = registry.funcs["f"][0].1.clone();
+            registry.register_function_factory(
+                "f",
+                FunctionFactory::Closure(Box::new(move |_, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Some(function.clone())
+                })),
+            );
+        };
+        register_factory(&mut registry);
+        register_bool(&mut registry);
+        register_factory(&mut registry);
+        let family = registry.family("F");
+        let resolved = family
+            .resolve(None, &[], [&DataType::Boolean].into_iter())
+            .unwrap();
+        assert_eq!(resolved.id.id(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let err = family
+            .resolve(None, &[], [&DataType::String].into_iter())
+            .err()
+            .unwrap();
+        assert!(err.message().ends_with("... and 1 more"), "{err}");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let candidates = family.candidates(&[], [&DataType::Boolean].into_iter());
+        assert_eq!(candidates.iter().map(|c| c.0.id()).collect::<Vec<_>>(), [
+            0, 1, 2, 3
+        ]);
+    }
+
+    #[test]
+    fn test_column_preference_is_opt_in() {
+        let mut registry = FunctionRegistry::empty();
+        registry.register_2_arg_core::<BooleanType, NullableType<BooleanType>, BooleanType, _, _>(
+            "f",
+            |_, _, _| FunctionDomain::Full,
+            |_, _, _| crate::Value::Scalar(true),
+        );
+        registry.register_2_arg_core::<NullableType<BooleanType>, BooleanType, BooleanType, _, _>(
+            "f",
+            |_, _, _| FunctionDomain::Full,
+            |_, _, _| crate::Value::Scalar(false),
+        );
+        let bind = |registry: &FunctionRegistry| {
+            let args = vec![
+                Expr::constant(Scalar::Boolean(true), None),
+                Expr::ColumnRef(ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Boolean,
+                    display_name: "c".into(),
+                }),
+            ];
+            let checked = check_function(None, "f", &[], args, registry).unwrap();
+            checked
+                .as_function_call()
+                .unwrap()
+                .args
+                .iter()
+                .position(Expr::is_cast)
+        };
+        assert_eq!(bind(&registry), Some(1));
+        registry.register_preserve_column("f");
+        assert_eq!(bind(&registry), Some(0));
+        registry.register_aliases("missing_target", &["dangling_alias"]);
+        assert!(registry.family("dangling_alias").is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a canonical function name")]
+    fn test_preserve_column_rejects_non_canonical_name() {
+        let mut registry = FunctionRegistry::empty();
+        registry.register_1_arg_core::<BooleanType, BooleanType, _, _>(
+            "f",
+            |_, _| FunctionDomain::Full,
+            |_, _| crate::Value::Scalar(true),
+        );
+        registry.register_aliases("f", &["f_alias"]);
+        registry.register_preserve_column("f_alias");
+    }
+
+    #[test]
+    fn test_cast_integer_literal_to_operand_preserves_nullability() {
+        let mut registry = FunctionRegistry::empty();
+        registry.register_passthrough_nullable_2_arg::<Int16Type, Int16Type, BooleanType, _, _>(
+            "eq",
+            |_, _, _| FunctionDomain::Full,
+            |_, _, _| crate::Value::Scalar(true),
+        );
+
+        let nullable_const = RawExpr::FunctionCall {
+            span: None,
+            name: "eq".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Number(NumberDataType::Int16),
+                    display_name: "c".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int16(5)),
+                    data_type: Some(DataType::Number(NumberDataType::Int16).wrap_nullable()),
+                },
+            ],
+        };
+        let checked = check(nullable_const, &registry).unwrap();
+        let expected_ret = infer_function_return_type(
+            None,
+            "eq",
+            &[],
+            [
+                DataType::Number(NumberDataType::Int16),
+                DataType::Number(NumberDataType::Int16).wrap_nullable(),
+            ]
+            .iter(),
+            |_| unreachable!("eq only needs types"),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(checked.data_type(), &expected_ret);
+        assert_eq!(checked.data_type(), &DataType::Boolean.wrap_nullable());
+
+        let typed_null_const = RawExpr::FunctionCall {
+            span: None,
+            name: "eq".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Number(NumberDataType::Int16),
+                    display_name: "c".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Null,
+                    data_type: Some(DataType::Number(NumberDataType::Int16).wrap_nullable()),
+                },
+            ],
+        };
+        let checked = check(typed_null_const, &registry).unwrap();
+        assert_eq!(checked.data_type(), &DataType::Boolean.wrap_nullable());
+
+        let non_null_const = RawExpr::FunctionCall {
+            span: None,
+            name: "eq".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Number(NumberDataType::Int16),
+                    display_name: "c".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int16(5)),
+                    data_type: None,
+                },
+            ],
+        };
+        let checked = check(non_null_const, &registry).unwrap();
+        assert_eq!(checked.data_type(), &DataType::Boolean);
+    }
 }

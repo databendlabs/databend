@@ -16209,9 +16209,9 @@ AlterStage(
 
 
 ---------- Input ----------
-ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 'fs:///tmp/'
+ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 's3://bucket/tmp/'
 ---------- Output ---------
-ALTER STAGE IF EXISTS my_stage SET URL = 'fs:///tmp/', COMMENT = 'updated'
+ALTER STAGE IF EXISTS my_stage SET URL = 's3://bucket/tmp/', COMMENT = 'updated'
 ---------- AST ------------
 AlterStage(
     AlterStageStmt {
@@ -16221,8 +16221,8 @@ AlterStage(
             AlterStageSetOptions {
                 location: Some(
                     UriLocation {
-                        protocol: "fs",
-                        name: "",
+                        protocol: "s3",
+                        name: "bucket",
                         path: "/tmp/",
                         connection: Connection {
                             visited_keys: {},
@@ -16470,12 +16470,14 @@ OptimizeTable(
             quote: None,
             ident_type: None,
         },
-        action: Compact {
-            target: Segment,
-        },
-        limit: Some(
-            10,
-        ),
+        actions: [
+            Compact {
+                target: Segment,
+                limit: Some(
+                    10,
+                ),
+            },
+        ],
     },
 )
 
@@ -16497,9 +16499,393 @@ OptimizeTable(
             quote: None,
             ident_type: None,
         },
-        action: Compact {
-            target: Block,
+        actions: [
+            Compact {
+                target: Block,
+                limit: Some(
+                    10,
+                ),
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t;
+---------- Output ---------
+OPTIMIZE TABLE t
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
         },
+        actions: [],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE db.t REFRESH WHERE c1 > 0 LIMIT 10, COMPACT SEGMENT LIMIT 2, RECLUSTER FINAL WHERE c1 IN (1, 2) LIMIT 3;
+---------- Output ---------
+OPTIMIZE TABLE db.t REFRESH WHERE c1 > 0 LIMIT 10, COMPACT SEGMENT LIMIT 2, RECLUSTER FINAL WHERE c1 IN(1, 2) LIMIT 3
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    15..17,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                18..19,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: All,
+                selection: Some(
+                    BinaryOp {
+                        span: Some(
+                            37..38,
+                        ),
+                        op: Gt,
+                        left: ColumnRef {
+                            span: Some(
+                                34..36,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            34..36,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        right: Literal {
+                            span: Some(
+                                39..40,
+                            ),
+                            value: UInt64(
+                                0,
+                            ),
+                        },
+                    },
+                ),
+                limit: Some(
+                    10,
+                ),
+            },
+            Compact {
+                target: Segment,
+                limit: Some(
+                    2,
+                ),
+            },
+            Recluster {
+                is_final: true,
+                selection: Some(
+                    InList {
+                        span: Some(
+                            101..110,
+                        ),
+                        expr: ColumnRef {
+                            span: Some(
+                                98..100,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            98..100,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        list: [
+                            Literal {
+                                span: Some(
+                                    105..106,
+                                ),
+                                value: UInt64(
+                                    1,
+                                ),
+                            },
+                            Literal {
+                                span: Some(
+                                    108..109,
+                                ),
+                                value: UInt64(
+                                    2,
+                                ),
+                            },
+                        ],
+                        not: false,
+                    },
+                ),
+                limit: Some(
+                    3,
+                ),
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH INDEX;
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH INDEX
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: Index {
+                    names: [],
+                },
+                selection: None,
+                limit: None,
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH INDEX (idx1, idx2);
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH INDEX (idx1, idx2)
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: Index {
+                    names: [
+                        Identifier {
+                            span: Some(
+                                32..36,
+                            ),
+                            name: "idx1",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        Identifier {
+                            span: Some(
+                                38..42,
+                            ),
+                            name: "idx2",
+                            quote: None,
+                            ident_type: None,
+                        },
+                    ],
+                },
+                selection: None,
+                limit: None,
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH STORED COLUMN (s1) WHERE c1 > 0;
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH STORED COLUMN (s1) WHERE c1 > 0
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: StoredColumn {
+                    names: [
+                        Identifier {
+                            span: Some(
+                                40..42,
+                            ),
+                            name: "s1",
+                            quote: None,
+                            ident_type: None,
+                        },
+                    ],
+                },
+                selection: Some(
+                    BinaryOp {
+                        span: Some(
+                            53..54,
+                        ),
+                        op: Gt,
+                        left: ColumnRef {
+                            span: Some(
+                                50..52,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            50..52,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        right: Literal {
+                            span: Some(
+                                55..56,
+                            ),
+                            value: UInt64(
+                                0,
+                            ),
+                        },
+                    },
+                ),
+                limit: None,
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH VIRTUAL COLUMN OVERWRITE LIMIT 1;
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH VIRTUAL COLUMN OVERWRITE LIMIT 1
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: VirtualColumn {
+                    overwrite: true,
+                },
+                selection: None,
+                limit: Some(
+                    1,
+                ),
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLES REFRESH;
+---------- Output ---------
+OPTIMIZE TABLES REFRESH
+---------- AST ------------
+OptimizeTables(
+    OptimizeTablesStmt {
+        catalog: None,
+        database: None,
+        limit: None,
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLES FROM catalog.db REFRESH LIMIT 10;
+---------- Output ---------
+OPTIMIZE TABLES FROM catalog.db REFRESH LIMIT 10
+---------- AST ------------
+OptimizeTables(
+    OptimizeTablesStmt {
+        catalog: Some(
+            Identifier {
+                span: Some(
+                    21..28,
+                ),
+                name: "catalog",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        database: Some(
+            Identifier {
+                span: Some(
+                    29..31,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
         limit: Some(
             10,
         ),
@@ -17674,47 +18060,49 @@ OptimizeTable(
             quote: None,
             ident_type: None,
         },
-        action: Recluster {
-            is_final: true,
-            selection: Some(
-                BinaryOp {
-                    span: Some(
-                        39..40,
-                    ),
-                    op: Gt,
-                    left: ColumnRef {
+        actions: [
+            Recluster {
+                is_final: true,
+                selection: Some(
+                    BinaryOp {
                         span: Some(
-                            36..38,
+                            39..40,
                         ),
-                        column: ColumnRef {
-                            database: None,
-                            table: None,
-                            column: Name(
-                                Identifier {
-                                    span: Some(
-                                        36..38,
-                                    ),
-                                    name: "c1",
-                                    quote: None,
-                                    ident_type: None,
-                                },
+                        op: Gt,
+                        left: ColumnRef {
+                            span: Some(
+                                36..38,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            36..38,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        right: Literal {
+                            span: Some(
+                                41..42,
+                            ),
+                            value: UInt64(
+                                0,
                             ),
                         },
                     },
-                    right: Literal {
-                        span: Some(
-                            41..42,
-                        ),
-                        value: UInt64(
-                            0,
-                        ),
-                    },
-                },
-            ),
-        },
-        limit: Some(
-            10,
-        ),
+                ),
+                limit: Some(
+                    10,
+                ),
+            },
+        ],
     },
 )
 
@@ -20423,205 +20811,6 @@ AttachTable(
                     "endpoint_url": "http://127.0.0.1:9900",
                 },
             },
-        },
-    },
-)
-
-
----------- Input ----------
-CREATE DICTIONARY IF NOT EXISTS db.dict1 (id int, name string) PRIMARY KEY id SOURCE(mysql(host='127.0.0.1' port='3306')) COMMENT 'test dictionary';
----------- Output ---------
-CREATE DICTIONARY IF NOT EXISTS db.dict1(id Int32, name STRING)PRIMARY KEY id SOURCE(mysql( host = '127.0.0.1' port = '3306'))COMMENT 'test dictionary' 
----------- AST ------------
-CreateDictionary(
-    CreateDictionaryStmt {
-        create_option: CreateIfNotExists,
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    32..34,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                35..40,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-        columns: [
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        42..44,
-                    ),
-                    name: "id",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: Int32,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        50..54,
-                    ),
-                    name: "name",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: String,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-        ],
-        primary_keys: [
-            Identifier {
-                span: Some(
-                    75..77,
-                ),
-                name: "id",
-                quote: None,
-                ident_type: None,
-            },
-        ],
-        source_name: Identifier {
-            span: Some(
-                85..90,
-            ),
-            name: "mysql",
-            quote: None,
-            ident_type: None,
-        },
-        source_options: {
-            "host": "127.0.0.1",
-            "port": "3306",
-        },
-        comment: Some(
-            "test dictionary",
-        ),
-    },
-)
-
-
----------- Input ----------
-SHOW CREATE DICTIONARY db.dict1;
----------- Output ---------
-SHOW CREATE DICTIONARY db.dict1
----------- AST ------------
-ShowCreateDictionary(
-    ShowCreateDictionaryStmt {
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    23..25,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                26..31,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-    },
-)
-
-
----------- Input ----------
-DROP DICTIONARY IF EXISTS db.dict1;
----------- Output ---------
-DROP DICTIONARY IF EXISTS db.dict1
----------- AST ------------
-DropDictionary(
-    DropDictionaryStmt {
-        if_exists: true,
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    26..28,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                29..34,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-    },
-)
-
-
----------- Input ----------
-RENAME DICTIONARY IF EXISTS db.dict1 TO db.dict2;
----------- Output ---------
-RENAME DICTIONARY IF EXISTS db.dict1 TO db.dict2
----------- AST ------------
-RenameDictionary(
-    RenameDictionaryStmt {
-        if_exists: true,
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    28..30,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary: Identifier {
-            span: Some(
-                31..36,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-        new_catalog: None,
-        new_database: Some(
-            Identifier {
-                span: Some(
-                    40..42,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        new_dictionary: Identifier {
-            span: Some(
-                43..48,
-            ),
-            name: "dict2",
-            quote: None,
-            ident_type: None,
         },
     },
 )
@@ -24745,7 +24934,7 @@ CopyIntoTable(
 
 ---------- Input ----------
 COPY INTO mytable
-    FROM 'fs:///path/to/data.csv'
+    FROM 's3://bucket/path/to/data.csv'
     FILE_FORMAT = (
         type = CSV
         field_delimiter = ','
@@ -24755,7 +24944,7 @@ COPY INTO mytable
     size_limit=10
     disable_variant_check=true;
 ---------- Output ---------
-COPY INTO mytable FROM 'fs:///path/to/data.csv' FILE_FORMAT = (field_delimiter = ',', record_delimiter = '\n', skip_header = 1, type = CSV)  SIZE_LIMIT = 10 PURGE = false FORCE = false DISABLE_VARIANT_CHECK = true ON_ERROR = abort RETURN_FAILED_ONLY = false
+COPY INTO mytable FROM 's3://bucket/path/to/data.csv' FILE_FORMAT = (field_delimiter = ',', record_delimiter = '\n', skip_header = 1, type = CSV)  SIZE_LIMIT = 10 PURGE = false FORCE = false DISABLE_VARIANT_CHECK = true ON_ERROR = abort RETURN_FAILED_ONLY = false
 ---------- AST ------------
 CopyIntoTable(
     CopyIntoTableStmt {
@@ -24763,8 +24952,8 @@ CopyIntoTable(
         src: Location(
             Uri(
                 UriLocation {
-                    protocol: "fs",
-                    name: "",
+                    protocol: "s3",
+                    name: "bucket",
                     path: "/path/to/data.csv",
                     connection: Connection {
                         visited_keys: {},
@@ -25407,7 +25596,7 @@ ShowIndexes {
 ---------- Input ----------
 PRESIGN @my_stage
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25415,7 +25604,7 @@ Presign(
         location: StageLocation(
             "my_stage",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25424,7 +25613,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/path/to/dir/
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/dir/ EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/dir/
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25432,7 +25621,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/dir/",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25441,7 +25630,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/path/to/file
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/file EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25449,7 +25638,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25458,7 +25647,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/my\ file.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/my\ file.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/my\ file.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25466,7 +25655,7 @@ Presign(
         location: StageLocation(
             "my_stage/my file.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25475,7 +25664,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\"file\".csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\"file\".csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\"file\".csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25483,7 +25672,7 @@ Presign(
         location: StageLocation(
             "my_stage/\"file\".csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25492,7 +25681,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\'file\'.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\'file\'.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\'file\'.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25500,7 +25689,7 @@ Presign(
         location: StageLocation(
             "my_stage/'file'.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25509,7 +25698,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\\file\\.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\\file\\.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\\file\\.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25517,7 +25706,7 @@ Presign(
         location: StageLocation(
             "my_stage/\\file\\.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25526,7 +25715,7 @@ Presign(
 ---------- Input ----------
 PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/file EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -25534,7 +25723,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -25551,7 +25740,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: None,
     },
 )
@@ -25568,7 +25759,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: Some(
             "application/octet-stream",
         ),
@@ -25587,7 +25780,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: Some(
             "application/octet-stream",
         ),
@@ -32345,32 +32540,6 @@ ShowStatistics(
 
 
 ---------- Input ----------
-SHOW DICTIONARIES FROM db LIKE 'dict%'
----------- Output ---------
-SHOW DICTIONARIES FROM db LIKE 'dict%'
----------- AST ------------
-ShowDictionaries(
-    ShowDictionariesStmt {
-        database: Some(
-            Identifier {
-                span: Some(
-                    23..25,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        limit: Some(
-            Like {
-                pattern: "dict%",
-            },
-        ),
-    },
-)
-
-
----------- Input ----------
 DROP INVERTED INDEX IF EXISTS idx2 ON test_db.test
 ---------- Output ---------
 DROP INVERTED INDEX IF EXISTS idx2 ON test_db.test
@@ -36100,111 +36269,6 @@ Query(
         limit: [],
         offset: None,
         ignore_result: false,
-    },
-)
-
-
----------- Input ----------
-CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-(
-    user_name String,
-    age Int16
-)
-PRIMARY KEY username
-SOURCE (mysql(host='localhost' username='root' password='1234'))
-COMMENT 'This is a comment';
----------- Output ---------
-CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary(user_name STRING, age Int16)PRIMARY KEY username SOURCE(mysql( host = 'localhost' password = '1234' username = 'root'))COMMENT 'This is a comment' 
----------- AST ------------
-CreateDictionary(
-    CreateDictionaryStmt {
-        create_option: CreateOrReplace,
-        catalog: Some(
-            Identifier {
-                span: Some(
-                    29..39,
-                ),
-                name: "my_catalog",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        database: Some(
-            Identifier {
-                span: Some(
-                    40..51,
-                ),
-                name: "my_database",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                52..65,
-            ),
-            name: "my_dictionary",
-            quote: None,
-            ident_type: None,
-        },
-        columns: [
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        72..81,
-                    ),
-                    name: "user_name",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: String,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        94..97,
-                    ),
-                    name: "age",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: Int16,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-        ],
-        primary_keys: [
-            Identifier {
-                span: Some(
-                    118..126,
-                ),
-                name: "username",
-                quote: None,
-                ident_type: None,
-            },
-        ],
-        source_name: Identifier {
-            span: Some(
-                135..140,
-            ),
-            name: "mysql",
-            quote: None,
-            ident_type: None,
-        },
-        source_options: {
-            "host": "localhost",
-            "password": "1234",
-            "username": "root",
-        },
-        comment: Some(
-            "This is a comment",
-        ),
     },
 )
 

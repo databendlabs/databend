@@ -76,6 +76,13 @@ fn run_stddev_cases(file: &mut impl Write, simulator: impl AggregationSimulator)
     write_aggregate_expr_case(file, "stddev_samp(x_null)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "stddev_samp(one_valid)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "stddev_samp(all_null)", columns, simulator, vec![]);
+
+    write_aggregate_expr_case(file, "var_pop(a)", columns, simulator, vec![]);
+    write_aggregate_expr_case(file, "variance_pop(dec)", columns, simulator, vec![]);
+    write_aggregate_expr_case(file, "var_samp(a)", columns, simulator, vec![]);
+    write_aggregate_expr_case(file, "variance(dec)", columns, simulator, vec![]);
+    write_aggregate_expr_case(file, "var_samp(one_valid)", columns, simulator, vec![]);
+    write_aggregate_expr_case(file, "var_samp(all_null)", columns, simulator, vec![]);
 }
 
 #[test]

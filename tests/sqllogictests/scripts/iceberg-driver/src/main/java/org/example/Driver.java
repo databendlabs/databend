@@ -152,6 +152,8 @@ public class Driver {
         spark.sql("INSERT INTO iceberg.test.test_merge_on_read_deletes VALUES (CAST('2023-03-30' AS date), 6, 'z');");
 
         writeCompositeEqualityDeletes(spark, restCatalog);
+        writeRequiredEqualityDeletes(spark, restCatalog);
+        writeRenamedEqualityDeletes(spark, restCatalog);
         writeSharedPositionDeletes(spark, restCatalog);
     }
 
@@ -253,7 +255,52 @@ public class Driver {
         deletes.add(compositeDelete(deleteSchema, null, "n"));
         deletes.add(compositeDelete(deleteSchema, 4, null));
 
-        String deleteFilePath = "s3://iceberg-tpch/test/test_equality_deletes_composite/data/equality-delete-file-composite.parquet";
+        writeEqualityDeletes(table, deleteSchema, deletes);
+    }
+
+    // Ids 1..5, of which 2 is deleted. The required column lets a TopK on it be pushed down.
+    static void writeRequiredEqualityDeletes(SparkSession spark, RESTCatalog restCatalog) throws IOException {
+        spark.sql("CREATE OR REPLACE TABLE iceberg.test.test_equality_deletes_required (\n" +
+                "    id   integer NOT NULL,\n" +
+                "    note string\n" +
+                ")\n" +
+                "USING iceberg\n" +
+                "TBLPROPERTIES ('format-version'='2');");
+        spark.sql("INSERT INTO iceberg.test.test_equality_deletes_required\n" +
+                "VALUES (1, 'r1'), (2, 'r2'), (3, 'r3'), (4, 'r4'), (5, 'r5');");
+
+        Table table = restCatalog.loadTable(TableIdentifier.of("test", "test_equality_deletes_required"));
+        Schema deleteSchema = table.schema().select("id");
+        Record delete = GenericRecord.create(deleteSchema);
+        delete.setField("id", 2);
+        writeEqualityDeletes(table, deleteSchema, List.of(delete));
+    }
+
+    // Rows (1, 3), (2, 8), (3, 9) with an equality delete of a = 3. After a is
+    // renamed to k and b to a, the delete still applies to field id 1.
+    static void writeRenamedEqualityDeletes(SparkSession spark, RESTCatalog restCatalog) throws IOException {
+        spark.sql("CREATE OR REPLACE TABLE iceberg.test.test_equality_deletes_renamed (\n" +
+                "    a integer NOT NULL,\n" +
+                "    b integer NOT NULL\n" +
+                ")\n" +
+                "USING iceberg\n" +
+                "TBLPROPERTIES ('format-version'='2');");
+        spark.sql("INSERT INTO iceberg.test.test_equality_deletes_renamed\n" +
+                "VALUES (1, 3), (2, 8), (3, 9);");
+
+        Table table = restCatalog.loadTable(TableIdentifier.of("test", "test_equality_deletes_renamed"));
+        Schema deleteSchema = table.schema().select("a");
+        Record delete = GenericRecord.create(deleteSchema);
+        delete.setField("a", 3);
+        writeEqualityDeletes(table, deleteSchema, List.of(delete));
+
+        spark.sql("ALTER TABLE iceberg.test.test_equality_deletes_renamed RENAME COLUMN a TO k");
+        spark.sql("ALTER TABLE iceberg.test.test_equality_deletes_renamed RENAME COLUMN b TO a");
+    }
+
+    // Delete the rows equal to one of `deletes` on the columns of `deleteSchema`.
+    static void writeEqualityDeletes(Table table, Schema deleteSchema, List<Record> deletes) throws IOException {
+        String deleteFilePath = table.location() + "/data/equality-delete-file.parquet";
         OutputFile outputFile = table.io().newOutputFile(deleteFilePath);
         FileAppender<Record> appender = Parquet.write(outputFile)
                 .schema(deleteSchema)
@@ -264,9 +311,7 @@ public class Driver {
 
         PartitionSpec spec = table.spec();
         DeleteFile deleteFile = FileMetadata.deleteFileBuilder(spec)
-                .ofEqualityDeletes(
-                        deleteSchema.findField("id").fieldId(),
-                        deleteSchema.findField("name").fieldId())
+                .ofEqualityDeletes(deleteSchema.columns().stream().mapToInt(field -> field.fieldId()).toArray())
                 .withFormat(FileFormat.PARQUET)
                 .withPath(deleteFilePath)
                 .withPartition(new PartitionData(spec.partitionType()))

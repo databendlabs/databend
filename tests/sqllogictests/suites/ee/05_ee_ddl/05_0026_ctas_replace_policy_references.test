@@ -1,0 +1,82 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+statement ok
+DROP TABLE IF EXISTS ctas_policy_t
+
+statement ok
+DROP TABLE IF EXISTS ctas_policy_t_new
+
+statement ok
+DROP MASKING POLICY IF EXISTS ctas_replace_mask
+
+statement ok
+CREATE MASKING POLICY ctas_replace_mask AS (val STRING) RETURNS STRING -> CASE WHEN current_role() IN ('non_exists_role') THEN val ELSE '***' END
+
+statement ok
+CREATE TABLE ctas_policy_t(a INT, b STRING)
+
+statement ok
+INSERT INTO ctas_policy_t VALUES (1, 'old')
+
+statement ok
+ALTER TABLE ctas_policy_t MODIFY COLUMN b SET MASKING POLICY ctas_replace_mask
+
+# A failed pipeline keeps the reference of the visible table.
+statement error divided by zero
+CREATE OR REPLACE TABLE ctas_policy_t AS SELECT 1 DIV number AS a, 'new' AS b FROM numbers(2)
+
+query TT
+SELECT ref_entity_name, ref_column_name FROM policy_references(POLICY_NAME => 'ctas_replace_mask')
+----
+ctas_policy_t b
+
+# Publishing the replacement drops the reference of the replaced table, as CREATE OR REPLACE
+# without AS SELECT does.
+statement ok
+CREATE OR REPLACE TABLE ctas_policy_t AS SELECT 2 AS a, 'new' AS b
+
+query I
+SELECT count(*) FROM policy_references(POLICY_NAME => 'ctas_replace_mask')
+----
+0
+
+# UNDROP of the replaced table restores its reference.
+statement ok
+ALTER TABLE ctas_policy_t RENAME TO ctas_policy_t_new
+
+statement ok
+UNDROP TABLE ctas_policy_t
+
+query TT
+SELECT ref_entity_name, ref_column_name FROM policy_references(POLICY_NAME => 'ctas_replace_mask')
+----
+ctas_policy_t b
+
+query IT
+SELECT * FROM ctas_policy_t
+----
+1 ***
+
+statement error 1133
+DROP MASKING POLICY ctas_replace_mask
+
+statement ok
+DROP TABLE ctas_policy_t
+
+statement ok
+DROP TABLE ctas_policy_t_new
+
+statement ok
+DROP MASKING POLICY ctas_replace_mask

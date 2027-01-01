@@ -30,5 +30,9 @@ pub use bitmap_ops::*;
 mod assign_ops;
 pub use assign_ops::*;
 
+mod select;
+pub use select::compress;
+pub use select::expand;
+
 mod bitmask;
 pub mod utils;

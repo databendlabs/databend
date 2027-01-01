@@ -1,0 +1,90 @@
+# Snowflake type names map to the equivalent Databend types.
+
+statement ok
+create or replace database sf_type_names
+
+statement ok
+use sf_type_names
+
+statement ok
+create or replace table t (
+    n1 NUMBER,
+    n2 NUMBER(10, 2),
+    n3 NUMERIC(10, 2),
+    n4 DEC(10, 2),
+    n5 DECIMAL,
+    n6 NUMERIC,
+    i1 BYTEINT,
+    f1 FLOAT4,
+    f2 FLOAT8,
+    s1 NCHAR(10),
+    s2 NVARCHAR(10),
+    s3 NVARCHAR2(10),
+    s4 CHAR VARYING(10),
+    s5 CHARACTER VARYING,
+    ts TIMESTAMP_LTZ,
+    a ARRAY,
+    o OBJECT,
+    so OBJECT(x INT, y VARCHAR),
+    v VECTOR(FLOAT, 3)
+)
+
+query TT
+select name, data_type from system.columns where database = 'sf_type_names' and table = 't' order by name
+----
+a VARIANT
+f1 FLOAT
+f2 DOUBLE
+i1 TINYINT
+n1 DECIMAL(38, 0)
+n2 DECIMAL(10, 2)
+n3 DECIMAL(10, 2)
+n4 DECIMAL(10, 2)
+n5 DECIMAL(38, 0)
+n6 DECIMAL(38, 0)
+o VARIANT
+s1 VARCHAR
+s2 VARCHAR
+s3 VARCHAR
+s4 VARCHAR
+s5 VARCHAR
+so TUPLE(X INT32, Y STRING)
+ts TIMESTAMP
+v VECTOR(3)
+
+statement ok
+insert into t (n1, n2, n5, i1, f1, f2, s2, a, o, so, v)
+select 123, 12.34, 9000000000, 42, 1.5, 2.5, 'abc', parse_json('[1,2]'), parse_json('{"k":1}'), (1, 'x'), [1.0, 2.0, 3.0]
+
+query RRRIRRT????
+select n1, n2, n5, i1, f1, f2, s2, a, o, so, v from t
+----
+123 12.34 9000000000 42 1.5 2.5 abc [1,2] {"k":1} (1,"x") [1.0,2.0,3.0]
+
+query RRR
+select 1.5::NUMBER, '12.34'::NUMBER(5, 1), '7'::DEC
+----
+2 12.3 7
+
+# The keywords added for the type names stay usable as identifiers.
+query I
+select number from numbers(1)
+----
+0
+
+statement ok
+create or replace table kw (dec int, object int, byteint int, nchar int)
+
+statement ok
+insert into kw values (1, 2, 3, 4)
+
+query IIII
+select dec, object, byteint, nchar from kw
+----
+1 2 3 4
+
+statement ok
+drop database sf_type_names
+
+statement ok
+use default

@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_exception::Result;
 use databend_common_meta_api::DatamaskApi;
 use databend_common_meta_app::KeyUnknownBuilder;
@@ -28,8 +27,8 @@ use databend_common_meta_app::data_mask::data_mask_name_ident::Resource;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::tenant_key::errors::ExistError;
 use databend_common_meta_store::MetaStore;
-use databend_enterprise_data_mask_feature::data_mask_handler::DatamaskHandler;
-use databend_enterprise_data_mask_feature::data_mask_handler::DatamaskHandlerWrapper;
+use databend_enterprise_features::data_mask::DatamaskHandler;
+use databend_enterprise_features::data_mask::set_datamask_handler;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::SeqV;
 
@@ -105,9 +104,7 @@ impl DatamaskHandler for RealDatamaskHandler {
 
 impl RealDatamaskHandler {
     pub fn init() -> Result<()> {
-        let rm = RealDatamaskHandler {};
-        let wrapper = DatamaskHandlerWrapper::new(Box::new(rm));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_datamask_handler(Arc::new(RealDatamaskHandler {}));
         Ok(())
     }
 }

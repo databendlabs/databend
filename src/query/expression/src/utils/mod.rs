@@ -19,6 +19,7 @@ pub mod bitmap;
 pub mod block_debug;
 pub mod block_thresholds;
 mod column_from;
+pub mod date_format;
 pub mod display;
 pub mod filter_helper;
 pub(crate) mod json_path_transform;

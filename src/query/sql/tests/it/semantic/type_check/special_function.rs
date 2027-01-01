@@ -289,12 +289,6 @@ async fn test_type_check_context_independent_policy() -> Result<()> {
             sql: "nextval(seq)",
         },
         SqlTestCase {
-            name: "dictionary_capability_unavailable",
-            description: "The persisted adapter has no dictionary resolver.",
-            setup_sqls: &[],
-            sql: "dict_get(dict, 'field', number)",
-        },
-        SqlTestCase {
             name: "stage_capability_unavailable",
             description: "The persisted adapter has no stage resolver.",
             setup_sqls: &[],

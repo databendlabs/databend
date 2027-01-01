@@ -20,6 +20,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_settings::DefaultSettings;
 use databend_common_settings::SettingScope;
+use databend_common_settings::is_retired_setting;
 use databend_common_sql::plans::UnsetPlan;
 
 use crate::interpreters::Interpreter;
@@ -69,6 +70,11 @@ impl UnSetInterpreter {
             // values of deprecated settings can still be removed.
             if !session_level {
                 settings.try_drop_global_setting(&key).await?;
+            }
+
+            if is_retired_setting(&key) {
+                log::warn!("Ignoring retired setting: {}", key);
+                continue;
             }
 
             if !settings.has_setting(&key)? {

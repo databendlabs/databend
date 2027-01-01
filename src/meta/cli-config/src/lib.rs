@@ -27,6 +27,9 @@ use std::sync::LazyLock;
 use clap::ArgAction;
 use clap::Args;
 use clap::Parser;
+use databend_common_base::tls::DEFAULT_KEY_EXCHANGE_GROUPS;
+use databend_common_base::tls::DEFAULT_MIN_PROTOCOL_VERSION;
+use databend_common_base::tls::TlsPolicy;
 use databend_common_config::StorageConfig;
 use databend_common_storage::StorageConfig as InnerStorageConfig;
 use databend_common_tracing::CONFIG_DEFAULT_LOG_LEVEL;
@@ -45,7 +48,9 @@ use databend_common_version::VERGEN_BUILD_TIMESTAMP;
 use databend_common_version::VERGEN_GIT_SHA;
 use databend_common_version::VERGEN_RUSTC_SEMVER;
 use databend_meta::Secret;
+use databend_meta::configs::AdminAuthConfig as InnerAdminAuthConfig;
 use databend_meta::configs::AdminConfig;
+use databend_meta::configs::AdminToken as InnerAdminToken;
 use databend_meta::configs::GrpcAuthConfig as InnerGrpcAuthConfig;
 use databend_meta::configs::GrpcConfig;
 use databend_meta::configs::GrpcCredential as InnerGrpcCredential;
@@ -101,6 +106,28 @@ pub struct GrpcCredential {
     pub password: String,
 }
 
+/// Bearer token authentication of the admin HTTP API, loaded from the
+/// meta-server config file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AdminAuthConfig {
+    /// Accepted tokens, each under the name that logs and metrics show.
+    pub tokens: Vec<AdminToken>,
+
+    /// Whether to refuse a request without an accepted token.
+    pub strict: bool,
+}
+
+/// One accepted admin API token.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminToken {
+    /// Shown in logs and metrics in place of the token.
+    pub name: String,
+
+    /// Plaintext token converted to a redacting `Secret` after config merge.
+    pub token: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Parser)]
 #[clap(about, author, version = &**FULL_VERSION)]
 #[serde(default)]
@@ -138,6 +165,13 @@ pub struct Config {
     #[clap(long, default_value = "")]
     pub admin_tls_server_key: String,
 
+    /// Authentication policy for the admin HTTP API.
+    ///
+    /// Read from the config file only, as `grpc_auth` is, so that a token
+    /// never shows up in a process listing.
+    #[clap(skip)]
+    pub admin_auth: Option<AdminAuthConfig>,
+
     /// Listening address for public APIs
     ///
     /// This address is only used by meta service to build a listening endpoint.
@@ -166,13 +200,33 @@ pub struct Config {
     #[clap(skip)]
     pub grpc_auth: Option<GrpcAuthConfig>,
 
+    /// TLS key exchange groups, in client preference order. On a server this
+    /// only limits which groups are accepted.
+    ///
+    /// Supported: X25519MLKEM768, secp256r1MLKEM768, MLKEM768, MLKEM1024, X25519,
+    /// secp256r1 (P-256), secp384r1 (P-384).
+    #[clap(long, value_delimiter = ',')]
+    pub tls_key_exchange_groups: Option<Vec<String>>,
+
+    /// Minimum TLS protocol version: "1.2" (default) or "1.3".
+    #[clap(long)]
+    pub tls_min_protocol_version: Option<String>,
+
     #[clap(flatten)]
     pub raft_config: RaftConfig,
 }
 
+// The defaults come from the effective MetaConfig, rather than Rust's empty defaults.
+#[allow(clippy::derivable_impls)]
 impl Default for Config {
     fn default() -> Self {
-        MetaConfig::default().into()
+        // Keep unset options distinct from explicit overrides equal to the
+        // effective defaults: serfig skips values equal to Config::default().
+        Self {
+            tls_key_exchange_groups: None,
+            tls_min_protocol_version: None,
+            ..MetaConfig::default().into()
+        }
     }
 }
 
@@ -189,6 +243,8 @@ pub struct MetaConfig {
     pub config_file: String,
     /// Logging configuration
     pub log: InnerLogConfig,
+    pub tls_key_exchange_groups: Vec<String>,
+    pub tls_min_protocol_version: String,
     /// Admin HTTP API configuration
     pub admin: AdminConfig,
     /// Core service configuration (grpc + raft)
@@ -201,12 +257,36 @@ impl Default for MetaConfig {
             cmd: "".to_string(),
             config_file: "".to_string(),
             log: InnerLogConfig::default(),
+            tls_key_exchange_groups: DEFAULT_KEY_EXCHANGE_GROUPS.map(String::from).into(),
+            tls_min_protocol_version: DEFAULT_MIN_PROTOCOL_VERSION.to_string(),
             admin: AdminConfig {
                 api_address: "127.0.0.1:28002".to_string(),
                 tls: TlsConfig::default(),
+                auth: None,
             },
             service: MetaServiceConfig::default(),
         }
+    }
+}
+
+impl MetaConfig {
+    /// Checks the config before the node starts.
+    ///
+    /// The admin config is checked here, not in `MetaServiceConfig::validate()`,
+    /// because an admin token must not equal a gRPC password or a raft secret
+    /// of `service`, and only this struct holds both.
+    pub fn validate(&self) -> Result<(), MetaStartupError> {
+        self.service.validate()?;
+        self.admin.validate(&self.service)
+    }
+
+    /// Builds the process-wide TLS policy from the effective configuration.
+    pub fn tls_policy(&self) -> Result<TlsPolicy, MetaStartupError> {
+        TlsPolicy::try_create(
+            &self.tls_key_exchange_groups,
+            &self.tls_min_protocol_version,
+        )
+        .map_err(|e| MetaStartupError::InvalidConfig(e.to_string()))
     }
 }
 
@@ -259,6 +339,46 @@ impl From<InnerGrpcAuthConfig> for GrpcAuthConfig {
     }
 }
 
+impl From<AdminToken> for InnerAdminToken {
+    fn from(token: AdminToken) -> Self {
+        Self {
+            name: token.name,
+            token: Secret::new(token.token),
+        }
+    }
+}
+
+impl From<InnerAdminToken> for AdminToken {
+    fn from(token: InnerAdminToken) -> Self {
+        Self {
+            name: token.name,
+            token: token.token.expose().to_string(),
+        }
+    }
+}
+
+impl From<AdminAuthConfig> for InnerAdminAuthConfig {
+    fn from(config: AdminAuthConfig) -> Self {
+        let tokens = config.tokens.into_iter();
+        let tokens = tokens.map(InnerAdminToken::from);
+        Self {
+            tokens: tokens.collect(),
+            strict: config.strict,
+        }
+    }
+}
+
+impl From<InnerAdminAuthConfig> for AdminAuthConfig {
+    fn from(config: InnerAdminAuthConfig) -> Self {
+        let tokens = config.tokens.into_iter();
+        let tokens = tokens.map(AdminToken::from);
+        Self {
+            tokens: tokens.collect(),
+            strict: config.strict,
+        }
+    }
+}
+
 impl TryFrom<Config> for MetaConfig {
     type Error = String;
 
@@ -279,12 +399,19 @@ impl TryFrom<Config> for MetaConfig {
             cmd: outer.cmd,
             config_file: outer.config_file,
             log,
+            tls_key_exchange_groups: outer
+                .tls_key_exchange_groups
+                .unwrap_or_else(|| DEFAULT_KEY_EXCHANGE_GROUPS.map(String::from).into()),
+            tls_min_protocol_version: outer
+                .tls_min_protocol_version
+                .unwrap_or_else(|| DEFAULT_MIN_PROTOCOL_VERSION.to_string()),
             admin: AdminConfig {
                 api_address: outer.admin_api_address,
                 tls: TlsConfig {
                     cert: outer.admin_tls_server_cert,
                     key: outer.admin_tls_server_key,
                 },
+                auth: outer.admin_auth.map(Into::into),
             },
             service: MetaServiceConfig {
                 grpc: GrpcConfig {
@@ -320,9 +447,12 @@ impl From<MetaConfig> for Config {
             log_level: inner.log.file.level.clone(),
             log_dir: inner.log.file.dir.clone(),
             log: inner.log.into(),
+            tls_key_exchange_groups: Some(inner.tls_key_exchange_groups),
+            tls_min_protocol_version: Some(inner.tls_min_protocol_version),
             admin_api_address: inner.admin.api_address,
             admin_tls_server_cert: inner.admin.tls.cert,
             admin_tls_server_key: inner.admin.tls.key,
+            admin_auth: inner.admin.auth.map(Into::into),
             grpc_api_address,
             grpc_api_advertise_host: inner.service.grpc.advertise_host,
             grpc_auth,
@@ -334,52 +464,63 @@ impl From<MetaConfig> for Config {
     }
 }
 
+impl MetaConfig {
+    /// A copy of this config for printing: in the startup log, in
+    /// `--cmd show-config` and in `/v1/config`.
+    ///
+    /// It masks the credentials of the log history storage, which are plain
+    /// strings that serialize as they are; the other secrets of the config are
+    /// `Secret`s, which mask themselves. The node runs with `self`, never with
+    /// this copy.
+    pub fn redacted_for_display(&self) -> Self {
+        let mut config = self.clone();
+        if let Some(params) = &mut config.log.history.storage_params {
+            *params = params.redacted_for_display();
+        }
+        config
+    }
+}
+
 impl Config {
-    /// Load will load config from file, env and args.
-    ///
-    /// - Load from file as default.
-    /// - Load from env, will override config from file.
-    /// - Load from args as finally override
-    ///
-    /// # Notes
-    ///
-    /// with_args is to control whether we need to load from args or not.
-    /// We should set this to false during tests because we don't want
-    /// our test binary to parse cargo's args.
+    /// Loads the config file, then TLS environment variables, then CLI arguments.
+    /// Set `with_args` to false to skip parsing the test binary's arguments.
     pub fn load(with_args: bool) -> Result<Self, MetaStartupError> {
-        let mut arg_conf = Self::default();
+        let args = if with_args {
+            Self::parse()
+        } else {
+            Self::default()
+        };
+        args.merge()
+    }
 
-        if with_args {
-            arg_conf = Self::parse();
-        }
-
+    fn merge(self) -> Result<Self, MetaStartupError> {
         let mut builder: serfig::Builder<Self> = serfig::Builder::default();
-
-        // Load from config file first.
-        {
-            let config_file = if !arg_conf.config_file.is_empty() {
-                // TODO: remove this `allow(clippy::redundant_clone)`
-                // as soon as this issue is fixed:
-                // https://github.com/rust-lang/rust-clippy/issues/10940
-                #[allow(clippy::redundant_clone)]
-                arg_conf.config_file.clone()
-            } else if let Ok(path) = env::var("METASRV_CONFIG_FILE") {
-                path
-            } else {
-                "".to_string()
-            };
-
-            if !config_file.is_empty() {
-                builder = builder.collect(from_file(Toml, &config_file));
-            }
+        let config_file = if self.config_file.is_empty() {
+            env::var("METASRV_CONFIG_FILE").unwrap_or_default()
+        } else {
+            self.config_file.clone()
+        };
+        if !config_file.is_empty() {
+            builder = builder.collect(from_file(Toml, &config_file));
         }
 
-        // Finally, load from args.
-        if with_args {
-            builder = builder.collect(from_self(arg_conf));
-        }
+        let tls_env = |name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(env::VarError::NotUnicode(_)) => Err(MetaStartupError::InvalidConfig(format!(
+                "{name} must contain valid UTF-8"
+            ))),
+        };
+        let env_conf = Self {
+            tls_key_exchange_groups: tls_env("METASRV_TLS_KEY_EXCHANGE_GROUPS")?
+                .map(|groups| groups.split(',').map(String::from).collect()),
+            tls_min_protocol_version: tls_env("METASRV_TLS_MIN_PROTOCOL_VERSION")?,
+            ..Self::default()
+        };
 
         builder
+            .collect(from_self(env_conf))
+            .collect(from_self(self))
             .build()
             .map_err(|e| MetaStartupError::InvalidConfig(e.to_string()))
     }
@@ -769,11 +910,6 @@ pub struct FileLogConfig {
     #[clap(long = "log-file-max-size", default_value = "4294967296")]
     #[serde(rename = "max_size")]
     pub file_max_size: usize,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    #[serde(rename = "prefix_filter")]
-    pub file_prefix_filter: Option<String>,
 }
 
 impl Default for FileLogConfig {
@@ -811,9 +947,6 @@ impl From<InnerFileLogConfig> for FileLogConfig {
             file_format: inner.format.to_string(),
             file_limit: inner.limit,
             file_max_size: inner.max_size,
-
-            // Deprecated Fields
-            file_prefix_filter: None,
         }
     }
 }
@@ -965,20 +1098,146 @@ impl From<InnerLogHistoryConfig> for StorageLogConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::fs::File;
     use std::io::Write;
 
+    use clap::Parser;
     use databend_meta::Secret;
+    use databend_meta::configs::AdminAuthConfig as InnerAdminAuthConfig;
+    use databend_meta::configs::AdminToken as InnerAdminToken;
     use databend_meta::configs::GrpcAuthConfig as InnerGrpcAuthConfig;
     use databend_meta::configs::GrpcCredential as InnerGrpcCredential;
     use databend_meta::raft_config::config::RaftConfig as InnerRaftConfig;
     use tempfile::tempdir;
 
+    use crate::AdminAuthConfig;
+    use crate::AdminToken;
     use crate::Config;
     use crate::GrpcAuthConfig;
     use crate::GrpcCredential;
     use crate::MetaConfig;
     use crate::RaftConfig;
+
+    #[test]
+    fn test_tls_policy_config_precedence() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("meta.toml");
+        fs::write(
+            &path,
+            "tls_key_exchange_groups = ['MLKEM768']\ntls_min_protocol_version = '1.3'\n",
+        )?;
+
+        let path = path.to_str().unwrap();
+        let config_file = "METASRV_CONFIG_FILE";
+        let groups = "METASRV_TLS_KEY_EXCHANGE_GROUPS";
+        let version = "METASRV_TLS_MIN_PROTOCOL_VERSION";
+        let load = || MetaConfig::try_from(Config::load(false)?).map_err(anyhow::Error::msg);
+
+        temp_env::with_vars(
+            [(config_file, None::<&str>), (groups, None), (version, None)],
+            || {
+                let config = load()?;
+                assert_eq!(config.tls_key_exchange_groups, [
+                    "X25519MLKEM768",
+                    "X25519",
+                    "secp256r1",
+                    "secp384r1"
+                ]);
+                assert_eq!(config.tls_min_protocol_version, "1.2");
+                config.tls_policy()?;
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+
+        temp_env::with_vars(
+            [(config_file, Some(path)), (groups, None), (version, None)],
+            || {
+                let config = load()?;
+                assert_eq!(config.tls_key_exchange_groups, ["MLKEM768"]);
+                assert_eq!(config.tls_min_protocol_version, "1.3");
+                config.tls_policy()?;
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+
+        temp_env::with_vars(
+            [
+                (config_file, Some(path)),
+                (groups, Some("P-256,P-384")),
+                (version, Some("1.2")),
+            ],
+            || {
+                let config = load()?;
+                assert_eq!(config.tls_key_exchange_groups, ["P-256", "P-384"]);
+                assert_eq!(config.tls_min_protocol_version, "1.2");
+                config.tls_policy()?;
+
+                let config: MetaConfig = Config::try_parse_from([
+                    "databend-meta",
+                    "--tls-key-exchange-groups",
+                    "X25519MLKEM768,X25519,secp256r1,secp384r1",
+                    "--tls-min-protocol-version",
+                    "1.3",
+                ])?
+                .merge()?
+                .try_into()
+                .map_err(anyhow::Error::msg)?;
+                assert_eq!(config.tls_key_exchange_groups, [
+                    "X25519MLKEM768",
+                    "X25519",
+                    "secp256r1",
+                    "secp384r1"
+                ]);
+                assert_eq!(config.tls_min_protocol_version, "1.3");
+                config.tls_policy()?;
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_tls_policy_rejects_invalid_file_settings() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("meta.toml");
+        temp_env::with_vars(
+            [
+                ("METASRV_TLS_KEY_EXCHANGE_GROUPS", None::<&str>),
+                ("METASRV_TLS_MIN_PROTOCOL_VERSION", None),
+            ],
+            || {
+                for (settings, expected) in [
+                    (
+                        "tls_key_exchange_groups = []",
+                        "key exchange groups is empty",
+                    ),
+                    (
+                        "tls_key_exchange_groups = ['MLKEM768']",
+                        "can be used with TLS 1.2",
+                    ),
+                    (
+                        "tls_min_protocol_version = '1.1'",
+                        "invalid TLS minimum protocol version",
+                    ),
+                ] {
+                    fs::write(&path, settings)?;
+                    let config: MetaConfig = Config::try_parse_from([
+                        "databend-meta",
+                        "--config-file",
+                        path.to_str().unwrap(),
+                    ])?
+                    .merge()?
+                    .try_into()
+                    .map_err(anyhow::Error::msg)?;
+                    let error = config.tls_policy().unwrap_err().to_string();
+                    assert!(error.contains(expected), "unexpected error: {error}");
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn test_load_config() -> anyhow::Result<()> {
@@ -1045,6 +1304,7 @@ raft_tls_port = 12000
             assert_eq!(cfg.admin.api_address, "127.0.0.1:9000");
             assert_eq!(cfg.admin.tls.cert, "admin tls cert");
             assert_eq!(cfg.admin.tls.key, "admin tls key");
+            assert_eq!(cfg.admin.auth, None, "no [admin_auth] table, no policy");
             assert_eq!(cfg.service.grpc.listen_host, "127.0.0.1");
             assert_eq!(cfg.service.grpc.listen_port, Some(10000));
             let expected_auth = InnerGrpcAuthConfig {
@@ -1162,6 +1422,59 @@ raft_secret_strict = true
         Ok(())
     }
 
+    /// The startup log, `--cmd show-config` and `/v1/config` print
+    /// `MetaConfig::redacted_for_display()`, in which the credentials of the
+    /// log history storage are masked. The config the node runs with keeps
+    /// them, and a plain dump of it shows them, which is why it must not be
+    /// what gets printed.
+    #[test]
+    fn test_redacted_for_display_masks_the_log_history_credentials() -> anyhow::Result<()> {
+        const KEY_ID: &str = "AKIDTESTLOGHISTORY0001";
+        const KEY_SECRET: &str = "log-history-test-secret-0123456789";
+
+        let d = tempdir()?;
+        let file_path = d.path().join("log-history.toml");
+        let mut file = File::create(&file_path)?;
+        write!(
+            file,
+            r#"
+[log.storage]
+on = true
+
+[log.storage.params]
+type = "s3"
+
+[log.storage.params.s3]
+bucket = "meta-logs"
+endpoint_url = "https://s3.example.com"
+access_key_id = "{KEY_ID}"
+secret_access_key = "{KEY_SECRET}"
+             "#
+        )?;
+
+        temp_env::with_var("METASRV_CONFIG_FILE", Some(file_path.clone()), || {
+            let cfg: MetaConfig = Config::load(false)
+                .expect("load must success")
+                .try_into()
+                .expect("conversion must success");
+
+            let plain = serde_json::to_string(&cfg).unwrap();
+            assert!(plain.contains(KEY_SECRET), "the node keeps the credentials");
+
+            let redacted = cfg.redacted_for_display();
+            let dumps = [
+                serde_json::to_string_pretty(&redacted).unwrap(),
+                format!("{:?}", redacted),
+            ];
+            for dumped in dumps {
+                assert!(!dumped.contains(KEY_ID), "key id leaked: {dumped}");
+                assert!(!dumped.contains(KEY_SECRET), "secret leaked: {dumped}");
+            }
+        });
+
+        Ok(())
+    }
+
     /// `Secret` redacts itself, so a config dump must not contain the value.
     /// Both places that log the config serialize `MetaConfig`, not the CLI
     /// `Config`, which is why the CLI layer may hold a plain `String`.
@@ -1190,6 +1503,125 @@ raft_secret_strict = true
             dumped
         );
         assert!(dumped.contains("***"), "and it must be visibly redacted");
+
+        Ok(())
+    }
+
+    const ROLLOUT_TOKEN: &str = "rollout-0123456789abcdef0123456789abcdef";
+    const MONITORING_TOKEN: &str = "monitoring-0123456789abcdef0123456789ab";
+
+    /// `[admin_auth]` reaches `AdminConfig::auth` with each token held as a
+    /// redacting `Secret`, and converts back to the same table.
+    #[test]
+    fn test_load_admin_auth_from_file() -> anyhow::Result<()> {
+        let d = tempdir()?;
+        let file_path = d.path().join("admin-auth.toml");
+        let mut file = File::create(&file_path)?;
+        write!(
+            file,
+            r#"
+[admin_auth]
+strict = true
+
+[[admin_auth.tokens]]
+name = "rollout"
+token = "{ROLLOUT_TOKEN}"
+
+[[admin_auth.tokens]]
+name = "monitoring"
+token = "{MONITORING_TOKEN}"
+             "#
+        )?;
+
+        temp_env::with_var("METASRV_CONFIG_FILE", Some(file_path.clone()), || {
+            let cfg: MetaConfig = Config::load(false)
+                .expect("load must success")
+                .try_into()
+                .expect("conversion must success");
+
+            let expected = InnerAdminAuthConfig {
+                tokens: vec![
+                    InnerAdminToken {
+                        name: "rollout".to_string(),
+                        token: Secret::new(ROLLOUT_TOKEN),
+                    },
+                    InnerAdminToken {
+                        name: "monitoring".to_string(),
+                        token: Secret::new(MONITORING_TOKEN),
+                    },
+                ],
+                strict: true,
+            };
+            assert_eq!(cfg.admin.auth.as_ref(), Some(&expected));
+            cfg.validate().expect("the policy is valid");
+
+            // The startup log and `--cmd show-config` print the config with
+            // `serde_json`, `/v1/config` with `Debug`.
+            let dumps = [serde_json::to_string(&cfg).unwrap(), format!("{:?}", cfg)];
+            for dumped in dumps {
+                assert!(!dumped.contains(ROLLOUT_TOKEN), "token leaked: {dumped}");
+                assert!(!dumped.contains(MONITORING_TOKEN), "token leaked: {dumped}");
+                assert!(dumped.contains("***"), "and it must be visibly redacted");
+            }
+
+            let outer = Config::from(cfg);
+            let expected = AdminAuthConfig {
+                tokens: vec![
+                    AdminToken {
+                        name: "rollout".to_string(),
+                        token: ROLLOUT_TOKEN.to_string(),
+                    },
+                    AdminToken {
+                        name: "monitoring".to_string(),
+                        token: MONITORING_TOKEN.to_string(),
+                    },
+                ],
+                strict: true,
+            };
+            assert_eq!(outer.admin_auth, Some(expected));
+        });
+
+        Ok(())
+    }
+
+    /// `MetaConfig::validate()` checks the admin policy as well as the service
+    /// config, and checks it against the service config's gRPC passwords:
+    /// `MetaServiceConfig::validate()` alone cannot, as it does not see the
+    /// admin config.
+    #[test]
+    fn test_validate_checks_the_admin_auth() -> anyhow::Result<()> {
+        let config = |admin_token: &str, grpc_password: &str| -> MetaConfig {
+            let cli = Config {
+                admin_auth: Some(AdminAuthConfig {
+                    tokens: vec![AdminToken {
+                        name: "ops".to_string(),
+                        token: admin_token.to_string(),
+                    }],
+                    strict: true,
+                }),
+                grpc_auth: Some(GrpcAuthConfig {
+                    credentials: vec![GrpcCredential {
+                        username: "query".to_string(),
+                        password: grpc_password.to_string(),
+                    }],
+                    strict: true,
+                }),
+                ..Default::default()
+            };
+            cli.try_into().expect("conversion must success")
+        };
+
+        config(ROLLOUT_TOKEN, MONITORING_TOKEN).validate()?;
+
+        let err = config("too-short", MONITORING_TOKEN)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("at least 32 characters"), "{err}");
+
+        let reused = config(ROLLOUT_TOKEN, ROLLOUT_TOKEN);
+        reused.service.validate()?;
+        let err = reused.validate().unwrap_err();
+        assert!(err.to_string().contains("also a gRPC password"), "{err}");
 
         Ok(())
     }

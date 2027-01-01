@@ -50,6 +50,8 @@ pub struct FuseBlockRead {
     pub internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
     pub table_index: Option<IndexType>,
     pub stat_info: Option<PlanStatsInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewritten_stored_columns: Vec<String>,
 }
 
 #[typetag::serde]
@@ -91,7 +93,7 @@ impl IPhysicalPlan for FuseBlockRead {
     }
 
     fn get_labels(&self) -> Result<HashMap<String, Vec<String>>> {
-        Ok(HashMap::from([
+        let mut labels = HashMap::from([
             (String::from("Full table name"), vec![format!(
                 "{}.{}",
                 self.source.source_info.catalog_name(),
@@ -108,7 +110,14 @@ impl IPhysicalPlan for FuseBlockRead {
                 ),
                 self.name_mapping.keys().cloned().collect(),
             ),
-        ]))
+        ]);
+        if !self.rewritten_stored_columns.is_empty() {
+            labels.insert(
+                String::from("Stored columns"),
+                self.rewritten_stored_columns.clone(),
+            );
+        }
+        Ok(labels)
     }
 
     fn derive(&self, mut children: Vec<PhysicalPlan>) -> PhysicalPlan {
@@ -122,10 +131,14 @@ impl IPhysicalPlan for FuseBlockRead {
             internal_column: self.internal_column.clone(),
             table_index: self.table_index,
             stat_info: self.stat_info.clone(),
+            rewritten_stored_columns: self.rewritten_stored_columns.clone(),
         })
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        if !self.rewritten_stored_columns.is_empty() {
+            databend_common_sql::inc_stored_column_rewrite_scans();
+        }
         let old_injector = builder.exchange_injector.clone();
         builder.exchange_injector = FusePartExchangeInjector::create();
         self.input.build_pipeline(builder)?;
@@ -157,6 +170,7 @@ impl FuseBlockRead {
             internal_column,
             table_index,
             stat_info,
+            rewritten_stored_columns,
             ..
         } = scan;
 
@@ -182,6 +196,7 @@ impl FuseBlockRead {
             internal_column,
             table_index,
             stat_info,
+            rewritten_stored_columns,
         })
     }
 }

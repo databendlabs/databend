@@ -27,8 +27,6 @@ use databend_common_meta_app::schema::CommitTableMetaReply;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
-use databend_common_meta_app::schema::CreateDictionaryReply;
-use databend_common_meta_app::schema::CreateDictionaryReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -38,8 +36,6 @@ use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::CreateTableTagReq;
 use databend_common_meta_app::schema::DeleteLockRevReq;
-use databend_common_meta_app::schema::DictionaryIdentity;
-use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::DropSequenceReply;
@@ -53,7 +49,6 @@ use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::GcDroppedTableReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
-use databend_common_meta_app::schema::GetDictionaryReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
@@ -62,7 +57,6 @@ use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
 use databend_common_meta_app::schema::LeastVisibleTime;
-use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
@@ -79,7 +73,6 @@ use databend_common_meta_app::schema::MVInfo;
 use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
-use databend_common_meta_app::schema::RenameDictionaryReq;
 use databend_common_meta_app::schema::RenameTableReply;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
@@ -106,13 +99,9 @@ use databend_common_meta_app::schema::UpdateTempTableReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
-use databend_common_meta_app::schema::dictionary_id_ident::DictionaryId;
-use databend_common_meta_app::schema::dictionary_id_ident::DictionaryIdIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_users::GrantObjectVisibilityChecker;
-use databend_meta_client::types::Change;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_session::SessionState;
@@ -424,31 +413,6 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
             .is_some())
     }
 
-    // Check a db.dictionary is exists or not.
-    #[async_backtrace::framed]
-    async fn exists_dictionary(
-        &self,
-        tenant: &Tenant,
-        db_name: &str,
-        dict_name: &str,
-    ) -> Result<bool> {
-        let db_id = self
-            .get_database(tenant, db_name)
-            .await?
-            .get_db_info()
-            .database_id
-            .db_id;
-        let req = DictionaryNameIdent::new(
-            tenant,
-            DictionaryIdentity::new(db_id, dict_name.to_string()),
-        );
-        Ok(self
-            .get_dictionary(req)
-            .await
-            .or_unknown_dictionary()?
-            .is_some())
-    }
-
     async fn upsert_table_option(
         &self,
         tenant: &Tenant,
@@ -658,36 +622,6 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
         unimplemented!()
     }
 
-    /// Dictionary
-    async fn create_dictionary(&self, req: CreateDictionaryReq) -> Result<CreateDictionaryReply>;
-
-    async fn get_dictionary_id(
-        &self,
-        _dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryId>>> {
-        unimplemented!()
-    }
-
-    async fn update_dictionary_by_id(
-        &self,
-        _id_ident: DictionaryIdIdent,
-        _dictionary_meta: DictionaryMeta,
-    ) -> Result<Change<DictionaryMeta>> {
-        unimplemented!()
-    }
-
-    async fn drop_dictionary(
-        &self,
-        dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>>;
-
-    async fn get_dictionary(&self, req: DictionaryNameIdent) -> Result<Option<GetDictionaryReply>>;
-
-    async fn list_dictionaries(
-        &self,
-        req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>>;
-
     async fn set_table_lvt(
         &self,
         _name_ident: &LeastVisibleTimeIdent,
@@ -720,8 +654,6 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
     ) -> Result<Option<SeqV<LeastVisibleTime>>> {
         unimplemented!()
     }
-
-    async fn rename_dictionary(&self, req: RenameDictionaryReq) -> Result<()>;
 
     fn transform_udtf_as_table_function(
         &self,

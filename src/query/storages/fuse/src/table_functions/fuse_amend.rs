@@ -28,8 +28,8 @@ use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::StringType;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_enterprise_fail_safe::FailSafeHandlerWrapper;
-use databend_enterprise_fail_safe::get_fail_safe_handler;
+use databend_enterprise_features::fail_safe::FailSafeHandler;
+use databend_enterprise_features::fail_safe::get_fail_safe_handler;
 
 use crate::FuseTable;
 use crate::sessions::TableContext;
@@ -54,7 +54,7 @@ impl From<&AmendTableArgs> for TableArgs {
 
 pub struct FuseAmendTable {
     args: AmendTableArgs,
-    fail_safe_handler: Arc<FailSafeHandlerWrapper>,
+    fail_safe_handler: Arc<dyn FailSafeHandler>,
 }
 
 #[async_trait::async_trait]
@@ -91,7 +91,7 @@ impl SimpleTableFunc for FuseAmendTable {
         tbl.check_mutable_for_maintenance()?;
 
         self.fail_safe_handler
-            .recover(ctx, tbl.table_info.clone())
+            .recover_table_data(ctx, tbl.table_info.clone())
             .await?;
 
         let col: Vec<String> = vec!["Ok".to_owned()];

@@ -20,7 +20,9 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Literal;
+use databend_common_ast::ast::MapAccessor;
 use databend_common_ast::ast::Statement;
+use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::VisitorMut;
 use databend_common_ast::visit::WalkMut;
@@ -155,7 +157,18 @@ impl Display for ColumnAccess {
 
 impl Display for StatementTemplate {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.stmt)
+        write!(f, "{}", self.stmt)?;
+        if !self.script_var_refs.is_empty() {
+            write!(f, " NAMES [")?;
+            for (i, name) in self.script_var_refs.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{name}")?;
+            }
+            write!(f, "]")?;
+        }
+        Ok(())
     }
 }
 
@@ -163,29 +176,112 @@ impl Display for StatementTemplate {
 pub struct StatementTemplate {
     pub span: Span,
     pub stmt: Statement,
+    pub script_var_refs: Vec<ScriptVarRef>,
+}
+
+/// A bare name `x` or `r.col` in nested SQL. The planner reads it as the script
+/// variable if SQL resolves nothing by it, and as ambiguous if SQL resolves it too.
+#[derive(Debug, Clone)]
+pub struct ScriptVarRef {
+    /// The row variable of `r.col`, or `None` for a bare name.
+    pub table: Option<String>,
+    pub column: String,
+    pub value: ScriptVarSource,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScriptVarSource {
+    Var(VarRef),
+    Column { iter: IterRef, column: ColumnAccess },
+}
+
+impl Display for ScriptVarRef {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(table) = &self.table {
+            write!(f, "{table}.")?;
+        }
+        write!(f, "{} = ", self.column)?;
+        match &self.value {
+            ScriptVarSource::Var(var) => write!(f, "{var}"),
+            ScriptVarSource::Column { iter, column } => write!(f, "{iter}.{column}"),
+        }
+    }
 }
 
 impl StatementTemplate {
     pub fn new(span: Span, stmt: Statement) -> Self {
-        StatementTemplate { span, stmt }
+        StatementTemplate {
+            span,
+            stmt,
+            script_var_refs: vec![],
+        }
     }
 
-    pub fn subst(&self, lookup_var: impl Fn(VarRef) -> Result<Expr>) -> Result<Statement> {
+    pub fn with_script_var_refs(mut self, names: Vec<ScriptVarRef>) -> Self {
+        self.script_var_refs = names;
+        self
+    }
+
+    /// The statement with the values of its variables in place. `unquoted_ident_case_sensitive`
+    /// is the setting the statement is bound with, which decides how the value of an
+    /// `IDENTIFIER(:var)` is written (see `Identifier::from_variable_value`).
+    pub fn subst(
+        &self,
+        unquoted_ident_case_sensitive: bool,
+        lookup_var: impl Fn(VarRef) -> Result<Expr>,
+    ) -> Result<Statement> {
         struct SubstVisitor<'a> {
             lookup_var: &'a dyn Fn(VarRef) -> Result<Expr>,
+            unquoted_ident_case_sensitive: bool,
+        }
+
+        impl SubstVisitor<'_> {
+            fn subst_identifier(&self, ident: &mut Identifier, folds: bool) -> Result<()> {
+                let index = ident.name.parse::<usize>().unwrap();
+                let value = (self.lookup_var)(VarRef::placeholder(index))
+                    .map_err(|e| e.set_span(ident.span))?;
+                let Expr::Literal {
+                    value: Literal::String(name),
+                    ..
+                } = value
+                else {
+                    return Err(ErrorCode::ScriptSemanticError(format!(
+                        "expected string literal, got {value}"
+                    ))
+                    .set_span(ident.span));
+                };
+                *ident =
+                    Identifier::from_variable_value(ident.span, &name, folds).ok_or_else(|| {
+                        ErrorCode::ScriptSemanticError(format!(
+                            "identifier {} from a variable is not a valid identifier",
+                            QuotedString(&name, '\'')
+                        ))
+                        .set_span(ident.span)
+                    })?;
+                Ok(())
+            }
         }
 
         impl VisitorMut for SubstVisitor<'_> {
             type Error = ErrorCode;
+            type Break = ();
 
             fn visit_expr(
                 &mut self,
                 expr: &mut Expr,
             ) -> std::result::Result<VisitControl, ErrorCode> {
-                if let Expr::Hole { span, name } = expr {
-                    let index = name.parse::<usize>().unwrap();
-                    *expr = (self.lookup_var)(VarRef::placeholder(index))
-                        .map_err(|e| e.set_span(*span))?;
+                match expr {
+                    Expr::Hole { span, name } => {
+                        let index = name.parse::<usize>().unwrap();
+                        *expr = (self.lookup_var)(VarRef::placeholder(index))
+                            .map_err(|e| e.set_span(*span))?;
+                    }
+                    // A map key is not folded.
+                    Expr::MapAccess {
+                        accessor: MapAccessor::Colon { key },
+                        ..
+                    } if key.is_hole() => self.subst_identifier(key, false)?,
+                    _ => {}
                 }
                 Ok(VisitControl::Continue)
             }
@@ -195,24 +291,7 @@ impl StatementTemplate {
                 ident: &mut Identifier,
             ) -> std::result::Result<VisitControl, ErrorCode> {
                 if ident.is_hole() {
-                    let index = ident.name.parse::<usize>().unwrap();
-                    match (self.lookup_var)(VarRef::placeholder(index)) {
-                        Ok(Expr::Literal {
-                            value: Literal::String(name),
-                            ..
-                        }) => {
-                            *ident = Identifier::from_name(ident.span, name);
-                        }
-                        Ok(value) => {
-                            return Err(ErrorCode::ScriptSemanticError(format!(
-                                "expected string literal, got {value}"
-                            ))
-                            .set_span(ident.span));
-                        }
-                        Err(e) => {
-                            return Err(e.set_span(ident.span));
-                        }
-                    }
+                    self.subst_identifier(ident, !self.unquoted_ident_case_sensitive)?;
                 }
                 Ok(VisitControl::Continue)
             }
@@ -221,6 +300,7 @@ impl StatementTemplate {
         let mut stmt = self.stmt.clone();
         let mut visitor = SubstVisitor {
             lookup_var: &lookup_var,
+            unquoted_ident_case_sensitive,
         };
         stmt.walk_mut(&mut visitor)?;
 

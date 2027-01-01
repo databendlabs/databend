@@ -1,5 +1,4 @@
 # Equality uses the UTC instant; result expressions still observe each stored offset.
-# run-with-settings: enable_experimental_new_join=0
 # run-with-settings: enable_fixed_rows_sort=0
 
 statement ok

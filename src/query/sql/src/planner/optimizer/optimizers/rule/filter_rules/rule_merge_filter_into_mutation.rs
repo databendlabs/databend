@@ -21,8 +21,6 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Filter;
-use crate::plans::MutationSource;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
 
@@ -61,9 +59,16 @@ impl Rule for RuleMergeFilterIntoMutation {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
-        let mut mutation: MutationSource = s_expr.child(0)?.plan().clone().try_into()?;
-        mutation.user_predicates.extend(filter.predicates);
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
+        let RelOperator::MutationSource(mutation) = s_expr.child(0)?.plan() else {
+            return Ok(());
+        };
+        let mut mutation = mutation.clone();
+        mutation
+            .user_predicates
+            .extend(filter.predicates.iter().cloned());
 
         state.add_result(SExpr::create_leaf(Arc::new(RelOperator::MutationSource(
             mutation,

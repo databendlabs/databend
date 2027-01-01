@@ -32,6 +32,9 @@ pub struct CreateDatamaskPolicyPlan {
     pub tenant: Tenant,
     pub name: String,
     pub policy: DataMaskPolicy,
+    /// Whether the policy is created with the strict syntax, see
+    /// `DatamaskMeta::strict`.
+    pub strict: bool,
 }
 
 impl CreateDatamaskPolicyPlan {
@@ -64,6 +67,7 @@ impl From<CreateDatamaskPolicyPlan> for CreateDatamaskReq {
                 comment: p.policy.comment,
                 create_on: Utc::now(),
                 update_on: None,
+                strict: p.strict,
             },
         }
     }

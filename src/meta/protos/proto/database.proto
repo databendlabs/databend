@@ -20,7 +20,6 @@ syntax = "proto3";
 
 package databend_proto;
 
-import "share.proto";
 import "tenant.proto";
 
 message ShareDbId {

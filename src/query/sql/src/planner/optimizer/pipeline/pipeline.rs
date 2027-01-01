@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use databend_common_exception::Result;
@@ -75,6 +76,8 @@ impl OptimizerPipeline {
         let mut current_expr = self.s_expr.clone();
         let total_optimizers = self.optimizers.len();
         let trace_collector = self.get_trace_collector();
+        let pipeline_start = Instant::now();
+        let mut durations = Vec::with_capacity(total_optimizers);
 
         #[cfg(debug_assertions)]
         {
@@ -110,6 +113,7 @@ impl OptimizerPipeline {
 
             // Calculate duration
             let duration = start_time.elapsed();
+            durations.push(duration);
 
             // Only trace if tracing is enabled
             if let Some(before_expr) = before_expr {
@@ -126,6 +130,8 @@ impl OptimizerPipeline {
             }
         }
 
+        self.log_durations(pipeline_start.elapsed(), &durations);
+
         // Generate and log the report only if tracing is enabled
         if self.opt_ctx.get_enable_trace() {
             self.trace_collector.log_report();
@@ -139,6 +145,36 @@ impl OptimizerPipeline {
         }
 
         Ok(current_expr)
+    }
+
+    /// Logs the total duration and the slowest passes, with the counters they report.
+    fn log_durations(&self, total: Duration, durations: &[Duration]) {
+        const SLOWEST: usize = 5;
+        let mut order = (0..durations.len()).collect::<Vec<_>>();
+        order.sort_by(|a, b| durations[*b].cmp(&durations[*a]));
+        let mut slowest = order
+            .iter()
+            .take(SLOWEST)
+            .map(|idx| {
+                let optimizer = &self.optimizers[*idx];
+                let mut pass = format!("#{idx} {} {:?}", optimizer.name(), durations[*idx]);
+                if let Some(stats) = optimizer.stats() {
+                    pass.push_str(&format!(" ({stats})"));
+                }
+                pass
+            })
+            .collect::<Vec<_>>();
+        if order.len() > SLOWEST {
+            let others = order[SLOWEST..]
+                .iter()
+                .map(|idx| durations[*idx])
+                .sum::<Duration>();
+            slowest.push(format!("{} others {others:?}", order.len() - SLOWEST));
+        }
+        info!(
+            "[SQL-OPTIMIZER] Logical passes completed, elapsed: {total:?}, slowest: {}",
+            slowest.join("; ")
+        );
     }
 
     /// Number of enabled passes, used to continue trace ordering in physical planning.

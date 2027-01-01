@@ -221,6 +221,17 @@ INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 10
 statement ok
 INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 11
 
+# With a TTL, FINAL also drops an expired segment. The blocks written before the TTL
+# column was added read its default, which has not expired, so every earlier row stays.
+statement ok
+ALTER TABLE w2 ADD COLUMN expires TIMESTAMP DEFAULT '2099-01-01 00:00:00'
+
+statement ok
+ALTER TABLE w2 SET TTL expires
+
+statement ok
+INSERT INTO w2 SELECT *, '2000-01-01 00:00:00'::TIMESTAMP FROM w LIMIT 1
+
 statement ok
 SET max_threads = 4
 

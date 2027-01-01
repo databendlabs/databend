@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Once;
 
 use arrow_array::Int32Array;
 use arrow_array::RecordBatch;
@@ -24,6 +25,7 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
 use chrono::Utc;
+use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::CatalogMeta;
@@ -32,6 +34,7 @@ use databend_common_meta_app::schema::PaimonCatalogOption;
 use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
 use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageSecurityRegistry;
 use databend_common_storages_paimon::PaimonCatalog;
 use databend_common_storages_paimon::PaimonPartInfo;
 use databend_common_storages_paimon::PaimonTable;
@@ -55,6 +58,12 @@ pub struct TestWarehouse {
 
 impl TestWarehouse {
     pub fn new() -> Self {
+        // Local warehouses need file access on both test and worker threads.
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            GlobalInstance::init_production();
+            StorageSecurityRegistry::init(true);
+        });
         let dir = TempDir::new().expect("tempdir");
         let warehouse = dir.path().to_str().expect("utf8 path").to_string();
         Self {

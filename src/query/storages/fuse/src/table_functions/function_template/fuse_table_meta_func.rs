@@ -31,7 +31,7 @@ use crate::io::FuseCaches;
 use crate::io::snapshot_history;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::authorization::check_raw_table_access;
 use crate::table_functions::parse_db_tb_opt_args;
 use crate::table_functions::string_literal;
 
@@ -77,6 +77,11 @@ async fn location_snapshot(
     let maybe_snapshot = tbl.read_table_snapshot().await?;
     if let Some(snapshot) = maybe_snapshot {
         if let Some(snapshot_id) = snapshot_id {
+            if snapshot.snapshot_id.simple().to_string() == snapshot_id {
+                return Ok(Some(snapshot));
+            }
+            // Any other snapshot is history.
+            tbl.check_shared_history()?;
             // prepare the stream of snapshot
             let snapshot_version = tbl.snapshot_format_version(None)?;
             let snapshot_location = tbl
@@ -147,7 +152,7 @@ where
                 args.table_name.as_str(),
             )
             .await?;
-        check_shared_table_select(
+        check_raw_table_access(
             ctx.as_ref(),
             CATALOG_DEFAULT,
             &args.database_name,

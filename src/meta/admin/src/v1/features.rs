@@ -65,6 +65,7 @@ impl<SP: SpawnApi> HttpService<SP> {
     pub async fn features_set(
         meta_handle: Arc<MetaHandle<SP>>,
         query: Option<SetFeatureQuery>,
+        token: &str,
     ) -> poem::Result<Response> {
         let metrics = meta_handle
             .handle_raft_metrics()
@@ -77,9 +78,9 @@ impl<SP: SpawnApi> HttpService<SP> {
         let current_leader = metrics.current_leader;
 
         info!(
-            "id={} Received set_feature request: {:?}, \
+            "id={} Received set_feature request: {:?}, token name: {}, \
             current_leader={:?}",
-            id, query, current_leader
+            id, query, token, current_leader
         );
 
         let Some(query) = query else {

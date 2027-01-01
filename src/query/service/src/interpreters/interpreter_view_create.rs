@@ -31,6 +31,7 @@ use databend_storages_common_table_meta::table::OPT_KEY_QUERY_DATABASE;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::util::check_view_circular_dependency;
+use crate::interpreters::util::view_definition;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;
@@ -107,24 +108,14 @@ impl Interpreter for CreateViewInterpreter {
                 }
             }
 
-            let subquery = if self.plan.column_names.is_empty() {
-                self.plan.subquery.clone()
-            } else {
-                if plan.schema().fields().len() != self.plan.column_names.len() {
-                    return Err(ErrorCode::BadDataArrayLength(format!(
-                        "column name length mismatch, expect {}, got {}",
-                        plan.schema().fields().len(),
-                        self.plan.column_names.len(),
-                    )));
-                }
-                format!(
-                    "select * from ({}) {}({})",
-                    self.plan.subquery,
-                    self.plan.view_name,
-                    self.plan.column_names.join(", ")
-                )
-            };
-            options.insert(QUERY.to_string(), subquery);
+            let definition = view_definition(
+                &self.ctx,
+                &self.plan.subquery,
+                &self.plan.view_name,
+                &self.plan.column_names,
+                plan.schema().fields().len(),
+            )?;
+            options.insert(QUERY.to_string(), definition);
             options.insert(OPT_KEY_QUERY_CATALOG.to_string(), self.plan.catalog.clone());
             options.insert(
                 OPT_KEY_QUERY_DATABASE.to_string(),

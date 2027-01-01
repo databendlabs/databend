@@ -28,7 +28,7 @@ use ctas_test;
 
 # generate orphan data files
 statement error 1006
-create or replace table t (c int) 'fs:///tmp/ctas/' as select number / (number-3999999) from numbers(4000000);
+create or replace table t (c int) 's3://testbucket/ctas/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') as select number / (number-3999999) from numbers(4000000);
 
 # there should be no table ctas_test.t
 query I
@@ -53,7 +53,7 @@ select count() from system.tables_with_history where database = 'ctas_test' and 
 
 # create a stage that points to the same location of table `ctas_test`
 statement ok
-create stage ctas_stage url='fs:///tmp/ctas/';
+create stage ctas_stage url='s3://testbucket/ctas/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 
 # The data of the CTAS staging table should be kept:

@@ -48,6 +48,7 @@ use crate::plans::LambdaFunc;
 use crate::plans::MaterializedCTE;
 use crate::plans::MaterializedCTERef;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::Sequence;
@@ -874,8 +875,15 @@ impl Rule for RuleHierarchicalGroupingSetsToUnion {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let eval_scalar: EvalScalar = s_expr.plan().clone().try_into()?;
-        let agg: Aggregate = s_expr.child(0)?.plan().clone().try_into()?;
+        let RelOperator::EvalScalar(eval_scalar) = s_expr.plan() else {
+            return Ok(());
+        };
+        let RelOperator::Aggregate(agg) = s_expr.child(0)?.plan() else {
+            return Ok(());
+        };
+        if agg.from_distinct {
+            return Ok(());
+        }
 
         let Some(grouping_sets) = &agg.grouping_sets else {
             return Ok(());
@@ -893,7 +901,7 @@ impl Rule for RuleHierarchicalGroupingSetsToUnion {
         }
 
         // Build hierarchy DAG
-        let hierarchy = self.build_hierarchy_dag(&grouping_sets.sets, &agg);
+        let hierarchy = self.build_hierarchy_dag(&grouping_sets.sets, agg);
         // Check if we have meaningful hierarchical structure
         let hierarchical_levels = hierarchy
             .levels
@@ -906,14 +914,14 @@ impl Rule for RuleHierarchicalGroupingSetsToUnion {
         }
 
         // Generate unique base CTE name
-        let base_cte_name = self.generate_base_cte_name(&agg);
+        let base_cte_name = self.generate_base_cte_name(agg);
 
         // Build the true hierarchical plan
         let agg_input = s_expr.child(0)?.child(0)?;
         let grouping_id_index = grouping_sets.grouping_id_index;
         let result = self.build_true_hierarchical_plan(
-            &eval_scalar,
-            &agg,
+            eval_scalar,
+            agg,
             agg_input,
             hierarchy,
             base_cte_name,

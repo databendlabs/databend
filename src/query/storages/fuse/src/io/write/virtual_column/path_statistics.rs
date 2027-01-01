@@ -25,11 +25,11 @@ use databend_common_expression::TableSchemaRef;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
 use jsonb::keypath::KeyPath;
 
-use super::clamp_policy_limit;
-use super::extract_variant_fields;
-use super::fast_variant_column;
 use super::path_trie::JsonbPathTrie;
 use super::path_trie::visit_raw_jsonb_object_paths_bounded;
+use super::variant_column::clamp_policy_limit;
+use super::variant_column::extract_variant_fields;
+use super::variant_column::fast_variant_column;
 use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
 use crate::io::VirtualColumnLayoutPolicy;
 

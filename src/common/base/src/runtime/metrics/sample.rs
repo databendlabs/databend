@@ -55,4 +55,31 @@ impl MetricValue {
         }
         .to_string()
     }
+
+    fn merge(&mut self, later: &MetricValue) {
+        match (self, later) {
+            (MetricValue::Counter(v), MetricValue::Counter(later)) => *v += later,
+            (MetricValue::Untyped(v), MetricValue::Untyped(later)) => *v += later,
+            (MetricValue::Histogram(buckets), MetricValue::Histogram(later))
+                if buckets.len() == later.len() =>
+            {
+                for (bucket, later) in buckets.iter_mut().zip(later) {
+                    bucket.count += later.count;
+                }
+            }
+            (value, later) => *value = later.clone(),
+        }
+    }
+}
+
+pub fn merge_metric_samples(samples: &mut Vec<MetricSample>, later: &[MetricSample]) {
+    for sample in later {
+        match samples
+            .iter_mut()
+            .find(|s| s.name == sample.name && s.labels == sample.labels)
+        {
+            Some(merged) => merged.value.merge(&sample.value),
+            None => samples.push(sample.clone()),
+        }
+    }
 }

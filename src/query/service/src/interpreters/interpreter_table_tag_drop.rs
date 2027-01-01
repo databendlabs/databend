@@ -17,8 +17,8 @@ use std::sync::Arc;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::Result;
 use databend_common_sql::plans::DropTableTagPlan;
-use databend_enterprise_table_ref_handler::get_table_ref_handler;
 
+use crate::ee_features::get_table_ref_handler;
 use crate::interpreters::Interpreter;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;

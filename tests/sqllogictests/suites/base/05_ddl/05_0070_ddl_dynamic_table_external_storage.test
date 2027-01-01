@@ -1,6 +1,7 @@
 # Dynamic tables are stored at their own database's default location, like base tables,
 # and take the storage class of their own database, never of their sources.
-# Stored S3 object classes are tested against real AWS S3 in storage_class_tests.rs.
+# Stored S3 object classes are tested against real AWS S3 in storage_class_tests.rs. The test S3
+# server (minio) only stores the STANDARD class, so the database default here is 'standard'.
 
 statement ok
 DROP DATABASE IF EXISTS dt_ext
@@ -12,19 +13,19 @@ statement ok
 DROP DATABASE IF EXISTS dt_ext_internal
 
 statement ok
-CREATE OR REPLACE CONNECTION dt_ext_conn STORAGE_TYPE = 'fs'
+CREATE OR REPLACE CONNECTION dt_ext_conn STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE DATABASE dt_ext OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'dt_ext_conn',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/05_0070/dt_ext/',
-    DEFAULT_S3_STORAGE_CLASS = 'intelligent_tiering'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/05_0070/dt_ext/',
+    DEFAULT_S3_STORAGE_CLASS = 'standard'
 )
 
 statement ok
 CREATE DATABASE dt_ext_plain OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'dt_ext_conn',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/05_0070/dt_ext_plain/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/05_0070/dt_ext_plain/'
 )
 
 statement ok
@@ -58,10 +59,10 @@ SELECT database, name, storage_param,
 FROM system.tables
 WHERE database IN ('dt_ext', 'dt_ext_plain', 'dt_ext_internal') AND engine = 'DYNAMIC_TABLE'
 ----
-dt_ext dt fs | root=/tmp/05_0070/dt_ext/ S3_STORAGE_CLASS='intelligent_tiering'
-dt_ext dt_standard fs | root=/tmp/05_0070/dt_ext/ S3_STORAGE_CLASS='standard'
+dt_ext dt s3 | bucket=testbucket,root=/05_0070/dt_ext/,endpoint=http://127.0.0.1:9900,ak=mi***in,iam_role= S3_STORAGE_CLASS='standard'
+dt_ext dt_standard s3 | bucket=testbucket,root=/05_0070/dt_ext/,endpoint=http://127.0.0.1:9900,ak=mi***in,iam_role= S3_STORAGE_CLASS='standard'
 dt_ext_internal dt (empty) NULL
-dt_ext_plain dt fs | root=/tmp/05_0070/dt_ext_plain/ NULL
+dt_ext_plain dt s3 | bucket=testbucket,root=/05_0070/dt_ext_plain/,endpoint=http://127.0.0.1:9900,ak=mi***in,iam_role= NULL
 
 # Creation and refresh both write to the external location.
 query I
@@ -142,7 +143,7 @@ query TT
 SELECT storage_param, regexp_substr(table_option, 'S3_STORAGE_CLASS=''[a-z_]+''')
 FROM system.tables WHERE database = 'dt_ext' AND name = 'dt_standard'
 ----
-fs | root=/tmp/05_0070/dt_ext/ S3_STORAGE_CLASS='standard'
+s3 | bucket=testbucket,root=/05_0070/dt_ext/,endpoint=http://127.0.0.1:9900,ak=mi***in,iam_role= S3_STORAGE_CLASS='standard'
 
 statement ok
 DROP DATABASE dt_ext

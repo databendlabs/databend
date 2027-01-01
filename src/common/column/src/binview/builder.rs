@@ -215,8 +215,16 @@ impl<T: ViewType + ?Sized> BinaryViewColumnBuilder<T> {
             let offset_will_not_fit = self.in_progress_buffer.len() > u32::MAX as usize;
 
             if does_not_fit_in_buffer || offset_will_not_fit {
+                let min_block = if self.in_progress_buffer.capacity() == 0
+                    && self.views.capacity() > 0
+                    && self.views.capacity() < 128
+                {
+                    (self.views.capacity() * 64).clamp(256, DEFAULT_BLOCK_SIZE)
+                } else {
+                    DEFAULT_BLOCK_SIZE
+                };
                 let new_capacity = (self.in_progress_buffer.capacity() * 2)
-                    .clamp(DEFAULT_BLOCK_SIZE, 16 * 1024 * 1024)
+                    .clamp(min_block, 16 * 1024 * 1024)
                     .max(bytes.len());
                 let in_progress = Vec::with_capacity(new_capacity);
                 let flushed = std::mem::replace(&mut self.in_progress_buffer, in_progress);
@@ -294,8 +302,11 @@ impl<T: ViewType + ?Sized> BinaryViewColumnBuilder<T> {
 
     fn finish_in_progress(&mut self) {
         if !self.in_progress_buffer.is_empty() {
-            self.completed_buffers
-                .push(std::mem::take(&mut self.in_progress_buffer).into());
+            let mut buf = std::mem::take(&mut self.in_progress_buffer);
+            if buf.capacity() > buf.len().saturating_mul(2) && buf.capacity() - buf.len() >= 1024 {
+                buf.shrink_to_fit();
+            }
+            self.completed_buffers.push(buf.into());
         }
     }
 

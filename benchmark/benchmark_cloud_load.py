@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Databend Cloud load benchmark runner backed by bendsql."""
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
@@ -104,7 +106,8 @@ def load_config() -> BenchmarkConfig:
     raw_cache_size = os.environ.get("BENCHMARK_CACHE_SIZE", "")
     cache_size = raw_cache_size.strip() or "0"
     version = os.environ.get("BENCHMARK_VERSION", "")
-    database = os.environ.get("BENCHMARK_DATABASE", "default")
+    raw_database = os.environ.get("BENCHMARK_DATABASE", "").strip()
+    database = raw_database or f"load_test_{benchmark_id}"
     tries_raw = os.environ.get("BENCHMARK_TRIES", "3")
     source = os.environ.get("BENCHMARK_SOURCE", "")
     source_id = os.environ.get("BENCHMARK_SOURCE_ID", "")
@@ -191,9 +194,15 @@ def quote_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
+def query_warehouses(base_warehouse: str, num_queries: int) -> List[str]:
+    if num_queries <= 1:
+        return [base_warehouse]
+    return [f"{base_warehouse}-q{idx}" for idx in range(num_queries)]
+
+
 def wait_for_warehouse(runner: BendSQLRunner, warehouse: str, retries: int = 20, delay: int = 10) -> None:
     logger.info("Waiting for warehouse %s to be ready...", warehouse)
-    for attempt in range(retries + 1):
+    for _ in range(retries + 1):
         completed = runner.run(
             ["--output", "csv"],
             sql=f"SHOW WAREHOUSES LIKE '{quote_literal(warehouse)}'",
@@ -203,10 +212,10 @@ def wait_for_warehouse(runner: BendSQLRunner, warehouse: str, retries: int = 20,
         if output and "Running" in output:
             logger.info("Warehouse %s is running.", warehouse)
             return
-        logger.info("Warehouse not ready yet. Sleeping %s seconds...", delay)
+        logger.info("Warehouse %s not ready yet. Sleeping %s seconds...", warehouse, delay)
         time.sleep(delay)
     logger.error("Failed to start warehouse %s in time.", warehouse)
-    sys.exit(1)
+    raise RuntimeError(f"Failed to start warehouse {warehouse} in time")
 
 
 def execute_sql_file(runner: BendSQLRunner, path: Path) -> None:
@@ -258,6 +267,126 @@ def write_result_files(script_dir: Path, record: ResultRecord) -> None:
     logger.info("Wrote NDJSON results to %s", ndjson_path)
 
 
+def execute_load_queries(
+    config: BenchmarkConfig,
+    queries: List[Path],
+    analyze_sql: Optional[Path] = None,
+    runner_factory=BendSQLRunner,
+    wait_fn=wait_for_warehouse,
+) -> Tuple[List[List[float]], Dict[str, List[float]]]:
+    """Run independent format load queries concurrently, each on an isolated warehouse of the
+    configured size, then drop each warehouse immediately as its query completes."""
+    warehouses = query_warehouses(config.warehouse, len(queries))
+    db_lock = threading.Lock()
+    db_state = {"created": False, "error": None}
+
+    def ensure_database_initialized(warehouse: str) -> None:
+        with db_lock:
+            if db_state["error"] is not None:
+                raise db_state["error"]
+            if db_state["created"]:
+                return
+            try:
+                init_runner = runner_factory()
+                init_runner.set_dsn(build_dsn(config, warehouse=warehouse))
+                logger.info("Creating database %s for load dataset...", config.database)
+                # Plain CREATE DATABASE (under db_lock so only one worker runs it) fails fast if
+                # BENCHMARK_DATABASE points to an existing database such as `default`, ensuring
+                # cleanup never drops a pre-existing database.
+                init_runner.run(
+                    ["--database", "default"],
+                    sql=f"CREATE DATABASE {config.database};",
+                )
+                db_state["created"] = True
+                init_runner.set_dsn(
+                    build_dsn(config, database=config.database, warehouse=warehouse)
+                )
+                logger.info("Checking session settings on %s...", warehouse)
+                init_runner.run(
+                    ["--output", "table"],
+                    sql="select * from system.settings where value != default;",
+                )
+                if analyze_sql is not None and analyze_sql.exists():
+                    logger.info("Analyze tables...")
+                    execute_sql_file(init_runner, analyze_sql)
+            except Exception as exc:
+                db_state["error"] = exc
+                raise
+
+    def run_single_query(query_num: int, query_file: Path, warehouse: str) -> List[float]:
+        control_runner = runner_factory()
+        control_runner.set_dsn(build_dsn(config, warehouse="default", login_disable=True))
+        wh_literal = quote_literal(warehouse)
+
+        logger.info("Creating warehouse %s for Q%s (%s)...", warehouse, query_num, query_file.name)
+        control_runner.run(sql=f"DROP WAREHOUSE IF EXISTS '{wh_literal}';")
+        control_runner.run(
+            sql=(
+                f"CREATE WAREHOUSE '{wh_literal}' "
+                f"WITH version='{config.version}' "
+                f"warehouse_size='{config.size}' "
+                f"cache_size={config.cache_size};"
+            ),
+        )
+        try:
+            wait_fn(control_runner, warehouse)
+            ensure_database_initialized(warehouse)
+
+            query_runner = runner_factory()
+            query_runner.set_dsn(
+                build_dsn(config, database=config.database, warehouse=warehouse)
+            )
+            logger.info("==> Running Q%s on %s: %s", query_num, warehouse, query_file)
+            query_sql = query_file.read_text()
+            timings: List[float] = []
+            for attempt in range(1, config.tries + 1):
+                try:
+                    q_time = run_timed_query(query_runner, query_sql)
+                except subprocess.CalledProcessError:
+                    logger.error("Q%s[%s] failed", query_num, attempt)
+                    continue
+                if q_time is None:
+                    logger.error("Q%s[%s] returned no timing info", query_num, attempt)
+                    continue
+                logger.info("Q%s[%s] succeeded in %.3f seconds", query_num, attempt, q_time)
+                timings.append(round(q_time, 3))
+            if config.tries < 3:
+                pad_attempts(timings, 3)
+            return timings
+        finally:
+            try:
+                logger.info("Dropping warehouse %s...", warehouse)
+                control_runner.run(sql=f"DROP WAREHOUSE IF EXISTS '{wh_literal}';")
+            except Exception as exc:  # pragma: no cover - best-effort cleanup
+                logger.error("Failed to drop warehouse %s: %s", warehouse, exc)
+
+    cleanup_runner = runner_factory()
+    cleanup_runner.set_dsn(build_dsn(config, warehouse="default", login_disable=True))
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(queries))) as executor:
+            futures = [
+                executor.submit(run_single_query, idx, q_file, warehouses[idx])
+                for idx, q_file in enumerate(queries)
+            ]
+            ordered_results = [future.result() for future in futures]
+    finally:
+        if db_state["created"]:
+            try:
+                logger.info("Dropping database %s...", config.database)
+                cleanup_runner.run(sql=f"DROP DATABASE IF EXISTS {config.database};")
+            except Exception as exc:  # pragma: no cover - best-effort cleanup
+                logger.error("Failed to drop database %s: %s", config.database, exc)
+        for warehouse in warehouses:
+            wh_literal = quote_literal(warehouse)
+            try:
+                cleanup_runner.run(sql=f"DROP WAREHOUSE IF EXISTS '{wh_literal}';")
+            except Exception:
+                pass
+
+    values = {f"Q{idx}": timings for idx, timings in enumerate(ordered_results)}
+    return ordered_results, values
+
+
 def main() -> None:
     config = load_config()
     ensure_dependencies()
@@ -293,6 +422,11 @@ def main() -> None:
     if config.sha:
         comment = f"commit: {config.sha}"
 
+    queries = sorted(dataset_dir.glob("queries/*.sql"))
+    if not queries:
+        logger.error("No queries found under %s", dataset_dir)
+        sys.exit(1)
+
     record = ResultRecord(
         date=run_date,
         dataset=config.dataset,
@@ -312,75 +446,12 @@ def main() -> None:
         comment=comment,
     )
 
-    runner = BendSQLRunner()
-    runner.set_dsn(build_dsn(config, warehouse="default", login_disable=True))
-
-    warehouse_literal = quote_literal(config.warehouse)
-    logger.info("Creating warehouse %s...", config.warehouse)
-    runner.run(sql=f"DROP WAREHOUSE IF EXISTS '{warehouse_literal}';")
-    runner.run(
-        sql=(
-            f"CREATE WAREHOUSE '{warehouse_literal}' "
-            f"WITH version='{config.version}' "
-            f"warehouse_size='{config.size}' "
-            f"cache_size={config.cache_size};"
-        ),
-    )
-    runner.run(["--output", "table"], sql="SHOW WAREHOUSES;")
-    wait_for_warehouse(runner, config.warehouse)
-
-    runner.set_dsn(build_dsn(config, warehouse=config.warehouse))
-    logger.info("Creating database %s for load dataset...", config.database)
-    runner.run(["--database", "default"], sql=f"CREATE DATABASE {config.database};")
-
-    runner.set_dsn(build_dsn(config, database=config.database, warehouse=config.warehouse))
-
-    logger.info("Checking session settings...")
-    runner.run(
-        ["--output", "table"],
-        sql="select * from system.settings where value != default;",
-    )
-
-    analyze_sql = dataset_dir / "analyze.sql"
-    if analyze_sql.exists():
-        logger.info("Analyze tables...")
-        execute_sql_file(runner, analyze_sql)
-
-    logger.info("Running queries...")
-    queries = sorted(dataset_dir.glob("queries/*.sql"))
-    if not queries:
-        logger.error("No queries found under %s", dataset_dir)
-        sys.exit(1)
-
-    for query_num, query_file in enumerate(queries):
-        logger.info("==> Running Q%s: %s", query_num, query_file)
-        query_sql = query_file.read_text()
-        record.result.append([])
-        record.values[f"Q{query_num}"] = []
-        for attempt in range(1, config.tries + 1):
-            try:
-                q_time = run_timed_query(runner, query_sql)
-            except subprocess.CalledProcessError:
-                logger.error("Q%s[%s] failed", query_num, attempt)
-                continue
-            if q_time is None:
-                logger.error("Q%s[%s] returned no timing info", query_num, attempt)
-                continue
-            logger.info("Q%s[%s] succeeded in %.3f seconds", query_num, attempt, q_time)
-            record.result[query_num].append(round(q_time, 3))
-            record.values[f"Q{query_num}"].append(round(q_time, 3))
-        if config.tries < 3:
-            pad_attempts(record.result[query_num], 3)
-            pad_attempts(record.values[f"Q{query_num}"], 3)
-
-    cleanup_runner = BendSQLRunner()
-    cleanup_runner.set_dsn(build_dsn(config, warehouse="default", login_disable=True))
-
     try:
-        logger.info("Dropping database %s...", config.database)
-        cleanup_runner.run(sql=f"DROP DATABASE IF EXISTS {config.database};")
-        logger.info("Dropping warehouse %s...", config.warehouse)
-        cleanup_runner.run(sql=f"DROP WAREHOUSE IF EXISTS '{warehouse_literal}';")
+        record.result, record.values = execute_load_queries(
+            config,
+            queries,
+            analyze_sql=dataset_dir / "analyze.sql",
+        )
     finally:
         write_result_files(script_dir, record)
 

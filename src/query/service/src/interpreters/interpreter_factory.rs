@@ -25,13 +25,9 @@ use log::warn;
 
 use super::interpreter_catalog_create::CreateCatalogInterpreter;
 use super::interpreter_catalog_show_create::ShowCreateCatalogInterpreter;
-use super::interpreter_dictionary_create::CreateDictionaryInterpreter;
-use super::interpreter_dictionary_drop::DropDictionaryInterpreter;
-use super::interpreter_dictionary_show_create::ShowCreateDictionaryInterpreter;
 use super::interpreter_mutation::MutationInterpreter;
 use super::interpreter_table_index_create::CreateTableIndexInterpreter;
 use super::interpreter_table_index_drop::DropTableIndexInterpreter;
-use super::interpreter_table_index_refresh::RefreshTableIndexInterpreter;
 use super::interpreter_table_modify_connection::ModifyTableConnectionInterpreter;
 use super::interpreter_table_set_options::SetOptionsInterpreter;
 use super::interpreter_user_stage_drop::DropUserStageInterpreter;
@@ -494,13 +490,17 @@ impl InterpreterFactory {
             Plan::TruncateTable(truncate_table) => Ok(Arc::new(
                 TruncateTableInterpreter::try_create(ctx, *truncate_table.clone())?,
             )),
+            Plan::Optimize(optimize) => Ok(Arc::new(OptimizeInterpreter::try_create(
+                ctx,
+                *optimize.clone(),
+            )?)),
             Plan::OptimizeCompactSegment(compact_segment) => Ok(Arc::new(
                 OptimizeCompactSegmentInterpreter::try_create(ctx, *compact_segment.clone())?,
             )),
-            Plan::OptimizeCompactBlock { s_expr } => {
+            Plan::OptimizeCompactBlock(compact) => {
                 Ok(Arc::new(OptimizeCompactBlockInterpreter::try_create(
                     ctx,
-                    *s_expr.clone(),
+                    *compact.clone(),
                     LockTableOption::LockWithRetry,
                 )?))
             }
@@ -610,16 +610,15 @@ impl InterpreterFactory {
                 ctx,
                 *index.clone(),
             )?)),
-            Plan::RefreshTableIndex(index) => Ok(Arc::new(
-                RefreshTableIndexInterpreter::try_create(ctx, *index.clone())?,
-            )),
             // Virtual columns
-            Plan::RefreshVirtualColumn(refresh_virtual_column) => Ok(Arc::new(
-                RefreshVirtualColumnInterpreter::try_create(ctx, *refresh_virtual_column.clone())?,
-            )),
             Plan::VacuumVirtualColumn(vacuum_virtual_column) => Ok(Arc::new(
                 VacuumVirtualColumnInterpreter::try_create(ctx, *vacuum_virtual_column.clone())?,
             )),
+            // Refresh
+            Plan::Refresh(refresh) => Ok(Arc::new(RefreshInterpreter::try_create(
+                ctx,
+                *refresh.clone(),
+            )?)),
             // Users
             Plan::CreateUser(create_user) => Ok(Arc::new(CreateUserInterpreter::try_create(
                 ctx,
@@ -938,20 +937,6 @@ impl InterpreterFactory {
                 ctx,
                 *p.clone(),
             )?)),
-            // Dictionary
-            Plan::CreateDictionary(create_dictionary) => Ok(Arc::new(
-                CreateDictionaryInterpreter::try_create(ctx, *create_dictionary.clone())?,
-            )),
-            Plan::ShowCreateDictionary(show_create_table) => Ok(Arc::new(
-                ShowCreateDictionaryInterpreter::try_create(ctx, *show_create_table.clone())?,
-            )),
-            Plan::DropDictionary(drop_dict) => Ok(Arc::new(DropDictionaryInterpreter::try_create(
-                ctx,
-                *drop_dict.clone(),
-            )?)),
-            Plan::RenameDictionary(rename_dictionary) => Ok(Arc::new(
-                RenameDictionaryInterpreter::try_create(ctx, *rename_dictionary.clone())?,
-            )),
             Plan::CreateProcedure(p) => Ok(Arc::new(CreateProcedureInterpreter::try_create(
                 ctx,
                 *p.clone(),

@@ -103,7 +103,7 @@ fn table_schema_of(
     use_logic_type: bool,
 ) -> Result<TableSchema> {
     let schema = ArrowSchema::new_with_metadata(fields, schema.metadata().clone());
-    let mut schema = TableSchema::try_from(&schema).map_err(ErrorCode::from_std_error)?;
+    let mut schema = TableSchema::from_foreign_arrow(&schema).map_err(ErrorCode::from_std_error)?;
     if !use_logic_type {
         schema_date_time_to_int(&mut schema);
     }

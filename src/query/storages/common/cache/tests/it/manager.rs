@@ -266,10 +266,9 @@ fn test_disk_cache_unset_max_bytes_without_room_or_file_system() {
     assert!(err.message().contains(&*path.to_string_lossy()), "{err}");
 }
 
-/// The disk cache is independent of the memory backend and its switches; the options of the
-/// pre-refactor disk tiers are accepted and do nothing.
+/// The disk cache is independent of the memory backend and its switches.
 #[test]
-fn test_disk_cache_ignores_memory_options_and_legacy_disk_options() {
+fn test_disk_cache_ignores_memory_options() {
     let dir = TempDir::new().unwrap();
     for config in [
         CacheConfig {
@@ -278,12 +277,6 @@ fn test_disk_cache_ignores_memory_options_and_legacy_disk_options() {
         },
         CacheConfig {
             shared_memory_enabled: true,
-            ..disk_config(&dir)
-        },
-        CacheConfig {
-            disk_cache_table_bloom_index_data_size: 1,
-            disk_cache_virtual_column_meta_size: 1,
-            table_data_cache_population_queue_size: 1,
             ..disk_config(&dir)
         },
     ] {

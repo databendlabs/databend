@@ -19,16 +19,17 @@ use std::sync::Arc;
 use arrow_array::Array;
 use arrow_array::ArrayRef;
 use arrow_array::RecordBatch;
-use arrow_array::StructArray;
 use databend_common_catalog::plan::Projection;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterVisitor;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::Value;
+use databend_common_expression::arrow::nested_struct_field;
 use databend_common_expression::types::DataType;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_storages_common_cache::CachedColumnArray;
@@ -44,6 +45,7 @@ mod dict_chunk;
 mod encode;
 mod length_chunk;
 mod page_header;
+mod page_locations;
 mod row_selection;
 
 pub use adapter::RowGroupImplBuilder;
@@ -61,12 +63,15 @@ pub use page_header::DATA_PAGE_V2;
 pub use page_header::DICTIONARY_PAGE;
 pub use page_header::PageCut;
 pub use page_header::PageHeader;
+pub use page_header::chunk_parts;
 pub use page_header::cut_page;
 use page_header::dictionary_len;
+pub use page_header::pages;
 use parquet::basic::Compression as ParquetCompression;
 pub use row_selection::RowSelection;
 
 use self::deserialize::column_chunks_record_reader;
+use self::deserialize::dictionary_values_as_utf8;
 use crate::FuseBlockPartInfo;
 use crate::io::BlockReader;
 use crate::io::FuseCaches;
@@ -82,10 +87,10 @@ impl BlockReader {
     /// The projected non-nullable string columns kept as dictionaries whose chunk is
     /// dictionary encoded throughout, with a dictionary within the NDV ratio (as in
     /// [`ColumnEncoding::encode`]).
-    fn dictionary_chunks(
+    fn dictionary_chunks<'a>(
         &self,
         num_rows: usize,
-        column_chunks: &HashMap<ColumnId, DataItem>,
+        chunk_of: impl Fn(ColumnId) -> Option<&'a Buffer>,
     ) -> HashSet<ColumnId> {
         self.projected_schema
             .fields
@@ -94,15 +99,12 @@ impl BlockReader {
                 *field.data_type() == TableDataType::String
                     && self.column_encodings.get(&field.column_id)
                         == Some(&ColumnEncoding::Dictionary)
-                    && matches!(
-                        column_chunks.get(&field.column_id),
-                        Some(DataItem::RawData(chunk))
-                            if dictionary_len(chunk).is_some_and(|len| {
-                                len > 0
-                                    && len as u64 * 100
-                                        <= num_rows as u64 * self.dictionary_ndv_ratio
-                            })
-                    )
+                    && chunk_of(field.column_id)
+                        .and_then(dictionary_len)
+                        .is_some_and(|len| {
+                            len > 0
+                                && len as u64 * 100 <= num_rows as u64 * self.dictionary_ndv_ratio
+                        })
             })
             .map(|field| field.column_id)
             .collect()
@@ -117,6 +119,7 @@ impl BlockReader {
         files: &DataFileLookup,
         chunk_of: impl Fn(ColumnId) -> Option<&'a Buffer>,
         selection: Option<&RowSelection>,
+        exclude_column_ids: &HashSet<ColumnId>,
     ) -> databend_common_exception::Result<HashMap<ColumnId, StringLengths>> {
         let mut columns = HashMap::new();
         if self.length_only_columns.is_empty() {
@@ -128,7 +131,10 @@ impl BlockReader {
             .iter()
             .zip(self.project_column_nodes.iter())
         {
-            if !self.length_only_columns.contains(&field.column_id) || column_node.is_nested {
+            if !self.length_only_columns.contains(&field.column_id)
+                || exclude_column_ids.contains(&field.column_id)
+                || column_node.is_nested
+            {
                 continue;
             }
             let Some(chunk) = chunk_of(field.column_id) else {
@@ -189,6 +195,14 @@ impl BlockReader {
     /// Deserializes the column chunks a block read from `files`. Each chunk is decompressed
     /// with the codec of the file that stores its column. `field_levels` is a cache from
     /// [`Self::field_levels_cache`], if the caller keeps one.
+    fn missing_stored_info(&self, files: &DataFileLookup) -> (Vec<usize>, HashSet<ColumnId>) {
+        self.stored_fallback
+            .as_deref()
+            .map_or_else(Default::default, |fb| {
+                fb.missing_with_deps(|id| files.contains_column(*id))
+            })
+    }
+
     pub fn deserialize_parquet_files(
         &self,
         num_rows: usize,
@@ -208,10 +222,13 @@ impl BlockReader {
             return Ok(DataBlock::empty_with_schema(&self.data_schema()));
         }
 
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
+
         // The dictionary encoded chunks of the string columns kept as dictionaries, and the
         // chunks of the columns of which only the lengths are read, are read without the arrow
         // reader, see `dict_chunk` and `length_chunk`.
-        let dictionary_chunks = self.dictionary_chunks(num_rows, &column_chunks);
+        let dictionary_chunks =
+            self.dictionary_chunks(num_rows, |id| column_chunks.get(&id)?.as_raw_data());
         let length_columns = self.length_columns(
             num_rows,
             &files,
@@ -223,6 +240,7 @@ impl BlockReader {
                     .as_raw_data()
             },
             selection,
+            &exclude_length_only,
         )?;
         let arrow_chunks;
         let arrow_chunks = if dictionary_chunks.is_empty() && length_columns.is_empty() {
@@ -246,7 +264,7 @@ impl BlockReader {
             arrow_chunks,
             files.default_compression(),
             |column_id| files.compression_of(column_id),
-            selection.map(|s| s.selection.clone()),
+            selection.map(RowSelection::to_parquet),
         )?;
         self.record_batch_to_block(
             &record_batch,
@@ -255,19 +273,19 @@ impl BlockReader {
             &column_chunks,
             &dictionary_chunks,
             &length_columns,
+            &missing_stored,
             num_rows,
             selection,
         )
     }
 
     /// Whether [`Self::parquet_batches`] can decode chunks in batches rather than whole: cache
-    /// entries and encodings describe the whole block, not a batch.
+    /// entries hold the columns of the whole block, not of a batch.
     ///
     /// Callers check it once per block, as the column array cache may be enabled by another
     /// session at any time.
     pub(crate) fn can_parquet_batches(&self) -> bool {
         !(self.policy.memory.writes() && FuseCaches::instance().column_arrays.is_enabled())
-            && self.column_encodings.is_empty()
     }
 
     /// Decodes `column_chunks` in batches of at most `batch_rows` rows, for a reader
@@ -284,10 +302,27 @@ impl BlockReader {
         batch_rows: usize,
         field_levels: &mut FieldLevelsCache,
     ) -> databend_common_exception::Result<ParquetBatches> {
-        debug_assert!(self.column_encodings.is_empty());
         let data_files = part.data_files();
         let files = DataFileLookup::new(&data_files);
         let rows = selection.map_or(part.nums_rows, |s| s.selected_rows);
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
+        // The dictionary is shared by all batches and the keys are narrow, so the columns kept as
+        // dictionaries are read whole, for the selected rows, and sliced as the batches of the
+        // others. The computed columns read their dependencies from the arrow reader.
+        let mut dictionaries = HashMap::new();
+        for column_id in self.dictionary_chunks(part.nums_rows, |id| column_chunks.get(&id)) {
+            if exclude_length_only.contains(&column_id) {
+                continue;
+            }
+            let chunk = column_chunks.remove(&column_id).unwrap();
+            let compression = ParquetCompression::from(files.compression_of(column_id));
+            let column = read_string_dictionary_chunk(chunk, compression, part.nums_rows)?;
+            let column = match selection {
+                Some(selection) => column.filter(&selection.bitmap),
+                None => column,
+            };
+            dictionaries.insert(column_id, column);
+        }
         // The columns of which only the lengths are read are read whole, for the selected rows,
         // and sliced as the batches of the others.
         let lengths = self.length_columns(
@@ -295,6 +330,7 @@ impl BlockReader {
             &files,
             |column_id| column_chunks.get(&column_id),
             selection,
+            &exclude_length_only,
         )?;
         // The reader decodes the other chunks; the length-only columns are built from `lengths`.
         column_chunks.retain(|column_id, _| !lengths.contains_key(column_id));
@@ -326,14 +362,16 @@ impl BlockReader {
             &column_chunks,
             files.default_compression(),
             |column_id| files.compression_of(column_id),
-            selection.map(|s| s.selection.clone()),
+            selection.map(RowSelection::to_parquet),
             reader_batch_rows,
         )?;
         Ok(ParquetBatches {
             block_reader: self.clone(),
             column_chunks,
             reader,
+            dictionaries,
             lengths,
+            missing_stored,
             start: 0,
         })
     }
@@ -349,6 +387,7 @@ impl BlockReader {
         column_chunks: &HashMap<ColumnId, DataItem>,
         dictionary_chunks: &HashSet<ColumnId>,
         length_columns: &HashMap<ColumnId, StringLengths>,
+        missing_stored: &[usize],
         num_rows: usize,
         selection: Option<&RowSelection>,
     ) -> databend_common_exception::Result<DataBlock> {
@@ -490,6 +529,21 @@ impl BlockReader {
             };
             entries.push(BlockEntry::new(value, || (data_type, result_rows)));
         }
+        if let Some(fb) = self
+            .stored_fallback
+            .as_deref()
+            .filter(|_| !missing_stored.is_empty())
+        {
+            fb.fill_missing_entries(
+                missing_stored,
+                &mut entries,
+                record_batch,
+                |id| column_chunks.get(id).cloned(),
+                &self.all_field_default_vals,
+                result_rows,
+                selection,
+            )?;
+        }
         Ok(DataBlock::new(entries, result_rows))
     }
 }
@@ -500,8 +554,12 @@ pub(crate) struct ParquetBatches {
     /// The chunks the reader decodes: they tell present columns from defaulted ones.
     column_chunks: HashMap<ColumnId, Buffer>,
     reader: ParquetRecordBatchReader,
+    /// The selected rows of the columns kept as dictionaries.
+    dictionaries: HashMap<ColumnId, Column>,
     /// The lengths of the selected rows of the columns read for their lengths.
     lengths: HashMap<ColumnId, StringLengths>,
+    /// Indices into `block_reader.stored_fallback` targets absent from this block.
+    missing_stored: Vec<usize>,
     /// The selected rows decoded so far.
     start: usize,
 }
@@ -510,7 +568,10 @@ impl ParquetBatches {
     /// Decodes the next batch of the block the decoder was built for.
     pub(crate) fn next_block(&mut self) -> Option<databend_common_exception::Result<DataBlock>> {
         let batch = match self.reader.next()? {
-            Ok(batch) => batch,
+            Ok(batch) => match dictionary_values_as_utf8(batch) {
+                Ok(batch) => batch,
+                Err(err) => return Some(Err(err)),
+            },
             Err(err) => return Some(Err(err.into())),
         };
         let rows = self.start..self.start + batch.num_rows();
@@ -523,15 +584,54 @@ impl ParquetBatches {
                     entries.push(lengths.column(rows.clone())?.into());
                     continue;
                 }
+                if let Some(column) = self.dictionaries.get(&field.column_id) {
+                    let column = column.slice(rows.clone());
+                    // Kernels go over the values of a dictionary once per block, which only pays
+                    // with fewer values than rows.
+                    let keep = column
+                        .as_encoded()
+                        .and_then(|column| column.as_dict())
+                        .is_some_and(|dict| dict.values.len() <= rows.len());
+                    entries.push(if keep { column } else { column.decode_owned() }.into());
+                    continue;
+                }
                 let data_type: DataType = field.data_type().into();
                 let value = match self.column_chunks.contains_key(&field.column_id) {
                     true => {
                         let array = column_by_name(&batch, &reader.parquet_name_paths[i]);
-                        Value::from_arrow_rs(array, &data_type)?
+                        match reader.column_encodings.get(&field.column_id) {
+                            // The column array cache is off, so only a Parquet dictionary is kept.
+                            Some(encoding) => Value::Column(encoding.encode(
+                                array,
+                                &data_type,
+                                reader.dictionary_ndv_ratio,
+                                false,
+                            )?),
+                            None => Value::from_arrow_rs(array, &data_type)?,
+                        }
                     }
                     false => Value::Scalar(reader.default_vals[i].clone()),
                 };
                 entries.push(BlockEntry::new(value, || (data_type, rows.len())));
+            }
+            if let Some(fb) = reader
+                .stored_fallback
+                .as_deref()
+                .filter(|_| !self.missing_stored.is_empty())
+            {
+                fb.fill_missing_entries(
+                    &self.missing_stored,
+                    &mut entries,
+                    &batch,
+                    |id| {
+                        self.column_chunks
+                            .get(id)
+                            .map(|b| DataItem::RawData(b.clone()))
+                    },
+                    &reader.all_field_default_vals,
+                    rows.len(),
+                    None,
+                )?;
             }
             Ok(DataBlock::new(entries, rows.len()))
         };
@@ -559,6 +659,11 @@ impl<'a> DataFileLookup<'a> {
             files,
             file_of_column,
         }
+    }
+
+    fn contains_column(&self, column_id: ColumnId) -> bool {
+        self.file_of(column_id)
+            .is_some_and(|file| file.col_metas.contains_key(&column_id))
     }
 
     fn file_of(&self, column_id: ColumnId) -> Option<&BlockDataFile<'a>> {
@@ -594,15 +699,14 @@ fn table_data_type_contains_string(ty: &TableDataType) -> bool {
     }
 }
 
-fn column_by_name(record_batch: &RecordBatch, names: &[String]) -> ArrayRef {
-    let mut array = record_batch.column_by_name(&names[0]).unwrap().clone();
-    if names.len() > 1 {
-        for name in &names[1..] {
-            let struct_array = array.as_any().downcast_ref::<StructArray>().unwrap();
-            array = struct_array.column_by_name(name).unwrap().clone();
-        }
-    }
-    array
+/// The column at the path `names`, a field of a tuple NULL where the tuple is: the field of a
+/// NULL tuple stores anything, and `TableSchema::inner_project` types it nullable.
+pub(super) fn column_by_name(record_batch: &RecordBatch, names: &[String]) -> ArrayRef {
+    let array = record_batch.column_by_name(&names[0]).unwrap();
+    nested_struct_field(array, &names[1..], |parent, name| {
+        parent.column_by_name(name).cloned()
+    })
+    .unwrap()
 }
 
 // This function assumes that projection is valid, isn't responsible for checking it.
@@ -638,5 +742,54 @@ pub(crate) fn column_name_paths(projection: &Projection, schema: &TableSchema) -
             }
             name_paths
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::Array;
+    use arrow_array::Int32Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StructArray;
+    use arrow_buffer::NullBuffer;
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Fields;
+    use arrow_schema::Schema;
+
+    use super::column_by_name;
+
+    /// A field of a tuple is NULL where any enclosing tuple is, whatever it stores there.
+    #[test]
+    fn test_column_by_name_keeps_enclosing_nulls() {
+        let b = Field::new("b", DataType::Int32, false);
+        let a = StructArray::new(
+            Fields::from(vec![b.clone()]),
+            vec![Arc::new(Int32Array::from(vec![1, 0, 0]))],
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let a_field = Field::new("a", a.data_type().clone(), true);
+        let v = StructArray::new(
+            Fields::from(vec![a_field]),
+            vec![Arc::new(a)],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let v_field = Field::new("v", v.data_type().clone(), true);
+        let batch =
+            RecordBatch::try_new(Arc::new(Schema::new(vec![v_field])), vec![Arc::new(v)]).unwrap();
+
+        let names = ["v", "a", "b"].map(String::from);
+        let b = column_by_name(&batch, &names);
+        assert_eq!(
+            b.logical_nulls(),
+            Some(NullBuffer::from(vec![true, false, false]))
+        );
+        let a = column_by_name(&batch, &names[..2]);
+        assert_eq!(
+            a.logical_nulls(),
+            Some(NullBuffer::from(vec![true, false, false]))
+        );
     }
 }

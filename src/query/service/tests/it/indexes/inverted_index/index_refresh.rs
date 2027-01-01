@@ -37,7 +37,7 @@ use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::core::Pipeline;
-use databend_common_sql::plans::RefreshTableIndexPlan;
+use databend_common_sql::plans::RefreshPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::read::InvertedIndexReader;
@@ -46,18 +46,16 @@ use databend_common_storages_fuse::io::read::bloom::block_filter_reader::load_in
 use databend_common_storages_fuse::io::read::load_spatial_index_files;
 use databend_common_storages_fuse::io::read::load_spatial_index_meta;
 use databend_common_storages_fuse::io::read::read_segment_stats;
-use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
-use databend_common_storages_fuse::operations::do_refresh_table_index;
-use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::pruning::create_inverted_index_query;
 use databend_query::interpreters::Interpreter;
-use databend_query::interpreters::RefreshTableIndexInterpreter;
+use databend_query::interpreters::RefreshInterpreter;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextProgress;
 use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::append_string_sample_data;
 use databend_query::test_kits::*;
 use databend_storages_common_blocks::blocks_to_parquet;
@@ -68,6 +66,7 @@ use databend_storages_common_index::InvertedIndexBundleFooter;
 use databend_storages_common_index::filters::Filter;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::BlockVirtualState;
 use databend_storages_common_table_meta::meta::MetaEncoding;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -123,16 +122,15 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
     let res = catalog.create_table_index(req).await;
     assert!(res.is_ok());
 
-    let refresh_index_plan = RefreshTableIndexPlan {
-        index_type: AstTableIndexType::Inverted,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name.clone(),
-        segment_locs: None,
-        limit: None,
-    };
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
+    let refresh_index_plan = RefreshPlan::legacy_table_index(
+        AstTableIndexType::Inverted,
+        fixture.default_catalog_name(),
+        fixture.default_db_name(),
+        fixture.default_table_name(),
+        index_name.clone(),
+        None,
+    );
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?
@@ -292,7 +290,7 @@ async fn test_partial_compact_refreshes_untouched_blocks() -> anyhow::Result<()>
     assert_eq!(before.segments.len(), 3);
     // Model accumulated write hints, as when async hooks coalesce writes.
     ctx.written_segment_locations()
-        .extend(before.segments.iter().cloned());
+        .extend(table.get_id(), before.segments.iter().cloned());
     // A threshold of 1 gives a two-block hint. Compact includes one boundary
     // segment, rewriting three of the four segments and leaving one untouched.
     TestFixture::execute_query_with_ctx(
@@ -420,7 +418,7 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
             assert_eq!(block.vector_index_metas.as_ref().unwrap().len(), 2);
             // Changing the distance adds statistics without dropping the old distance.
             assert_eq!(
-                block.vector_stats.as_ref().unwrap().len(),
+                block.all_vector_column_statistics().len(),
                 if mode == RefreshBatchMode::VirtualMetadata {
                     2
                 } else {
@@ -434,8 +432,8 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
                 .iter()
                 .find(|old| old.location == block.location)
                 .unwrap();
-            // Ngram refresh still writes the original block-derived file.
-            assert_eq!(
+            // The replaced file stays as it is for the snapshots that reference it.
+            assert_ne!(
                 Some(bloom_location),
                 old.bloom_filter_index_location.as_ref()
             );
@@ -471,8 +469,9 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
                 );
             }
             if mode != RefreshBatchMode::VirtualMetadata {
-                for (key, value) in old.vector_stats.as_ref().unwrap() {
-                    assert_eq!(block.vector_stats.as_ref().unwrap().get(key), Some(value));
+                let stats = block.all_vector_column_statistics();
+                for (key, value) in old.all_vector_column_statistics() {
+                    assert_eq!(stats.get(&key), Some(&value));
                 }
                 assert_eq!(
                     block.inverted_index_meta("inv0"),
@@ -591,6 +590,8 @@ async fn refresh_batch_fixture(mode: RefreshBatchMode) -> anyhow::Result<TestFix
     let fixture = TestFixture::setup().await?;
     let settings = fixture.default_session().get_settings();
     settings.set_max_threads(2)?;
+    // The blocks of the test have 2 rows.
+    settings.set_vector_index_build_threshold(0)?;
     settings.set_enable_experimental_virtual_column(1)?;
     settings.set_setting("enable_compact_after_write".into(), "0".into())?;
     fixture.create_default_database().await?;
@@ -619,18 +620,11 @@ async fn refresh_batch_fixture(mode: RefreshBatchMode) -> anyhow::Result<TestFix
             ))
             .await?;
     }
-    let ctx = fixture.new_query_ctx().await?;
-    let table = fixture.latest_default_table().await?;
     if mode == RefreshBatchMode::VirtualMetadata {
         // Exercise segment-local virtual schemas separately from Top-N: the
         // existing virtual-column refresh does not retain block Top-N yet.
-        let fuse = FuseTable::try_from_table(table.as_ref())?;
-        let virtuals = prepare_refresh_virtual_column(ctx.clone(), fuse, None, true, None).await?;
-        assert_eq!(virtuals.len(), 3);
-        let mut pipeline = Pipeline::create();
-        commit_refresh_virtual_column(ctx.clone(), fuse, &mut pipeline, virtuals).await?;
-        PipelineCompleteExecutor::try_create(pipeline, ExecutorSettings::try_create(ctx.clone())?)?
-            .execute()
+        fixture
+            .execute_command(&format!("REFRESH VIRTUAL COLUMN ON {name} OVERWRITE"))
             .await?;
     }
     for (kind, prefix, columns) in [
@@ -699,7 +693,10 @@ async fn refresh_batch_non_index_metadata(
         let blocks = segment.block_metas()?;
         assert_eq!(blocks.len(), 1);
         assert_eq!(
-            blocks[0].virtual_block_meta.is_some(),
+            matches!(
+                blocks[0].virtual_state(),
+                BlockVirtualState::PathStatsOnly(_) | BlockVirtualState::Sidecar { .. }
+            ),
             segment.summary.virtual_segment_schema.is_some()
         );
         let stats = read_segment_stats(
@@ -724,8 +721,8 @@ async fn refresh_batch_non_index_metadata(
     Ok(result)
 }
 
-// Read serialized filter payloads, not the whole file: refresh may append new
-// Ngram columns in place, but must not rebuild ordinary Bloom or valid siblings.
+// Read serialized filter payloads, not the whole file: refresh may add new
+// Ngram columns, but must not rebuild ordinary Bloom or valid siblings.
 async fn refresh_batch_filters(
     fixture: &TestFixture,
 ) -> anyhow::Result<BTreeMap<String, BTreeMap<String, Vec<u8>>>> {
@@ -833,7 +830,7 @@ async fn test_refresh_batch_legacy_spatial_statistics_and_indexes() -> anyhow::R
             )?;
             let location = fuse
                 .meta_location_generator()
-                .block_spatial_index_location();
+                .block_spatial_index_location(TestFixture::default_table_meta_timestamps());
             block.spatial_index_size = Some(serialized.len() as u64);
             fuse.get_operator()
                 .write(&location.0, serialized.payload)
@@ -939,131 +936,6 @@ async fn test_refresh_batch_legacy_spatial_statistics_and_indexes() -> anyhow::R
             after.snapshot_id
         );
     }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_refresh_rejects_stale_internal_definitions() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture.create_default_database().await?;
-    fixture
-        .execute_command(&format!(
-            "CREATE TABLE {}.{} (a STRING, v VECTOR(4), g GEOMETRY)",
-            fixture.default_db_name(),
-            fixture.default_table_name()
-        ))
-        .await?;
-    let name = format!(
-        "{}.{}",
-        fixture.default_db_name(),
-        fixture.default_table_name()
-    );
-    for (kind, index, definition) in [
-        ("INVERTED", "inv0", "(a)"),
-        ("NGRAM", "ngram0", "(a)"),
-        ("VECTOR", "vec0", "(v) distance='l2'"),
-        ("SPATIAL", "geo0", "(g)"),
-    ] {
-        fixture
-            .execute_command(&format!(
-                "CREATE ASYNC {kind} INDEX {index} ON {name}{definition}"
-            ))
-            .await?;
-    }
-    // SQL type mismatches are covered by sqllogic. These malformed definitions
-    // can only be supplied by internal callers; reject them before any scan.
-    let ctx = fixture.new_query_ctx().await?;
-    let table = fixture.latest_default_table().await?;
-    let fuse = FuseTable::try_from_table(table.as_ref())?;
-
-    // Both single-index entries share schema validation after module extraction.
-    // A full-table schema must not be accepted for a single-column definition.
-    for name in ["inv0", "ngram0", "vec0", "geo0"] {
-        let index = &table.get_table_info().meta.indexes[name];
-        let mut pipeline = Pipeline::create();
-        let result = if index.index_type == TableIndexType::Inverted {
-            fuse.do_refresh_inverted_index(
-                ctx.clone(),
-                name.into(),
-                index.version.clone(),
-                &index.options,
-                table.schema(),
-                None,
-                &mut pipeline,
-            )
-            .await
-        } else {
-            do_refresh_table_index(
-                fuse,
-                ctx.clone(),
-                name.into(),
-                index.index_type.clone(),
-                table.schema(),
-                None,
-                &mut pipeline,
-            )
-            .await
-        };
-        let error = result.unwrap_err();
-        assert_eq!(error.code(), 1602);
-        assert!(
-            error
-                .to_string()
-                .contains("definition changed before refresh")
-        );
-        assert!(pipeline.is_empty());
-    }
-
-    // The generic entry must keep rejecting Inverted; its dedicated entry owns
-    // the version/options checks as well as the shared schema validation.
-    let mut pipeline = Pipeline::create();
-    let error = do_refresh_table_index(
-        fuse,
-        ctx.clone(),
-        "inv0".into(),
-        TableIndexType::Inverted,
-        Arc::new(table.schema().project(&[0])),
-        None,
-        &mut pipeline,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::REFRESH_INDEX_ERROR);
-    assert!(error.to_string().contains("not support"));
-    assert!(pipeline.is_empty());
-
-    // Inverted-specific version/options checks must remain in its entry point.
-    let index = &table.get_table_info().meta.indexes["inv0"];
-    for (version, options) in [
-        (format!("{}-stale", index.version), index.options.clone()),
-        (
-            index.version.clone(),
-            BTreeMap::from([("tokenizer".into(), "whitespace".into())]),
-        ),
-    ] {
-        let mut pipeline = Pipeline::create();
-        let error = fuse
-            .do_refresh_inverted_index(
-                ctx.clone(),
-                "inv0".into(),
-                version,
-                &options,
-                Arc::new(table.schema().project(&[0])),
-                None,
-                &mut pipeline,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), 1602);
-        assert!(
-            error
-                .to_string()
-                .contains("definition changed before refresh")
-        );
-        assert!(pipeline.is_empty());
-    }
-    assert_eq!(ctx.get_scan_progress().get_values().rows, 0);
-    assert!(fuse.read_table_snapshot().await?.is_none());
     Ok(())
 }
 
@@ -1178,10 +1050,12 @@ async fn test_refresh_batch_failed_vector_upload_does_not_publish_snapshot() -> 
             .vector_index_v2_location_prefix(),
         version
     );
-    // A real FS error only on vec1 bundle uploads; reads and other branches work.
-    operator
-        .write(&blocker, b"not-a-directory".to_vec())
-        .await?;
+    // Only vec1 bundle uploads fail; reads and other branches work.
+    let blocker = format!(
+        "{}{blocker}",
+        operator.info().root().trim_start_matches('/')
+    );
+    MockS3::instance().fail_writes_under(&blocker);
     let names = vec!["inv1".into(), "vec1".into(), "ngram1".into(), "geo1".into()];
     let ctx = fixture.new_query_ctx().await?;
     let mut pipeline = Pipeline::create();
@@ -1203,7 +1077,7 @@ async fn test_refresh_batch_failed_vector_upload_does_not_publish_snapshot() -> 
         refresh_batch_non_index_metadata(&fixture).await?,
         before_stats
     );
-    operator.delete(&blocker).await?;
+    MockS3::instance().stop_failing_writes_under(&blocker);
     let table = fixture.latest_default_table().await?;
     let ctx = fixture.new_query_ctx().await?;
     let mut pipeline = Pipeline::create();

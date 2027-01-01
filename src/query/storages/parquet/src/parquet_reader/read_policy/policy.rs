@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TopKSorter;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::RowSelection;
 
-use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 
 /// The policy for reading a row group.
@@ -59,21 +57,54 @@ pub fn default_policy_builders() -> PolicyBuilders {
     ]
 }
 
-#[async_trait::async_trait]
+/// Builds the [`ReadPolicy`] of a row group from its fetched columns.
+///
+/// Fetching is left to the caller, as these methods decode and evaluate columns, which must not
+/// run on the IO runtime.
 pub trait ReadPolicyBuilder: Send + Sync {
-    async fn fetch_and_build(
+    /// The columns [`Self::filter`] needs, or [None] if the policy reads every selected row.
+    fn filter_projection(&self) -> Option<&ProjectionMask> {
+        None
+    }
+
+    /// Narrow `selection` to the rows to output, and return their columns that are decoded
+    /// already. Returns [None] if no row is left.
+    fn filter(
         &self,
-        _row_group: InMemoryRowGroup<'_>,
-        _row_selection: Option<RowSelection>,
+        _row_group: &InMemoryRowGroup,
+        _selection: &mut Option<RowSelection>,
         _sorter: &mut Option<TopKSorter>,
-        _batch_size: usize,
-        _filter: Option<Arc<ParquetPredicate>>,
-    ) -> Result<Option<ReadPolicyImpl>> {
+    ) -> Result<Option<DataBlock>> {
         unreachable!()
     }
+
+    /// The columns [`Self::build`] needs.
+    fn output_projection(&self) -> &ProjectionMask;
+
+    /// `prefetched` is the block returned by [`Self::filter`].
+    fn build(
+        &self,
+        row_group: &InMemoryRowGroup,
+        selection: Option<RowSelection>,
+        prefetched: Option<DataBlock>,
+        batch_size: usize,
+    ) -> Result<ReadPolicyImpl>;
 }
 
 pub struct DummyBuilder {}
 
-#[async_trait::async_trait]
-impl ReadPolicyBuilder for DummyBuilder {}
+impl ReadPolicyBuilder for DummyBuilder {
+    fn output_projection(&self) -> &ProjectionMask {
+        unreachable!()
+    }
+
+    fn build(
+        &self,
+        _row_group: &InMemoryRowGroup,
+        _selection: Option<RowSelection>,
+        _prefetched: Option<DataBlock>,
+        _batch_size: usize,
+    ) -> Result<ReadPolicyImpl> {
+        unreachable!()
+    }
+}

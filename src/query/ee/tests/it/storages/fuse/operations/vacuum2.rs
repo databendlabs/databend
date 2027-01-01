@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +34,7 @@ use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::UpdateTableMetaReq;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_sql::plans::VacuumTablesPlan;
+use databend_common_storage::DataOperator;
 use databend_common_storage::FaultInjection;
 use databend_common_storage::FaultKind;
 use databend_common_storage::FaultOp;
@@ -57,6 +57,7 @@ use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
+use databend_query::test_kits::expects_ok;
 use databend_query::test_kits::query_count;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
@@ -70,45 +71,45 @@ use futures::TryStreamExt;
 
 async fn table_storage_files(
     ctx: &QueryContext,
-    storage_root: &str,
     db_name: &str,
     table_name: &str,
-) -> Result<Vec<std::path::PathBuf>> {
+) -> Result<Vec<String>> {
     let tenant = ctx.get_tenant();
     let catalog = ctx.get_default_catalog()?;
     let table = catalog.get_table(&tenant, db_name, table_name).await?;
     let database = catalog.get_database(&tenant, db_name).await?;
-    let table_path = Path::new(storage_root)
-        .join(database.get_db_info().database_id.db_id.to_string())
-        .join(table.get_id().to_string());
+    let table_path = format!(
+        "{}/{}/",
+        database.get_db_info().database_id.db_id,
+        table.get_id()
+    );
 
-    Ok(walkdir::WalkDir::new(table_path)
-        .into_iter()
-        .map(|entry| entry.unwrap())
-        .filter(|entry| entry.file_type().is_file())
-        .map(|entry| entry.into_path())
-        .collect())
+    let operator = DataOperator::instance().operator();
+    let mut lister = operator.lister_with(&table_path).recursive(true).await?;
+    let mut files = Vec::new();
+    while let Some(entry) = lister.try_next().await? {
+        if entry.metadata().is_file() {
+            files.push(entry.path().to_string());
+        }
+    }
+    Ok(files)
 }
 
 async fn assert_only_current_snapshot_files(
     ctx: &QueryContext,
-    storage_root: &str,
     db_name: &str,
     table_name: &str,
 ) -> Result<()> {
-    let files = table_storage_files(ctx, storage_root, db_name, table_name).await?;
+    let files = table_storage_files(ctx, db_name, table_name).await?;
 
     // Vacuum keeps the current snapshot and its location hint.
     assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|path| path.contains("/_ss/")));
     assert!(
         files
             .iter()
-            .any(|path| path.to_string_lossy().contains("/_ss/"))
+            .any(|path| path.contains("last_snapshot_location_hint_v2"))
     );
-    assert!(files.iter().any(|path| {
-        path.to_string_lossy()
-            .contains("last_snapshot_location_hint_v2")
-    }));
     Ok(())
 }
 
@@ -132,18 +133,12 @@ async fn test_vacuum_table_command() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    assert!(
-        table_storage_files(&ctx, storage_root, database, table)
-            .await?
-            .len()
-            > 2
-    );
+    assert!(table_storage_files(&ctx, database, table).await?.len() > 2);
 
     fixture
         .execute_command(&format!("vacuum table {database}.{table}"))
         .await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, database, table).await?;
+    assert_only_current_snapshot_files(&ctx, database, table).await?;
 
     Ok(())
 }
@@ -245,8 +240,7 @@ async fn test_vacuum_table_reports_a_failed_delete() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    let files_before = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files_before = table_storage_files(&ctx, database, table).await?;
 
     // Scope the fault to this table so other tests in the process are unaffected.
     let tenant = ctx.get_tenant();
@@ -272,17 +266,15 @@ async fn test_vacuum_table_reports_a_failed_delete() -> anyhow::Result<()> {
     assert_ne!(err.code(), ErrorCode::UNWIND_ERROR, "must not panic: {err}");
 
     // The segments it could not delete are still there, and a later vacuum finishes the job.
-    let files_after = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files_after = table_storage_files(&ctx, database, table).await?;
     assert!(
-        files_after
-            .iter()
-            .any(|f| f.to_string_lossy().contains("_sg/")),
+        files_after.iter().any(|f| f.contains("_sg/")),
         "a failed delete must leave the object in place: before {files_before:?}, after {files_after:?}"
     );
     fixture
         .execute_command(&format!("vacuum table {database}.{table}"))
         .await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, database, table).await?;
+    assert_only_current_snapshot_files(&ctx, database, table).await?;
 
     Ok(())
 }
@@ -307,18 +299,12 @@ async fn test_optimize_table_purge_uses_vacuum2() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    assert!(
-        table_storage_files(&ctx, storage_root, database, table)
-            .await?
-            .len()
-            > 2
-    );
+    assert!(table_storage_files(&ctx, database, table).await?.len() > 2);
 
     fixture
         .execute_command(&format!("optimize table {database}.{table} purge"))
         .await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, database, table).await?;
+    assert_only_current_snapshot_files(&ctx, database, table).await?;
 
     Ok(())
 }
@@ -352,33 +338,17 @@ async fn test_vacuum_tables_commands() -> anyhow::Result<()> {
         fixture.execute_command(statement).await?;
     }
 
-    let storage_root = fixture.storage_root();
-    assert!(
-        table_storage_files(&ctx, storage_root, "db1", "t1")
-            .await?
-            .len()
-            > 2
-    );
-    assert!(
-        table_storage_files(&ctx, storage_root, "default", "t1")
-            .await?
-            .len()
-            > 2
-    );
+    assert!(table_storage_files(&ctx, "db1", "t1").await?.len() > 2);
+    assert!(table_storage_files(&ctx, "default", "t1").await?.len() > 2);
 
     // A scoped command vacuums only the selected database and skips non-Fuse tables.
     fixture.execute_command("vacuum tables from db1").await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, "db1", "t1").await?;
-    assert!(
-        table_storage_files(&ctx, storage_root, "default", "t1")
-            .await?
-            .len()
-            > 2
-    );
+    assert_only_current_snapshot_files(&ctx, "db1", "t1").await?;
+    assert!(table_storage_files(&ctx, "default", "t1").await?.len() > 2);
 
     // The unscoped command processes all non-system databases.
     fixture.execute_command("vacuum tables").await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, "default", "t1").await?;
+    assert_only_current_snapshot_files(&ctx, "default", "t1").await?;
 
     Ok(())
 }
@@ -405,14 +375,8 @@ async fn test_vacuum_tables_propagates_query_abort() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
     for table in ["t1", "t2"] {
-        assert!(
-            table_storage_files(&ctx, storage_root, database, table)
-                .await?
-                .len()
-                > 2
-        );
+        assert!(table_storage_files(&ctx, database, table).await?.len() > 2);
     }
 
     ctx.get_current_session()
@@ -430,10 +394,7 @@ async fn test_vacuum_tables_propagates_query_abort() -> anyhow::Result<()> {
     }
     for table in ["t1", "t2"] {
         assert!(
-            table_storage_files(&ctx, storage_root, database, table)
-                .await?
-                .len()
-                > 2,
+            table_storage_files(&ctx, database, table).await?.len() > 2,
             "batch vacuum must stop without processing remaining tables after cancellation"
         );
     }
@@ -532,11 +493,10 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    let segment_zone_map_files = |files: Vec<std::path::PathBuf>| {
+    let segment_zone_map_files = |files: Vec<String>| {
         files
             .into_iter()
-            .filter(|path| path.to_string_lossy().contains("/_zm/"))
+            .filter(|path| path.contains("/_zm/"))
             .collect::<Vec<_>>()
     };
     let current_zone_map = || async {
@@ -552,7 +512,7 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
     };
 
     // One zone map per recluster round.
-    let files = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files = table_storage_files(&ctx, database, table).await?;
     assert_eq!(segment_zone_map_files(files).len(), 3);
     let head_zone_map = current_zone_map()
         .await?
@@ -562,14 +522,9 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
         .execute_command(&format!("vacuum table {database}.{table}"))
         .await?;
     // The head's and the tagged snapshot's zone maps survive.
-    let files =
-        segment_zone_map_files(table_storage_files(&ctx, storage_root, database, table).await?);
+    let files = segment_zone_map_files(table_storage_files(&ctx, database, table).await?);
     assert_eq!(files.len(), 2);
-    assert!(
-        files
-            .iter()
-            .any(|path| path.to_string_lossy().ends_with(&head_zone_map))
-    );
+    assert!(files.iter().any(|path| path.ends_with(&head_zone_map)));
     assert_eq!(
         current_zone_map().await?.as_deref(),
         Some(head_zone_map.as_str())
@@ -600,7 +555,7 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
         fixture.execute_command(&statement).await?;
     }
     assert_eq!(current_zone_map().await?, None);
-    let files = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files = table_storage_files(&ctx, database, table).await?;
     assert!(segment_zone_map_files(files).is_empty());
 
     Ok(())
@@ -659,7 +614,7 @@ async fn test_vacuum_all_command() -> anyhow::Result<()> {
         .await?;
     fixture.execute_command("vacuum all").await?;
 
-    assert_only_current_snapshot_files(&ctx, fixture.storage_root(), database, "active").await?;
+    assert_only_current_snapshot_files(&ctx, database, "active").await?;
     assert!(
         dropped_operator
             .list_with(&dropped_prefix)
@@ -1160,7 +1115,7 @@ async fn test_vacuum2_rejects_published_clone_non_local_head() -> anyhow::Result
     let observed_lvts = catalog.mget_table_lvts(&tenant, &ids).await?;
     let mut files = Vec::new();
     for name in ["source", "owner", "leaf"] {
-        files.extend(table_storage_files(&ctx, fixture.storage_root(), &db, name).await?);
+        files.extend(table_storage_files(&ctx, &db, name).await?);
     }
     let operator = FuseTable::try_from_table(source.as_ref())?.get_operator();
     assert!(operator.exists(&source_location).await?);
@@ -1210,8 +1165,9 @@ async fn test_vacuum2_rejects_published_clone_non_local_head() -> anyhow::Result
         }
         // Even a missing non-local head must fail before object IO, LVT publication or sweep.
         assert_eq!(catalog.mget_table_lvts(&tenant, &ids).await?, observed_lvts);
+        let operator = DataOperator::instance().operator();
         for path in &files {
-            assert!(path.exists(), "VACUUM removed {}", path.display());
+            assert!(operator.exists(path).await?, "VACUUM removed {path}");
         }
     }
     Ok(())
@@ -1930,13 +1886,12 @@ async fn assert_vacuum2_keeps_column_group_files(dual_write: bool) -> anyhow::Re
     assert_eq!(bloom_files.len(), 2);
 
     let file_name = |path: &str| path.rsplit('/').next().unwrap().to_string();
-    let files = table_storage_files(&ctx, fixture.storage_root(), &db_name, tbl_name).await?;
+    let files = table_storage_files(&ctx, &db_name, tbl_name).await?;
     let stored = |dir: &str| {
         files
             .iter()
-            .map(|path| path.to_string_lossy().to_string())
             .filter(|path| path.contains(dir))
-            .map(|path| file_name(&path))
+            .map(|path| file_name(path))
             .collect::<HashSet<_>>()
     };
     let names = |paths: &HashSet<String>| {
@@ -1978,5 +1933,153 @@ async fn assert_vacuum2_keeps_column_group_files(dual_write: bool) -> anyhow::Re
         ]
         .join("\n")
     );
+    Ok(())
+}
+
+async fn table_blocks(
+    ctx: &Arc<QueryContext>,
+    tenant: &databend_common_meta_app::tenant::Tenant,
+    db_name: &str,
+    table_name: &str,
+) -> Result<Vec<Arc<databend_storages_common_table_meta::meta::BlockMeta>>> {
+    let table = ctx
+        .get_default_catalog()?
+        .get_table(tenant, db_name, table_name)
+        .await?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+    let snapshot = fuse_table.read_table_snapshot().await?.unwrap();
+    let segments = SegmentsIO::create(ctx.clone(), fuse_table.get_operator(), table.schema())
+        .read_segments::<Arc<CompactSegmentInfo>>(&snapshot.segments, CachePolicy::READ_ONLY)
+        .await?;
+    let mut blocks = Vec::new();
+    for segment in segments {
+        blocks.extend(segment?.block_metas()?);
+    }
+    Ok(blocks)
+}
+
+/// A legacy block whose ngram index was refreshed (`h..._v4.parquet`) and then split by
+/// STORED-column materialization stores that Bloom file in `column_groups[0].bloom` with
+/// `bloom_filter_index_location == None`. VACUUM must protect it (and any clone referencing
+/// an earlier refreshed Bloom file) while still removing superseded refreshed Bloom files.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_vacuum2_keeps_refreshed_bloom_for_split_block() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+    let settings = fixture.default_session().get_settings();
+    settings.set_data_retention_time_in_days(0)?;
+    settings.set_setting(
+        "data_retention_num_snapshots_to_keep".to_string(),
+        "1".to_string(),
+    )?;
+    settings.set_setting("enable_compact_after_write".to_string(), "0".to_string())?;
+    fixture.enable_experimental_clone_table()?;
+    fixture.create_default_database().await?;
+    let db_name = fixture.default_db_name();
+    let tbl_name = "t_split_ngram";
+    let clone_name = "t_split_ngram_clone";
+
+    for sql in [
+        format!("create table {db_name}.{tbl_name} (id int not null, body string)"),
+        format!("insert into {db_name}.{tbl_name} values (1, 'alpha storage'), (2, 'beta fusion')"),
+        format!("create async ngram index idx on {db_name}.{tbl_name}(body) gram_size = 3"),
+        format!("optimize table {db_name}.{tbl_name} refresh"),
+        // Clone holds a reference to the first refreshed Bloom file (gram_size = 3).
+        format!("create table {db_name}.{clone_name} clone {db_name}.{tbl_name}"),
+        // Second refresh creates an orphan once superseded by the third refresh below.
+        format!(
+            "create or replace async ngram index idx on {db_name}.{tbl_name}(body) gram_size = 4"
+        ),
+        format!("optimize table {db_name}.{tbl_name} refresh"),
+        format!(
+            "create or replace async ngram index idx on {db_name}.{tbl_name}(body) gram_size = 5"
+        ),
+        format!("optimize table {db_name}.{tbl_name} refresh"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    // Ensure the split snapshot (the GC root) has a strictly later millisecond timestamp
+    // than the refreshed Bloom UUID v7 objects above.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    for sql in [
+        format!(
+            "alter table {db_name}.{tbl_name} add column tag string as (concat('t_', id::string)) stored"
+        ),
+        format!("optimize table {db_name}.{tbl_name} refresh stored column"),
+        format!("vacuum table {db_name}.{tbl_name}"),
+        format!("vacuum table {db_name}.{clone_name}"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let ctx = fixture.new_query_ctx().await?;
+    let tenant = fixture.default_tenant();
+    let file_name = |path: &str| path.rsplit('/').next().unwrap().to_string();
+    let mut refreshed_blooms = Vec::with_capacity(2);
+    for (table_name, expect_split) in [(tbl_name, true), (clone_name, false)] {
+        let mut names = HashSet::new();
+        for block in table_blocks(&ctx, &tenant, &db_name, table_name).await? {
+            assert_eq!(block.is_split(), expect_split);
+            assert_eq!(block.bloom_filter_index_location.is_none(), expect_split);
+            names.extend(
+                block
+                    .bloom_index_locations()
+                    .map(|loc| file_name(&loc.0))
+                    .filter(|name| name.starts_with('h')),
+            );
+        }
+        assert_eq!(names.len(), 1);
+        refreshed_blooms.push(names);
+    }
+    assert_ne!(refreshed_blooms[0], refreshed_blooms[1]);
+
+    let expected_live: HashSet<_> = refreshed_blooms[0]
+        .union(&refreshed_blooms[1])
+        .cloned()
+        .collect();
+    let files = table_storage_files(&ctx, &db_name, tbl_name).await?;
+    let stored_refreshed_blooms: HashSet<_> = files
+        .iter()
+        .filter(|path| path.contains("/_i_b_v2/"))
+        .map(|path| file_name(path))
+        .filter(|name| name.starts_with('h'))
+        .collect();
+    // Both the split block's Bloom and the clone's Bloom survive; the superseded gram_size=4
+    // Bloom file was purged.
+    assert_eq!(stored_refreshed_blooms, expected_live);
+
+    expects_ok(
+        "split block ngram query after vacuum",
+        fixture
+            .execute_query(&format!(
+                "select id, tag from {db_name}.{tbl_name} where body like '%fusion%'"
+            ))
+            .await,
+        vec![
+            "+----------+----------+",
+            "| Column 0 | Column 1 |",
+            "+----------+----------+",
+            "| 2        | 't_2'    |",
+            "+----------+----------+",
+        ],
+    )
+    .await?;
+    expects_ok(
+        "clone ngram query after vacuum",
+        fixture
+            .execute_query(&format!(
+                "select id from {db_name}.{clone_name} where body like '%storage%'"
+            ))
+            .await,
+        vec![
+            "+----------+",
+            "| Column 0 |",
+            "+----------+",
+            "| 1        |",
+            "+----------+",
+        ],
+    )
+    .await?;
     Ok(())
 }

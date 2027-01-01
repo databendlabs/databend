@@ -138,10 +138,11 @@ impl FuseTable {
             .gen_snapshot_location(&snapshot.snapshot_id, format_version)?;
 
         if self.apply_snapshot_metadata_to_meta(&mut table_info.meta, snapshot.as_ref())? {
-            // Restore the original FLASHBACK behavior for non-versioned derived and legacy metadata.
+            // Restore the original FLASHBACK behavior for non-versioned derived and legacy
+            // metadata. A legacy row access policy stays: reads stay rejected until it is
+            // migrated, rather than the table losing its protection.
             table_info.meta.virtual_schema = None;
             table_info.meta.column_mask_policy = None;
-            table_info.meta.row_access_policy = None;
             self.validate_revert_metadata(ctx, &table_info.meta).await?;
         }
 
@@ -206,43 +207,38 @@ impl FuseTable {
             )));
         }
 
-        let broken_mask_column_ids = target_meta
-            .column_mask_policy_columns_ids
-            .iter()
-            .filter_map(|(column_id, policy_map)| {
-                let target_missing = !target_column_ids.contains(column_id);
-                let referenced_missing = policy_map
-                    .columns_ids
-                    .iter()
-                    .any(|id| !target_column_ids.contains(id));
-
-                (target_missing || referenced_missing).then_some(*column_id)
-            })
-            .collect::<Vec<_>>();
-        if !broken_mask_column_ids.is_empty() {
+        // The target snapshot lacks the columns, so only the current table names them.
+        let current_schema = &self.table_info.meta.schema;
+        let broken_mask = target_meta.column_mask_policy_columns_ids.iter().find_map(
+            |(column_id, policy_map)| {
+                std::iter::once(column_id)
+                    .chain(&policy_map.columns_ids)
+                    .find(|id| !target_column_ids.contains(*id))
+                    .map(|missing| (*column_id, *missing))
+            },
+        );
+        if let Some((masked, missing)) = broken_mask {
             return Err(ErrorCode::IllegalReference(format!(
-                "Cannot navigate to target snapshot: masking policy on column ID(s) {:?} \
-                 references columns that do not exist in the target schema. \
+                "Cannot navigate to target snapshot: the masking policy of column '{}' reads \
+                 column '{}', which does not exist in the snapshot. \
                  Please unset the masking policy before proceeding.",
-                broken_mask_column_ids
+                current_schema.field_of_column_id(masked)?.name(),
+                current_schema.field_of_column_id(missing)?.name()
             )));
         }
 
-        if let Some(policy_map) = &target_meta.row_access_policy_columns_ids {
-            let missing_column_ids = policy_map
+        if let Some(policy_map) = &target_meta.row_access_policy_columns_ids
+            && let Some(missing) = policy_map
                 .columns_ids
                 .iter()
-                .filter(|id| !target_column_ids.contains(id))
-                .copied()
-                .collect::<Vec<_>>();
-            if !missing_column_ids.is_empty() {
-                return Err(ErrorCode::IllegalReference(format!(
-                    "Cannot navigate to target snapshot: row access policy references \
-                     column ID(s) {:?} that do not exist in the target schema. \
-                     Please drop the row access policy before proceeding.",
-                    missing_column_ids
-                )));
-            }
+                .find(|id| !target_column_ids.contains(*id))
+        {
+            return Err(ErrorCode::IllegalReference(format!(
+                "Cannot navigate to target snapshot: the row access policy reads column '{}', \
+                 which does not exist in the snapshot. \
+                 Please drop the row access policy before proceeding.",
+                current_schema.field_of_column_id(*missing)?.name()
+            )));
         }
 
         Ok(())

@@ -4,6 +4,17 @@ drop table if exists t_charset
 statement ok
 create table t_charset(id int, s string, b binary)
 
+# Latin-1 preserves control bytes that Windows-1252 maps to other characters.
+query TT
+select to_hex(convert_to(convert_from(from_hex('00809fff'), 'ISO-8859-1'), 'latin-1')), to_hex(to_binary(to_string(from_hex('80'), 'latin1'), 'utf-8'))
+----
+00809fff c280
+
+query TT
+select to_hex(try_convert_to('€', 'latin1')), to_hex(convert_to('€', 'windows-1252'))
+----
+NULL 80
+
 # b holds the GBK encoding of s
 statement ok
 insert into t_charset values

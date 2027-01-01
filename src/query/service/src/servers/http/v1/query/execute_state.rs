@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use ExecuteState::*;
@@ -21,7 +22,6 @@ use databend_common_ast::parser::mask_raw_sql_secrets;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::base::SpillProgress;
 use databend_common_base::runtime::CatchUnwindFuture;
-use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_exception::ResultExt;
@@ -30,7 +30,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::Scalar;
 use databend_common_settings::Settings;
 use databend_common_storage::DataOperator;
-use databend_storages_common_cache::TempDirManager;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_session::TxnState;
 use futures::StreamExt;
@@ -40,10 +39,12 @@ use log::info;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use super::http_query::HttpSessionConf;
 use super::http_query::ResponseState;
 use super::http_query_manager::HttpQueryManager;
+use super::replay_safety::check_replay_safe_plan;
 use super::sized_spsc::SizedChannelSender;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterFactory;
@@ -56,16 +57,11 @@ use crate::sessions::QueryAffect;
 use crate::sessions::QueryContext;
 use crate::sessions::Session;
 use crate::sessions::TableContextProgress;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryInfo;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
-use crate::spillers::LiteSpiller;
-use crate::spillers::SpillerConfig;
-use crate::spillers::SpillerDiskConfig;
-use crate::spillers::SpillerType;
 
-type Sender = SizedChannelSender<LiteSpiller>;
+type Sender = SizedChannelSender;
 
 pub(crate) const LEGACY_ARROW_RESULT_VERSION: u64 = 1;
 pub(crate) const ARROW_FEATURE_NEGOTIATION_VERSION: u64 = 3;
@@ -162,6 +158,7 @@ pub struct ExecuteStopped {
     pub session_state: ExecutorSessionState,
     pub query_duration_ms: i64,
     pub warnings: Vec<String>,
+    pub stopped_at: Instant,
 }
 
 pub struct Executor {
@@ -169,6 +166,7 @@ pub struct Executor {
     pub state: ExecuteState,
     pub(super) last_session_conf: Option<HttpSessionConf>,
     pub(super) txn_saved: bool,
+    pub(super) stopped_notify: Option<Arc<Notify>>,
 }
 
 // ExecutorSessionState is used to record the session state when the query is stopped.
@@ -346,12 +344,27 @@ impl Executor {
         }
     }
 
+    pub(super) fn stopped_at(&self) -> Option<Instant> {
+        match &self.state {
+            Stopped(s) => Some(s.stopped_at),
+            Starting(_) | Running(_) => None,
+        }
+    }
+
     pub fn fail_to_start(this: &Arc<Mutex<Executor>>, stopped: ExecuteStopped) {
-        let mut guard = this.lock();
-        if let Starting(_) = &guard.state {
-            // Publish the failed transaction state before any page can return it.
-            stopped.session_state.txn_manager.lock().set_fail();
-            guard.state = Stopped(Box::new(stopped));
+        let notify = {
+            let mut guard = this.lock();
+            if let Starting(_) = &guard.state {
+                // Publish the failed transaction state before any page can return it.
+                stopped.session_state.txn_manager.lock().set_fail();
+                guard.state = Stopped(Box::new(stopped));
+                guard.stopped_notify.take()
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
         }
     }
 
@@ -392,6 +405,7 @@ impl Executor {
                     query_duration_ms: s.ctx.get_query_duration_ms(),
                     warnings: s.ctx.pop_warnings(),
                     affect: Default::default(),
+                    stopped_at: Instant::now(),
                 }
             }
             Running(r) => {
@@ -415,6 +429,7 @@ impl Executor {
                     query_duration_ms: r.ctx.get_query_duration_ms(),
                     warnings: r.ctx.pop_warnings(),
                     affect: r.ctx.get_affect(),
+                    stopped_at: Instant::now(),
                 }
             }
             Stopped(s) => {
@@ -431,6 +446,11 @@ impl Executor {
         );
         guard.state = Stopped(Box::new(state));
         guard.save_active_txn();
+        let notify = guard.stopped_notify.take();
+        drop(guard);
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 }
 
@@ -441,6 +461,7 @@ impl ExecuteState {
         executor: Arc<Mutex<Executor>>,
         sql: String,
         params: Option<serde_json::Value>,
+        require_read_only: bool,
         session: Arc<Session>,
         ctx: Arc<QueryContext>,
         arrow_result_version: Option<u64>,
@@ -457,6 +478,11 @@ impl ExecuteState {
             .await
             .map_err(|err| err.display_with_sql(&sql))
             .with_context(make_error)?;
+
+        // The handler approved this statement from its syntax; check what it bound to.
+        if require_read_only {
+            check_replay_safe_plan(&ctx, &plan).with_context(make_error)?;
+        }
 
         Self::apply_settings(
             &ctx,
@@ -630,32 +656,12 @@ impl ExecuteState {
     ) -> Result<()> {
         let settings = ctx.get_settings();
 
-        let spiller = if settings.get_enable_result_set_spilling()? {
-            let temp_dir_manager = TempDirManager::instance();
-            let disk_bytes_limit = GlobalConfig::instance()
-                .spill
-                .result_set_spill_bytes_limit();
-            let enable_dio = settings.get_enable_dio()?;
-            let disk_spill = temp_dir_manager
-                .get_disk_spill_dir(disk_bytes_limit, &ctx.get_id())
-                .map(|temp_dir| SpillerDiskConfig::new(temp_dir, enable_dio))
-                .transpose()?;
-
-            let location_prefix = ctx.query_id_spill_prefix();
-            let config = SpillerConfig {
-                spiller_type: SpillerType::ResultSet,
-                location_prefix,
-                disk_spill,
-                use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-                writer_pool_bytes: settings
-                    .get_spill_writer_memory_pool_size_mb()?
-                    .saturating_mul(1024 * 1024),
-            };
-            let op = DataOperator::instance().spill_operator();
-            Some(LiteSpiller::new(op, config)?)
-        } else {
-            None
-        };
+        let spill_to = settings.get_enable_result_set_spilling()?.then(|| {
+            (
+                DataOperator::instance().spill_operator(),
+                ctx.query_id_spill_prefix(),
+            )
+        });
 
         // set_var may change settings
         let mut format_settings = ctx.get_output_format_settings()?;
@@ -663,7 +669,7 @@ impl ExecuteState {
             arrow_result_version == Some(LEGACY_ARROW_RESULT_VERSION);
         format_settings.http_arrow_use_decimal64 =
             use_decimal64_for_arrow_result(arrow_result_version, arrow_features);
-        block_sender.plan_ready(format_settings, spiller);
+        block_sender.plan_ready(format_settings, spill_to);
         Ok(())
     }
 }

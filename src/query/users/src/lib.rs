@@ -48,7 +48,6 @@ pub use password_policy::*;
 pub use role_cache_mgr::RoleCacheManager;
 pub use user::CertifiedInfo;
 pub use user_api::UserApiProvider;
-pub use visibility_checker::DbTableVisibilityResult;
 pub use visibility_checker::GrantObjectVisibilityChecker;
 pub use visibility_checker::MGET_OWNERSHIP_BATCH_SIZE;
 pub use visibility_checker::Object;
@@ -58,6 +57,7 @@ pub use visibility_checker::check_table_visibility_with_roles;
 pub use visibility_checker::filter_db_tables_by_visibility;
 pub use visibility_checker::filter_tables_by_privilege;
 pub use visibility_checker::has_table_name_grants;
+pub use visibility_checker::is_invisible_history_table;
 pub use visibility_checker::is_role_owner;
 pub use visibility_checker::is_table_visible_with_owner;
 

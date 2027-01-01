@@ -41,6 +41,11 @@ pub struct DatamaskMeta {
     pub comment: Option<String>,
     pub create_on: DateTime<Utc>,
     pub update_on: Option<DateTime<Utc>>,
+    /// Whether the policy was created with the strict syntax, whose body is
+    /// checked to read only its parameters; false for the compatible syntax,
+    /// the only one before the check existed.
+    #[serde(default)]
+    pub strict: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

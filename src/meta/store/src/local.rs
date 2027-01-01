@@ -23,8 +23,8 @@ use databend_meta::api::grpc::grpc_service::MetaServiceImpl;
 use databend_meta::configs;
 use databend_meta::meta_node::meta_handle::MetaHandle;
 use databend_meta::meta_node::meta_worker::MetaWorker;
+use databend_meta::protobuf::meta_service_server::MetaServiceServer;
 use databend_meta::runtime_api::RuntimeApi;
-use databend_meta::types::protobuf::meta_service_server::MetaServiceServer;
 use databend_meta_client::ClientHandle;
 use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::MetaGrpcClient;
@@ -106,25 +106,6 @@ impl LocalMetaService {
         let raft_dir = temp_dir.path().join(&name).join("raft_dir");
 
         Self::create::<RT>(Some(temp_dir), name, raft_dir).await
-    }
-
-    /// Create an embedded meta service backed by a persistent directory.
-    ///
-    /// Client RPCs use an in-process gRPC channel. Raft still starts the
-    /// listener required by `databend-meta`, but binds port 0 atomically.
-    /// The supplied directory is stable across restarts.
-    ///
-    /// The store lives at `{dir}/raft_dir` and every start reopens it.
-    /// Before #20391 each start created a fresh `{dir}/{name}-{port}/raft_dir`
-    /// and never reopened it. Such directories are left in place and unused.
-    pub async fn new_with_fixed_dir<RT: RuntimeApi>(
-        dir: String,
-        name: impl fmt::Display,
-    ) -> anyhow::Result<LocalMetaService> {
-        let name = name.to_string();
-        let raft_dir = PathBuf::from(dir).join("raft_dir");
-
-        Self::create::<RT>(None, name, raft_dir).await
     }
 
     async fn create<RT: RuntimeApi>(
@@ -253,68 +234,5 @@ impl LocalMetaService {
         )?;
 
         Ok(client)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Instant;
-
-    use databend_meta::runtime_api::TokioRuntime;
-    use databend_meta_client::kvapi::KVApi;
-    use databend_meta_client::kvapi::KvApiExt;
-    use databend_meta_client::types::UpsertKV;
-
-    use super::*;
-    use crate::MetaStore;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_fixed_dir_survives_restart() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path().join("meta");
-        let dir = dir.to_string_lossy().into_owned();
-        let key = "fixed-dir-restart";
-        let value = b"persistent-value";
-
-        let first =
-            LocalMetaService::new_with_fixed_dir::<TokioRuntime>(dir.clone(), "persistent-test")
-                .await?;
-        let first_raft_dir = first.config.raft_config.raft_dir.clone();
-        assert_eq!(first.config.raft_config.raft_api_port, 0);
-        assert_eq!(
-            first_raft_dir,
-            root.path().join("meta/raft_dir").to_string_lossy()
-        );
-        let first = MetaStore::L(Arc::new(first));
-        first.upsert_kv(UpsertKV::update(key, value)).await?;
-        drop(first);
-
-        // Dropping the service only signals its Meta worker; the worker releases
-        // the raft dir lock asynchronously, so retry the reopen until it does.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let second = loop {
-            let res = LocalMetaService::new_with_fixed_dir::<TokioRuntime>(
-                dir.clone(),
-                "persistent-test",
-            )
-            .await;
-            let err = match res {
-                Ok(second) => break second,
-                Err(err) => err,
-            };
-            if Instant::now() >= deadline {
-                return Err(err);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
-        assert_eq!(second.config.raft_config.raft_dir, first_raft_dir);
-
-        let second = MetaStore::L(Arc::new(second));
-        let stored = second
-            .get_kv(key)
-            .await?
-            .expect("persisted value must exist");
-        assert_eq!(stored.data, value);
-        Ok(())
     }
 }

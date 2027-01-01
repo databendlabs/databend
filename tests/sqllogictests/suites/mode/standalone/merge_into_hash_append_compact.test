@@ -1,0 +1,115 @@
+## Single-node block-count and cluster-overlap verification for per-lane hash-distributed
+## compaction in PipelineBuilder::build_mutation_append:
+## With 4 threads, max_block_size = 100, and ROW_PER_BLOCK = 200, inserting 1,600 rows across
+## 4 partitions (400 rows/partition) compacts per lane into 8 full 200-row blocks (2 non-overlapping
+## sorted blocks per partition, average_overlaps = 0) instead of fragmenting across interleaved
+## 100-row blocks with overlapping cluster ranges.
+
+statement ok
+DROP DATABASE IF EXISTS db_standalone_merge_hash_compact
+
+statement ok
+CREATE DATABASE db_standalone_merge_hash_compact
+
+statement ok
+USE db_standalone_merge_hash_compact
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET max_threads = 4
+
+statement ok
+SET max_block_size = 100
+
+statement ok
+CREATE TABLE hash_append_compact (
+    id INT NOT NULL,
+    p INT NOT NULL,
+    c INT NOT NULL
+) PARTITION BY (p) CLUSTER BY (c) WRITE_DISTRIBUTION_MODE = 'hash' ROW_PER_BLOCK = 200 BLOCK_PER_SEGMENT = 1000
+
+query I
+MERGE INTO hash_append_compact t
+USING (
+    SELECT
+        number::INT AS id,
+        (number % 4)::INT AS p,
+        ((number % 4) * 100000 + (10000 - number))::INT AS c
+    FROM numbers(1600)
+) s
+ON t.id = s.id
+WHEN NOT MATCHED THEN INSERT (id, p, c) VALUES (s.id, s.p, s.c)
+----
+1600
+
+query II
+SELECT count(*), (SELECT block_count FROM fuse_snapshot('db_standalone_merge_hash_compact', 'hash_append_compact') LIMIT 1)
+FROM hash_append_compact
+----
+1600 8
+
+query I
+SELECT count_if(partition_values != 1)
+FROM (
+    SELECT _block_name, count(DISTINCT p) AS partition_values
+    FROM hash_append_compact
+    GROUP BY _block_name
+)
+----
+0
+
+query I
+SELECT (info:average_overlaps::FLOAT = 0)::INT FROM clustering_information('db_standalone_merge_hash_compact', 'hash_append_compact')
+----
+1
+
+# Mixed in-place MERGE INTO (WHEN MATCHED + WHEN NOT MATCHED) also preserves per-lane hash compaction.
+query II
+MERGE INTO hash_append_compact t
+USING (
+    SELECT
+        (1598 + number)::INT AS id,
+        (number % 4)::INT AS p,
+        ((number % 4) * 100000 + 50000 + (10000 - number))::INT AS c
+    FROM numbers(1602)
+) s
+ON t.id = s.id
+WHEN MATCHED THEN DELETE
+WHEN NOT MATCHED THEN INSERT (id, p, c) VALUES (s.id, s.p, s.c)
+----
+1600 2
+
+query II
+SELECT count(*), (SELECT block_count FROM fuse_snapshot('db_standalone_merge_hash_compact', 'hash_append_compact') LIMIT 1)
+FROM hash_append_compact
+----
+3198 16
+
+query I
+SELECT count_if(partition_values != 1)
+FROM (
+    SELECT _block_name, count(DISTINCT p) AS partition_values
+    FROM hash_append_compact
+    GROUP BY _block_name
+)
+----
+0
+
+query I
+SELECT (info:average_overlaps::FLOAT = 0)::INT FROM clustering_information('db_standalone_merge_hash_compact', 'hash_append_compact')
+----
+1
+
+statement ok
+UNSET max_block_size
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE db_standalone_merge_hash_compact

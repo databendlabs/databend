@@ -16,6 +16,11 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
+use crate::IndexType;
+use crate::optimizer::cost::row_width::build_weight;
+use crate::optimizer::cost::row_width::merge_source_fits_build_budget;
+use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
@@ -34,8 +39,58 @@ fn contains_recursive_cte(expr: &SExpr) -> bool {
         || expr.children().any(contains_recursive_cte)
 }
 
-fn should_commute(join_type: JoinType, left: &StatInfo, right: &StatInfo) -> bool {
-    if left.cardinality < right.cardinality {
+pub(super) fn contains_table_index(expr: &SExpr, table_index: IndexType) -> bool {
+    matches!(expr.plan(), RelOperator::Scan(scan) if scan.table_index == table_index)
+        || expr
+            .children()
+            .any(|child| contains_table_index(child, table_index))
+}
+
+pub(super) fn keep_merge_preserved_source_build(
+    join: &Join,
+    left_child: &SExpr,
+    right_child: &SExpr,
+    stat_context: &StatContext,
+    parent_required: Option<&ColumnSet>,
+    merge_target_table_index: Option<IndexType>,
+    max_memory_usage: u64,
+) -> Result<bool> {
+    let Some(target_idx) = merge_target_table_index else {
+        return Ok(false);
+    };
+    if !matches!(join.join_type, JoinType::Right | JoinType::RightAnti)
+        || join.equi_conditions.is_empty()
+        || !contains_table_index(left_child, target_idx)
+    {
+        return Ok(false);
+    }
+    let right_rel_expr = RelExpr::with_s_expr(right_child);
+    let right_stat = right_rel_expr.derive_cardinality(stat_context)?;
+    let right_prop = right_rel_expr.derive_relational_prop()?;
+    let right_cols = if let Some(parent_req) = parent_required {
+        let (_, mut rreq) = join.derive_children_required_columns(parent_req);
+        rreq.retain(|c| right_prop.output_columns.contains(c));
+        rreq
+    } else {
+        right_prop.output_columns.clone()
+    };
+    let right_sum = summarize_s_expr(right_child);
+    Ok(merge_source_fits_build_budget(
+        &right_stat,
+        &right_cols,
+        &right_sum,
+        max_memory_usage,
+    ))
+}
+
+fn should_commute(
+    join_type: JoinType,
+    left: &StatInfo,
+    right: &StatInfo,
+    left_weight: f64,
+    right_weight: f64,
+) -> bool {
+    if left_weight < right_weight {
         return matches!(
             join_type,
             JoinType::Inner
@@ -53,11 +108,14 @@ fn should_commute(join_type: JoinType, left: &StatInfo, right: &StatInfo) -> boo
         );
     }
 
-    if left.cardinality != right.cardinality {
+    if left_weight != right_weight {
         return false;
     }
 
-    if left.cardinality == 0.0 && matches!(join_type, JoinType::Left | JoinType::Right) {
+    if left.cardinality == 0.0
+        && right.cardinality == 0.0
+        && matches!(join_type, JoinType::Left | JoinType::Right)
+    {
         let left_proven_empty = left.statistics.precise_cardinality == Some(0);
         let right_proven_empty = right.statistics.precise_cardinality == Some(0);
         if left_proven_empty != right_proven_empty {
@@ -80,13 +138,35 @@ pub struct RuleCommuteJoin {
     id: RuleID,
     matchers: Vec<Matcher>,
     stat_context: StatContext,
+    parent_required: Option<ColumnSet>,
+    merge_target_table_index: Option<IndexType>,
+    max_memory_usage: u64,
 }
 
 impl RuleCommuteJoin {
     pub fn new(stat_context: StatContext) -> Self {
+        Self::new_with_context(stat_context, None, None, 0)
+    }
+
+    pub fn new_with_required_columns(
+        stat_context: StatContext,
+        parent_required: Option<ColumnSet>,
+    ) -> Self {
+        Self::new_with_context(stat_context, parent_required, None, 0)
+    }
+
+    pub fn new_with_context(
+        stat_context: StatContext,
+        parent_required: Option<ColumnSet>,
+        merge_target_table_index: Option<IndexType>,
+        max_memory_usage: u64,
+    ) -> Self {
         Self {
             id: RuleID::CommuteJoin,
             stat_context,
+            parent_required,
+            merge_target_table_index,
+            max_memory_usage,
 
             // LogicalJoin
             // | \
@@ -105,7 +185,9 @@ impl Rule for RuleCommuteJoin {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let mut join: Join = s_expr.plan().clone().try_into()?;
+        let RelOperator::Join(join) = s_expr.plan() else {
+            return Ok(());
+        };
 
         if join.build_side_cache_info.is_some() {
             return Ok(());
@@ -120,16 +202,50 @@ impl Rule for RuleCommuteJoin {
             return Ok(());
         }
 
+        if keep_merge_preserved_source_build(
+            join,
+            left_child,
+            right_child,
+            &self.stat_context,
+            self.parent_required.as_ref(),
+            self.merge_target_table_index,
+            self.max_memory_usage,
+        )? {
+            return Ok(());
+        }
         let left_rel_expr = RelExpr::with_s_expr(left_child);
         let right_rel_expr = RelExpr::with_s_expr(right_child);
         let left_stat = left_rel_expr.derive_cardinality(&self.stat_context)?;
         let right_stat = right_rel_expr.derive_cardinality(&self.stat_context)?;
-        let need_commute = should_commute(join.join_type, &left_stat, &right_stat);
+        let left_prop = left_rel_expr.derive_relational_prop()?;
+        let right_prop = right_rel_expr.derive_relational_prop()?;
+        let (left_cols, right_cols) = if let Some(parent_req) = &self.parent_required {
+            let (mut lreq, mut rreq) = join.derive_children_required_columns(parent_req);
+            lreq.retain(|c| left_prop.output_columns.contains(c));
+            rreq.retain(|c| right_prop.output_columns.contains(c));
+            (lreq, rreq)
+        } else {
+            (
+                left_prop.output_columns.clone(),
+                right_prop.output_columns.clone(),
+            )
+        };
+        let left_sum = summarize_s_expr(left_child);
+        let right_sum = summarize_s_expr(right_child);
+        let left_weight = build_weight(&left_stat, &left_cols, &left_sum);
+        let right_weight = build_weight(&right_stat, &right_cols, &right_sum);
+        let need_commute = should_commute(
+            join.join_type,
+            &left_stat,
+            &right_stat,
+            left_weight,
+            right_weight,
+        );
         if need_commute {
+            let mut join = join.clone();
             // Swap the join conditions side
             for condition in join.equi_conditions.iter_mut() {
-                (condition.left, condition.right) =
-                    (condition.right.clone(), condition.left.clone());
+                std::mem::swap(&mut condition.left, &mut condition.right);
             }
             join.join_type = join.join_type.opposite();
             // Runtime filters are built from the old build side.
@@ -137,8 +253,8 @@ impl Rule for RuleCommuteJoin {
             join.single_to_inner = join.single_to_inner.map(|join_type| join_type.opposite());
             let mut result = SExpr::create_binary(
                 Arc::new(join.into()),
-                Arc::new(right_child.clone()),
-                Arc::new(left_child.clone()),
+                s_expr.right_child_arc(),
+                s_expr.left_child_arc(),
             );
             result.set_applied_rule(&self.id);
             state.add_result(result);

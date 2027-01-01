@@ -48,6 +48,7 @@ use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterPtr;
 use crate::interpreters::SelectInterpreter;
 use crate::interpreters::common::build_update_stream_reqs;
+use crate::interpreters::common::requires_local_write;
 #[cfg(feature = "storage-stage")]
 use crate::interpreters::interpreter_copy_into_table::CopyIntoTableInterpreter;
 use crate::physical_plans::CommitSink;
@@ -190,6 +191,7 @@ impl ReplaceInterpreter {
         let is_value_source = matches!(self.plan.source, InsertInputSource::Values(_));
         let is_distributed = is_multi_node
             && !is_value_source
+            && !requires_local_write(table_info)
             && self.ctx.get_settings().get_enable_distributed_replace()?;
         let table_is_empty = base_snapshot.segments().is_empty();
         let table_level_range_index = base_snapshot.summary().col_stats;

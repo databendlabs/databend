@@ -246,9 +246,6 @@ pub fn get_external_storage_connection(
                 config.secret_access_key.clone(),
             );
         }
-        StorageParams::Fs(config) => {
-            info.uri = format!("fs://{}", normalize_root(&config.root));
-        }
         _ => unimplemented!("Not implemented for storage type: {:?}", storage_params),
     }
     info
@@ -259,7 +256,6 @@ mod tests {
     use databend_common_base::runtime::CaptureLogSettings;
     use databend_common_base::runtime::ThreadTracker;
     use databend_common_base::runtime::TrackingPayloadExt;
-    use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageS3Config;
     use databend_common_storage::HistoryLogStorage;
     use databend_common_users::UserApiProvider;
@@ -309,7 +305,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_resolved_storage_params_match_created_objects() -> Result<()> {
         let fixture = TestFixture::setup_with_history_log().await?;
-        let dir = tempfile::tempdir()?;
         let s3 = |access_key_id: &str, secret_access_key: &str| {
             StorageParams::S3(StorageS3Config {
                 endpoint_url: "https://127.0.0.1:9900".to_string(),
@@ -325,18 +320,6 @@ mod tests {
             ("s3_static_keys", s3("access_key_id", "secret_access_key")),
             // Deployments relying on the ambient credential chain.
             ("s3_credential_chain", s3("", "")),
-            (
-                "fs",
-                StorageParams::Fs(StorageFsConfig {
-                    root: format!("{}/", dir.path().display()),
-                }),
-            ),
-            (
-                "fs_root",
-                StorageParams::Fs(StorageFsConfig {
-                    root: "/".to_string(),
-                }),
-            ),
         ];
 
         let expected_storage = HistoryLogStorage::init();

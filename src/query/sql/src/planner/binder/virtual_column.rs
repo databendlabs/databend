@@ -17,7 +17,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::CTE;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
@@ -25,7 +24,6 @@ use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::MapAccessor;
-use databend_common_ast::ast::RefreshVirtualColumnStmt;
 use databend_common_ast::ast::SelectStmt;
 use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::SetExpr;
@@ -40,7 +38,6 @@ use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::VisitorMut;
 use databend_common_ast::visit::Walk;
 use databend_common_ast::visit::WalkMut;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use log::debug;
 
@@ -51,49 +48,12 @@ use crate::SelectBuilder;
 use crate::binder::Binder;
 use crate::normalize_identifier;
 use crate::plans::Plan;
-use crate::plans::RefreshSelection;
-use crate::plans::RefreshVirtualColumnPlan;
 use crate::plans::RewriteKind;
 use crate::plans::VacuumVirtualColumnPlan;
 
 const MATERIALIZED_CTE_VIRTUAL_COLUMN_PREFIX: &str = "__databend_virtual_column__";
 
 impl Binder {
-    #[async_backtrace::framed]
-    pub(in crate::planner::binder) async fn bind_refresh_virtual_column(
-        &mut self,
-        stmt: &RefreshVirtualColumnStmt,
-    ) -> Result<Plan> {
-        let RefreshVirtualColumnStmt {
-            catalog,
-            database,
-            table,
-            selection,
-            limit,
-            overwrite,
-        } = stmt;
-
-        let (catalog, database, table) =
-            self.normalize_object_identifier_triple(catalog, database, table);
-
-        let parsed_selection = if let Some(selection) = selection {
-            Some(self.parse_refresh_virtual_column_selection(selection)?)
-        } else {
-            None
-        };
-
-        Ok(Plan::RefreshVirtualColumn(Box::new(
-            RefreshVirtualColumnPlan {
-                catalog,
-                database,
-                table,
-                limit: *limit,
-                overwrite: *overwrite,
-                selection: parsed_selection,
-            },
-        )))
-    }
-
     #[async_backtrace::framed]
     pub(in crate::planner::binder) async fn bind_show_virtual_columns(
         &mut self,
@@ -182,69 +142,6 @@ impl Binder {
                 table,
             },
         )))
-    }
-
-    fn parse_refresh_virtual_column_selection(&self, expr: &Expr) -> Result<RefreshSelection> {
-        match expr {
-            Expr::BinaryOp {
-                op, left, right, ..
-            } if op == &BinaryOperator::Eq => {
-                if let Some(selection) =
-                    self.try_build_selection_from_operands(left.as_ref(), right.as_ref())?
-                {
-                    return Ok(selection);
-                }
-                if let Some(selection) =
-                    self.try_build_selection_from_operands(right.as_ref(), left.as_ref())?
-                {
-                    return Ok(selection);
-                }
-                Err(ErrorCode::BadArguments(
-                    "Only equality predicate between segment_location, block_location and string literal is supported",
-                ))
-            }
-            _ => Err(ErrorCode::BadArguments(
-                "Only equality predicate between segment_location, block_location and string literal is supported",
-            )),
-        }
-    }
-
-    fn try_build_selection_from_operands(
-        &self,
-        column_expr: &Expr,
-        literal_expr: &Expr,
-    ) -> Result<Option<RefreshSelection>> {
-        let column_name = match column_expr {
-            Expr::ColumnRef {
-                column:
-                    ColumnRef {
-                        database: None,
-                        table: None,
-                        column: ColumnID::Name(ident),
-                    },
-                ..
-            } => normalize_identifier(ident, &self.name_resolution_ctx).name,
-            _ => {
-                return Ok(None);
-            }
-        };
-
-        let literal_value = match literal_expr {
-            Expr::Literal {
-                value: Literal::String(value),
-                ..
-            } => value.clone(),
-            _ => {
-                return Ok(None);
-            }
-        };
-
-        let column_name_lower = column_name.to_lowercase();
-        match column_name_lower.as_str() {
-            "block_location" => Ok(Some(RefreshSelection::BlockLocation(literal_value))),
-            "segment_location" => Ok(Some(RefreshSelection::SegmentLocation(literal_value))),
-            _ => Ok(None),
-        }
     }
 
     /// Rewrites JSON path accesses on materialized CTE outputs back into the CTE producer.
@@ -534,6 +431,9 @@ struct MaterializedCteAliasCollector<'a> {
 }
 
 impl Visitor for MaterializedCteAliasCollector<'_> {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -592,6 +492,9 @@ struct MaterializedCteSourceChecker {
 }
 
 impl Visitor for MaterializedCteSourceChecker {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -627,6 +530,9 @@ struct MaterializedCteVirtualColumnRewriter {
 }
 
 impl VisitorMut for MaterializedCteVirtualColumnRewriter {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
         if is_nested_query_expr(expr) {
             return Ok(VisitControl::SkipChildren);
@@ -635,6 +541,12 @@ impl VisitorMut for MaterializedCteVirtualColumnRewriter {
         let Some((column, accessors)) = extract_static_column_map_access(expr) else {
             return Ok(VisitControl::Continue);
         };
+        // Name resolution decides whether a script variable reference is the column.
+        if let ColumnID::Name(name) = &column.column
+            && name.is_script_var_ref()
+        {
+            return Ok(VisitControl::Continue);
+        }
 
         let column_name = normalize_column_id(&column.column, &self.name_resolution_ctx);
         let Some(cte_name) = self.resolve_cte_name(&column, &column_name) else {

@@ -120,11 +120,16 @@ const ARRAY_SORT_FUNCTIONS: &[(&str, (bool, bool)); 4] = &[
 ];
 
 pub fn register(registry: &mut FunctionRegistry) {
+    // Numeric and generic overloads can differ in comparison domain and nullability.
+    registry.register_preserve_column("contains");
     registry.register_aliases("contains", &["array_contains"]);
+    // A NULL container can match both an indexed lookup and a generic lookup.
+    registry.register_preserve_column("get");
     registry.register_aliases("get", &["array_get"]);
     registry.register_aliases("length", &["array_length", "array_size"]);
     registry.register_aliases("slice", &["array_slice"]);
     registry.register_aliases("range", &["array_generate_range"]);
+    registry.register_aliases("array_concat", &["array_cat"]);
 
     register_array_aggr(registry);
 

@@ -1,0 +1,417 @@
+=== cow_no_join_filter_delete ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: DELETE FROM target WHERE k > 10
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }, TableField { name: "w", default_expr: None, data_type: Nullable(Number(Int64)), column_id: 2, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 3 }, columns: {0, 1, 2}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(25..26), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(29..31), value: Number(10_i64) })] })], predicate_column_index: None, read_partition_columns: {0} })
+
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true
+
+=== cow_internal_col_no_join_delete ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: DELETE FROM target WHERE _row_id IS NOT NULL AND k > 10
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── Scan
+    ├── table: default.target (#0)
+    ├── filters: [gt(target.k (#0), 10)]
+    ├── order by: []
+    └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_subquery_in_update_left_semi ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Join(LeftSemi)
+    ├── build keys: [source.k (#3)]
+    ├── probe keys: [target.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: source.k (#3) -> target.k (#0)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.source (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#0)]
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_subquery_not_in_delete_right_mark ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: DELETE FROM target WHERE k NOT IN (SELECT k FROM source)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── Filter
+    ├── filters: [not(marker (#7))]
+    └── Join(RightMark)
+        ├── build keys: [source.k (#3)]
+        ├── probe keys: [target.k (#0)]
+        ├── other filters: []
+        ├── Exchange(Broadcast)
+        │   └── Scan
+        │       ├── table: default.source (#1)
+        │       ├── filters: []
+        │       ├── order by: []
+        │       └── limit: NONE
+        └── Scan
+            ├── table: default.target (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_not_exists_delete_left_anti ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: DELETE FROM target WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.k = target.k)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── Join(LeftAnti)
+    ├── build keys: [source.k (#3)]
+    ├── probe keys: [target.k (#0)]
+    ├── other filters: []
+    ├── Exchange(Broadcast)
+    │   └── EvalScalar
+    │       ├── scalars: [1 AS (#6)]
+    │       └── Scan
+    │           ├── table: default.source (#1)
+    │           ├── filters: []
+    │           ├── order by: []
+    │           └── limit: NONE
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_nullable_not_in_delete_right_mark ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: DELETE FROM target WHERE w NOT IN (SELECT nk FROM source)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── Filter
+    ├── filters: [not(marker (#7))]
+    └── Join(RightMark)
+        ├── build keys: [source.nk (#5)]
+        ├── probe keys: [target.w (#2)]
+        ├── other filters: []
+        ├── Exchange(Broadcast)
+        │   └── Scan
+        │       ├── table: default.source (#1)
+        │       ├── filters: []
+        │       ├── order by: []
+        │       └── limit: NONE
+        └── Scan
+            ├── table: default.target (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_correlated_scalar_subquery_left_single ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target SET v = v + 1 WHERE k = 1 OR v = (SELECT s.v FROM source s WHERE s.k = target.k)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Filter
+    ├── filters: [or_filters(eq(target.k (#0), 1), eq(target.v (#1), source.v (#4)))]
+    └── Join(LeftSingle)
+        ├── build keys: [source.k (#3)]
+        ├── probe keys: [target.k (#0)]
+        ├── other filters: []
+        ├── Exchange(Broadcast)
+        │   └── Scan
+        │       ├── table: default.source (#1)
+        │       ├── filters: []
+        │       ├── order by: []
+        │       └── limit: NONE
+        └── Scan
+            ├── table: default.target (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_correlated_exists_non_equi_skips_shuffle ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target SET v = v + 1 WHERE EXISTS (SELECT 1 FROM source s WHERE s.k = target.k AND s.v < target.v)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Join(LeftSemi)
+    ├── build keys: [source.k (#3)]
+    ├── probe keys: [target.k (#0)]
+    ├── other filters: [lt(source.v (#4), target.v (#1))]
+    ├── runtime filters: [#0: source.k (#3) -> target.k (#0), #1: source.v (#4) -> target.v (#1)]
+    ├── Exchange(Broadcast)
+    │   └── EvalScalar
+    │       ├── scalars: [1 AS (#6)]
+    │       └── Scan
+    │           ├── table: default.source (#1)
+    │           ├── filters: []
+    │           ├── order by: []
+    │           └── limit: NONE
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#0), #1: target.v (#1)]
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_decorrelated_scan_copy_commuted_keeps_shuffle ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target SET v = v + 1 WHERE k IN (SELECT s.k FROM source s WHERE s.v < target.v)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Join(RightSemi)
+    ├── build keys: [target.v (#1)]
+    ├── probe keys: [v (#8)]
+    ├── other filters: [eq(target.k (#0), source.k (#3))]
+    ├── runtime filters: [#0: target.v (#1) -> v (#8)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.target (#0)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── EvalScalar
+        ├── scalars: [source.k (#3) AS (#3), v (#8) AS (#8), source.v (#4) AS (#12)]
+        └── Join(Inner)
+            ├── build keys: []
+            ├── probe keys: []
+            ├── other filters: [lt(source.v (#4), v (#8))]
+            ├── runtime filters: [#1: source.v (#4) -> v (#8)]
+            ├── Exchange(Broadcast)
+            │   └── Scan
+            │       ├── table: default.source (#1)
+            │       ├── filters: []
+            │       ├── order by: []
+            │       └── limit: NONE
+            └── Aggregate(Final)
+                ├── group items: [v (#8) AS (#8)]
+                ├── aggregate functions: []
+                └── Aggregate(Partial)
+                    ├── group items: [v (#8) AS (#8)]
+                    ├── aggregate functions: []
+                    └── Exchange(Hash)
+                        ├── Exchange(Hash): keys: [v (#8)]
+                        └── Scan
+                            ├── table: default.target (#0)
+                            ├── filters: []
+                            ├── order by: []
+                            ├── limit: NONE
+                            └── runtime filters: [#0: v (#8), #1: v (#8)]
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=true
+
+=== cow_update_from_broadcast_inner ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = source.v (#4)]
+└── Join(Inner)
+    ├── build keys: [source.k (#3)]
+    ├── probe keys: [target.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: source.k (#3) -> target.k (#0)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.source (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#0)]
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== cow_folded_constant_update_from ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target SET v = s.v FROM (SELECT 42 AS v) s WHERE target.k > 10
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = v (#3)]
+└── EvalScalar
+    ├── scalars: [42 AS (#3)]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [gt(target.k (#0), 10)]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== in_place_folded_constant_update_from ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target SET v = s.v FROM (SELECT 42 AS v) s WHERE target.k > 10
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = v (#3)]
+└── EvalScalar
+    ├── scalars: [42 AS (#3)]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [gt(target.k (#0), 10)]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=true, row_id_shuffle=false
+
+=== cow_folded_constant_merge ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: MERGE INTO target t USING (SELECT 1 AS k, 42 AS v) s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = v (#1)]
+└── EvalScalar
+    ├── scalars: [1 AS (#0), 42 AS (#1)]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [eq(target.k (#2), 1)]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false
+
+=== mixed_merge_outer_right_join ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = source.v (#1)]
+├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
+└── Join(Right)
+    ├── build keys: [source.k (#0)]
+    ├── probe keys: [target.k (#3)]
+    ├── other filters: []
+    ├── runtime filters: [#0: source.k (#0) -> target.k (#3)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.source (#0)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.target (#1)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#3)]
+
+mutation_state: strategy=MixedMatched, in_place=true, distributed=true, row_id_shuffle=false
+
+=== shuffle_hash_join_keeps_row_id_shuffle ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Join(LeftSemi)
+    ├── build keys: [source.k (#3)]
+    ├── probe keys: [target.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: source.k (#3) -> target.k (#0)]
+    ├── Exchange(Hash)
+    │   ├── Exchange(Hash): keys: [source.k (#3)]
+    │   └── Scan
+    │       ├── table: default.source (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Exchange(Hash)
+        ├── Exchange(Hash): keys: [target.k (#0)]
+        └── Scan
+            ├── table: default.target (#0)
+            ├── filters: []
+            ├── order by: []
+            ├── limit: NONE
+            └── runtime filters: [#0: target.k (#0)]
+
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=true, row_id_shuffle=true
+
+=== small_target_on_build_side_keeps_row_id_shuffle ===
+description: Distributed mutation target-block locality and row_id_shuffle decision.
+sql: UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = source.v (#4)]
+└── Join(Inner)
+    ├── build keys: [target.k (#0)]
+    ├── probe keys: [source.k (#3)]
+    ├── other filters: []
+    ├── runtime filters: [#0: target.k (#0) -> source.k (#3)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.target (#0)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.source (#1)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: source.k (#3)]
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=true
+

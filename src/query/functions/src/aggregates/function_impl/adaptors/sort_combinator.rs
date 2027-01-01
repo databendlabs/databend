@@ -30,15 +30,15 @@ pub struct AggregateSortState {
     columns: Vec<ColumnBuilder>,
 }
 
-pub struct SortEval<I> {
-    nested: I,
+pub struct SortEval {
+    nested: Box<dyn AggregateEval>,
     input_types: Vec<DataType>,
     order_by: Vec<AggregateRuntimeOrderByItem>,
 }
 
-impl<I> SortEval<I> {
+impl SortEval {
     pub fn new(
-        nested: I,
+        nested: Box<dyn AggregateEval>,
         input_types: Vec<DataType>,
         order_by: Vec<AggregateRuntimeOrderByItem>,
     ) -> Self {
@@ -126,8 +126,7 @@ impl<I> SortEval<I> {
         }
     }
 
-    fn prepare_inner_state<'a>(&self, state: AggrState<'a>) -> Result<AggrState<'a>>
-    where I: AggregateEval {
+    fn prepare_inner_state<'a>(&self, state: AggrState<'a>) -> Result<AggrState<'a>> {
         let sort_state = Self::state(state);
         let inner_state = state.remove_first_loc();
         if sort_state.columns.is_empty() {
@@ -237,9 +236,7 @@ pub(crate) fn sort_state_description(
         .with_state_version(inner.state_version())
 }
 
-impl<I> AggregateEval for SortEval<I>
-where I: AggregateEval
-{
+impl AggregateEval for SortEval {
     fn init_state(&self, state: AggrState<'_>) {
         write_state_at(state, 0, AggregateSortState::default());
         self.nested.init_state(state.remove_first_loc());
@@ -257,7 +254,8 @@ where I: AggregateEval
                 0..input.columns.num_rows(),
                 input.validity,
                 |state, row| {
-                    self.init_columns(state, input.states.len());
+                    // Reserve nothing: a group usually gets only a few rows of the batch.
+                    self.init_columns(state, 0);
                     Self::append_row_to_builders(&mut state.columns, input.columns, row);
                 },
             )
@@ -265,7 +263,7 @@ where I: AggregateEval
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
         let state = Self::state(input.state);
-        self.init_columns(state, input.columns[0].len());
+        self.init_columns(state, 0);
         Self::append_row_to_builders(&mut state.columns, input.columns, input.row);
         Ok(())
     }
@@ -353,5 +351,71 @@ where I: AggregateEval
     unsafe fn drop_state(&self, state: AggrState<'_>) {
         unsafe { std::ptr::drop_in_place(Self::state(state)) };
         unsafe { self.nested.drop_state(state.remove_first_loc()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::FromData;
+    use databend_common_expression::Symbol;
+    use databend_common_expression::types::ArgType;
+    use databend_common_expression::types::NumberColumnBuilder;
+    use databend_common_expression::types::UInt64Type;
+
+    use super::*;
+    use crate::aggregates::AGGR_REGISTRY;
+
+    /// Every group keeps its own buffers, so their capacity must follow the rows of the group,
+    /// not the rows of the batch.
+    #[test]
+    fn test_buffers_do_not_reserve_the_batch() -> Result<()> {
+        const ROWS: usize = 2048;
+
+        let function = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "array_agg",
+            params: &[],
+            args_type: &[UInt64Type::data_type()],
+            distinct: false,
+            order_by: &[AggregateBoundOrderByItem {
+                index: Symbol::new(1),
+                source: AggregateBoundOrderBySource::Derived,
+                data_type: UInt64Type::data_type(),
+                asc: true,
+                nulls_first: false,
+            }],
+        })?;
+        let values: BlockEntry = UInt64Type::from_data((0..ROWS as u64).collect::<Vec<_>>()).into();
+        let entries = [values.clone(), values];
+
+        for by_keys in [true, false] {
+            let owners = (0..ROWS)
+                .map(|_| AggregateStateOwner::new(vec![function.clone()]))
+                .collect::<Result<Vec<_>>>()?;
+            if by_keys {
+                let places = owners
+                    .iter()
+                    .map(|owner| owner.state(0).addr)
+                    .collect::<Vec<_>>();
+                let states = AggregateStateSet::new(&places, owners[0].state(0).loc);
+                function.accumulate_keys(states, (&entries).into())?;
+            } else {
+                for (row, owner) in owners.iter().enumerate() {
+                    function.accumulate_row(owner.state(0), (&entries).into(), row)?;
+                }
+            }
+
+            for owner in &owners {
+                let state = state_at::<AggregateSortState>(owner.state(0), 0);
+                assert_eq!(state.columns.len(), 2);
+                for column in &state.columns {
+                    let ColumnBuilder::Number(NumberColumnBuilder::UInt64(values)) = column else {
+                        unreachable!()
+                    };
+                    assert_eq!(values.len(), 1);
+                    assert!(values.capacity() <= 8, "reserved {}", values.capacity());
+                }
+            }
+        }
+        Ok(())
     }
 }

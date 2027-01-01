@@ -33,6 +33,8 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::Decimal64Type;
 use databend_common_expression::types::DecimalScalar;
+use databend_common_expression::types::Float32Type;
+use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::TimestampNtzType;
@@ -92,6 +94,8 @@ struct ColumnDomainSlot {
     /// Leaf column ids resolved from the table schema. `None` for
     /// internal/stream columns and virtual columns.
     leaf_column_ids: Option<Vec<ColumnId>>,
+    /// See [`stored_column_domain`].
+    has_nullable_ancestor: bool,
     /// Whether a slot without leaf IDs may consume block-local virtual-column
     /// statistics. Internal and stream columns must always use full domains.
     virtual_stats_eligible: bool,
@@ -148,16 +152,19 @@ impl RangeIndex {
         for (name, data_type) in expr.column_refs() {
             // Internal/stream columns are not stored; virtual columns have no leaf IDs.
             let virtual_stats_eligible = !is_internal_column(&name) && !is_stream_column(&name);
-            let leaf_column_ids = if virtual_stats_eligible {
-                let column_ids = schema.leaf_columns_of(&name);
-                (!column_ids.is_empty()).then_some(column_ids)
-            } else {
-                None
-            };
+            let column = virtual_stats_eligible
+                .then(|| schema.inner_column(&name))
+                .flatten();
+            let leaf_column_ids = column
+                .as_ref()
+                .map(|column| column.leaf_column_ids())
+                .filter(|column_ids| !column_ids.is_empty());
+            let has_nullable_ancestor = column.is_some_and(|column| column.has_nullable_ancestor());
             column_slots.push(ColumnDomainSlot {
                 name,
                 data_type,
                 leaf_column_ids,
+                has_nullable_ancestor,
                 virtual_stats_eligible,
             });
         }
@@ -294,7 +301,12 @@ impl RangeIndex {
                     for (position, null_default) in &null_defaults {
                         column_stats[*position] = null_default;
                     }
-                    statistics_to_domain(column_stats, &slot.data_type, row_count)
+                    stored_column_domain(
+                        column_stats,
+                        &slot.data_type,
+                        row_count,
+                        slot.has_nullable_ancestor,
+                    )
                 }
             };
             input_domains.insert(slot.name.clone(), domain);
@@ -391,6 +403,25 @@ impl RangeIndex {
     }
 }
 
+/// The domain of a column stored in a block, from [`statistics_to_domain`].
+///
+/// `has_nullable_ancestor` is whether the column is a field of a nullable tuple
+/// (`TableSchema::has_nullable_ancestor`). Blocks written before such a field read as NULL
+/// where the tuple is NULL counted no NULL for those rows, so its statistics cannot show
+/// that it has none.
+pub fn stored_column_domain(
+    stats: Vec<&ColumnStatistics>,
+    data_type: &DataType,
+    row_count: Option<u64>,
+    has_nullable_ancestor: bool,
+) -> Domain {
+    let mut domain = statistics_to_domain(stats, data_type, row_count);
+    if has_nullable_ancestor && let Domain::Nullable(domain) = &mut domain {
+        domain.has_null = true;
+    }
+    domain
+}
+
 /// The domain of a column over `row_count` rows, from the statistics of its
 /// leaf columns over those rows.
 ///
@@ -463,6 +494,33 @@ pub fn statistics_to_domain(
             // Only a string domain can leave one side open.
             if !matches!(data_type, DataType::String) && (min.is_null() || max.is_null()) {
                 return Domain::full(data_type);
+            }
+
+            // Persisted block min/max statistics compare floats under `Ord` (`-0.0 == +0.0`), so a
+            // zero bound may represent either `-0.0` or `+0.0`. Span `[-0.0, +0.0]` at `0.0` bounds
+            // so `Domain::as_singleton()` will not fold the block to one sign bit while range
+            // comparisons (`<`, `<=`, `>`, `>=`, `=`) remain unaffected.
+            if matches!(data_type, DataType::Number(NumberDataType::Float32)) {
+                let mut lo = Float32Type::try_downcast_scalar(&min.as_ref()).unwrap();
+                let mut hi = Float32Type::try_downcast_scalar(&max.as_ref()).unwrap();
+                if lo == 0.0 {
+                    lo = (-0.0_f32).into();
+                }
+                if hi == 0.0 {
+                    hi = 0.0_f32.into();
+                }
+                return Float32Type::upcast_domain(SimpleDomain { min: lo, max: hi });
+            }
+            if matches!(data_type, DataType::Number(NumberDataType::Float64)) {
+                let mut lo = Float64Type::try_downcast_scalar(&min.as_ref()).unwrap();
+                let mut hi = Float64Type::try_downcast_scalar(&max.as_ref()).unwrap();
+                if lo == 0.0 {
+                    lo = (-0.0_f64).into();
+                }
+                if hi == 0.0 {
+                    hi = 0.0_f64.into();
+                }
+                return Float64Type::upcast_domain(SimpleDomain { min: lo, max: hi });
             }
 
             with_number_mapped_type!(|NUM_TYPE| match data_type {

@@ -31,4 +31,8 @@ impl TransformResult {
     pub fn results(&self) -> &[SExpr] {
         &self.results
     }
+
+    pub fn into_results(self) -> Vec<SExpr> {
+        self.results
+    }
 }

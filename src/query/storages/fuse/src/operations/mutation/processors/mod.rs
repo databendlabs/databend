@@ -12,9 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod compact_assembly;
+mod compact_index_merge;
 mod compact_source;
 mod mutation_source;
 
+pub use compact_assembly::CompactAssemblyMeta;
+pub use compact_assembly::TransformCompactAssembly;
+pub use compact_index_merge::CompactIndexMerger;
+pub use compact_index_merge::CompactIndexTarget;
+pub use compact_index_merge::TransformCompactIndexJoin;
 pub use compact_source::CompactSource;
 pub use compact_source::CompactTransform;
 pub use mutation_source::MutationAction;

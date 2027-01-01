@@ -14,13 +14,13 @@ statement ok
 set enable_auto_analyze=0;
 
 statement ok
-create or replace stage txn_hint_stage url='fs:///tmp/http_handler_txn_snapshot_hint/persistent/';
+create or replace stage txn_hint_stage url='s3://testbucket/http_handler_txn_snapshot_hint/persistent/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @txn_hint_stage;
 
 statement ok
-create table t(id int, v int) 'fs:///tmp/http_handler_txn_snapshot_hint/persistent/';
+create table t(id int, v int) 's3://testbucket/http_handler_txn_snapshot_hint/persistent/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # A table's first snapshot must not create a hint until COMMIT.
 statement ok
@@ -154,13 +154,13 @@ set enable_last_snapshot_location_hint=1;
 
 # Temporary tables use a separate metadata-update list at COMMIT.
 statement ok
-create or replace stage txn_temp_hint_stage url='fs:///tmp/http_handler_txn_snapshot_hint/temporary/';
+create or replace stage txn_temp_hint_stage url='s3://testbucket/http_handler_txn_snapshot_hint/temporary/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @txn_temp_hint_stage;
 
 statement ok
-create temp table tt(id int) 'fs:///tmp/http_handler_txn_snapshot_hint/temporary/';
+create temp table tt(id int) 's3://testbucket/http_handler_txn_snapshot_hint/temporary/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 insert into tt values (1);

@@ -13,13 +13,15 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use databend_common_exception::Result;
 
 use crate::ScalarExpr;
 use crate::optimizer::Optimizer;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::VisitAction;
+use crate::plans::Join;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
 
@@ -99,33 +101,15 @@ impl DeduplicateJoinConditionOptimizer {
     }
 
     pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
-        self.deduplicate(s_expr)
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
     }
 
-    #[recursive::recursive]
-    pub fn deduplicate(&mut self, s_expr: SExpr) -> Result<SExpr> {
-        if let RelOperator::Join(join) = s_expr.plan.as_ref()
-            && join.join_type.is_filtering_join()
-        {
-            self.optimize_filtering_join(s_expr)
-        } else {
-            self.deduplicate_children(s_expr)
-        }
-    }
-
-    /// Optimize filtering joins (inner/semi/anti) by removing redundant equi-conditions
-    fn optimize_filtering_join(&mut self, mut s_expr: SExpr) -> Result<SExpr> {
-        // Recursively optimize left and right subtrees
-        assert_eq!(s_expr.children.len(), 2);
-        let right = self.deduplicate(Arc::unwrap_or_clone(s_expr.children.pop().unwrap()))?;
-        let left = self.deduplicate(Arc::unwrap_or_clone(s_expr.children.pop().unwrap()))?;
-
-        let RelOperator::Join(join) = Arc::make_mut(&mut s_expr.plan) else {
-            unreachable!()
-        };
-        debug_assert!(join.join_type.is_filtering_join());
+    /// Optimize filtering joins (inner/semi/anti) by removing redundant equi-conditions.
+    /// Runs after both inputs are visited, so their equivalences are already recorded.
+    /// Returns `None` if no condition is redundant.
+    fn optimize_filtering_join(&mut self, s_expr: &SExpr, join: &Join) -> Result<Option<SExpr>> {
         let condition_count = join.equi_conditions.len();
-        let mut non_redundant_conditions = Vec::with_capacity(condition_count);
+        let mut keep = Vec::with_capacity(condition_count);
         // Anti / Semi joins should not contribute new equivalence to ancestor nodes.
         let snapshot = if matches!(
             join.join_type,
@@ -137,7 +121,7 @@ impl DeduplicateJoinConditionOptimizer {
         };
 
         // Check each equi-join condition
-        for condition in std::mem::take(&mut join.equi_conditions) {
+        for condition in join.equi_conditions.iter() {
             let left_idx = self.get_or_create_index(&condition.left);
             let right_idx = self.get_or_create_index(&condition.right);
 
@@ -146,36 +130,30 @@ impl DeduplicateJoinConditionOptimizer {
             let right_group = self.find(right_idx);
 
             // If columns are not in the same group, this condition is not redundant
-            if left_group != right_group {
+            let is_redundant = left_group == right_group;
+            if !is_redundant {
                 // Merge the two groups
                 self.union(left_group, right_group);
-                non_redundant_conditions.push(condition);
             }
             // If already in the same group, the condition is redundant and can be skipped
+            keep.push(!is_redundant);
         }
-
-        // Update join conditions if any were removed
-        debug_assert!(non_redundant_conditions.len() <= condition_count);
-        join.equi_conditions = non_redundant_conditions;
 
         // Restore union-find state for anti joins to avoid leaking equivalence upward.
         if let Some(snapshot) = snapshot {
             self.restore(snapshot);
         }
 
-        // Create new expression
-        Ok(s_expr.replace_children(vec![Arc::new(left), Arc::new(right)]))
-    }
-
-    /// Recursively process children nodes
-    fn deduplicate_children(&mut self, mut s_expr: SExpr) -> Result<SExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            let optimized_child = self.deduplicate(Arc::unwrap_or_clone(child))?;
-            children.push(Arc::new(optimized_child));
+        if keep.iter().all(|keep| *keep) {
+            return Ok(None);
         }
-
-        Ok(s_expr.replace_children(children))
+        let mut join = join.clone();
+        join.equi_conditions = std::mem::take(&mut join.equi_conditions)
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(condition, keep)| keep.then_some(condition))
+            .collect();
+        Ok(Some(s_expr.replace_plan(join)))
     }
 
     /// Get index for expression, creating a new one if it doesn't exist
@@ -250,6 +228,22 @@ impl DeduplicateJoinConditionOptimizer {
         self.expr_to_index = snapshot.expr_to_index;
         self.column_group = snapshot.column_group;
         self.next_index = snapshot.next_index;
+    }
+}
+
+impl ExprVisitor for DeduplicateJoinConditionOptimizer {
+    fn visit(&mut self, _: &SExpr) -> Result<VisitAction> {
+        Ok(VisitAction::Continue)
+    }
+
+    fn post_visit(&mut self, s_expr: &SExpr) -> Result<VisitAction> {
+        if let RelOperator::Join(join) = s_expr.plan()
+            && join.join_type.is_filtering_join()
+            && let Some(rewritten) = self.optimize_filtering_join(s_expr, join)?
+        {
+            return Ok(VisitAction::Replace(rewritten));
+        }
+        Ok(VisitAction::Continue)
     }
 }
 

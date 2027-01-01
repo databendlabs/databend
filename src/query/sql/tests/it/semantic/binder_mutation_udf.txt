@@ -5,8 +5,6 @@ status: ok
 MergeInto:
 target_table: default.default.t
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set b = t.a (#0)]
 └── Filter
     ├── filters: [gt(add_one(a) (#3), 1)]
@@ -28,8 +26,6 @@ status: ok
 MergeInto:
 target_table: default.default.t
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── Filter
     ├── filters: [gt(add_one(a) (#3), 1)]
@@ -51,8 +47,6 @@ status: ok
 MergeInto:
 target_table: default.default.t
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: gt(add_one(s.b) (#5), 1),update set b = add_one(s.b) (#5)]
 └── UdfScript
     ├── scalars: [add_one(s.b (#1)) AS (#5)]
@@ -81,11 +75,9 @@ status: ok
 MergeInto:
 target_table: default.default.t
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
-├── unmatched insert: [condition: gt(add_one(s.b) (#5), 1),insert into (a,b) values(CAST(s.a (#0) AS Int32 NULL),CAST(add_one(s.b) (#5) AS Int32 NULL))]
+├── unmatched insert: [condition: gt(add_one(s.b) (#4), 1),insert into (a,b) values(CAST(s.a (#0) AS Int32 NULL),CAST(add_one(s.b) (#4) AS Int32 NULL))]
 └── UdfScript
-    ├── scalars: [add_one(s.b (#1)) AS (#5)]
+    ├── scalars: [add_one(s.b (#1)) AS (#4)]
     └── EvalScalar
         ├── scalars: [s.b (#1) AS (#1)]
         └── Join(RightAnti)
