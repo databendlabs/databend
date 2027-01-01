@@ -32,7 +32,6 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
-use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
@@ -55,8 +54,6 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::encoded::DictColumn;
 use databend_common_expression::types::encoded::ForColumn;
 use databend_common_expression::types::encoded::NarrowBuffer;
-
-use crate::pipelines::processors::transforms::hash_join::hybrid::HybridHashJoinState;
 
 /// Maximum integer value span covered by an exact bitmap (`2^30` values = `128 MiB` raw bits).
 /// Covers SF100 `l_orderkey` (`600M` values = `75 MiB` raw, compressed to `<= 24 MiB`).
@@ -545,137 +542,20 @@ impl IntegerBitmapFilter {
             return Ok(Bitmap::new_constant(false, n));
         }
 
-        let base_rel = for_col.base() - self.min;
-        let (delta_lo, off_at_lo, delta_hi) = if base_rel < 0 {
-            let d_lo = (-base_rel) as u64;
-            let d_hi = (self.max - for_col.base()).min(u64::MAX as i128) as u64;
-            (d_lo, 0u64, d_hi)
-        } else {
-            let o_lo = base_rel as u64;
-            let d_hi = self.far - o_lo;
-            (0u64, o_lo, d_hi)
-        };
-        let d_span = delta_hi - delta_lo;
-
-        let bm = match for_col.deltas() {
+        // Both the values and `min` are 64-bit, so the wrapped sum is the exact low 64 bits.
+        let base = for_col.base() as u64;
+        Ok(match for_col.deltas() {
             NarrowBuffer::U8(buf) => {
-                self.eval_for_slice(buf.as_slice(), delta_lo, d_span, off_at_lo, |d| d as u64)
+                self.eval_slice(buf.as_slice(), |d| base.wrapping_add(d as u64))
             }
             NarrowBuffer::U16(buf) => {
-                self.eval_for_slice(buf.as_slice(), delta_lo, d_span, off_at_lo, |d| d as u64)
+                self.eval_slice(buf.as_slice(), |d| base.wrapping_add(d as u64))
             }
             NarrowBuffer::U32(buf) => {
-                self.eval_for_slice(buf.as_slice(), delta_lo, d_span, off_at_lo, |d| d as u64)
+                self.eval_slice(buf.as_slice(), |d| base.wrapping_add(d as u64))
             }
-            NarrowBuffer::U64(buf) => {
-                self.eval_for_slice(buf.as_slice(), delta_lo, d_span, off_at_lo, |d| d)
-            }
-        };
-        Ok(bm)
-    }
-
-    fn eval_for_slice<D: Copy>(
-        &self,
-        deltas: &[D],
-        delta_lo: u64,
-        d_span: u64,
-        off_at_lo: u64,
-        widen: impl Fn(D) -> u64 + Copy,
-    ) -> Bitmap {
-        let n = deltas.len();
-        match &self.repr {
-            BitmapRepr::Empty => Bitmap::new_constant(false, n),
-            BitmapRepr::Direct { bits } => {
-                debug_assert!(!bits.is_empty());
-                pack_words(n, |w_start, w_len| {
-                    let chunk = &deltas[w_start..w_start + w_len];
-                    let mut word = 0u64;
-                    for (bit, &d) in chunk.iter().enumerate() {
-                        let d_rel = widen(d).wrapping_sub(delta_lo);
-                        let inside = d_rel <= d_span;
-                        let idx = if inside {
-                            d_rel.wrapping_add(off_at_lo) as usize
-                        } else {
-                            0
-                        };
-                        let hit = (inside as u64)
-                            & ((unsafe { *bits.get_unchecked(idx >> 6) } >> (idx & 63)) & 1);
-                        word |= hit << bit;
-                    }
-                    word
-                })
-            }
-            BitmapRepr::Summary { groups, bits } => {
-                debug_assert!(!groups.is_empty() && !bits.is_empty());
-                pack_words(n, |w_start, w_len| {
-                    let chunk = &deltas[w_start..w_start + w_len];
-                    let mut near_mask = 0u64;
-                    for (bit, &d) in chunk.iter().enumerate() {
-                        let d_rel = widen(d).wrapping_sub(delta_lo);
-                        let inside = d_rel <= d_span;
-                        let g = if inside {
-                            (d_rel.wrapping_add(off_at_lo) >> 5) as usize
-                        } else {
-                            0
-                        };
-                        let near = (inside as u64)
-                            & ((unsafe { *groups.get_unchecked(g >> 6) } >> (g & 63)) & 1);
-                        near_mask |= near << bit;
-                    }
-                    let mut word = 0u64;
-                    while near_mask != 0 {
-                        let bit = near_mask.trailing_zeros() as usize;
-                        near_mask &= near_mask - 1;
-                        let d_rel =
-                            widen(unsafe { *chunk.get_unchecked(bit) }).wrapping_sub(delta_lo);
-                        let off = d_rel.wrapping_add(off_at_lo) as usize;
-                        let hit = (unsafe { *bits.get_unchecked(off >> 6) } >> (off & 63)) & 1;
-                        word |= hit << bit;
-                    }
-                    word
-                })
-            }
-            BitmapRepr::Compact {
-                groups,
-                ranks,
-                halves,
-            } => {
-                debug_assert!(!groups.is_empty() && !halves.is_empty());
-                pack_words(n, |w_start, w_len| {
-                    let chunk = &deltas[w_start..w_start + w_len];
-                    let mut near_mask = 0u64;
-                    for (bit, &d) in chunk.iter().enumerate() {
-                        let d_rel = widen(d).wrapping_sub(delta_lo);
-                        let inside = d_rel <= d_span;
-                        let g = if inside {
-                            (d_rel.wrapping_add(off_at_lo) >> 5) as usize
-                        } else {
-                            0
-                        };
-                        let near = (inside as u64)
-                            & ((unsafe { *groups.get_unchecked(g >> 6) } >> (g & 63)) & 1);
-                        near_mask |= near << bit;
-                    }
-                    let mut word = 0u64;
-                    while near_mask != 0 {
-                        let bit = near_mask.trailing_zeros() as usize;
-                        near_mask &= near_mask - 1;
-                        let d_rel =
-                            widen(unsafe { *chunk.get_unchecked(bit) }).wrapping_sub(delta_lo);
-                        let off = d_rel.wrapping_add(off_at_lo) as usize;
-                        let g = off >> 5;
-                        let gw = g >> 6;
-                        let gb = g & 63;
-                        let gw_word = unsafe { *groups.get_unchecked(gw) };
-                        let below = (gw_word & ((1u64 << gb) - 1)).count_ones();
-                        let idx = unsafe { *ranks.get_unchecked(gw) } + below;
-                        let half = unsafe { *halves.get_unchecked(idx as usize) };
-                        word |= (((half >> (off & 31)) & 1) as u64) << bit;
-                    }
-                    word
-                })
-            }
-        }
+            NarrowBuffer::U64(buf) => self.eval_slice(buf.as_slice(), |d| base.wrapping_add(d)),
+        })
     }
 
     /// Evaluates a Dictionary-encoded column by probing `dict.values` once and gathering bits by key.
@@ -856,13 +736,14 @@ fn gather_dict_hits<K: Copy>(
 ///
 /// Concurrency contract:
 /// - `bounds` is mutated ONLY during `flush_local()` (before the `Stage::Build` barrier).
-/// - `can_build_bitmap()` reads ONLY `aborted`, `hybrid_state.check_spilled()`, and `bounds`,
+/// - `can_build_bitmap()` reads ONLY `aborted`, `is_spilled()`, and `bounds`,
 ///   so all processors calling `should_defer_globalization_for_exact()` observe the exact same
 ///   result even if the leader drains `columns` concurrently.
 pub struct BitmapBuildCollector {
     filter_index: usize,
     key_kind: IntKeyKind,
-    hybrid_state: Option<Weak<HybridHashJoinState>>,
+    /// Whether the join has spilled, in which case the exact filter is not built.
+    is_spilled: Box<dyn Fn() -> bool + Send + Sync>,
     collected_rows: AtomicUsize,
     aborted: AtomicBool,
     bounds: Mutex<BitmapBounds>,
@@ -873,25 +754,12 @@ impl BitmapBuildCollector {
     pub fn new(
         filter_index: usize,
         key_kind: IntKeyKind,
-        hybrid_state: Weak<HybridHashJoinState>,
+        is_spilled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             filter_index,
             key_kind,
-            hybrid_state: Some(hybrid_state),
-            collected_rows: AtomicUsize::new(0),
-            aborted: AtomicBool::new(false),
-            bounds: Mutex::new(BitmapBounds::default()),
-            columns: Mutex::new(Vec::new()),
-        }
-    }
-
-    #[cfg(test)]
-    fn new_for_test(filter_index: usize, key_kind: IntKeyKind) -> Self {
-        Self {
-            filter_index,
-            key_kind,
-            hybrid_state: None,
+            is_spilled: Box::new(is_spilled),
             collected_rows: AtomicUsize::new(0),
             aborted: AtomicBool::new(false),
             bounds: Mutex::new(BitmapBounds::default()),
@@ -924,12 +792,6 @@ impl BitmapBuildCollector {
             .clear();
     }
 
-    fn is_spilled(&self) -> bool {
-        self.hybrid_state
-            .as_ref()
-            .is_some_and(|w| w.upgrade().is_none_or(|h| h.check_spilled()))
-    }
-
     /// Reserves `rows` against the build-row budget and checks spill state.
     /// Returns `false` if bitmap collection should abort.
     fn try_reserve_rows(&self, rows: usize) -> bool {
@@ -937,7 +799,7 @@ impl BitmapBuildCollector {
             return false;
         }
         let prev = self.collected_rows.fetch_add(rows, Ordering::Relaxed);
-        if prev.saturating_add(rows) > MAX_BITMAP_BUILD_ROWS || self.is_spilled() {
+        if prev.saturating_add(rows) > MAX_BITMAP_BUILD_ROWS || (self.is_spilled)() {
             self.abort();
             return false;
         }
@@ -963,7 +825,7 @@ impl BitmapBuildCollector {
     /// Pure read-only eligibility check safe to call concurrently from all join processors after
     /// the `Stage::Build` barrier.
     pub fn can_build_bitmap(&self, build_rows: usize) -> bool {
-        if build_rows == 0 || self.aborted.load(Ordering::Acquire) || self.is_spilled() {
+        if build_rows == 0 || self.aborted.load(Ordering::Acquire) || (self.is_spilled)() {
             return false;
         }
         let bounds = self.bounds.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1049,6 +911,13 @@ impl LocalBitmapCollector {
             return Ok(());
         }
         self.bounds.update_column(self.shared.key_kind(), column)?;
+        if self.bounds.exceeds_max_span() {
+            // More rows only widen the span, so no processor needs to retain its keys.
+            self.shared.abort();
+            self.aborted = true;
+            self.columns.clear();
+            return Ok(());
+        }
         if column.len() > 0 {
             self.columns.push(column.clone());
         }
@@ -1087,6 +956,10 @@ impl Default for BitmapBounds {
 }
 
 impl BitmapBounds {
+    fn exceeds_max_span(&self) -> bool {
+        self.non_null_rows > 0 && (self.max - self.min) as u128 >= MAX_BITMAP_SPAN
+    }
+
     fn merge(&mut self, other: &Self) {
         self.total_rows += other.total_rows;
         if other.non_null_rows > 0 {
@@ -2749,7 +2622,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_bitmap_build_collector_multi_worker_and_abort_paths() {
         // 1. Multi-worker merge across positive, negative, nullable, and empty chunks.
-        let shared = Arc::new(BitmapBuildCollector::new_for_test(0, IntKeyKind::Int64));
+        let shared = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int64, || false));
         let mut w1 = LocalBitmapCollector::new(shared.clone());
         let mut w2 = LocalBitmapCollector::new(shared.clone());
         let w3 = LocalBitmapCollector::new(shared.clone());
@@ -2779,7 +2652,7 @@ mod tests {
         );
 
         // 2. All-NULL build through collector produces Empty tier.
-        let shared_null = Arc::new(BitmapBuildCollector::new_for_test(0, IntKeyKind::Int32));
+        let shared_null = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int32, || false));
         let mut wn = LocalBitmapCollector::new(shared_null.clone());
         wn.add_column(&Column::Null { len: 4 }).unwrap();
         wn.finish(false);
@@ -2792,19 +2665,69 @@ mod tests {
         );
 
         // 3. Disabled local builder aborts shared collector.
-        let shared_disabled = Arc::new(BitmapBuildCollector::new_for_test(0, IntKeyKind::Int64));
+        let shared_disabled = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int64, || false));
         let mut wd = LocalBitmapCollector::new(shared_disabled.clone());
         wd.add_column(&Int64Type::from_data(vec![1, 2, 3])).unwrap();
         wd.finish(true);
         assert!(shared_disabled.is_aborted());
         assert!(!shared_disabled.can_build_bitmap(3));
 
-        // 4. Dropped hybrid_state Weak handle treats join as spilled and rejects bitmap build.
-        let shared_spilled = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int64, Weak::new()));
+        // 4. A spilled join rejects the bitmap build.
+        let shared_spilled = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int64, || true));
         let mut ws = LocalBitmapCollector::new(shared_spilled.clone());
         ws.add_column(&Int64Type::from_data(vec![1, 2, 3])).unwrap();
         ws.finish(false);
         assert!(shared_spilled.is_aborted());
         assert!(!shared_spilled.can_build_bitmap(3));
+    }
+
+    #[test]
+    fn test_collector_releases_columns_of_too_wide_span() {
+        let max_span = MAX_BITMAP_SPAN as i64;
+        let retained = |c: &BitmapBuildCollector| c.columns.lock().unwrap().len();
+
+        // The widest eligible span is kept.
+        let shared = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int64, || false));
+        let mut local = LocalBitmapCollector::new(shared.clone());
+        local
+            .add_column(&Int64Type::from_data(vec![-1, max_span - 2]))
+            .unwrap();
+        assert!(!shared.is_aborted());
+        local.finish(false);
+        assert_eq!(retained(&shared), 1);
+
+        // One value wider, reached across blocks: every processor drops its keys.
+        let shared = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int64, || false));
+        let mut flushed = LocalBitmapCollector::new(shared.clone());
+        let mut wide = LocalBitmapCollector::new(shared.clone());
+        let mut other = LocalBitmapCollector::new(shared.clone());
+        flushed.add_column(&Int64Type::from_data(vec![1])).unwrap();
+        flushed.finish(false);
+        assert_eq!(retained(&shared), 1);
+        other.add_column(&Int64Type::from_data(vec![2])).unwrap();
+        wide.add_column(&Int64Type::from_data(vec![-1])).unwrap();
+        wide.add_column(&Int64Type::from_data(vec![max_span - 1]))
+            .unwrap();
+        assert!(shared.is_aborted());
+        assert!(wide.columns.is_empty());
+        assert_eq!(retained(&shared), 0);
+        other.add_column(&Int64Type::from_data(vec![3])).unwrap();
+        assert!(other.columns.is_empty());
+        other.finish(false);
+        wide.finish(false);
+        assert_eq!(retained(&shared), 0);
+        assert!(!shared.can_build_bitmap(5));
+
+        // Full 64-bit spans do not overflow, and NULL slots do not count.
+        let shared = Arc::new(BitmapBuildCollector::new(0, IntKeyKind::Int64, || false));
+        let mut local = LocalBitmapCollector::new(shared.clone());
+        let extremes = Int64Type::from_data(vec![i64::MIN, i64::MAX]);
+        local
+            .add_column(&nullable(extremes.clone(), &[true, false]))
+            .unwrap();
+        assert!(!shared.is_aborted());
+        local.add_column(&extremes).unwrap();
+        assert!(shared.is_aborted());
+        assert!(local.columns.is_empty());
     }
 }

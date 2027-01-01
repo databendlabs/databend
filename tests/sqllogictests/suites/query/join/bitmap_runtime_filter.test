@@ -1,0 +1,168 @@
+# Results of joins whose single integer or Date key is filtered by the exact bitmap runtime
+# filter. Every query returns the same rows with the runtime filters on and off.
+
+statement ok
+create or replace database test_bitmap_runtime_filter
+
+statement ok
+use test_bitmap_runtime_filter
+
+statement ok
+set disable_join_reorder = 1
+
+# Leave only the exact filter, so that no other runtime filter hides a wrong bitmap.
+statement ok
+set inlist_runtime_filter_threshold = 0
+
+statement ok
+set min_max_runtime_filter_threshold = 0
+
+# The build side of the wide span has nearly as many rows as its probe side.
+statement ok
+set join_runtime_filter_selectivity_threshold = 1000
+
+statement ok
+set enable_encoded_columns = 1
+
+statement ok
+create or replace table probe(k bigint not null, n int null, d date not null, v int not null) row_per_block = 10000 as
+select number::bigint - 50000, if(number % 7 = 0, null, (number % 10000)::int - 5000), to_date('1950-01-01') + (number % 40000)::int, number::int from numbers(100000)
+
+# The keys are on both sides of 0, and partly out of the range of the probe side.
+statement ok
+create or replace table build(k bigint not null, n int null, d date not null, v int not null) as
+select number::bigint * 150 - 60000, if(number % 5 = 0, null, number::int * 13 - 6000), to_date('1940-01-01') + number::int * 37, number::int from numbers(1000)
+
+statement ok
+create or replace table build_null(n int null, v int not null) as select null, number::int from numbers(100)
+
+statement ok
+create or replace table probe_encoded(f bigint not null, fn bigint null, w bigint not null, v int not null) row_per_block = 10000 as
+select 1000000000000 + number % 5000, if(number % 7 = 0, null, 1000000000000 + number % 5000), (number % 16) * 1000000000000, number::int from numbers(100000)
+
+statement ok
+create or replace table build_encoded(f bigint not null, v int not null) as
+select 1000000000000 + number * 7 - 70, number::int from numbers(200)
+
+statement ok
+create or replace table build_wide(w bigint not null, v int not null) as
+select 3000000000000 + number, number::int from numbers(100)
+
+statement ok
+create or replace table probe_span(k bigint not null, v int not null) row_per_block = 50000 as
+select number * 191, number::int from numbers(250000)
+
+# Negative, nullable and Date keys.
+query TII rowsort
+select 'negative', count(*), sum(p.v + b.v) from probe p join build b on p.k = b.k
+union all
+select 'nullable', count(*), sum(p.v + b.v) from probe p join build b on p.n = b.n
+union all
+select 'nullable semi', count(*), sum(p.v) from probe p where exists (select 1 from build b where p.n = b.n)
+union all
+select 'nullable right', count(*), sum(coalesce(p.v, 0) + b.v) from probe p right join build b on p.n = b.n
+union all
+select 'date', count(*), sum(p.v + b.v) from probe p join build b on p.d = b.d
+----
+date 2343 115940247
+negative 667 33616800
+nullable 5280 266420220
+nullable right 5664 266635590
+nullable semi 5280 263984490
+
+# A build side without any key.
+query TII rowsort
+select 'all null', count(*), sum(p.v + b.v) from probe p join build_null b on p.n = b.n
+union all
+select 'all null right', count(*), sum(coalesce(p.v, 0) + b.v) from probe p right join build_null b on p.n = b.n
+----
+all null 0 NULL
+all null right 100 4950
+
+# Scans that fill the column array cache keep f and fn as a frame of reference, and w as a
+# dictionary.
+query TII rowsort
+select 'for', count(*), sum(p.v + b.v) from probe_encoded p join build_encoded b on p.f = b.f
+union all
+select 'nullable for', count(*), sum(p.v + b.v) from probe_encoded p join build_encoded b on p.fn = b.f
+union all
+select 'dict', count(*), sum(p.v + b.v) from probe_encoded p join build_wide b on p.w = b.w
+----
+dict 6250 312468750
+for 3800 183410800
+nullable for 3230 163024180
+
+# 200000 keys over a span of 38.4 million values, in 1 of every 6 groups of 32 values: the
+# bitmap is over 4 MiB and sparse enough for its compact form.
+query TII rowsort
+select 'wide span', count(*), sum(p.v + b.v) from probe_span p
+join (select (number * 192)::bigint as k, number::int as v from numbers(200000)) b on p.k = b.k
+----
+wide span 1048 210124524
+
+# The same joins without runtime filters.
+statement ok
+set enable_join_runtime_filter = 0
+
+query TII rowsort
+select 'negative', count(*), sum(p.v + b.v) from probe p join build b on p.k = b.k
+union all
+select 'nullable', count(*), sum(p.v + b.v) from probe p join build b on p.n = b.n
+union all
+select 'nullable semi', count(*), sum(p.v) from probe p where exists (select 1 from build b where p.n = b.n)
+union all
+select 'nullable right', count(*), sum(coalesce(p.v, 0) + b.v) from probe p right join build b on p.n = b.n
+union all
+select 'date', count(*), sum(p.v + b.v) from probe p join build b on p.d = b.d
+----
+date 2343 115940247
+negative 667 33616800
+nullable 5280 266420220
+nullable right 5664 266635590
+nullable semi 5280 263984490
+
+query TII rowsort
+select 'all null', count(*), sum(p.v + b.v) from probe p join build_null b on p.n = b.n
+union all
+select 'all null right', count(*), sum(coalesce(p.v, 0) + b.v) from probe p right join build_null b on p.n = b.n
+----
+all null 0 NULL
+all null right 100 4950
+
+query TII rowsort
+select 'for', count(*), sum(p.v + b.v) from probe_encoded p join build_encoded b on p.f = b.f
+union all
+select 'nullable for', count(*), sum(p.v + b.v) from probe_encoded p join build_encoded b on p.fn = b.f
+union all
+select 'dict', count(*), sum(p.v + b.v) from probe_encoded p join build_wide b on p.w = b.w
+----
+dict 6250 312468750
+for 3800 183410800
+nullable for 3230 163024180
+
+query TII rowsort
+select 'wide span', count(*), sum(p.v + b.v) from probe_span p
+join (select (number * 192)::bigint as k, number::int as v from numbers(200000)) b on p.k = b.k
+----
+wide span 1048 210124524
+
+statement ok
+unset enable_join_runtime_filter
+
+statement ok
+unset enable_encoded_columns
+
+statement ok
+unset join_runtime_filter_selectivity_threshold
+
+statement ok
+unset min_max_runtime_filter_threshold
+
+statement ok
+unset inlist_runtime_filter_threshold
+
+statement ok
+unset disable_join_reorder
+
+statement ok
+drop database test_bitmap_runtime_filter

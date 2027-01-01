@@ -118,10 +118,11 @@ impl RuntimeFiltersDesc {
                     &join_desc.is_null_equal,
                 )?;
                 let key_kind = IntKeyKind::from_data_type(join_desc.build_keys[0].data_type())?;
+                let hybrid = Arc::downgrade(&level_states.hybrid);
                 Some(Arc::new(BitmapBuildCollector::new(
                     filter_index,
                     key_kind,
-                    Arc::downgrade(&level_states.hybrid),
+                    move || hybrid.upgrade().is_none_or(|h| h.check_spilled()),
                 )))
             })
             .flatten();
@@ -225,6 +226,13 @@ impl RuntimeFiltersDesc {
             )
     }
 
+    /// Frees the build keys retained for the exact bitmap once it is known not to be built.
+    pub fn release_bitmap_columns(&self) {
+        if let Some(collector) = &self.bitmap_collector {
+            collector.clear_columns();
+        }
+    }
+
     pub fn should_defer_globalization_for_exact(&self) -> bool {
         let jd = &self.join_desc;
         let build_rows = self.build_rows.load(Ordering::Acquire);
@@ -232,9 +240,6 @@ impl RuntimeFiltersDesc {
             // Exact integer bitmap builds immediately in `globalization(false)` without waiting
             // for `Stage::BuildFinal`, allowing probe scans to overlap with hash table build.
             return false;
-        }
-        if let Some(collector) = &self.bitmap_collector {
-            collector.clear_columns();
         }
         self.bloom_threshold > 0
             && self.broadcast_id.is_none()
@@ -301,9 +306,7 @@ impl RuntimeFiltersDesc {
                 &basic,
             )
         } else {
-            if let Some(collector) = &self.bitmap_collector {
-                collector.clear_columns();
-            }
+            self.release_bitmap_columns();
             Default::default()
         };
         let runtime_filter_descs = self.filters_desc.iter().map(|r| (r.id, r)).collect();

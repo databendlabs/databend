@@ -299,6 +299,17 @@ mod tests {
         ]);
         assert_eq!(bits(&f, &[p], 4), vec![true, false, false, true]);
 
+        // Scans pass the probe keys still encoded, with the validity outside the encoding.
+        let p = Int64Type::from_data(vec![20, 20, 21, 9990]);
+        let for_col = EncodedColumn::For(ForColumn::try_encode(&p).unwrap());
+        let dict_col = EncodedColumn::Dict(DictColumn::try_encode(&p, 3).unwrap());
+        for encoded in [for_col, dict_col] {
+            let p = Column::Encoded(Box::new(encoded));
+            assert_eq!(bits(&f, &[p.clone()], 4), vec![true, true, false, true]);
+            let p = nc(p, &[true, false, true, true]);
+            assert_eq!(bits(&f, &[p], 4), vec![true, false, false, true]);
+        }
+
         let mut a = vec![];
         let t = SerializerHashJoinHashTable::<false>::new(
             BinaryHashJoinHashMap::with_build_row_num(3),

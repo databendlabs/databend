@@ -244,6 +244,9 @@ impl Processor for TransformHashJoin {
 
                 if self.rf_desc.should_defer_globalization_for_exact() {
                     self.deferred_rf_globalization = true;
+                    if wait_res.is_leader() {
+                        self.rf_desc.release_bitmap_columns();
+                    }
                 } else {
                     if wait_res.is_leader() {
                         info!("HashJoin build stage finished");
