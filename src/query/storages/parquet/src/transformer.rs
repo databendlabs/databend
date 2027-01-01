@@ -489,6 +489,8 @@ fn align_field(
 
 /// Converts an Arrow `Timestamp(*, tz)` array into a zero-copy or scaled `Int64Array` of signed
 /// 64-bit epoch nanoseconds for lossless Iceberg v3 compaction rewrites and equality-delete keys.
+/// Fails closed on overflow (`safe: false`) rather than silently turning out-of-range values into
+/// `NULL`.
 pub(crate) fn timestamp_array_to_nanos_i64(array: &dyn arrow_array::Array) -> Result<ArrayRef> {
     if let Some(ns) = array
         .as_any()
@@ -499,9 +501,14 @@ pub(crate) fn timestamp_array_to_nanos_i64(array: &dyn arrow_array::Array) -> Re
             ns.nulls().cloned(),
         )));
     }
-    let as_ns = cast(
+    let strict_opts = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let as_ns = arrow_cast::cast_with_options(
         array,
         &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+        &strict_opts,
     )?;
     let ns = as_ns
         .as_any()
@@ -1402,5 +1409,22 @@ mod tests {
         let id_out = id_plan.transform_record_batch(&batch).unwrap();
         assert_eq!(int64(&id_out, 0, 0), 1_700_000_000_123_456_000);
         assert_eq!(int64(&id_out, 1, 0), 1_700_000_000_123_456_789);
+
+        // Representable nanosecond boundaries, genuine NULLs, and timezone-bearing microsecond
+        // arrays convert losslessly, while positive/negative i64 nanosecond overflow fails closed.
+        let max_us = i64::MAX / 1_000;
+        let min_us = i64::MIN / 1_000;
+        let tz_arr = TimestampMicrosecondArray::from(vec![Some(max_us), None, Some(min_us)])
+            .with_timezone("UTC");
+        let converted = timestamp_array_to_nanos_i64(&tz_arr).unwrap();
+        let converted_i64 = converted.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(converted_i64.value(0), max_us * 1_000);
+        assert!(converted_i64.is_null(1));
+        assert_eq!(converted_i64.value(2), min_us * 1_000);
+
+        let pos_overflow = TimestampMicrosecondArray::from(vec![Some(max_us + 1)]);
+        assert!(timestamp_array_to_nanos_i64(&pos_overflow).is_err());
+        let neg_overflow = TimestampMicrosecondArray::from(vec![Some(min_us - 1)]);
+        assert!(timestamp_array_to_nanos_i64(&neg_overflow).is_err());
     }
 }
