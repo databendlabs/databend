@@ -194,57 +194,32 @@ if filter.depends_on_other_rows() {
 class BuildTierTests(unittest.TestCase):
     WRAPPER = """
 const CORE_EXACT_OR_PREFIX: &[&str] = &["databend_core"];
-const HOT_NATIVE_EXACT_OR_PREFIX: &[&str] = &["codec"];
-const CONTROL_PLANE: &[&str] = &["databend_control"];
+const HOT_NATIVE_EXACT_OR_PREFIX: &[&str] = &["codec", "lexical_"];
 """
+    METADATA = {
+        "packages": [
+            {"id": "databend-core", "targets": [{"name": "databend-core", "kind": ["lib"]}]},
+            {"id": "codec", "targets": [{"name": "codec-sys", "kind": ["rlib"]}]},
+            {"id": "lexical", "targets": [{"name": "lexical-core", "kind": ["lib"]}]},
+            {"id": "removed", "targets": [{"name": "removed", "kind": ["proc-macro"]}]},
+        ]
+    }
 
-    @staticmethod
-    def metadata(dependencies: list[str]) -> dict:
-        names = ["databend-core", "databend-control", "codec", "kernel"]
-        deps = [{"pkg": d, "dep_kinds": [{"kind": None}]} for d in dependencies]
-        return {
-            "packages": [
-                {"id": n, "targets": [{"name": n, "kind": ["lib"]}]} for n in names
-            ],
-            "workspace_members": ["databend-core", "databend-control"],
-            "resolve": {
-                "nodes": [
-                    {"id": n, "deps": deps if n == "databend-core" else []}
-                    for n in names
-                ]
-            },
-        }
-
-    def test_listed_dependencies_pass(self):
-        self.assertEqual(
-            BUILD_TIERS.check(self.WRAPPER, self.metadata(["codec"]), set()), []
-        )
-        self.assertEqual(
-            BUILD_TIERS.check(self.WRAPPER, self.metadata(["kernel"]), {"kernel"}), []
-        )
-
-    def test_unlisted_dependency_fails(self):
-        errors = BUILD_TIERS.check(self.WRAPPER, self.metadata(["kernel"]), set())
-        self.assertEqual(len(errors), 1)
-        self.assertIn("`kernel`, a dependency of `databend_core`", errors[0])
+    def test_entries_matching_a_crate_pass(self):
+        self.assertEqual(BUILD_TIERS.check(self.WRAPPER, self.METADATA), [])
 
     def test_stale_entries_fail(self):
         wrapper = self.WRAPPER.replace('"codec"', '"codec", "removed"')
-        errors = BUILD_TIERS.check(wrapper, self.metadata(["codec"]), {"kernel"})
-        self.assertEqual(len(errors), 2)
-        self.assertIn("`removed` matches no crate", errors[0])
-        self.assertIn("remove `kernel`", errors[1])
-
-    def test_control_plane_entries_match_as_in_the_wrapper(self):
-        # Only an entry ending in `_` is a prefix.
-        for entry, stale in [
-            ("databend_contr", True),
-            ("databend_", False),
-            ("databend_control", False),
-        ]:
-            wrapper = self.WRAPPER.replace('"databend_control"', f'"{entry}"')
-            errors = BUILD_TIERS.check(wrapper, self.metadata(["codec"]), set())
-            self.assertEqual(len(errors), 1 if stale else 0, entry)
+        wrapper = wrapper.replace('"databend_core"', '"databend_core", "core"')
+        self.assertEqual(
+            BUILD_TIERS.check(wrapper, self.METADATA),
+            [
+                f"{BUILD_TIERS.WRAPPER}: `core` in CORE_EXACT_OR_PREFIX matches no crate, "
+                "remove or rename it",
+                f"{BUILD_TIERS.WRAPPER}: `removed` in HOT_NATIVE_EXACT_OR_PREFIX matches no "
+                "crate, remove or rename it",
+            ],
+        )
 
 
 if __name__ == "__main__":
