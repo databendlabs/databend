@@ -1,0 +1,183 @@
+# Joins with at least 262144 build rows, which build the hash table partition by partition.
+statement ok
+set disable_join_reorder = 1;
+
+# Keys 0 to 159999 with up to two rows each, 1/16 of the rows have a NULL key.
+statement ok
+create or replace table large_build as
+select
+    number as v,
+    if(number % 16 = 0, null, number div 2)::bigint null as k,
+    ((number div 2) % 7)::bigint as k_big,
+    ((number div 2) % 1000)::int as k_int,
+    if(number % 16 = 0, null, concat('key_', to_string(number div 2))) as k_str
+from numbers(320000);
+
+# Keys from 160000 on match nothing, 1/10 of the rows have a NULL key.
+statement ok
+create or replace table large_probe as
+select
+    number as v,
+    if(number % 10 = 0, null, number * 125)::bigint null as k,
+    ((number * 125) % 7)::bigint as k_big,
+    ((number * 125) % 1000)::int as k_int,
+    if(number % 10 = 0, null, concat('key_', to_string(number * 125))) as k_str
+from numbers(2000);
+
+# Rows 1-8: inner, left, right, full, left semi, left anti, right semi, right anti.
+# BIGINT key
+query IIII
+select 1 as id, count(*), sum(p.v), sum(b.v) from large_probe p inner join large_build b on p.k = b.k
+union all select 2 as id, count(*), sum(p.v), sum(b.v) from large_probe p left join large_build b on p.k = b.k
+union all select 3 as id, count(*), sum(p.v), sum(b.v) from large_probe p right join large_build b on p.k = b.k
+union all select 4 as id, count(*), sum(p.v), sum(b.v) from large_probe p full join large_build b on p.k = b.k
+union all select 5, count(*), sum(p.v), null from large_probe p left semi join large_build b on p.k = b.k
+union all select 6, count(*), sum(p.v), null from large_probe p left anti join large_build b on p.k = b.k
+union all select 7, count(*), null, sum(b.v) from large_probe p right semi join large_build b on p.k = b.k
+union all select 8, count(*), null, sum(b.v) from large_probe p right anti join large_build b on p.k = b.k
+order by id;
+----
+1 2176 1392640 348161152
+2 3024 2654360 348161152
+3 320000 1392640 51199840000
+4 320848 2654360 51199840000
+5 1152 737280 NULL
+6 848 1261720 NULL
+7 2176 NULL 348161152
+8 317824 NULL 50851678848
+
+# (BIGINT, BIGINT) key
+query IIII
+select 1 as id, count(*), sum(p.v), sum(b.v) from large_probe p inner join large_build b on p.k = b.k and p.k_big = b.k_big
+union all select 2 as id, count(*), sum(p.v), sum(b.v) from large_probe p left join large_build b on p.k = b.k and p.k_big = b.k_big
+union all select 3 as id, count(*), sum(p.v), sum(b.v) from large_probe p right join large_build b on p.k = b.k and p.k_big = b.k_big
+union all select 4 as id, count(*), sum(p.v), sum(b.v) from large_probe p full join large_build b on p.k = b.k and p.k_big = b.k_big
+union all select 5, count(*), sum(p.v), null from large_probe p left semi join large_build b on p.k = b.k and p.k_big = b.k_big
+union all select 6, count(*), sum(p.v), null from large_probe p left anti join large_build b on p.k = b.k and p.k_big = b.k_big
+union all select 7, count(*), null, sum(b.v) from large_probe p right semi join large_build b on p.k = b.k and p.k_big = b.k_big
+union all select 8, count(*), null, sum(b.v) from large_probe p right anti join large_build b on p.k = b.k and p.k_big = b.k_big
+order by id;
+----
+1 2176 1392640 348161152
+2 3024 2654360 348161152
+3 320000 1392640 51199840000
+4 320848 2654360 51199840000
+5 1152 737280 NULL
+6 848 1261720 NULL
+7 2176 NULL 348161152
+8 317824 NULL 50851678848
+
+# (INT, BIGINT) key
+query IIII
+select 1 as id, count(*), sum(p.v), sum(b.v) from large_probe p inner join large_build b on p.k_int = b.k_int and p.k = b.k
+union all select 2 as id, count(*), sum(p.v), sum(b.v) from large_probe p left join large_build b on p.k_int = b.k_int and p.k = b.k
+union all select 3 as id, count(*), sum(p.v), sum(b.v) from large_probe p right join large_build b on p.k_int = b.k_int and p.k = b.k
+union all select 4 as id, count(*), sum(p.v), sum(b.v) from large_probe p full join large_build b on p.k_int = b.k_int and p.k = b.k
+union all select 5, count(*), sum(p.v), null from large_probe p left semi join large_build b on p.k_int = b.k_int and p.k = b.k
+union all select 6, count(*), sum(p.v), null from large_probe p left anti join large_build b on p.k_int = b.k_int and p.k = b.k
+union all select 7, count(*), null, sum(b.v) from large_probe p right semi join large_build b on p.k_int = b.k_int and p.k = b.k
+union all select 8, count(*), null, sum(b.v) from large_probe p right anti join large_build b on p.k_int = b.k_int and p.k = b.k
+order by id;
+----
+1 2176 1392640 348161152
+2 3024 2654360 348161152
+3 320000 1392640 51199840000
+4 320848 2654360 51199840000
+5 1152 737280 NULL
+6 848 1261720 NULL
+7 2176 NULL 348161152
+8 317824 NULL 50851678848
+
+# String key
+query IIII
+select 1 as id, count(*), sum(p.v), sum(b.v) from large_probe p inner join large_build b on p.k_str = b.k_str
+union all select 2 as id, count(*), sum(p.v), sum(b.v) from large_probe p left join large_build b on p.k_str = b.k_str
+union all select 3 as id, count(*), sum(p.v), sum(b.v) from large_probe p right join large_build b on p.k_str = b.k_str
+union all select 4 as id, count(*), sum(p.v), sum(b.v) from large_probe p full join large_build b on p.k_str = b.k_str
+union all select 5, count(*), sum(p.v), null from large_probe p left semi join large_build b on p.k_str = b.k_str
+union all select 6, count(*), sum(p.v), null from large_probe p left anti join large_build b on p.k_str = b.k_str
+union all select 7, count(*), null, sum(b.v) from large_probe p right semi join large_build b on p.k_str = b.k_str
+union all select 8, count(*), null, sum(b.v) from large_probe p right anti join large_build b on p.k_str = b.k_str
+order by id;
+----
+1 2176 1392640 348161152
+2 3024 2654360 348161152
+3 320000 1392640 51199840000
+4 320848 2654360 51199840000
+5 1152 737280 NULL
+6 848 1261720 NULL
+7 2176 NULL 348161152
+8 317824 NULL 50851678848
+
+# Spill. Key 7 keeps 300000 rows in one restored partition, so that partition is built like the
+# tables above and the next ones reuse its state.
+statement ok
+set force_join_data_spill = 1;
+
+statement ok
+create or replace table skewed_build as
+select number as v, if(number < 300000, 7, number)::bigint as k from numbers(320000);
+
+statement ok
+create or replace table skewed_probe as
+select number as v, if(number = 0, null, number * 7)::bigint null as k from numbers(50000);
+
+# Skewed BIGINT key
+query IIII
+select 1 as id, count(*), sum(p.v), sum(b.v) from skewed_probe p inner join skewed_build b on p.k = b.k
+union all select 2 as id, count(*), sum(p.v), sum(b.v) from skewed_probe p left join skewed_build b on p.k = b.k
+union all select 3 as id, count(*), sum(p.v), sum(b.v) from skewed_probe p right join skewed_build b on p.k = b.k
+union all select 4 as id, count(*), sum(p.v), sum(b.v) from skewed_probe p full join skewed_build b on p.k = b.k
+union all select 5, count(*), sum(p.v), null from skewed_probe p left semi join skewed_build b on p.k = b.k
+union all select 6, count(*), sum(p.v), null from skewed_probe p left anti join skewed_build b on p.k = b.k
+union all select 7, count(*), null, sum(b.v) from skewed_probe p right semi join skewed_build b on p.k = b.k
+union all select 8, count(*), null, sum(b.v) from skewed_probe p right anti join skewed_build b on p.k = b.k
+order by id;
+----
+1 302857 126825102 45885525714
+2 349999 1250274999 45885525714
+3 320000 126825102 51199840000
+4 367142 1250274999 51199840000
+5 2858 126525103 NULL
+6 47142 1123449897 NULL
+7 302857 NULL 45885525714
+8 17143 NULL 5314314286
+
+# String key
+query IIII
+select 1 as id, count(*), sum(p.v), sum(b.v) from large_probe p inner join large_build b on p.k_str = b.k_str
+union all select 2 as id, count(*), sum(p.v), sum(b.v) from large_probe p left join large_build b on p.k_str = b.k_str
+union all select 3 as id, count(*), sum(p.v), sum(b.v) from large_probe p right join large_build b on p.k_str = b.k_str
+union all select 4 as id, count(*), sum(p.v), sum(b.v) from large_probe p full join large_build b on p.k_str = b.k_str
+union all select 5, count(*), sum(p.v), null from large_probe p left semi join large_build b on p.k_str = b.k_str
+union all select 6, count(*), sum(p.v), null from large_probe p left anti join large_build b on p.k_str = b.k_str
+union all select 7, count(*), null, sum(b.v) from large_probe p right semi join large_build b on p.k_str = b.k_str
+union all select 8, count(*), null, sum(b.v) from large_probe p right anti join large_build b on p.k_str = b.k_str
+order by id;
+----
+1 2176 1392640 348161152
+2 3024 2654360 348161152
+3 320000 1392640 51199840000
+4 320848 2654360 51199840000
+5 1152 737280 NULL
+6 848 1261720 NULL
+7 2176 NULL 348161152
+8 317824 NULL 50851678848
+
+statement ok
+unset force_join_data_spill;
+
+statement ok
+unset disable_join_reorder;
+
+statement ok
+drop table large_build;
+
+statement ok
+drop table large_probe;
+
+statement ok
+drop table skewed_build;
+
+statement ok
+drop table skewed_probe;

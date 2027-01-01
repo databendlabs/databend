@@ -31,33 +31,37 @@ use crate::pipelines::processors::transforms::hash_join::hashtable::ProbeData;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::EmptyProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
-use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::hashtable::probe_stream::ProbeKeys;
+use crate::pipelines::processors::transforms::hash_join::hashtable::probe_stream::create_probe_stream;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashMap;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtableLike;
-use crate::pipelines::processors::transforms::hash_join_table::PREFETCH_DISTANCE;
 use crate::pipelines::processors::transforms::hash_join_table::RawEntry;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 use crate::pipelines::processors::transforms::hash_join_table::StagedChunk;
-use crate::pipelines::processors::transforms::hash_join_table::prefetch_entry;
-use crate::pipelines::processors::transforms::hash_join_table::prefetch_entry_non_null;
 use crate::pipelines::processors::transforms::hash_join_table::should_prefetch;
 
 /// Statically dispatched key source for fixed-width join keys, eliminating `Box<dyn KeyAccessor>`
 /// virtual calls on every probe row and avoiding `Vec<u128>`/`Vec<u64>` materialization for
 /// common 2-column integer composite keys.
-trait FixedKeySource<Key: Copy>: Send + Sync {
+trait FixedKeySource: Send + Sync {
+    type Key: FixedKey + HashtableKeyable;
+
     fn len(&self) -> usize;
 
     /// # Safety
     /// `index` must be `< self.len()`.
-    unsafe fn key_unchecked(&self, index: usize) -> Key;
+    unsafe fn key_unchecked(&self, index: usize) -> Self::Key;
 
     /// Compute hashes for all keys in `0..self.len()` into `hashes`.
-    fn fill_hashes(&self, hashes: &mut Vec<u64>)
-    where Key: FastHash;
+    fn fill_hashes(&self, hashes: &mut Vec<u64>) {
+        // SAFETY: `i < self.len()`.
+        hashes.extend((0..self.len()).map(|i| unsafe { self.key_unchecked(i) }.fast_hash()));
+    }
 }
 
-impl<Key: Copy + Send + Sync> FixedKeySource<Key> for Buffer<Key> {
+impl<Key: FixedKey + HashtableKeyable> FixedKeySource for Buffer<Key> {
+    type Key = Key;
+
     #[inline(always)]
     fn len(&self) -> usize {
         Buffer::len(self)
@@ -67,10 +71,30 @@ impl<Key: Copy + Send + Sync> FixedKeySource<Key> for Buffer<Key> {
     unsafe fn key_unchecked(&self, index: usize) -> Key {
         unsafe { *self.get_unchecked(index) }
     }
+}
 
-    fn fill_hashes(&self, hashes: &mut Vec<u64>)
-    where Key: FastHash {
-        hashes.extend(self.iter().map(|key| key.fast_hash()));
+/// Probe keys compared by value with the key stored in each `RawEntry`.
+struct FixedProbeKeys<S>(S);
+
+impl<S: FixedKeySource> ProbeKeys for FixedProbeKeys<S> {
+    type Entry = RawEntry<S::Key>;
+    type Key<'k>
+        = S::Key
+    where S: 'k;
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    unsafe fn key_unchecked(&self, row: usize) -> S::Key {
+        unsafe { self.0.key_unchecked(row) }
+    }
+
+    #[inline(always)]
+    unsafe fn matches(key: &S::Key, entry: &RawEntry<S::Key>) -> bool {
+        *key == entry.key
     }
 }
 
@@ -81,7 +105,9 @@ pub(crate) struct PairU32U32 {
     c1: Buffer<u32>,
 }
 
-impl FixedKeySource<u64> for PairU32U32 {
+impl FixedKeySource for PairU32U32 {
+    type Key = u64;
+
     #[inline(always)]
     fn len(&self) -> usize {
         self.c0.len()
@@ -93,24 +119,6 @@ impl FixedKeySource<u64> for PairU32U32 {
             (*self.c0.get_unchecked(index) as u64) | ((*self.c1.get_unchecked(index) as u64) << 32)
         }
     }
-
-    fn fill_hashes(&self, hashes: &mut Vec<u64>) {
-        let len = self.c0.len();
-        let c0 = self.c0.as_slice();
-        let c1 = self.c1.as_slice();
-        hashes.reserve(len);
-        let base = hashes.len();
-        let out = hashes.as_mut_ptr();
-        for i in 0..len {
-            // SAFETY: `i < len == c0.len() == c1.len()`, and `hashes` reserved `len` slots.
-            unsafe {
-                let k = (*c0.get_unchecked(i) as u64) | ((*c1.get_unchecked(i) as u64) << 32);
-                out.add(base + i).write(k.fast_hash());
-            }
-        }
-        // SAFETY: `len` hashes were initialized above.
-        unsafe { hashes.set_len(base + len) };
-    }
 }
 
 /// 2-column 8-byte integer/timestamp composite key packed identically to `HashMethodFixedKeys<u128>`:
@@ -120,7 +128,9 @@ pub(crate) struct PairU64U64 {
     c1: Buffer<u64>,
 }
 
-impl FixedKeySource<u128> for PairU64U64 {
+impl FixedKeySource for PairU64U64 {
+    type Key = u128;
+
     #[inline(always)]
     fn len(&self) -> usize {
         self.c0.len()
@@ -133,24 +143,6 @@ impl FixedKeySource<u128> for PairU64U64 {
                 | ((*self.c1.get_unchecked(index) as u128) << 64)
         }
     }
-
-    fn fill_hashes(&self, hashes: &mut Vec<u64>) {
-        let len = self.c0.len();
-        let c0 = self.c0.as_slice();
-        let c1 = self.c1.as_slice();
-        hashes.reserve(len);
-        let base = hashes.len();
-        let out = hashes.as_mut_ptr();
-        for i in 0..len {
-            // SAFETY: `i < len == c0.len() == c1.len()`, and `hashes` reserved `len` slots.
-            unsafe {
-                let k = (*c0.get_unchecked(i) as u128) | ((*c1.get_unchecked(i) as u128) << 64);
-                out.add(base + i).write(k.fast_hash());
-            }
-        }
-        // SAFETY: `len` hashes were initialized above.
-        unsafe { hashes.set_len(base + len) };
-    }
 }
 
 /// 2-column mixed (4-byte, 8-byte) composite key packed identically to `HashMethodFixedKeys<u128>`:
@@ -161,7 +153,9 @@ pub(crate) struct PairU32U64 {
     c8: Buffer<u64>,
 }
 
-impl FixedKeySource<u128> for PairU32U64 {
+impl FixedKeySource for PairU32U64 {
+    type Key = u128;
+
     #[inline(always)]
     fn len(&self) -> usize {
         self.c4.len()
@@ -173,24 +167,6 @@ impl FixedKeySource<u128> for PairU32U64 {
             (*self.c4.get_unchecked(index) as u128)
                 | ((*self.c8.get_unchecked(index) as u128) << 32)
         }
-    }
-
-    fn fill_hashes(&self, hashes: &mut Vec<u64>) {
-        let len = self.c4.len();
-        let c4 = self.c4.as_slice();
-        let c8 = self.c8.as_slice();
-        hashes.reserve(len);
-        let base = hashes.len();
-        let out = hashes.as_mut_ptr();
-        for i in 0..len {
-            // SAFETY: `i < len == c4.len() == c8.len()`, and `hashes` reserved `len` slots.
-            unsafe {
-                let k = (*c4.get_unchecked(i) as u128) | ((*c8.get_unchecked(i) as u128) << 32);
-                out.add(base + i).write(k.fast_hash());
-            }
-        }
-        // SAFETY: `len` hashes were initialized above.
-        unsafe { hashes.set_len(base + len) };
     }
 }
 
@@ -342,7 +318,12 @@ impl FastFixedKey for u64 {
         let ResolvedFixedKeys::PairU32U32(pair) = resolved else {
             unreachable!()
         };
-        create_probe_stream::<u64, _, MATCHED, MATCH_FIRST>(pointers, pair, prefetch, selections)
+        create_probe_stream::<_, MATCHED, MATCH_FIRST>(
+            pointers,
+            FixedProbeKeys(pair),
+            prefetch,
+            selections,
+        )
     }
 }
 
@@ -435,16 +416,18 @@ impl FastFixedKey for u128 {
         selections: Option<(&'a [u32], &'a [u32])>,
     ) -> Box<dyn ProbeStream + 'a> {
         match resolved {
-            ResolvedFixedKeys::PairU64U64(pair) => {
-                create_probe_stream::<u128, _, MATCHED, MATCH_FIRST>(
-                    pointers, pair, prefetch, selections,
-                )
-            }
-            ResolvedFixedKeys::PairU32U64(pair) => {
-                create_probe_stream::<u128, _, MATCHED, MATCH_FIRST>(
-                    pointers, pair, prefetch, selections,
-                )
-            }
+            ResolvedFixedKeys::PairU64U64(pair) => create_probe_stream::<_, MATCHED, MATCH_FIRST>(
+                pointers,
+                FixedProbeKeys(pair),
+                prefetch,
+                selections,
+            ),
+            ResolvedFixedKeys::PairU32U64(pair) => create_probe_stream::<_, MATCHED, MATCH_FIRST>(
+                pointers,
+                FixedProbeKeys(pair),
+                prefetch,
+                selections,
+            ),
             _ => unreachable!(),
         }
     }
@@ -457,7 +440,7 @@ fn insert_source_direct<T, S, const UNIQUE: bool>(
     arena: &mut Vec<u8>,
 ) where
     T: HashtableKeyable + FixedKey,
-    S: FixedKeySource<T>,
+    S: FixedKeySource<Key = T>,
 {
     let num_rows = source.len();
     if num_rows == 0 {
@@ -501,7 +484,7 @@ fn stage_source_chunk<T, S, const UNIQUE: bool>(
 ) -> Option<StagedChunk>
 where
     T: HashtableKeyable + FixedKey,
-    S: FixedKeySource<T>,
+    S: FixedKeySource<Key = T>,
 {
     let num_rows = source.len();
     if num_rows == 0 {
@@ -537,28 +520,6 @@ where
 
     // SAFETY: `base_ptr` holds `num_rows` initialized `RawEntry<T>`s with `next == 0`.
     Some(unsafe { table.scatter_chunk(base_ptr, hashes_buf) })
-}
-
-fn create_probe_stream<'a, Key, S, const MATCHED: bool, const MATCH_FIRST: bool>(
-    pointers: &'a [u64],
-    keys: S,
-    prefetch: bool,
-    selections: Option<(&'a [u32], &'a [u32])>,
-) -> Box<dyn ProbeStream + 'a>
-where
-    Key: FixedKey + HashtableKeyable,
-    S: FixedKeySource<Key> + 'a,
-{
-    match selections {
-        Some((matched, unmatched)) => {
-            EarlyFilteringProbeStream::<'a, Key, S, MATCHED, MATCH_FIRST>::create(
-                pointers, keys, prefetch, matched, unmatched,
-            )
-        }
-        None => FixedKeyProbeStream::<'a, Key, S, MATCHED, MATCH_FIRST>::create(
-            pointers, keys, prefetch,
-        ),
-    }
 }
 
 impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTable<T, UNIQUE> {
@@ -680,8 +641,11 @@ impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTab
                 let pointers = ctx.hashes.as_slice();
                 match resolved {
                     ResolvedFixedKeys::Buffer(buffer) => {
-                        Ok(create_probe_stream::<T, _, true, UNIQUE>(
-                            pointers, buffer, prefetch, selections,
+                        Ok(create_probe_stream::<_, true, UNIQUE>(
+                            pointers,
+                            FixedProbeKeys(buffer),
+                            prefetch,
+                            selections,
                         ))
                     }
                     other => Ok(T::create_pair_stream::<true, UNIQUE>(
@@ -739,8 +703,11 @@ impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTab
                 let pointers = ctx.hashes.as_slice();
                 match resolved {
                     ResolvedFixedKeys::Buffer(buffer) => {
-                        Ok(create_probe_stream::<T, _, false, UNIQUE>(
-                            pointers, buffer, prefetch, selections,
+                        Ok(create_probe_stream::<_, false, UNIQUE>(
+                            pointers,
+                            FixedProbeKeys(buffer),
+                            prefetch,
+                            selections,
                         ))
                     }
                     other => Ok(T::create_pair_stream::<false, UNIQUE>(
@@ -749,485 +716,6 @@ impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTab
                 }
             }
         }
-    }
-}
-
-struct FixedKeyProbeStream<
-    'a,
-    Key: FixedKey + HashtableKeyable,
-    S: FixedKeySource<Key>,
-    const MATCHED: bool,
-    const MATCH_FIRST: bool,
-> {
-    key_idx: usize,
-    pointers: &'a [u64],
-    prefetch: bool,
-    probe_entry_ptr: u64,
-    keys: S,
-    matched_num_rows: usize,
-    _marker: std::marker::PhantomData<Key>,
-}
-
-impl<
-    'a,
-    Key: FixedKey + HashtableKeyable,
-    S: FixedKeySource<Key> + 'a,
-    const MATCHED: bool,
-    const MATCH_FIRST: bool,
-> FixedKeyProbeStream<'a, Key, S, MATCHED, MATCH_FIRST>
-{
-    fn create(pointers: &'a [u64], keys: S, prefetch: bool) -> Box<dyn ProbeStream + 'a> {
-        Box::new(FixedKeyProbeStream::<Key, S, MATCHED, MATCH_FIRST> {
-            keys,
-            pointers,
-            prefetch,
-            key_idx: 0,
-            probe_entry_ptr: 0,
-            matched_num_rows: 0,
-            _marker: std::marker::PhantomData,
-        })
-    }
-
-    fn resume_chain(&mut self, res: &mut ProbedRows, max_rows: usize) -> bool {
-        let key = unsafe { self.keys.key_unchecked(self.key_idx) };
-        let mut entry_ptr = self.probe_entry_ptr;
-        while entry_ptr != 0 {
-            let raw_entry = unsafe { &*(entry_ptr as *const RawEntry<Key>) };
-            let next_ptr = raw_entry.next;
-            if key == raw_entry.key {
-                res.matched_probe.push(self.key_idx as u64);
-                res.matched_build.push(raw_entry.row_ptr);
-                self.matched_num_rows += 1;
-
-                if MATCH_FIRST {
-                    self.probe_entry_ptr = 0;
-                    self.key_idx += 1;
-                    self.matched_num_rows = 0;
-                    return res.matched_probe.len() == max_rows;
-                }
-
-                if res.matched_probe.len() == max_rows {
-                    self.probe_entry_ptr = next_ptr;
-                    if self.probe_entry_ptr == 0 {
-                        self.key_idx += 1;
-                        self.matched_num_rows = 0;
-                    }
-                    return true;
-                }
-            }
-            entry_ptr = next_ptr;
-        }
-
-        if !MATCHED && self.matched_num_rows == 0 {
-            res.unmatched.push(self.key_idx as u64);
-        }
-        self.probe_entry_ptr = 0;
-        self.key_idx += 1;
-        self.matched_num_rows = 0;
-        false
-    }
-
-    fn advance_fresh<const PREFETCH: bool>(&mut self, res: &mut ProbedRows, max_rows: usize) {
-        let len = self.keys.len();
-        debug_assert_eq!(len, self.pointers.len());
-        let mut key_idx = self.key_idx;
-        let mut matched_len = res.matched_probe.len();
-        let mut unmatched_len = res.unmatched.len();
-
-        if key_idx >= len || matched_len == max_rows || (!MATCHED && unmatched_len >= max_rows) {
-            return;
-        }
-
-        let pointers = self.pointers;
-        if PREFETCH {
-            let prime_end = (key_idx + PREFETCH_DISTANCE).min(len);
-            for i in key_idx..prime_end {
-                // SAFETY: `i < len == pointers.len()`.
-                prefetch_entry(unsafe { *pointers.get_unchecked(i) });
-            }
-        }
-
-        let matched_probe_ptr = res.matched_probe.as_mut_ptr();
-        let matched_build_ptr = res.matched_build.as_mut_ptr();
-        let unmatched_ptr = res.unmatched.as_mut_ptr();
-
-        while key_idx < len && matched_len < max_rows && (MATCHED || unmatched_len < max_rows) {
-            if PREFETCH && key_idx + PREFETCH_DISTANCE < len {
-                // SAFETY: `key_idx + PREFETCH_DISTANCE < len == pointers.len()`.
-                prefetch_entry(unsafe { *pointers.get_unchecked(key_idx + PREFETCH_DISTANCE) });
-            }
-
-            // SAFETY: `key_idx < len == pointers.len()`.
-            let mut entry_ptr = unsafe { *pointers.get_unchecked(key_idx) };
-            if entry_ptr == 0 {
-                if !MATCHED {
-                    // SAFETY: `unmatched_len < max_rows <= res.unmatched.capacity()`.
-                    unsafe { *unmatched_ptr.add(unmatched_len) = key_idx as u64 };
-                    unmatched_len += 1;
-                }
-                key_idx += 1;
-                continue;
-            }
-
-            // SAFETY: `key_idx < len == self.keys.len()`.
-            let key = unsafe { self.keys.key_unchecked(key_idx) };
-            let mut row_matched = false;
-
-            while entry_ptr != 0 {
-                // SAFETY: non-zero pointers from `pointers` and `raw_entry.next` refer to live
-                // `RawEntry<Key>` entries in `BasicHashJoinState::arenas`.
-                let raw_entry = unsafe { &*(entry_ptr as *const RawEntry<Key>) };
-                let next_ptr = raw_entry.next;
-
-                if key == raw_entry.key {
-                    // SAFETY: `matched_len < max_rows <= capacity` for both output vectors.
-                    unsafe {
-                        *matched_probe_ptr.add(matched_len) = key_idx as u64;
-                        *matched_build_ptr.add(matched_len) = raw_entry.row_ptr;
-                    }
-                    matched_len += 1;
-                    row_matched = true;
-
-                    if MATCH_FIRST {
-                        break;
-                    }
-
-                    if matched_len == max_rows {
-                        self.probe_entry_ptr = next_ptr;
-                        if next_ptr == 0 {
-                            self.key_idx = key_idx + 1;
-                            self.matched_num_rows = 0;
-                        } else {
-                            self.key_idx = key_idx;
-                            self.matched_num_rows = 1;
-                        }
-                        // SAFETY: lengths reflect initialized elements within reserved capacity.
-                        unsafe {
-                            res.matched_probe.set_len(matched_len);
-                            res.matched_build.set_len(matched_len);
-                            if !MATCHED {
-                                res.unmatched.set_len(unmatched_len);
-                            }
-                        }
-                        return;
-                    }
-                }
-
-                entry_ptr = next_ptr;
-            }
-
-            if !MATCHED && !row_matched {
-                // SAFETY: `unmatched_len < max_rows <= res.unmatched.capacity()`.
-                unsafe { *unmatched_ptr.add(unmatched_len) = key_idx as u64 };
-                unmatched_len += 1;
-            }
-
-            key_idx += 1;
-        }
-
-        self.key_idx = key_idx;
-        self.probe_entry_ptr = 0;
-        self.matched_num_rows = 0;
-        // SAFETY: lengths reflect initialized elements within reserved capacity.
-        unsafe {
-            res.matched_probe.set_len(matched_len);
-            res.matched_build.set_len(matched_len);
-            if !MATCHED {
-                res.unmatched.set_len(unmatched_len);
-            }
-        }
-    }
-}
-
-impl<
-    'a,
-    Key: FixedKey + HashtableKeyable,
-    S: FixedKeySource<Key> + 'a,
-    const MATCHED: bool,
-    const MATCH_FIRST: bool,
-> ProbeStream for FixedKeyProbeStream<'a, Key, S, MATCHED, MATCH_FIRST>
-{
-    fn advance(&mut self, res: &mut ProbedRows, max_rows: usize) -> Result<()> {
-        if max_rows == 0 {
-            return Ok(());
-        }
-        res.matched_probe
-            .reserve(max_rows.saturating_sub(res.matched_probe.len()));
-        res.matched_build
-            .reserve(max_rows.saturating_sub(res.matched_build.len()));
-        if !MATCHED {
-            res.unmatched
-                .reserve(max_rows.saturating_sub(res.unmatched.len()));
-        }
-
-        if self.probe_entry_ptr != 0 {
-            if res.matched_probe.len() == max_rows || (!MATCHED && res.unmatched.len() >= max_rows)
-            {
-                return Ok(());
-            }
-            if self.resume_chain(res, max_rows) {
-                return Ok(());
-            }
-        }
-
-        if self.prefetch {
-            self.advance_fresh::<true>(res, max_rows);
-        } else {
-            self.advance_fresh::<false>(res, max_rows);
-        }
-
-        Ok(())
-    }
-}
-
-struct EarlyFilteringProbeStream<
-    'a,
-    Key: FixedKey + HashtableKeyable,
-    S: FixedKeySource<Key>,
-    const MATCHED: bool,
-    const MATCH_FIRST: bool,
-> {
-    idx: usize,
-    pointers: &'a [u64],
-    prefetch: bool,
-    probe_entry_ptr: u64,
-    keys: S,
-    selections: &'a [u32],
-    unmatched_selection: &'a [u32],
-    matched_num_rows: usize,
-    returned_unmatched: bool,
-    _marker: std::marker::PhantomData<Key>,
-}
-
-impl<
-    'a,
-    Key: FixedKey + HashtableKeyable,
-    S: FixedKeySource<Key> + 'a,
-    const MATCHED: bool,
-    const MATCH_FIRST: bool,
-> EarlyFilteringProbeStream<'a, Key, S, MATCHED, MATCH_FIRST>
-{
-    fn create(
-        pointers: &'a [u64],
-        keys: S,
-        prefetch: bool,
-        selections: &'a [u32],
-        unmatched_selection: &'a [u32],
-    ) -> Box<dyn ProbeStream + 'a> {
-        Box::new(EarlyFilteringProbeStream::<Key, S, MATCHED, MATCH_FIRST> {
-            keys,
-            pointers,
-            prefetch,
-            selections,
-            unmatched_selection,
-            idx: 0,
-            probe_entry_ptr: 0,
-            matched_num_rows: 0,
-            returned_unmatched: false,
-            _marker: std::marker::PhantomData,
-        })
-    }
-
-    fn resume_chain(&mut self, res: &mut ProbedRows, max_rows: usize) -> bool {
-        let key_idx = self.selections[self.idx] as usize;
-        let key = unsafe { self.keys.key_unchecked(key_idx) };
-        let mut entry_ptr = self.probe_entry_ptr;
-        while entry_ptr != 0 {
-            let raw_entry = unsafe { &*(entry_ptr as *const RawEntry<Key>) };
-            let next_ptr = raw_entry.next;
-            if key == raw_entry.key {
-                res.matched_probe.push(key_idx as u64);
-                res.matched_build.push(raw_entry.row_ptr);
-                self.matched_num_rows += 1;
-
-                if MATCH_FIRST {
-                    self.probe_entry_ptr = 0;
-                    self.idx += 1;
-                    self.matched_num_rows = 0;
-                    return res.matched_probe.len() == max_rows;
-                }
-
-                if res.matched_probe.len() == max_rows {
-                    self.probe_entry_ptr = next_ptr;
-                    if self.probe_entry_ptr == 0 {
-                        self.idx += 1;
-                        self.matched_num_rows = 0;
-                    }
-                    return true;
-                }
-            }
-            entry_ptr = next_ptr;
-        }
-
-        if !MATCHED && self.matched_num_rows == 0 {
-            res.unmatched.push(key_idx as u64);
-        }
-        self.probe_entry_ptr = 0;
-        self.idx += 1;
-        self.matched_num_rows = 0;
-        false
-    }
-
-    fn advance_fresh<const PREFETCH: bool>(&mut self, res: &mut ProbedRows, max_rows: usize) {
-        let sel_len = self.selections.len();
-        let mut idx = self.idx;
-        let mut matched_len = res.matched_probe.len();
-        let mut unmatched_len = res.unmatched.len();
-
-        if idx >= sel_len || matched_len == max_rows || (!MATCHED && unmatched_len >= max_rows) {
-            return;
-        }
-
-        let selections = self.selections;
-        let pointers = self.pointers;
-        if PREFETCH {
-            let prime_end = (idx + PREFETCH_DISTANCE).min(sel_len);
-            for i in idx..prime_end {
-                // SAFETY: `selections[i] < pointers.len()`, and every selected slot passed
-                // `early_filtering` so its entry pointer is non-zero.
-                unsafe {
-                    let k = *selections.get_unchecked(i) as usize;
-                    prefetch_entry_non_null(*pointers.get_unchecked(k));
-                }
-            }
-        }
-
-        let matched_probe_ptr = res.matched_probe.as_mut_ptr();
-        let matched_build_ptr = res.matched_build.as_mut_ptr();
-        let unmatched_ptr = res.unmatched.as_mut_ptr();
-
-        while idx < sel_len && matched_len < max_rows && (MATCHED || unmatched_len < max_rows) {
-            if PREFETCH && idx + PREFETCH_DISTANCE < sel_len {
-                // SAFETY: `idx + PREFETCH_DISTANCE < sel_len`, `ahead < pointers.len()`, non-zero.
-                unsafe {
-                    let ahead = *selections.get_unchecked(idx + PREFETCH_DISTANCE) as usize;
-                    prefetch_entry_non_null(*pointers.get_unchecked(ahead));
-                }
-            }
-
-            // SAFETY: `idx < sel_len`, `key_idx < pointers.len() == self.keys.len()`.
-            let key_idx = unsafe { *selections.get_unchecked(idx) as usize };
-            let mut entry_ptr = unsafe { *pointers.get_unchecked(key_idx) };
-            if entry_ptr == 0 {
-                idx += 1;
-                continue;
-            }
-
-            // SAFETY: `key_idx < self.keys.len()`.
-            let key = unsafe { self.keys.key_unchecked(key_idx) };
-            let mut row_matched = false;
-
-            while entry_ptr != 0 {
-                // SAFETY: non-zero pointers from `pointers` and `raw_entry.next` refer to live
-                // `RawEntry<Key>` entries in `BasicHashJoinState::arenas`.
-                let raw_entry = unsafe { &*(entry_ptr as *const RawEntry<Key>) };
-                let next_ptr = raw_entry.next;
-
-                if key == raw_entry.key {
-                    // SAFETY: `matched_len < max_rows <= capacity` for both output vectors.
-                    unsafe {
-                        *matched_probe_ptr.add(matched_len) = key_idx as u64;
-                        *matched_build_ptr.add(matched_len) = raw_entry.row_ptr;
-                    }
-                    matched_len += 1;
-                    row_matched = true;
-
-                    if MATCH_FIRST {
-                        break;
-                    }
-
-                    if matched_len == max_rows {
-                        self.probe_entry_ptr = next_ptr;
-                        if next_ptr == 0 {
-                            self.idx = idx + 1;
-                            self.matched_num_rows = 0;
-                        } else {
-                            self.idx = idx;
-                            self.matched_num_rows = 1;
-                        }
-                        // SAFETY: lengths reflect initialized elements within reserved capacity.
-                        unsafe {
-                            res.matched_probe.set_len(matched_len);
-                            res.matched_build.set_len(matched_len);
-                            if !MATCHED {
-                                res.unmatched.set_len(unmatched_len);
-                            }
-                        }
-                        return;
-                    }
-                }
-
-                entry_ptr = next_ptr;
-            }
-
-            if !MATCHED && !row_matched {
-                // SAFETY: `unmatched_len < max_rows <= res.unmatched.capacity()`.
-                unsafe { *unmatched_ptr.add(unmatched_len) = key_idx as u64 };
-                unmatched_len += 1;
-            }
-
-            idx += 1;
-        }
-
-        self.idx = idx;
-        self.probe_entry_ptr = 0;
-        self.matched_num_rows = 0;
-        // SAFETY: lengths reflect initialized elements within reserved capacity.
-        unsafe {
-            res.matched_probe.set_len(matched_len);
-            res.matched_build.set_len(matched_len);
-            if !MATCHED {
-                res.unmatched.set_len(unmatched_len);
-            }
-        }
-    }
-}
-
-impl<
-    'a,
-    Key: FixedKey + HashtableKeyable,
-    S: FixedKeySource<Key> + 'a,
-    const MATCHED: bool,
-    const MATCH_FIRST: bool,
-> ProbeStream for EarlyFilteringProbeStream<'a, Key, S, MATCHED, MATCH_FIRST>
-{
-    fn advance(&mut self, res: &mut ProbedRows, max_rows: usize) -> Result<()> {
-        if !MATCHED && !self.returned_unmatched {
-            self.returned_unmatched = true;
-            res.unmatched
-                .extend(self.unmatched_selection.iter().map(|x| *x as u64));
-        }
-
-        if max_rows == 0 {
-            return Ok(());
-        }
-
-        res.matched_probe
-            .reserve(max_rows.saturating_sub(res.matched_probe.len()));
-        res.matched_build
-            .reserve(max_rows.saturating_sub(res.matched_build.len()));
-        if !MATCHED {
-            res.unmatched
-                .reserve(max_rows.saturating_sub(res.unmatched.len()));
-        }
-
-        if self.probe_entry_ptr != 0 {
-            if res.matched_probe.len() == max_rows || (!MATCHED && res.unmatched.len() >= max_rows)
-            {
-                return Ok(());
-            }
-            if self.resume_chain(res, max_rows) {
-                return Ok(());
-            }
-        }
-
-        if self.prefetch {
-            self.advance_fresh::<true>(res, max_rows);
-        } else {
-            self.advance_fresh::<false>(res, max_rows);
-        }
-
-        Ok(())
     }
 }
 
@@ -1249,6 +737,7 @@ mod tests {
 
     use super::*;
     use crate::pipelines::processors::transforms::hash_join::hashtable::ProbeHashStatistics;
+    use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
 
     #[test]
     fn composite_key_packing_matches_hash_method_bit_for_bit() -> Result<()> {
@@ -1440,8 +929,8 @@ mod tests {
         });
 
         // Probe in two rounds:
-        // Round 0 runs `FixedKeyProbeStream` (`probed_rows == 0`) with low selectivity
-        // so Round 1 automatically switches to `EarlyFilteringProbeStream` (< 0.8 match rate).
+        // Round 0 probes every row (`probed_rows == 0`) with low selectivity
+        // so Round 1 automatically switches to early filtering (< 0.8 match rate).
         // Small `max_rows = 7` stresses mid-chain `resume_chain()` cutoffs.
         let probe_len = 256usize;
         let mut p0 = Vec::with_capacity(probe_len);
@@ -1461,7 +950,7 @@ mod tests {
                 p0.push((t * PER_CHUNK + row) as i64);
                 p1.push((t as i64) * 1000 + (row as i64));
             } else {
-                // Miss (drives selectivity well below 0.8 so round 1 uses EarlyFilteringProbeStream)
+                // Miss (drives selectivity well below 0.8 so round 1 uses early filtering)
                 p0.push(999_000 + i as i64);
                 p1.push(-999_000 - i as i64);
             }

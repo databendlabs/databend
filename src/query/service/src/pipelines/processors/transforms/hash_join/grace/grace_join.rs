@@ -35,6 +35,7 @@ use crate::pipelines::processors::transforms::hash_join::hybrid::HybridHashJoin;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::hash_join_table::TAG_HASH_BITS;
 use crate::pipelines::processors::transforms::hash_join_table::hash_bits;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
@@ -357,21 +358,23 @@ impl GraceHashJoin {
 ///
 /// A restored partition is joined by an in-memory hash table that hashes the same keys with the
 /// same hash: the bucket index is the top bits of the hash (`hash >> hash_shift`) and the
-/// early-filtering tag is the low 4 bits (`hash & 0b1111`). Partition bits taken directly from
+/// early-filtering tag is the low `TAG_HASH_BITS` bits. Partition bits taken directly from
 /// either end would be constant inside a partition, e.g. the top 4 bits would leave only 1/16 of
 /// the buckets reachable (1/256 one level deeper) and turn probes into long chain walks.
 ///
-/// Each level instead takes the parity of the tag nibble and its own nibble
-/// `[4 + shift_bits, 8 + shift_bits)`. Over GF(2) these parities are independent of each other
-/// and of the tag bits, and they only fall within the bucket bits when the bucket index also covers
-/// the tag bits (capacity above 2^(hash width - 4)), where the in-memory table already shares tag
-/// and bucket bits. So inside a partition the bucket index and the tag stay as spread as the
-/// remaining hash bits allow. The highest bit read is `7 + shift_bits`, which stays within the
-/// hash width (32 bits for the SSE4.2 CRC hash) for every level allowed by `HybridHashJoinState`.
+/// Each level instead takes the parity of the low nibble and its own nibble above the tag,
+/// `[TAG_HASH_BITS + shift_bits, TAG_HASH_BITS + 4 + shift_bits)`. Over GF(2) these parities are
+/// independent of each other and of the tag bits, and one level's parities only fall within the
+/// bucket bits when the bucket index also covers the tag bits (capacity above
+/// 2^(hash width - TAG_HASH_BITS)), where the in-memory table already shares tag and bucket bits.
+/// So inside a partition the bucket index and the tag stay as spread as the remaining hash bits
+/// allow. `HybridHashJoinState` limits the levels so that the highest bit read,
+/// `TAG_HASH_BITS + 3 + shift_bits`, stays within the hash width (32 bits for the SSE4.2 CRC hash).
 #[inline(always)]
 fn get_partition_id(hash: u64, shift_bits: usize) -> u64 {
-    debug_assert!(shift_bits + 8 <= hash_bits() as usize);
-    ((hash >> (4 + shift_bits)) ^ hash) & 0b1111
+    let nibble_shift = TAG_HASH_BITS as usize + shift_bits;
+    debug_assert!(nibble_shift + 4 <= hash_bits() as usize);
+    ((hash >> nibble_shift) ^ hash) & 0b1111
 }
 
 pub enum RestoreStage {
@@ -463,6 +466,7 @@ mod tests {
 
     use super::get_partition_id;
     use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashTable;
+    use crate::pipelines::processors::transforms::hash_join_table::tag;
 
     // A uniform hash truncated to `width` bits: 32 models the SSE4.2 CRC hash, 64 the others.
     fn hash(key: u64, width: u32) -> u64 {
@@ -492,7 +496,7 @@ mod tests {
             let h = hash(key, width);
             if (0..levels).all(|level| get_partition_id(h, level * 4) == 5) {
                 buckets.insert(h >> hash_shift);
-                tags.insert(h & 0b1111);
+                tags.insert(tag(h));
                 sampled += 1;
             }
         }
@@ -508,7 +512,7 @@ mod tests {
                     bucket_coverage > 0.99,
                     "width {width}, levels {levels}: only {bucket_coverage} of buckets reachable"
                 );
-                assert_eq!(tags, 16, "width {width}, levels {levels}");
+                assert_eq!(tags, 64, "width {width}, levels {levels}");
             }
         }
     }
@@ -516,7 +520,7 @@ mod tests {
     #[test]
     fn test_partition_is_balanced() {
         for width in [32, 64] {
-            for shift_bits in [0, 4, 24] {
+            for shift_bits in [0, 4, 20] {
                 let mut counts = [0usize; 16];
                 for key in 0..(1 << 16) {
                     counts[get_partition_id(hash(key, width), shift_bits) as usize] += 1;

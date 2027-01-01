@@ -40,7 +40,35 @@ pub struct StringRawEntry {
     pub next: u64,
 }
 
+impl StringRawEntry {
+    /// # Safety
+    /// `self.key` must point to `self.length` live bytes.
+    #[inline(always)]
+    pub(crate) unsafe fn key_equals(&self, key: &[u8]) -> bool {
+        let key_len = key.len();
+        let min_len = std::cmp::min(STRING_EARLY_SIZE, key_len);
+        if self.length as usize != key_len || key[0..min_len] != self.early[0..min_len] {
+            return false;
+        }
+        if key_len <= STRING_EARLY_SIZE {
+            return true;
+        }
+        let entry_key = unsafe { std::slice::from_raw_parts(self.key as *const u8, key_len) };
+        key[STRING_EARLY_SIZE..] == entry_key[STRING_EARLY_SIZE..]
+    }
+}
+
 impl EntryLink for StringRawEntry {
+    #[inline(always)]
+    fn row_ptr(&self) -> RowPtr {
+        self.row_ptr
+    }
+
+    #[inline(always)]
+    fn next(&self) -> u64 {
+        self.next
+    }
+
     #[inline(always)]
     fn set_next(&mut self, next: u64) {
         self.next = next;
@@ -220,21 +248,10 @@ impl<const UNIQUE: bool> HashJoinHashtableLike for HashJoinStringHashTable<UNIQU
     }
 
     fn next_contains(&self, key: &Self::Key, mut ptr: u64) -> bool {
-        let key_len = key.len();
-        let min_len = std::cmp::min(STRING_EARLY_SIZE, key_len);
         while ptr != 0 {
             let raw_entry = unsafe { &*(ptr as *const StringRawEntry) };
-            if raw_entry.length as usize == key_len
-                && key[0..min_len] == raw_entry.early[0..min_len]
-            {
-                if key_len <= STRING_EARLY_SIZE {
-                    return true;
-                }
-                let key_ref =
-                    unsafe { std::slice::from_raw_parts(raw_entry.key as *const u8, key_len) };
-                if key[STRING_EARLY_SIZE..] == key_ref[STRING_EARLY_SIZE..] {
-                    return true;
-                }
+            if unsafe { raw_entry.key_equals(key) } {
+                return true;
             }
             ptr = raw_entry.next;
         }

@@ -36,6 +36,8 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use databend_common_hashtable::RowPtr;
+
 use super::probe::PREFETCH_DISTANCE;
 use super::probe::TAG_HASH_BITS;
 use super::probe::TAG_HASH_MASK;
@@ -58,8 +60,13 @@ const PARTITION_PREFETCH_MIN_BUCKETS: usize = 32 * 1024;
 /// Maximum `local_bucket` representable in `u32` alongside `TAG_HASH_BITS`.
 const MAX_BUCKETS_PER_PARTITION: usize = 1 << (32 - TAG_HASH_BITS);
 
-/// Entry types whose `next` link can be patched during Phase 2 bucket chaining.
+/// A build entry in a bucket chain.
 pub(crate) trait EntryLink {
+    fn row_ptr(&self) -> RowPtr;
+
+    fn next(&self) -> u64;
+
+    /// Patches the link during Phase 2 bucket chaining.
     fn set_next(&mut self, next: u64);
 }
 

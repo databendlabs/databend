@@ -23,9 +23,8 @@ use crate::pipelines::processors::transforms::hash_join::hashtable::SingleBinary
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::EmptyProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
-use crate::pipelines::processors::transforms::hash_join::hashtable::serialize_keys::BinaryKeyProbeStream;
-use crate::pipelines::processors::transforms::hash_join::hashtable::serialize_keys::EarlyFilteringProbeStream;
-use crate::pipelines::processors::transforms::hash_join::hashtable::serialize_keys::insert_binary_keys;
+use crate::pipelines::processors::transforms::hash_join::hashtable::probe_stream::create_probe_stream;
+use crate::pipelines::processors::transforms::hash_join::hashtable::serialize_keys::BinaryProbeKeys;
 use crate::pipelines::processors::transforms::hash_join::hashtable::serialize_keys::insert_or_stage_binary_keys;
 use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtableLike;
@@ -43,8 +42,11 @@ impl<const UNIQUE: bool> SingleBinaryHashJoinHashTable<UNIQUE> {
         }
     }
 
-    pub fn insert(&self, keys: DataBlock, chunk: usize, arena: &mut Vec<u8>) -> Result<()> {
-        insert_binary_keys(&self.hash_table, &self.hash_method, keys, chunk, arena)
+    #[cfg(test)]
+    pub(crate) fn insert(&self, keys: DataBlock, chunk: usize, arena: &mut Vec<u8>) -> Result<()> {
+        let staged = self.insert_or_stage(keys, chunk, arena, &mut Vec::new())?;
+        assert!(staged.is_none());
+        Ok(())
     }
 
     pub(crate) fn insert_or_stage(
@@ -110,20 +112,12 @@ impl<const UNIQUE: bool> SingleBinaryHashJoinHashTable<UNIQUE> {
         let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(Box::new(EmptyProbeStream)),
-            _ => match enable_early_filtering {
-                true => Ok(EarlyFilteringProbeStream::<true, UNIQUE>::create(
-                    ctx.hashes.as_slice(),
-                    keys,
-                    prefetch,
-                    &ctx.selection,
-                    &[],
-                )),
-                false => Ok(BinaryKeyProbeStream::<true, UNIQUE>::create(
-                    ctx.hashes.as_slice(),
-                    keys,
-                    prefetch,
-                )),
-            },
+            _ => Ok(create_probe_stream::<_, true, UNIQUE>(
+                ctx.hashes.as_slice(),
+                BinaryProbeKeys(keys),
+                prefetch,
+                enable_early_filtering.then_some((ctx.selection.as_slice(), &[][..])),
+            )),
         }
     }
 
@@ -165,20 +159,13 @@ impl<const UNIQUE: bool> SingleBinaryHashJoinHashTable<UNIQUE> {
         let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(AllUnmatchedProbeStream::create(ctx.hashes.len())),
-            _ => match enable_early_filtering {
-                true => Ok(EarlyFilteringProbeStream::<false, UNIQUE>::create(
-                    ctx.hashes.as_slice(),
-                    keys,
-                    prefetch,
-                    &ctx.selection,
-                    &ctx.unmatched_selection,
-                )),
-                false => Ok(BinaryKeyProbeStream::<false, UNIQUE>::create(
-                    ctx.hashes.as_slice(),
-                    keys,
-                    prefetch,
-                )),
-            },
+            _ => Ok(create_probe_stream::<_, false, UNIQUE>(
+                ctx.hashes.as_slice(),
+                BinaryProbeKeys(keys),
+                prefetch,
+                enable_early_filtering
+                    .then_some((ctx.selection.as_slice(), ctx.unmatched_selection.as_slice())),
+            )),
         }
     }
 }

@@ -42,6 +42,16 @@ pub struct RawEntry<K> {
 
 impl<K> EntryLink for RawEntry<K> {
     #[inline(always)]
+    fn row_ptr(&self) -> RowPtr {
+        self.row_ptr
+    }
+
+    #[inline(always)]
+    fn next(&self) -> u64 {
+        self.next
+    }
+
+    #[inline(always)]
     fn set_next(&mut self, next: u64) {
         self.next = next;
     }
@@ -415,6 +425,19 @@ mod tests {
         assert_ne!(h4[0], 0);
         assert!(table.next_contains(&42u64, h4[0]));
         assert!(!table.next_contains(&999u64, h4[0]));
+    }
+
+    #[test]
+    fn tag_separates_hashes_sharing_a_bucket_of_huge_tables() {
+        // 32-bit hashes (SSE4.2 CRC) leave `32 - bucket_bits` free bits inside one bucket.
+        for bucket_bits in [26u32, 28, 31] {
+            let free_bits = 32 - bucket_bits;
+            let bucket = 0x0ABC_DEF1u64 & ((1 << bucket_bits) - 1);
+            let tags: HashSet<u64> = (0..1u64 << free_bits)
+                .map(|low| tag((bucket << free_bits) | low))
+                .collect();
+            assert_eq!(tags.len(), 1 << free_bits);
+        }
     }
 
     fn verify_fixed_table_parity<const UNIQUE: bool>() {

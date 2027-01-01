@@ -15,6 +15,7 @@
 mod fixed_keys;
 
 pub mod basic;
+mod probe_stream;
 mod serialize_keys;
 mod single_binary_key;
 mod table;

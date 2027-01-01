@@ -626,6 +626,7 @@ fn column_slice_avoids_over_retaining(col: &Column) -> bool {
 
 /// Returns true if `DataBlock::slice` shrinks every column's reported `memory_size()`
 /// proportionally (no shared variable-length data buffer retained from the parent block).
+/// The slice still keeps the fixed-width buffers of the parent block alive.
 fn slice_avoids_over_retaining(probe_block: &DataBlock) -> bool {
     probe_block.columns().iter().all(|entry| match entry {
         BlockEntry::Const(..) => true,
@@ -635,21 +636,25 @@ fn slice_avoids_over_retaining(probe_block: &DataBlock) -> bool {
 
 /// Gather rows from `probe_block`, reusing `probe_block` (zero-copy `clone`/`slice`) when
 /// `indices` is a contiguous 1-to-1 run without retaining oversized variable-length buffers.
+/// A run shorter than half the block is copied: a slice would keep the whole block alive while
+/// reporting only its own rows to operators that buffer by `memory_size()`.
 pub(super) fn take_probe_block(probe_block: &DataBlock, indices: &[u64]) -> Result<DataBlock> {
     let len = indices.len();
     if len == 0 {
         return Ok(probe_block.slice(0..0));
     }
+    let num_rows = probe_block.num_rows();
     let first = indices[0] as usize;
     let last = indices[len - 1] as usize;
-    if first.checked_add(len - 1) == Some(last)
-        && last < probe_block.num_rows()
+    if len * 2 >= num_rows
+        && first.checked_add(len - 1) == Some(last)
+        && last < num_rows
         && indices
             .iter()
             .enumerate()
             .all(|(i, &row)| row as usize == first + i)
     {
-        if first == 0 && len == probe_block.num_rows() {
+        if first == 0 && len == num_rows {
             return Ok(probe_block.clone());
         }
         if slice_avoids_over_retaining(probe_block) {
@@ -663,16 +668,12 @@ pub(super) fn take_probe_block(probe_block: &DataBlock, indices: &[u64]) -> Resu
 /// repeated hits to the same build row stay in shared cache state without bouncing cache lines.
 #[inline(always)]
 pub(super) fn mark_scan_map_row(scan_map: &mut [Vec<u8>], row_ptr: RowPtr) {
+    let slot = &mut scan_map[row_ptr.chunk_index as usize][row_ptr.row_index as usize];
     // SAFETY: During probe, `scan_map` chunks are fixed-length and only transitioned 0 -> 1 via
     // relaxed atomic stores before the post-probe pipeline barrier.
-    unsafe {
-        let slot = scan_map
-            .get_unchecked_mut(row_ptr.chunk_index as usize)
-            .get_unchecked_mut(row_ptr.row_index as usize);
-        let flag = AtomicU8::from_ptr(slot);
-        if flag.load(Ordering::Relaxed) == 0 {
-            flag.store(1, Ordering::Relaxed);
-        }
+    let flag = unsafe { AtomicU8::from_ptr(slot) };
+    if flag.load(Ordering::Relaxed) == 0 {
+        flag.store(1, Ordering::Relaxed);
     }
 }
 
@@ -726,11 +727,14 @@ pub(super) fn null_block(types: &[DataType], num_rows: usize) -> Option<DataBloc
 
 #[cfg(test)]
 mod tests {
+    use databend_common_column::buffer::Buffer;
     use databend_common_expression::ColumnRef;
     use databend_common_expression::DataField;
     use databend_common_expression::DataSchema;
     use databend_common_expression::Expr;
     use databend_common_expression::FromData;
+    use databend_common_expression::types::AccessType;
+    use databend_common_expression::types::ArgType;
     use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::StringType;
@@ -884,17 +888,37 @@ mod tests {
         let full = take_probe_block(&block, &(0..10u64).collect::<Vec<_>>())?;
         assert_eq!(cols(&full), cols(&block));
 
-        // Contiguous subrange (zero-copy slice)
+        // Contiguous subrange
         let sub = take_probe_block(&block, &[3, 4, 5, 6])?;
         assert_eq!(cols(&sub), cols(&block.slice(3..7)));
 
+        // A short run must not keep the probe block alive; long runs share its buffer.
+        const ROWS: u64 = 65_536;
+        let values = Buffer::from((0..ROWS as i64).collect::<Vec<_>>());
+        let fixed = DataBlock::new_from_columns(vec![Int64Type::upcast_column(values.clone())]);
+        for (rows, zero_copy) in [
+            (12_345..12_346, false),
+            (100..100 + ROWS / 2 - 1, false),
+            (100..100 + ROWS / 2, true),
+            (0..ROWS, true),
+        ] {
+            let owners = values.shared_count_strong();
+            let taken = take_probe_block(&fixed, &rows.clone().collect::<Vec<_>>())?;
+            let column = Int64Type::try_downcast_column(&taken.get_by_offset(0).to_column())?;
+            let (start, end) = (rows.start as usize, rows.end as usize);
+            assert_eq!(column.as_slice(), &values[start..end]);
+            assert_eq!(column.as_ptr() == values[start..].as_ptr(), zero_copy);
+            drop(column);
+            assert_eq!(values.shared_count_strong() > owners, zero_copy);
+        }
+
         // Contiguous subrange compacts variable-length string buffers so memory_size() shrinks.
         let wide = DataBlock::new_from_columns(vec![StringType::from_data(
-            (0..20).map(|i| format!("{i:0>1024}")).collect::<Vec<_>>(),
+            (0..8).map(|i| format!("{i:0>1024}")).collect::<Vec<_>>(),
         )]);
         let wide_sub = take_probe_block(&wide, &[2, 3, 4, 5])?;
         assert_eq!(cols(&wide_sub), cols(&wide.slice(2..6)));
-        assert!(wide_sub.memory_size() < wide.memory_size() / 2);
+        assert!(wide_sub.memory_size() < wide.memory_size() * 3 / 4);
 
         // Non-contiguous gather & duplicate indices
         let idx: &[u64] = &[9, 2, 2, 0];

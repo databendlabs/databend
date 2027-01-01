@@ -25,11 +25,15 @@ pub use hashjoin_hashtable::hash_bits;
 pub use hashjoin_string_hashtable::HashJoinStringHashTable;
 pub use hashjoin_string_hashtable::STRING_EARLY_SIZE;
 pub use hashjoin_string_hashtable::StringRawEntry;
+pub(crate) use partitioned_build::EntryLink;
 pub(crate) use partitioned_build::StagedChunk;
 pub(crate) use probe::PREFETCH_DISTANCE;
+pub(crate) use probe::TAG_HASH_BITS;
 pub(crate) use probe::prefetch_entry;
 pub(crate) use probe::prefetch_entry_non_null;
 pub(crate) use probe::should_prefetch;
+#[cfg(test)]
+pub(crate) use probe::tag;
 pub use traits::HashJoinHashtableLike;
 
 pub type HashJoinHashMap<K, const UNIQUE: bool = false> = HashJoinHashTable<K, UNIQUE>;

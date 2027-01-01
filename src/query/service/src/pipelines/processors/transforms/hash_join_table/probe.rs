@@ -28,6 +28,12 @@ pub const POINTER_MASK: u64 = (1 << POINTER_BITS_SIZE) - 1;
 pub const TAG_MASK: u64 = !POINTER_MASK;
 
 /// Number of low hash bits consumed by the 2-bit split 16-bit header Bloom tag.
+///
+/// The bucket index is the top bits of the hash. With the 32-bit SSE4.2 CRC hash it overlaps the
+/// tag bits above 2^26 buckets (more than 2^25, ~33M, build rows), and each further doubling
+/// halves the distinct tags inside a bucket. Remixing the hash cannot win them back: from 2^26
+/// buckets on, the tag already covers every hash bit the bucket index leaves out, so it tells
+/// apart all distinct hashes of a bucket.
 pub(crate) const TAG_HASH_BITS: u32 = 6;
 pub(crate) const TAG_HASH_MASK: u64 = (1 << TAG_HASH_BITS) - 1;
 
