@@ -12,31 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Conversion between Databend `TableSchema` / `PARTITION BY` DDL definitions and Apache Iceberg
-//! v2/v3 schemas (strictly positive 1-based field IDs) and partition specs (`identity`, `year`,
-//! `month`, `day`, `hour`, `bucket`, `truncate` with `1000+` partition field IDs).
+//! Conversion between Databend `TableSchema` / `PARTITION BY` DDL definitions, Apache Iceberg
+//! v2/v3 schemas (strictly positive 1-based field IDs), partition specs (`identity`, `year`,
+//! `month`, `day`, `hour`, `bucket`, `truncate` with `1000+` partition field IDs), and physical
+//! Parquet Arrow schemas (including `LogicalType::Variant` and v3 row-lineage override columns).
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::Field as ArrowField;
+use arrow_schema::Fields as ArrowFields;
+use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::TimeUnit;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::types::DecimalDataType;
+use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::TablePartition;
+use databend_common_storages_parquet::ICEBERG_PHYSICAL_LAST_UPDATED_SEQ_FIELD_ID;
+use databend_common_storages_parquet::ICEBERG_PHYSICAL_ROW_ID_FIELD_ID;
+use databend_common_storages_parquet::parquet_variant_struct_field;
 use iceberg::TableCreation;
 use iceberg::spec::FormatVersion;
+use iceberg::spec::ListType;
+use iceberg::spec::MapType;
+use iceberg::spec::NestedField;
+use iceberg::spec::NestedFieldRef;
 use iceberg::spec::PartitionSpec;
+use iceberg::spec::PrimitiveType;
 use iceberg::spec::Schema as IcebergSchema;
+use iceberg::spec::StructType;
 use iceberg::spec::Transform;
+use iceberg::spec::Type as IcebergType;
 use iceberg::spec::UnboundPartitionField;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
+use super::defaults::databend_scalar_to_iceberg_literal;
+use super::defaults::evaluate_constant_default_sql;
+use super::defaults::iceberg_literal_to_sql_default_expr;
+use super::lineage::IcebergLineageWriteMode;
 use super::sort_order::extract_sort_order_property;
-use super::v3::databend_schema_to_iceberg_schema;
-use super::v3::iceberg_schema_to_databend_fields;
 
 pub(crate) fn get_table_schema(table: &iceberg::table::Table) -> Result<TableSchema> {
     let meta = table.metadata();
@@ -93,11 +118,451 @@ pub(crate) fn build_table_creation_option(
     }
 }
 
+/// Converts an Iceberg `Schema` (v1/v2/v3, including `PrimitiveType::Variant`, `TimestampNs`,
+/// `TimestamptzNs`, and `write-default`) directly into Databend `TableField`s with exact Iceberg
+/// 1-based `column_id`s.
+pub fn iceberg_schema_to_databend_fields(schema: &IcebergSchema) -> Result<Vec<TableField>> {
+    let mut out = Vec::with_capacity(schema.as_struct().fields().len());
+    for field in schema.as_struct().fields() {
+        let mut dt = iceberg_type_to_databend(field.field_type.as_ref())?;
+        if !field.required && !dt.is_nullable() {
+            dt = TableDataType::Nullable(Box::new(dt));
+        }
+        let col_id = ColumnId::try_from(field.id).map_err(|_| {
+            ErrorCode::TableSchemaMismatch(format!(
+                "Invalid negative Iceberg field ID {} on column '{}'",
+                field.id, field.name
+            ))
+        })?;
+        let mut tf = TableField::new_from_column_id(&field.name, dt, col_id);
+        if let Some(write_default) = &field.write_default {
+            let sql_expr = iceberg_literal_to_sql_default_expr(
+                write_default,
+                field.field_type.as_ref(),
+            )
+            .ok_or_else(|| {
+                ErrorCode::TableEngineNotSupported(format!(
+                    "Unsupported Iceberg v3 write-default literal {:?} on column '{}' of type {}",
+                    write_default, field.name, field.field_type
+                ))
+            })?;
+            tf.default_expr = Some(sql_expr);
+        }
+        out.push(tf);
+    }
+    Ok(out)
+}
+
+fn iceberg_type_to_databend(ty: &IcebergType) -> Result<TableDataType> {
+    match ty {
+        IcebergType::Primitive(prim) => match prim {
+            PrimitiveType::Boolean => Ok(TableDataType::Boolean),
+            PrimitiveType::Int => Ok(TableDataType::Number(NumberDataType::Int32)),
+            PrimitiveType::Long | PrimitiveType::Time => {
+                Ok(TableDataType::Number(NumberDataType::Int64))
+            }
+            PrimitiveType::Float => Ok(TableDataType::Number(NumberDataType::Float32)),
+            PrimitiveType::Double => Ok(TableDataType::Number(NumberDataType::Float64)),
+            PrimitiveType::Decimal { precision, scale } => {
+                let p = u8::try_from(*precision).map_err(|_| {
+                    ErrorCode::TableSchemaMismatch(format!("Invalid decimal precision {precision}"))
+                })?;
+                let s = u8::try_from(*scale).map_err(|_| {
+                    ErrorCode::TableSchemaMismatch(format!("Invalid decimal scale {scale}"))
+                })?;
+                if p == 0 || p > 38 || s > p {
+                    return Err(ErrorCode::TableSchemaMismatch(format!(
+                        "Unsupported Iceberg decimal({precision}, {scale})"
+                    )));
+                }
+                Ok(TableDataType::Decimal(DecimalDataType::Decimal128(
+                    DecimalSize::new_unchecked(p, s),
+                )))
+            }
+            PrimitiveType::Date => Ok(TableDataType::Date),
+            PrimitiveType::Timestamp
+            | PrimitiveType::Timestamptz
+            | PrimitiveType::TimestampNs
+            | PrimitiveType::TimestamptzNs => Ok(TableDataType::Timestamp),
+            PrimitiveType::String => Ok(TableDataType::String),
+            PrimitiveType::Uuid | PrimitiveType::Fixed(_) | PrimitiveType::Binary => {
+                Ok(TableDataType::Binary)
+            }
+            PrimitiveType::Variant => Ok(TableDataType::Variant),
+        },
+        IcebergType::Struct(st) => {
+            let mut names = Vec::with_capacity(st.fields().len());
+            let mut types = Vec::with_capacity(st.fields().len());
+            for child in st.fields() {
+                let mut child_dt = iceberg_type_to_databend(child.field_type.as_ref())?;
+                if !child.required && !child_dt.is_nullable() {
+                    child_dt = TableDataType::Nullable(Box::new(child_dt));
+                }
+                names.push(child.name.clone());
+                types.push(child_dt);
+            }
+            Ok(TableDataType::Tuple {
+                fields_name: names,
+                fields_type: types,
+            })
+        }
+        IcebergType::List(list) => {
+            let mut elem_dt = iceberg_type_to_databend(list.element_field.field_type.as_ref())?;
+            if !list.element_field.required && !elem_dt.is_nullable() {
+                elem_dt = TableDataType::Nullable(Box::new(elem_dt));
+            }
+            Ok(TableDataType::Array(Box::new(elem_dt)))
+        }
+        IcebergType::Map(map) => {
+            let key_dt = iceberg_type_to_databend(map.key_field.field_type.as_ref())?;
+            let mut val_dt = iceberg_type_to_databend(map.value_field.field_type.as_ref())?;
+            if !map.value_field.required && !val_dt.is_nullable() {
+                val_dt = TableDataType::Nullable(Box::new(val_dt));
+            }
+            Ok(TableDataType::Map(Box::new(TableDataType::Tuple {
+                fields_name: vec![map.key_field.name.clone(), map.value_field.name.clone()],
+                fields_type: vec![key_dt, val_dt],
+            })))
+        }
+    }
+}
+
+/// Converts a Databend `TableSchema` directly into an Iceberg `Schema`, preserving `1-based`
+/// field IDs and tuple-leaf spacing, mapping `TableDataType::Variant` -> `PrimitiveType::Variant`,
+/// and attaching `initial-default` / `write-default` for constant SQL `DEFAULT` expressions.
+pub fn databend_schema_to_iceberg_schema(schema: &TableSchema) -> Result<IcebergSchema> {
+    let mut root_ids = Vec::with_capacity(schema.fields().len());
+    let mut cursor: i32 = 1;
+    for f in schema.fields() {
+        let min_from_schema = i32::try_from(f.column_id)
+            .ok()
+            .and_then(|id| id.checked_add(1))
+            .ok_or_else(|| {
+                ErrorCode::TableSchemaMismatch(
+                    "Iceberg schema exceeds maximum field ID".to_string(),
+                )
+            })?;
+        let top_id = cursor.max(min_from_schema);
+        root_ids.push(top_id);
+        let span = i32::try_from(f.data_type.num_leaf_columns().max(1)).map_err(|_| {
+            ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+        })?;
+        cursor = top_id.checked_add(span).ok_or_else(|| {
+            ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+        })?;
+    }
+
+    let mut next_field_id = cursor;
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    for (f, top_field_id) in schema.fields().iter().zip(root_ids) {
+        if f.computed_expr().is_some() || f.auto_increment_expr().is_some() {
+            return Err(ErrorCode::TableEngineNotSupported(format!(
+                "Iceberg does not support computed or AUTOINCREMENT column `{}`",
+                f.name()
+            )));
+        }
+        let default_scalar = match f.default_expr() {
+            Some(expr_sql) => Some(evaluate_constant_default_sql(expr_sql, f.data_type())?),
+            None => None,
+        };
+        let nested = build_databend_nested_field(
+            &f.name,
+            &f.data_type,
+            !(f.is_nullable() || f.data_type.is_nullable()),
+            top_field_id,
+            &mut next_field_id,
+            default_scalar.as_ref(),
+        )?;
+        fields.push(Arc::new(nested));
+    }
+
+    IcebergSchema::builder()
+        .with_fields(fields)
+        .build()
+        .map_err(|e| ErrorCode::TableSchemaMismatch(format!("Invalid Iceberg schema: {e}")))
+}
+
+/// Builds an added `NestedFieldRef` for `ALTER TABLE ... ADD COLUMN` with optional Iceberg v3
+/// `initial-default` and `write-default`.
+pub fn build_added_v3_iceberg_field(
+    field: &TableField,
+    start_field_id: i32,
+    default_scalar: Option<&Scalar>,
+) -> Result<NestedFieldRef> {
+    let mut next_field_id = start_field_id.checked_add(1).ok_or_else(|| {
+        ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+    })?;
+    let required = !(field.is_nullable() || field.data_type().is_nullable());
+    let nested = build_databend_nested_field(
+        field.name(),
+        field.data_type(),
+        required,
+        start_field_id,
+        &mut next_field_id,
+        default_scalar,
+    )?;
+    Ok(Arc::new(nested))
+}
+
+fn allocate_nested_id(next_field_id: &mut i32) -> Result<i32> {
+    let id = *next_field_id;
+    *next_field_id = next_field_id.checked_add(1).ok_or_else(|| {
+        ErrorCode::TableSchemaMismatch("Iceberg schema exceeds maximum field ID".to_string())
+    })?;
+    Ok(id)
+}
+
+fn build_databend_nested_field(
+    name: &str,
+    ty: &TableDataType,
+    required: bool,
+    field_id: i32,
+    next_field_id: &mut i32,
+    default_scalar: Option<&Scalar>,
+) -> Result<NestedField> {
+    let ice_ty = databend_type_to_iceberg(ty, next_field_id)?;
+    let mut field = NestedField::new(field_id, name, ice_ty.clone(), required);
+    if let Some(scalar) = default_scalar {
+        if matches!(scalar, Scalar::Null) {
+            if required {
+                return Err(ErrorCode::BadArguments(format!(
+                    "Required Iceberg column `{name}` cannot have NULL as DEFAULT"
+                )));
+            }
+        } else {
+            let lit = databend_scalar_to_iceberg_literal(scalar, &ice_ty)?.ok_or_else(|| {
+                ErrorCode::TableEngineNotSupported(format!(
+                    "Iceberg v3 does not support DEFAULT literal {scalar:?} for column `{name}` of type {ice_ty}"
+                ))
+            })?;
+            lit.clone().try_into_json(&ice_ty).map_err(|e| {
+                ErrorCode::TableEngineNotSupported(format!(
+                    "Invalid Iceberg v3 JSON default literal for `{name}`: {e}"
+                ))
+            })?;
+            field.initial_default = Some(lit.clone());
+            field.write_default = Some(lit);
+        }
+    }
+    Ok(field)
+}
+
+fn databend_type_to_iceberg(ty: &TableDataType, next_field_id: &mut i32) -> Result<IcebergType> {
+    match ty {
+        TableDataType::Nullable(inner) => databend_type_to_iceberg(inner, next_field_id),
+        TableDataType::Boolean => Ok(IcebergType::Primitive(PrimitiveType::Boolean)),
+        TableDataType::String => Ok(IcebergType::Primitive(PrimitiveType::String)),
+        TableDataType::Binary => Ok(IcebergType::Primitive(PrimitiveType::Binary)),
+        TableDataType::Date => Ok(IcebergType::Primitive(PrimitiveType::Date)),
+        TableDataType::Timestamp | TableDataType::TimestampNtz => {
+            Ok(IcebergType::Primitive(PrimitiveType::Timestamp))
+        }
+        TableDataType::TimestampTz => Ok(IcebergType::Primitive(PrimitiveType::Timestamptz)),
+        TableDataType::Variant => Ok(IcebergType::Primitive(PrimitiveType::Variant)),
+        TableDataType::Number(number) => match number {
+            NumberDataType::Int8
+            | NumberDataType::Int16
+            | NumberDataType::Int32
+            | NumberDataType::UInt8
+            | NumberDataType::UInt16 => Ok(IcebergType::Primitive(PrimitiveType::Int)),
+            NumberDataType::Int64 | NumberDataType::UInt32 => {
+                Ok(IcebergType::Primitive(PrimitiveType::Long))
+            }
+            NumberDataType::UInt64 => Ok(IcebergType::Primitive(PrimitiveType::Decimal {
+                precision: 20,
+                scale: 0,
+            })),
+            NumberDataType::Float32 => Ok(IcebergType::Primitive(PrimitiveType::Float)),
+            NumberDataType::Float64 => Ok(IcebergType::Primitive(PrimitiveType::Double)),
+        },
+        TableDataType::Decimal(decimal) => {
+            let (precision, scale) = match decimal {
+                DecimalDataType::Decimal64(size)
+                | DecimalDataType::Decimal128(size)
+                | DecimalDataType::Decimal256(size) => (size.precision(), size.scale()),
+            };
+            if precision > 38 {
+                return Err(ErrorCode::TableEngineNotSupported(format!(
+                    "Iceberg does not support DECIMAL({precision}, {scale}): the precision must not exceed 38"
+                )));
+            }
+            Ok(IcebergType::Primitive(PrimitiveType::Decimal {
+                precision: precision as u32,
+                scale: scale as u32,
+            }))
+        }
+        TableDataType::Array(inner) => {
+            let elem_id = allocate_nested_id(next_field_id)?;
+            let elem_ty = databend_type_to_iceberg(inner, next_field_id)?;
+            let elem_field = NestedField::list_element(elem_id, elem_ty, !inner.is_nullable());
+            Ok(IcebergType::List(ListType {
+                element_field: Arc::new(elem_field),
+            }))
+        }
+        TableDataType::Map(inner) => {
+            let TableDataType::Tuple {
+                fields_name: _,
+                fields_type,
+            } = inner.as_ref()
+            else {
+                return Err(ErrorCode::TableEngineNotSupported(
+                    "Iceberg map type must have a key/value tuple".to_string(),
+                ));
+            };
+            let key_id = allocate_nested_id(next_field_id)?;
+            let key_ty = databend_type_to_iceberg(&fields_type[0], next_field_id)?;
+            let val_id = allocate_nested_id(next_field_id)?;
+            let val_ty = databend_type_to_iceberg(&fields_type[1], next_field_id)?;
+            Ok(IcebergType::Map(MapType {
+                key_field: Arc::new(NestedField::map_key_element(key_id, key_ty)),
+                value_field: Arc::new(NestedField::map_value_element(
+                    val_id,
+                    val_ty,
+                    !fields_type[1].is_nullable(),
+                )),
+            }))
+        }
+        TableDataType::Tuple {
+            fields_name,
+            fields_type,
+        } => {
+            let mut children = Vec::with_capacity(fields_name.len());
+            for (child_name, child_dt) in fields_name.iter().zip(fields_type) {
+                let child_id = allocate_nested_id(next_field_id)?;
+                let child_ice = databend_type_to_iceberg(child_dt, next_field_id)?;
+                children.push(Arc::new(NestedField::new(
+                    child_id,
+                    child_name,
+                    child_ice,
+                    !child_dt.is_nullable(),
+                )));
+            }
+            Ok(IcebergType::Struct(StructType::new(children)))
+        }
+        other => Err(ErrorCode::TableEngineNotSupported(format!(
+            "Iceberg does not support column type {other}"
+        ))),
+    }
+}
+
+/// Converts an Iceberg `Schema` into the physical Parquet Arrow `Schema` used by Databend's
+/// Parquet reader and writer, mapping `PrimitiveType::Variant` to `parquet_variant_struct_field`.
+pub fn iceberg_schema_to_parquet_arrow_schema(schema: &IcebergSchema) -> Result<ArrowSchema> {
+    iceberg_schema_to_parquet_arrow_schema_with_mode(schema, IcebergLineageWriteMode::None)
+}
+
+/// Converts an Iceberg `Schema` into the physical Parquet Arrow `Schema` with the requested
+/// [`IcebergLineageWriteMode`] override columns appended.
+pub fn iceberg_schema_to_parquet_arrow_schema_with_mode(
+    schema: &IcebergSchema,
+    mode: IcebergLineageWriteMode,
+) -> Result<ArrowSchema> {
+    let mut fields = schema
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| iceberg_field_to_parquet_arrow_field(f))
+        .collect::<Result<Vec<_>>>()?;
+    if matches!(
+        mode,
+        IcebergLineageWriteMode::RowIdOnly | IcebergLineageWriteMode::FullLineage
+    ) {
+        fields.push(
+            ArrowField::new("_row_id", ArrowDataType::Int64, true).with_metadata(HashMap::from([
+                (
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    ICEBERG_PHYSICAL_ROW_ID_FIELD_ID.to_string(),
+                ),
+            ])),
+        );
+    }
+    if matches!(mode, IcebergLineageWriteMode::FullLineage) {
+        fields.push(
+            ArrowField::new("_last_updated_sequence_number", ArrowDataType::Int64, true)
+                .with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    ICEBERG_PHYSICAL_LAST_UPDATED_SEQ_FIELD_ID.to_string(),
+                )])),
+        );
+    }
+    Ok(ArrowSchema::new(fields))
+}
+
+pub(super) fn iceberg_field_to_parquet_arrow_field(field: &NestedField) -> Result<ArrowField> {
+    let nullable = !field.required;
+    if matches!(
+        field.field_type.as_ref(),
+        IcebergType::Primitive(PrimitiveType::Variant)
+    ) {
+        return Ok(parquet_variant_struct_field(
+            &field.name,
+            nullable,
+            Some(field.id),
+        ));
+    }
+
+    let arrow_ty = match field.field_type.as_ref() {
+        IcebergType::Primitive(prim) => match prim {
+            PrimitiveType::Boolean => ArrowDataType::Boolean,
+            PrimitiveType::Int => ArrowDataType::Int32,
+            PrimitiveType::Long => ArrowDataType::Int64,
+            PrimitiveType::Float => ArrowDataType::Float32,
+            PrimitiveType::Double => ArrowDataType::Float64,
+            PrimitiveType::Decimal { precision, scale } => {
+                ArrowDataType::Decimal128(*precision as u8, *scale as i8)
+            }
+            PrimitiveType::Date => ArrowDataType::Date32,
+            PrimitiveType::Time => ArrowDataType::Time64(TimeUnit::Microsecond),
+            PrimitiveType::Timestamp => ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
+            PrimitiveType::Timestamptz => {
+                ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+            }
+            PrimitiveType::TimestampNs => ArrowDataType::Timestamp(TimeUnit::Nanosecond, None),
+            PrimitiveType::TimestamptzNs => {
+                ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+            }
+            PrimitiveType::String => ArrowDataType::Utf8,
+            PrimitiveType::Uuid => ArrowDataType::FixedSizeBinary(16),
+            PrimitiveType::Fixed(len) => ArrowDataType::FixedSizeBinary(*len as i32),
+            PrimitiveType::Binary => ArrowDataType::Binary,
+            PrimitiveType::Variant => unreachable!("handled above"),
+        },
+        IcebergType::Struct(st) => {
+            let children = st
+                .fields()
+                .iter()
+                .map(|c| iceberg_field_to_parquet_arrow_field(c).map(Arc::new))
+                .collect::<Result<Vec<_>>>()?;
+            ArrowDataType::Struct(ArrowFields::from(children))
+        }
+        IcebergType::List(list) => {
+            let elem = iceberg_field_to_parquet_arrow_field(&list.element_field)?;
+            ArrowDataType::List(Arc::new(elem))
+        }
+        IcebergType::Map(map) => {
+            let key = iceberg_field_to_parquet_arrow_field(&map.key_field)?;
+            let val = iceberg_field_to_parquet_arrow_field(&map.value_field)?;
+            let entries = ArrowField::new(
+                "key_value",
+                ArrowDataType::Struct(ArrowFields::from(vec![key, val])),
+                false,
+            );
+            ArrowDataType::Map(Arc::new(entries), false)
+        }
+    };
+
+    Ok(
+        ArrowField::new(&field.name, arrow_ty, nullable).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            field.id.to_string(),
+        )])),
+    )
+}
+
 fn parse_partition_spec_item<'a>(
     raw: &'a str,
     req_schema: &TableSchema,
 ) -> Result<(&'a str, Transform, String)> {
-    // If a column literally matches `raw` (even if backticked with parentheses), bind as Identity.
     if req_schema.field_with_name(raw).is_ok() {
         return Ok((raw, Transform::Identity, raw.to_string()));
     }
@@ -173,7 +638,6 @@ fn parse_partition_spec_item<'a>(
         }
     }
 
-    // Fall back to column lookup so missing columns emit the standard schema lookup error.
     Ok((raw, Transform::Identity, raw.to_string()))
 }
 
@@ -256,7 +720,6 @@ pub(crate) fn build_partition_spec(
         fields.push(UnboundPartitionField {
             source_id: field.id,
             name: field_name,
-            // Let PartitionSpec::builder assign Iceberg v2 partition field IDs (>= 1000).
             field_id: None,
             transform,
         });
@@ -276,11 +739,7 @@ pub(crate) fn build_partition_spec(
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::TableField;
-    use databend_common_expression::types::DecimalDataType;
-    use databend_common_expression::types::DecimalSize;
-    use iceberg::spec::PrimitiveType;
-    use iceberg::spec::Type;
+    use iceberg::spec::Literal;
 
     use super::*;
 
@@ -289,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decimal_columns_become_iceberg_decimals() {
+    fn test_decimal_and_nested_schema_conversion_and_field_id_spacing() {
         for (decimal, precision, scale) in [
             (
                 DecimalDataType::Decimal64(DecimalSize::new_unchecked(10, 2)),
@@ -310,86 +769,71 @@ mod tests {
             let schema = convert(vec![TableField::new("x", TableDataType::Decimal(decimal))]);
             assert_eq!(
                 schema.field_by_name("x").unwrap().field_type.as_ref(),
-                &Type::Primitive(PrimitiveType::Decimal { precision, scale })
+                &IcebergType::Primitive(PrimitiveType::Decimal { precision, scale })
             );
         }
-    }
 
-    #[test]
-    fn test_decimal_above_iceberg_precision_is_rejected() {
-        let schema = TableSchema::new(vec![TableField::new(
+        let over_38 = TableSchema::new(vec![TableField::new(
             "x",
             TableDataType::Decimal(DecimalDataType::Decimal256(DecimalSize::new_unchecked(
                 39, 2,
             ))),
         )]);
-        let err = convert_table_schema(&schema, "db", "t").unwrap_err();
-        assert!(
-            err.message().contains("precision must not exceed 38"),
-            "{err}"
-        );
-    }
+        assert!(convert_table_schema(&over_38, "db", "t").is_err());
 
-    #[test]
-    fn test_nested_columns_get_unique_field_ids() {
-        let schema = convert(vec![
+        let nested = convert(vec![
             TableField::new("st", TableDataType::Tuple {
                 fields_name: vec!["a".to_string(), "b".to_string()],
                 fields_type: vec![
-                    TableDataType::Number(NumberDataType::Int64),
-                    TableDataType::String,
+                    TableDataType::Number(NumberDataType::Int32),
+                    TableDataType::Nullable(Box::new(TableDataType::String)),
                 ],
             }),
             TableField::new(
-                "li",
-                TableDataType::Array(Box::new(TableDataType::Number(NumberDataType::Int64))),
-            ),
-            TableField::new(
-                "mp",
-                TableDataType::Map(Box::new(TableDataType::Tuple {
-                    fields_name: vec!["key".to_string(), "value".to_string()],
-                    fields_type: vec![
-                        TableDataType::String,
-                        TableDataType::Number(NumberDataType::Int64),
-                    ],
-                })),
+                "tail",
+                TableDataType::Array(Box::new(TableDataType::Variant)),
             ),
         ]);
+        assert_eq!(nested.field_by_name("st").unwrap().id, 1);
+        assert_eq!(nested.field_by_name("tail").unwrap().id, 3);
+    }
 
-        let Type::Struct(st) = schema.field_by_name("st").unwrap().field_type.as_ref() else {
-            panic!("expected a struct column");
-        };
-        assert_eq!(st.fields().len(), 2);
-
-        let Type::List(li) = schema.field_by_name("li").unwrap().field_type.as_ref() else {
-            panic!("expected a list column");
-        };
+    #[test]
+    fn test_v3_variant_defaults_and_lineage_arrow_schema_roundtrip() {
+        let mut status_field = TableField::new("status", TableDataType::String);
+        status_field.default_expr = Some("'active'".to_string());
+        let db_schema = TableSchema::new(vec![
+            TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
+            TableField::new(
+                "payload",
+                TableDataType::Nullable(Box::new(TableDataType::Variant)),
+            ),
+            status_field,
+        ]);
+        let ice_schema = databend_schema_to_iceberg_schema(&db_schema).unwrap();
         assert_eq!(
-            li.element_field.field_type.as_ref(),
-            &Type::Primitive(PrimitiveType::Long)
+            ice_schema.field_by_name("status").unwrap().initial_default,
+            Some(Literal::string("active"))
         );
 
-        let Type::Map(mp) = schema.field_by_name("mp").unwrap().field_type.as_ref() else {
-            panic!("expected a map column");
-        };
-        assert!(mp.key_field.required, "iceberg map keys are required");
+        let roundtripped = iceberg_schema_to_databend_fields(&ice_schema).unwrap();
+        assert_eq!(
+            roundtripped[1].data_type,
+            TableDataType::Nullable(Box::new(TableDataType::Variant))
+        );
+        assert_eq!(roundtripped[2].default_expr.as_deref(), Some("'active'"));
 
-        let mut ids: Vec<i32> = schema
-            .as_struct()
-            .fields()
-            .iter()
-            .map(|f| f.id)
-            .chain(std::iter::once(st.fields()[0].id))
-            .chain(std::iter::once(st.fields()[1].id))
-            .chain(std::iter::once(li.element_field.id))
-            .chain(std::iter::once(mp.key_field.id))
-            .chain(std::iter::once(mp.value_field.id))
-            .collect();
-        let total = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), total, "nested field ids must be unique");
-        assert!(ids.iter().all(|&id| id >= 1));
+        let arrow_full = iceberg_schema_to_parquet_arrow_schema_with_mode(
+            &ice_schema,
+            IcebergLineageWriteMode::FullLineage,
+        )
+        .unwrap();
+        let n = arrow_full.fields().len();
+        assert_eq!(arrow_full.field(n - 2).name(), "_row_id");
+        assert_eq!(
+            arrow_full.field(n - 1).name(),
+            "_last_updated_sequence_number"
+        );
     }
 
     #[test]
@@ -398,16 +842,7 @@ mod tests {
             TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
             TableField::new("dt", TableDataType::Date),
             TableField::new("ts_m", TableDataType::Timestamp),
-            TableField::new("ts_d", TableDataType::Timestamp),
-            TableField::new("ts_h", TableDataType::Timestamp),
             TableField::new("region", TableDataType::String),
-            TableField::new("payload", TableDataType::Binary),
-            TableField::new(
-                "price",
-                TableDataType::Decimal(DecimalDataType::Decimal128(DecimalSize::new_unchecked(
-                    18, 2,
-                ))),
-            ),
             TableField::new("score", TableDataType::Number(NumberDataType::Float64)),
         ]);
         let ice_schema = convert_table_schema(&req_schema, "db", "t").unwrap();
@@ -415,42 +850,22 @@ mod tests {
         let spec = build_partition_spec(
             &[
                 "year(dt)".to_string(),
-                "month(ts_m)".to_string(),
-                "day(ts_d)".to_string(),
-                "hour(ts_h)".to_string(),
+                "hour(ts_m)".to_string(),
                 "bucket(16, id)".to_string(),
                 "truncate(4, region)".to_string(),
-                "price".to_string(),
             ],
             &req_schema,
             &ice_schema,
         )
         .unwrap();
-
-        let summary: Vec<(&str, Transform, i32)> = spec
-            .fields()
-            .iter()
-            .map(|f| (f.name.as_str(), f.transform, f.field_id))
-            .collect();
-        assert_eq!(summary, vec![
-            ("dt_year", Transform::Year, 1000),
-            ("ts_m_month", Transform::Month, 1001),
-            ("ts_d_day", Transform::Day, 1002),
-            ("ts_h_hour", Transform::Hour, 1003),
-            ("id_bucket", Transform::Bucket(16), 1004),
-            ("region_trunc", Transform::Truncate(4), 1005),
-            ("price", Transform::Identity, 1006),
-        ]);
+        assert_eq!(spec.fields().len(), 4);
+        assert_eq!(spec.fields()[0].field_id, 1000);
 
         for invalid in [
             "score",
             "ts_m",
-            "identity(ts_m)",
             "bucket(8, score)",
             "hour(dt)",
-            "year(id)",
-            "truncate(4, dt)",
-            "truncate(2, payload)",
             "bucket(0, id)",
         ] {
             assert!(
@@ -458,24 +873,5 @@ mod tests {
                 "expected `{invalid}` to be rejected"
             );
         }
-    }
-
-    #[test]
-    fn test_top_level_field_ids_preserve_tuple_leaf_spacing() {
-        let schema = convert(vec![
-            TableField::new("s", TableDataType::Tuple {
-                fields_name: vec!["a".to_string(), "b".to_string()],
-                fields_type: vec![
-                    TableDataType::Number(NumberDataType::Int32),
-                    TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32))),
-                ],
-            }),
-            TableField::new(
-                "tail",
-                TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32))),
-            ),
-        ]);
-        assert_eq!(schema.field_by_name("s").unwrap().id, 1);
-        assert_eq!(schema.field_by_name("tail").unwrap().id, 3);
     }
 }

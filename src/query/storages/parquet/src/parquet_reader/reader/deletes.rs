@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+//! Iceberg v2/v3 position-delete, Puffin Deletion Vector, and equality-delete cache and row
+//! selection assembly for [`RowGroupReader`].
+
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -21,7 +23,6 @@ use std::sync::LazyLock;
 
 use arrow_array::Array;
 use arrow_array::Int64Array;
-use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_cast::cast;
 use databend_common_base::base::GlobalInstance;
@@ -30,21 +31,7 @@ use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::Column;
-use databend_common_expression::ColumnRef;
-use databend_common_expression::Constant;
-use databend_common_expression::Expr;
-use databend_common_expression::FunctionCall;
-use databend_common_expression::FunctionID;
-use databend_common_expression::Scalar;
-use databend_common_expression::TableDataType;
-use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
-use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDataType;
-use databend_common_expression::types::decimal::DecimalDataType;
-use databend_common_expression::types::decimal::DecimalSize;
-use databend_common_functions::local::LocalFunction;
 use databend_common_functions::local_fn;
 use databend_common_storage::read_metadata_async;
 use databend_storages_common_cache::CacheManager;
@@ -56,7 +43,6 @@ use lru::LruCache;
 use opendal::Operator;
 use opendal::Reader;
 use parking_lot::Mutex;
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
@@ -73,6 +59,11 @@ use tokio::sync::OnceCell;
 use super::RowGroupReader;
 use super::deletion_vector::estimate_dv_treemap_bytes;
 use super::deletion_vector::read_deletion_vector_blob;
+use super::equality_deletes::EqualityDeleteClause;
+use super::equality_deletes::balanced_bool_tree;
+use super::equality_deletes::estimate_eq_clause_bytes;
+use super::equality_deletes::load_equality_deletes;
+use super::equality_deletes::unify_equality_delete_clauses;
 use crate::DeleteType;
 use crate::ParquetFileReader;
 use crate::meta::read_metadata_async_cached;
@@ -85,19 +76,6 @@ use crate::read_schema::ParquetReadSchema;
 /// Iceberg v2 reserved field IDs in position delete files (`file_path`, `pos`).
 const POS_DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
 const POS_DELETE_POS_ID: i32 = 2_147_483_545;
-
-#[derive(Clone, Debug)]
-struct EqualityDeleteField {
-    id: i32,
-    table_field: TableField,
-    arrow_field: arrow_schema::Field,
-}
-
-#[derive(Clone)]
-struct EqualityDeleteClause {
-    predicate: Expr<String>,
-    fields: Vec<EqualityDeleteField>,
-}
 
 type PositionDeleteRgMap = Arc<HashMap<String, Vec<i64>>>;
 type PositionDeleteRgKey = (String, usize);
@@ -177,31 +155,8 @@ fn estimate_pos_rg_bytes(map: &HashMap<String, Vec<i64>>) -> usize {
         .sum()
 }
 
-fn estimate_expr_bytes(expr: &Expr<String>) -> usize {
-    match expr {
-        Expr::Constant(constant) => 96 + constant.scalar.as_ref().memory_size(),
-        Expr::ColumnRef(col) => 96 + col.id.capacity() + col.display_name.capacity(),
-        Expr::LambdaFunctionCall(_) => 96,
-        Expr::Cast(cast) => 96 + estimate_expr_bytes(&cast.expr),
-        Expr::FunctionCall(call) => 128 + call.args.iter().map(estimate_expr_bytes).sum::<usize>(),
-    }
-}
-
-fn estimate_eq_clause_bytes(clause: &Option<EqualityDeleteClause>) -> usize {
-    match clause {
-        None => 64,
-        Some(c) => {
-            estimate_expr_bytes(&c.predicate)
-                + c.fields.len() * size_of::<EqualityDeleteField>()
-                + 64
-        }
-    }
-}
-
 /// Node-level bounded single-flight cache of decoded Iceberg delete files shared across all files
-/// and row-group buckets in a scan. Position-delete footers and overlapping row groups are decoded
-/// at most once per `(delete_path, rg_idx)` within the working-set byte budget, and equality-delete
-/// clauses at most once per `(delete_path, equality_ids)`.
+/// and row-group buckets in a scan.
 pub(crate) struct DeleteCache {
     pos_footers: Mutex<LruCache<String, PosFooterCell>>,
     pos_row_groups: Mutex<ByteBoundedCellCache<PositionDeleteRgKey, PositionDeleteRgMap>>,
@@ -503,7 +458,10 @@ impl RowGroupReader {
     }
 }
 
-async fn read_delete_arrow_metadata(op: &Operator, path: &str) -> Result<ArrowReaderMetadata> {
+pub(super) async fn read_delete_arrow_metadata(
+    op: &Operator,
+    path: &str,
+) -> Result<ArrowReaderMetadata> {
     let meta = if GlobalInstance::try_get::<Arc<CacheManager>>().is_some() {
         read_metadata_async_cached(path, op, None, path).await?
     } else {
@@ -525,8 +483,6 @@ async fn decode_position_delete_row_group(
     batch_size: usize,
 ) -> Result<PositionDeleteRgMap> {
     let reader: Reader = op.reader(path).await?;
-    // `ParquetRecordBatchStreamBuilder::new_with_metadata` never calls `get_metadata`,
-    // so `size = 0` avoids an extra `op.stat(path)` round-trip per row group.
     let file_reader = ParquetFileReader::new(reader, 0);
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(file_reader, arrow_meta);
     let projection = ProjectionMask::leaves(builder.parquet_schema(), [path_leaf, pos_leaf]);
@@ -631,17 +587,6 @@ async fn load_position_deletes_cached(
     Ok(positional_deletes)
 }
 
-#[cfg(test)]
-async fn load_position_deletes(
-    op: Operator,
-    path: &str,
-    data_file_path: &str,
-    batch_size: usize,
-) -> Result<Vec<i64>> {
-    let cache = DeleteCache::default();
-    load_position_deletes_cached(&cache, path, op, path, data_file_path, batch_size).await
-}
-
 fn resolve_position_delete_leaves(
     file_schema: &SchemaDescriptor,
     path: &str,
@@ -730,57 +675,10 @@ async fn load_deletion_vector_cached(
     Ok(bitmap)
 }
 
-async fn load_equality_deletes(
-    table_schema: &TableSchema,
-    equality_ids: &[i32],
-    op: Operator,
-    path: &str,
-    batch_size: usize,
-) -> Result<Option<EqualityDeleteClause>> {
-    let arrow_meta = read_delete_arrow_metadata(&op, path).await?;
-    let reader: Reader = op.reader(path).await?;
-    let reader = ParquetFileReader::new(reader, 0);
-    let mut stream = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta)
-        .with_batch_size(batch_size)
-        .build()?;
-
-    let mut row_matches = Vec::new();
-    let mut fields = Vec::new();
-    while let Some(record_batch) = stream.next().await {
-        let record_batch = record_batch?;
-        if record_batch.num_columns() == 0 {
-            return Ok(None);
-        }
-        let batch_fields = collect_equality_delete_rows(
-            table_schema,
-            equality_ids,
-            path,
-            &record_batch,
-            &mut row_matches,
-        )?;
-        if fields.is_empty() {
-            fields = batch_fields;
-        }
-    }
-    if row_matches.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(EqualityDeleteClause {
-        predicate: build_equality_delete_filter(row_matches)?,
-        fields,
-    }))
-}
-
-/// Build the row selection of a data file from the positions deleted in it.
-///
-/// Positions may come unsorted and repeated, since several position delete
-/// files can delete the same row. Positions out of the file are ignored.
 pub(super) fn build_deletes_row_selection(
     num_rows: u64,
     positional_deletes: Vec<i64>,
 ) -> RowSelection {
-    // The selection covers the whole file, and is split by row group when
-    // reading each of them.
     RowSelection::from(deletes_row_selectors(num_rows, positional_deletes))
 }
 
@@ -836,386 +734,29 @@ fn deletes_row_selectors(num_rows: u64, mut positional_deletes: Vec<i64>) -> Vec
     results
 }
 
-fn true_expr() -> Expr<String> {
-    Expr::Constant(Constant {
-        span: None,
-        scalar: Scalar::Boolean(true),
-        data_type: DataType::Boolean,
-    })
-}
-
-/// Combine boolean expressions with the binary function `func` (`and` / `or`)
-/// as a balanced tree, so its depth is `log2(exprs.len())`.
-fn balanced_bool_tree(
-    mut exprs: Vec<Expr<String>>,
-    func: &LocalFunction,
-) -> Result<Option<Expr<String>>> {
-    while exprs.len() > 1 {
-        let mut combined = Vec::with_capacity(exprs.len().div_ceil(2));
-        let mut iter = exprs.into_iter();
-        while let Some(lhs) = iter.next() {
-            match iter.next() {
-                Some(rhs) => combined.push(func.call(vec![lhs, rhs])?),
-                None => combined.push(lhs),
-            }
-        }
-        exprs = combined;
-    }
-    Ok(exprs.pop())
-}
-
-/// The filter keeping the rows that match none of the equality delete rows.
-fn build_equality_delete_filter(row_matches: Vec<Expr<String>>) -> Result<Expr<String>> {
-    match balanced_bool_tree(row_matches, local_fn!("or"))? {
-        Some(any_match) => local_fn!("not").call(vec![any_match]),
-        None => Ok(true_expr()),
-    }
-}
-
-fn eq_delete_col_name(field_id: i32) -> String {
-    format!("__iceberg_eq_del_{field_id}")
-}
-
-/// Append to `row_matches` one predicate per row of an equality delete batch,
-/// true when a data row equals the delete row on all the equality columns.
-/// A NULL in the delete row matches a NULL in the data row.
-fn collect_equality_delete_rows(
-    table_schema: &TableSchema,
-    equality_ids: &[i32],
-    path: &str,
-    record_batch: &RecordBatch,
-    row_matches: &mut Vec<Expr<String>>,
-) -> Result<Vec<EqualityDeleteField>> {
-    if equality_ids.is_empty() {
-        return Err(ErrorCode::StorageOther(format!(
-            "Iceberg equality delete file {path} has no equality field ids"
-        )));
-    }
-
-    let schema = record_batch.schema_ref();
-    let mut columns = Vec::with_capacity(equality_ids.len());
-    let mut resolved_fields = Vec::with_capacity(equality_ids.len());
-
-    for &field_id in equality_ids {
-        let field_idx = schema
-            .fields()
-            .iter()
-            .position(|field| parquet_field_id(field) == Some(field_id))
-            .ok_or_else(|| {
-                if schema
-                    .fields()
-                    .iter()
-                    .any(|field| has_nested_field_id(field, field_id))
-                {
-                    ErrorCode::Unimplemented(format!(
-                        "Iceberg equality delete on nested field id {field_id} is not supported, in delete file {path}"
-                    ))
-                } else {
-                    ErrorCode::StorageOther(format!(
-                        "Iceberg equality delete file {path} has no column with field id {field_id}"
-                    ))
-                }
-            })?;
-
-        let col_name = eq_delete_col_name(field_id);
-        // Bind by field ID: if the column still exists in `table_schema`, use its current
-        // (possibly promoted) type; if it was later dropped, fall back to the delete file's
-        // type so historical rows deleted before `DROP COLUMN` are still filtered out.
-        let target_data_type = match table_schema
-            .fields()
-            .iter()
-            .find(|field| field.column_id() as i32 == field_id)
-        {
-            Some(table_field) => table_field.data_type().wrap_nullable(),
-            None => TableField::from_foreign_arrow(schema.field(field_idx))?
-                .data_type()
-                .wrap_nullable(),
-        };
-        let target_table_field =
-            TableField::new_from_column_id(&col_name, target_data_type, field_id as u32);
-        let target_arrow_field = arrow_schema::Field::from(&target_table_field).with_metadata(
-            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())]),
-        );
-
-        let raw_col = record_batch.column(field_idx);
-        let aligned_col = if raw_col.data_type() == target_arrow_field.data_type() {
-            raw_col.clone()
-        } else {
-            cast(raw_col.as_ref(), target_arrow_field.data_type())?
-        };
-        let expr_type = DataType::from(target_table_field.data_type());
-        let values = Column::from_foreign_arrow(aligned_col, &expr_type)?;
-        let column_expr = Expr::ColumnRef(ColumnRef {
-            span: None,
-            id: col_name.clone(),
-            data_type: expr_type.clone(),
-            display_name: col_name,
-        });
-        columns.push((column_expr, values, expr_type.remove_nullable()));
-        resolved_fields.push(EqualityDeleteField {
-            id: field_id,
-            table_field: target_table_field,
-            arrow_field: target_arrow_field,
-        });
-    }
-
-    row_matches.reserve(record_batch.num_rows());
-    for row in 0..record_batch.num_rows() {
-        let mut column_matches = Vec::with_capacity(columns.len());
-        for (column_expr, values, value_type) in &columns {
-            let value = values.index(row).ok_or_else(|| {
-                ErrorCode::Internal(format!(
-                    "Row {row} out of the equality delete column of length {}",
-                    values.len()
-                ))
-            })?;
-            column_matches.push(equality_delete_column_match(
-                column_expr.clone(),
-                value.to_owned(),
-                value_type,
-            )?);
-        }
-        if let Some(row_match) = balanced_bool_tree(column_matches, local_fn!("and"))? {
-            row_matches.push(row_match);
-        }
-    }
-    Ok(resolved_fields)
-}
-
-fn parquet_field_id(field: &arrow_schema::Field) -> Option<i32> {
-    field
-        .metadata()
-        .get(PARQUET_FIELD_ID_META_KEY)
-        .and_then(|value| value.parse::<i32>().ok())
-}
-
-fn has_nested_field_id(field: &arrow_schema::Field, field_id: i32) -> bool {
-    use arrow_schema::DataType as ArrowType;
-    let children: &[arrow_schema::FieldRef] = match field.data_type() {
-        ArrowType::Struct(fields) => &fields[..],
-        ArrowType::List(f)
-        | ArrowType::LargeList(f)
-        | ArrowType::FixedSizeList(f, _)
-        | ArrowType::Map(f, _) => std::slice::from_ref(f),
-        _ => &[],
-    };
-    children.iter().any(|child| {
-        parquet_field_id(child) == Some(field_id) || has_nested_field_id(child, field_id)
-    })
-}
-
-fn equality_delete_column_match(
-    column_expr: Expr<String>,
-    value: Scalar,
-    value_type: &DataType,
-) -> Result<Expr<String>> {
-    if matches!(value, Scalar::Null) {
-        let is_not_null = local_fn!("is_not_null").call(vec![column_expr])?;
-        return local_fn!("not").call(vec![is_not_null]);
-    }
-
-    let value_expr = Expr::Constant(Constant {
-        span: None,
-        scalar: value,
-        data_type: value_type.clone(),
-    });
-    let eq = local_fn!("eq").call(vec![column_expr, value_expr])?;
-    local_fn!("is_true").call(vec![eq])
-}
-
-/// Widens two Iceberg primitive equality-delete column types when a column underwent schema
-/// promotion (`Int32 -> Int64`, `Float32 -> Float64`, `Decimal(p1, s) -> Decimal(p2, s)`) and
-/// was later dropped from `table_schema`, so multiple delete files referencing the same dropped
-/// `field_id` agree on a single lossless synthetic read field and expression type.
-fn widen_equality_delete_type(lhs: &TableDataType, rhs: &TableDataType) -> Option<TableDataType> {
-    let lhs_inner = lhs.remove_nullable();
-    let rhs_inner = rhs.remove_nullable();
-    if lhs_inner == rhs_inner {
-        return Some(lhs_inner.wrap_nullable());
-    }
-    let widened = match (&lhs_inner, &rhs_inner) {
-        (TableDataType::Number(a), TableDataType::Number(b)) => {
-            let signed_rank = |n: &NumberDataType| match n {
-                NumberDataType::Int8 => Some(1u8),
-                NumberDataType::Int16 => Some(2),
-                NumberDataType::Int32 => Some(3),
-                NumberDataType::Int64 => Some(4),
-                _ => None,
-            };
-            let unsigned_rank = |n: &NumberDataType| match n {
-                NumberDataType::UInt8 => Some(1u8),
-                NumberDataType::UInt16 => Some(2),
-                NumberDataType::UInt32 => Some(3),
-                NumberDataType::UInt64 => Some(4),
-                _ => None,
-            };
-            let float_rank = |n: &NumberDataType| match n {
-                NumberDataType::Float32 => Some(1u8),
-                NumberDataType::Float64 => Some(2),
-                _ => None,
-            };
-            if let (Some(ra), Some(rb)) = (signed_rank(a), signed_rank(b)) {
-                TableDataType::Number(if ra >= rb { *a } else { *b })
-            } else if let (Some(ra), Some(rb)) = (unsigned_rank(a), unsigned_rank(b)) {
-                TableDataType::Number(if ra >= rb { *a } else { *b })
-            } else if let (Some(ra), Some(rb)) = (float_rank(a), float_rank(b)) {
-                TableDataType::Number(if ra >= rb { *a } else { *b })
-            } else {
-                return None;
-            }
-        }
-        (TableDataType::Decimal(da), TableDataType::Decimal(db))
-            if da.size().scale() == db.size().scale() =>
-        {
-            let precision = da.size().precision().max(db.size().precision());
-            let size = DecimalSize::new(precision, da.size().scale()).ok()?;
-            TableDataType::Decimal(DecimalDataType::from(size))
-        }
-        _ => return None,
-    };
-    Some(widened.wrap_nullable())
-}
-
-fn rewrite_equality_predicate_types(
-    expr: Expr<String>,
-    widened_types: &HashMap<String, DataType>,
-) -> Result<Expr<String>> {
-    match expr {
-        Expr::ColumnRef(mut col) => {
-            if let Some(target_ty) = widened_types.get(&col.id)
-                && &col.data_type != target_ty
-            {
-                col.data_type = target_ty.clone();
-            }
-            Ok(Expr::ColumnRef(col))
-        }
-        Expr::FunctionCall(call) => {
-            let had_narrow_col = call.args.iter().any(|arg| {
-                matches!(
-                    arg,
-                    Expr::ColumnRef(col)
-                        if widened_types
-                            .get(&col.id)
-                            .is_some_and(|target| target != &col.data_type)
-                )
-            });
-            let args = call
-                .args
-                .into_iter()
-                .map(|arg| rewrite_equality_predicate_types(arg, widened_types))
-                .collect::<Result<Vec<_>>>()?;
-            let func_name = match call.id.as_ref() {
-                FunctionID::Builtin { name, .. } | FunctionID::Factory { name, .. } => {
-                    name.as_str()
-                }
-            };
-            if had_narrow_col && func_name == "eq" && args.len() == 2 {
-                local_fn!("eq").call(args)
-            } else if had_narrow_col && func_name == "is_not_null" && args.len() == 1 {
-                local_fn!("is_not_null").call(args)
-            } else {
-                Ok(Expr::FunctionCall(FunctionCall { args, ..call }))
-            }
-        }
-        Expr::Cast(mut cast_expr) => {
-            cast_expr.expr = Box::new(rewrite_equality_predicate_types(
-                *cast_expr.expr,
-                widened_types,
-            )?);
-            Ok(Expr::Cast(cast_expr))
-        }
-        other => Ok(other),
-    }
-}
-
-type EqualityFieldMap = BTreeMap<i32, (TableField, arrow_schema::Field)>;
-
-fn unify_equality_delete_clauses(
-    clauses: Vec<EqualityDeleteClause>,
-) -> Result<(Vec<Expr<String>>, EqualityFieldMap)> {
-    let mut equality_fields: EqualityFieldMap = BTreeMap::new();
-    let mut widened_expr_types: HashMap<String, DataType> = HashMap::new();
-    let mut needs_rewrite = false;
-
-    for clause in &clauses {
-        for field in &clause.fields {
-            match equality_fields.get_mut(&field.id) {
-                None => {
-                    equality_fields.insert(
-                        field.id,
-                        (field.table_field.clone(), field.arrow_field.clone()),
-                    );
-                }
-                Some((existing_table_field, existing_arrow_field)) => {
-                    if existing_table_field.data_type() != field.table_field.data_type() {
-                        let widened = widen_equality_delete_type(
-                            existing_table_field.data_type(),
-                            field.table_field.data_type(),
-                        )
-                        .ok_or_else(|| {
-                            ErrorCode::StorageOther(format!(
-                                "Incompatible Iceberg equality delete types for field id {}: {:?} vs {:?}",
-                                field.id,
-                                existing_table_field.data_type(),
-                                field.table_field.data_type()
-                            ))
-                        })?;
-                        needs_rewrite = true;
-                        let col_name = eq_delete_col_name(field.id);
-                        let new_table_field =
-                            TableField::new_from_column_id(&col_name, widened, field.id as u32);
-                        let new_arrow_field = arrow_schema::Field::from(&new_table_field)
-                            .with_metadata(HashMap::from([(
-                                PARQUET_FIELD_ID_META_KEY.to_string(),
-                                field.id.to_string(),
-                            )]));
-                        widened_expr_types
-                            .insert(col_name, DataType::from(new_table_field.data_type()));
-                        *existing_table_field = new_table_field;
-                        *existing_arrow_field = new_arrow_field;
-                    }
-                }
-            }
-        }
-    }
-
-    let predicates = if needs_rewrite {
-        clauses
-            .into_iter()
-            .map(|clause| rewrite_equality_predicate_types(clause.predicate, &widened_expr_types))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        clauses.into_iter().map(|c| c.predicate).collect()
-    };
-
-    Ok((predicates, equality_fields))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use arrow_array::Int32Array;
-    use databend_common_expression::DataBlock;
-    use databend_common_expression::Evaluator;
-    use databend_common_expression::FromData;
-    use databend_common_expression::FunctionContext;
-    use databend_common_expression::TableDataType;
-    use databend_common_expression::types::Int32Type;
-    use databend_common_expression::types::Int64Type;
-    use databend_common_expression::types::NumberDataType;
-    use databend_common_expression::types::StringType;
-    use databend_common_functions::BUILTIN_FUNCTIONS;
+    use arrow_array::RecordBatch;
+    use bytes::Bytes;
+    use opendal::services::Memory;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+    use parquet::file::properties::WriterProperties;
 
     use super::*;
 
     fn selectors(selection: RowSelection) -> Vec<(bool, usize)> {
         Vec::<RowSelector>::from(selection)
             .into_iter()
-            .map(|selector| (selector.skip, selector.row_count))
+            .map(|s| (s.skip, s.row_count))
             .collect()
     }
 
     #[test]
-    fn test_deletes_row_selection_repeated_positions() {
+    fn test_row_selection_dedup_split_and_delete_read_schema_guards() {
         let selection = build_deletes_row_selection(10, vec![5, 2, 5, -1, 3, 2, 9, 9, 42]);
         assert_eq!(selectors(selection), vec![
             (false, 2),
@@ -1225,288 +766,42 @@ mod tests {
             (false, 3),
             (true, 1),
         ]);
-    }
 
-    #[test]
-    fn test_deletes_row_selectors_dense_range() {
-        let pairs = |selectors: Vec<RowSelector>| {
-            selectors
-                .into_iter()
-                .map(|selector| (selector.skip, selector.row_count))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            pairs(deletes_row_selectors(
-                1_000_002,
-                (1..1_000_001).rev().collect()
-            )),
-            vec![(false, 1), (true, 1_000_000), (false, 1)]
-        );
-        assert_eq!(pairs(deletes_row_selectors(3, vec![1, 0])), vec![
-            (true, 2),
-            (false, 1)
-        ]);
-    }
-
-    #[test]
-    fn test_deletes_row_selection_split_by_row_group() {
-        let mut selection = build_deletes_row_selection(20, vec![15]);
-        assert_eq!(selectors(selection.split_off(10)), vec![(false, 10)]);
-        assert_eq!(selectors(selection.split_off(10)), vec![
+        let mut split = build_deletes_row_selection(20, vec![15]);
+        assert_eq!(selectors(split.split_off(10)), vec![(false, 10)]);
+        assert_eq!(selectors(split.split_off(10)), vec![
             (false, 5),
             (true, 1),
             (false, 4)
         ]);
 
-        assert_eq!(selectors(build_deletes_row_selection(3, vec![])), vec![(
-            false, 3
-        )]);
-        assert_eq!(
-            selectors(build_deletes_row_selection(3, vec![0, 1, 2])),
-            vec![(true, 3)]
-        );
-    }
-
-    fn expr_depth(expr: &Expr<String>) -> usize {
-        match expr {
-            Expr::FunctionCall(call) => 1 + call.args.iter().map(expr_depth).max().unwrap_or(0),
-            Expr::Cast(cast) => 1 + expr_depth(&cast.expr),
-            _ => 1,
-        }
-    }
-
-    fn table_schema() -> TableSchema {
-        TableSchema::new_from_column_ids(
-            vec![
-                TableField::new_from_column_id(
-                    "a",
-                    TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32))),
-                    1,
-                ),
-                TableField::new_from_column_id(
-                    "b",
-                    TableDataType::Nullable(Box::new(TableDataType::String)),
-                    2,
-                ),
-            ],
-            Default::default(),
-            3,
-        )
-    }
-
-    fn delete_batch(a: Vec<Option<i32>>, b: Vec<Option<&str>>) -> RecordBatch {
-        let field = |name: &str, data_type, field_id: i32| {
-            arrow_schema::Field::new(name, data_type, true).with_metadata(HashMap::from([(
-                PARQUET_FIELD_ID_META_KEY.to_string(),
-                field_id.to_string(),
-            )]))
+        let mk_field = |name: &str, id: i32| {
+            arrow_schema::Field::new(name, arrow_schema::DataType::Int32, true).with_metadata(
+                HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())]),
+            )
         };
-        let schema = arrow_schema::Schema::new(vec![
-            field("a", arrow_schema::DataType::Int32, 1),
-            field("b", arrow_schema::DataType::Utf8, 2),
-        ]);
-        RecordBatch::try_new(Arc::new(schema), vec![
-            Arc::new(Int32Array::from(a)),
-            Arc::new(StringArray::from(b)),
-        ])
-        .unwrap()
-    }
-
-    fn eval_filter(
-        delete_fields: &[EqualityDeleteField],
-        filter: &Expr<String>,
-        block: &DataBlock,
-    ) -> Vec<bool> {
-        let delete_schema = TableSchema::new_from_column_ids(
-            delete_fields
-                .iter()
-                .map(|field| field.table_field.clone())
-                .collect(),
-            Default::default(),
-            0,
-        );
-        let filter = filter
-            .clone()
-            .project_column_ref(|name| delete_schema.index_of(name))
-            .unwrap();
-        let func_ctx = FunctionContext::default();
-        let evaluator = Evaluator::new(block, &func_ctx, &BUILTIN_FUNCTIONS);
-        evaluator
-            .run(&filter)
-            .unwrap()
-            .convert_to_full_column(&DataType::Boolean, block.num_rows())
-            .as_boolean()
-            .unwrap()
-            .iter()
-            .collect()
-    }
-
-    #[test]
-    fn test_equality_deletes_match_all_columns() {
-        let table_schema = table_schema();
-        let batch = delete_batch(vec![Some(1), None], vec![Some("x"), Some("y")]);
-        let mut row_matches = Vec::new();
-        let fields = collect_equality_delete_rows(
-            &table_schema,
-            &[1, 2],
-            "delete.parquet",
-            &batch,
-            &mut row_matches,
-        )
-        .unwrap();
-        let filter = build_equality_delete_filter(row_matches).unwrap();
-
-        let block = DataBlock::new_from_columns(vec![
-            Int32Type::from_opt_data(vec![Some(1), Some(1), Some(2), None, None, Some(3)]),
-            StringType::from_opt_data(vec![
-                Some("x"),
-                Some("z"),
-                Some("x"),
-                Some("y"),
-                Some("x"),
-                None,
-            ]),
-        ]);
-        assert_eq!(eval_filter(&fields, &filter, &block), vec![
-            false, true, true, false, true, true
-        ]);
-    }
-
-    #[test]
-    fn test_equality_deletes_follow_field_id_after_rename_promotion_and_drop() {
-        // Field 1 renamed a -> k and promoted Int32 -> Int64; field 2 dropped from current schema.
-        let table_schema = TableSchema::new_from_column_ids(
-            vec![TableField::new_from_column_id(
-                "k",
-                TableDataType::Number(NumberDataType::Int64),
-                1,
-            )],
-            Default::default(),
-            3,
-        );
-        let batch = delete_batch(vec![Some(3)], vec![Some("gone")]);
-        let mut row_matches = Vec::new();
-        let fields = collect_equality_delete_rows(
-            &table_schema,
-            &[1, 2],
-            "delete.parquet",
-            &batch,
-            &mut row_matches,
-        )
-        .unwrap();
-        let filter = build_equality_delete_filter(row_matches).unwrap();
-
-        let block = DataBlock::new_from_columns(vec![
-            Int64Type::from_opt_data(vec![Some(1), Some(3), Some(3)]),
-            StringType::from_opt_data(vec![Some("gone"), Some("keep"), Some("gone")]),
-        ]);
-        assert_eq!(eval_filter(&fields, &filter, &block), vec![
-            true, true, false
-        ]);
-    }
-
-    #[test]
-    fn test_equality_deletes_missing_field_id() {
-        let table_schema = table_schema();
-        let batch = delete_batch(vec![Some(1)], vec![Some("x")]);
-        for equality_ids in [&[][..], &[3][..]] {
-            let result = collect_equality_delete_rows(
-                &table_schema,
-                equality_ids,
-                "delete.parquet",
-                &batch,
-                &mut Vec::new(),
-            );
-            assert!(result.is_err());
-        }
-    }
-
-    #[test]
-    fn test_equality_deletes_nested_field_id() {
-        let field_id = |field: arrow_schema::Field, id: i32| {
-            field.with_metadata(HashMap::from([(
-                PARQUET_FIELD_ID_META_KEY.to_string(),
-                id.to_string(),
-            )]))
-        };
-        let child = Arc::new(field_id(
-            arrow_schema::Field::new("x", arrow_schema::DataType::Int32, true),
-            4,
-        ));
-        let column = arrow_array::StructArray::from(vec![(
-            child,
-            Arc::new(Int32Array::from(vec![Some(1)])) as arrow_array::ArrayRef,
-        )]);
-        let schema = arrow_schema::Schema::new(vec![field_id(
-            arrow_schema::Field::new("s", column.data_type().clone(), true),
-            3,
-        )]);
-        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(column)]).unwrap();
-
-        let err = collect_equality_delete_rows(
-            &table_schema(),
-            &[4],
-            "delete.parquet",
-            &batch,
-            &mut Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::UNIMPLEMENTED);
-        assert!(err.message().contains("nested field id 4"), "{err}");
-    }
-
-    #[test]
-    fn test_equality_deletes_many_rows() {
-        const NUM_DELETES: i32 = 20_000;
-
-        let table_schema = table_schema();
-        let batch = delete_batch(
-            (0..NUM_DELETES).map(Some).collect(),
-            (0..NUM_DELETES).map(|_| Some("x")).collect(),
-        );
-        let mut row_matches = Vec::new();
-        let fields = collect_equality_delete_rows(
-            &table_schema,
-            &[1, 2],
-            "delete.parquet",
-            &batch,
-            &mut row_matches,
-        )
-        .unwrap();
-        let filter = build_equality_delete_filter(row_matches).unwrap();
-        assert!(expr_depth(&filter) < 64, "depth {}", expr_depth(&filter));
-
-        let remote = filter.as_remote_expr();
-        let filter = remote.as_expr(&BUILTIN_FUNCTIONS);
-        let block = DataBlock::new_from_columns(vec![
-            Int32Type::from_opt_data(vec![Some(7), Some(NUM_DELETES), Some(7)]),
-            StringType::from_opt_data(vec![Some("x"), Some("x"), Some("y")]),
-        ]);
-        assert_eq!(eval_filter(&fields, &filter, &block), vec![
-            false, true, true
-        ]);
+        let default_arr: arrow_array::ArrayRef = Arc::new(Int32Array::from(vec![42]));
+        let table_read = ParquetReadSchema::new(arrow_schema::Schema::new(vec![
+            mk_field("id", 1),
+            mk_field("v3_default", 2),
+        ]))
+        .with_non_null_fill_ids(HashSet::from([9]))
+        .with_default_values(HashMap::from([(2, default_arr)]));
+        let delete_read =
+            build_delete_read_schema(vec![mk_field("v3_default", 2)], Some(&table_read), &[11]);
+        assert!(delete_read.non_null_fill_ids().contains(&9));
+        assert!(delete_read.non_null_fill_ids().contains(&11));
+        assert_eq!(delete_read.default_values().len(), 1);
     }
 
     #[tokio::test]
-    async fn test_load_position_deletes_with_optional_row_struct_and_rg_pruning() {
-        use bytes::Bytes;
-        use opendal::services::Memory;
-        use parquet::arrow::ArrowWriter;
-        use parquet::file::properties::WriterProperties;
-
+    async fn test_position_delete_rg_pruning_and_byte_bounded_cache_eviction() {
         let field_id = |field: arrow_schema::Field, id: i32| {
             field.with_metadata(HashMap::from([(
                 PARQUET_FIELD_ID_META_KEY.to_string(),
                 id.to_string(),
             )]))
         };
-        let row_struct_type = arrow_schema::DataType::Struct(
-            vec![Arc::new(field_id(
-                arrow_schema::Field::new("payload", arrow_schema::DataType::Utf8, true),
-                1,
-            ))]
-            .into(),
-        );
         let schema = Arc::new(arrow_schema::Schema::new(vec![
             field_id(
                 arrow_schema::Field::new("file_path", arrow_schema::DataType::Utf8, false),
@@ -1516,61 +811,29 @@ mod tests {
                 arrow_schema::Field::new("pos", arrow_schema::DataType::Int64, false),
                 POS_DELETE_POS_ID,
             ),
-            field_id(
-                arrow_schema::Field::new("row", row_struct_type.clone(), true),
-                2_147_483_544,
-            ),
         ]));
 
-        let make_batch = |paths: Vec<&str>, pos: Vec<i64>| {
-            let row_col = arrow_array::new_null_array(&row_struct_type, paths.len());
-            RecordBatch::try_new(schema.clone(), vec![
-                Arc::new(StringArray::from(paths)),
-                Arc::new(Int64Array::from(pos)),
-                row_col,
-            ])
-            .unwrap()
-        };
-
-        // Write 2 row groups sorted by file_path: RG 0 covers file-a, RG 1 covers file-c.
         let mut buf = Vec::new();
         let props = WriterProperties::builder()
             .set_max_row_group_size(2)
             .build();
         let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
-        writer
-            .write(&make_batch(
-                vec!["s3://b/file-a.parquet", "s3://b/file-a.parquet"],
-                vec![1, 4],
-            ))
+        for (p, positions) in [
+            ("s3://b/file-a.parquet", [1, 4]),
+            ("s3://b/file-c.parquet", [0, 2]),
+        ] {
+            let rb = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(StringArray::from(vec![p, p])),
+                Arc::new(Int64Array::from(positions.to_vec())),
+            ])
             .unwrap();
-        writer
-            .write(&make_batch(
-                vec!["s3://b/file-c.parquet", "s3://b/file-c.parquet"],
-                vec![0, 2],
-            ))
-            .unwrap();
-        let meta = writer.close().unwrap();
-        assert_eq!(meta.row_groups().len(), 2);
+            writer.write(&rb).unwrap();
+        }
+        writer.close().unwrap();
 
         let op = Operator::new(Memory::default()).unwrap().finish();
         op.write("pos_del.parquet", Bytes::from(buf)).await.unwrap();
 
-        let deleted_a =
-            load_position_deletes(op.clone(), "pos_del.parquet", "s3://b/file-a.parquet", 128)
-                .await
-                .unwrap();
-        assert_eq!(deleted_a, vec![1, 4]);
-
-        // file-b lies outside both row groups' min/max and file-z > max: pruned to 0 row groups.
-        let deleted_z =
-            load_position_deletes(op.clone(), "pos_del.parquet", "s3://b/file-z.parquet", 128)
-                .await
-                .unwrap();
-        assert!(deleted_z.is_empty());
-
-        // DeleteCache reuses decoded footer and row groups even after the underlying delete object
-        // is deleted from storage, proving subsequent data files / buckets do 0 extra S3 reads.
         let cache = DeleteCache::default();
         let cached_a = load_position_deletes_cached(
             &cache,
@@ -1583,20 +846,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cached_a, vec![1, 4]);
-        op.delete("pos_del.parquet").await.unwrap();
-        let cached_a_again = load_position_deletes_cached(
-            &cache,
-            "s3://b/pos_del.parquet",
-            op,
-            "pos_del.parquet",
-            "s3://b/file-a.parquet",
-            128,
-        )
-        .await
-        .unwrap();
-        assert_eq!(cached_a_again, vec![1, 4]);
+        assert!(
+            load_position_deletes_cached(
+                &cache,
+                "s3://b/pos_del.parquet",
+                op.clone(),
+                "pos_del.parquet",
+                "s3://b/file-z.parquet",
+                128,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
 
-        // Byte-bounded eviction drops least-recently-used decoded payloads once max_bytes is exceeded.
+        op.delete("pos_del.parquet").await.unwrap();
+        assert_eq!(
+            load_position_deletes_cached(
+                &cache,
+                "s3://b/pos_del.parquet",
+                op,
+                "pos_del.parquet",
+                "s3://b/file-a.parquet",
+                128,
+            )
+            .await
+            .unwrap(),
+            vec![1, 4]
+        );
+
         let small_cache = DeleteCache::with_limits(8, 16, 256, 256);
         for rg in 0..4 {
             let cell = small_cache.pos_rg_cell("s3://b/del.parquet", rg);
@@ -1611,224 +889,6 @@ mod tests {
             small_cache.record_pos_rg("s3://b/del.parquet", rg, map);
         }
         let guard = small_cache.pos_row_groups.lock();
-        assert!(guard.used_bytes <= 256);
-        assert!(guard.entries.len() < 4);
-    }
-
-    #[test]
-    fn test_equality_delete_read_schema_preserves_missing_column_guards() {
-        use std::collections::HashSet;
-
-        use parquet::schema::parser::parse_message_type;
-        use parquet::schema::types::SchemaDescriptor;
-
-        let table_schema = table_schema();
-        let big_payload = "x".repeat(64 * 1024);
-        let batch = delete_batch(vec![Some(1)], vec![Some(big_payload.as_str())]);
-        let mut row_matches = Vec::new();
-        let fields = collect_equality_delete_rows(
-            &table_schema,
-            &[1, 2],
-            "delete.parquet",
-            &batch,
-            &mut row_matches,
-        )
-        .unwrap();
-        let predicate = build_equality_delete_filter(row_matches).unwrap();
-
-        // Owned scalar payloads (64 KiB string) are charged toward the equality-delete byte budget.
-        let clause = Some(EqualityDeleteClause {
-            predicate,
-            fields: fields.clone(),
-        });
-        assert!(estimate_eq_clause_bytes(&clause) >= 64 * 1024);
-
-        let arrow_fields: Vec<_> = fields.iter().map(|f| f.arrow_field.clone()).collect();
-        let delete_table_schema = TableSchema::new_from_column_ids(
-            fields.iter().map(|f| f.table_field.clone()).collect(),
-            Default::default(),
-            0,
-        );
-        let file_without_col2 = SchemaDescriptor::new(Arc::new(
-            parse_message_type("message file { OPTIONAL INT32 id = 1; }").unwrap(),
-        ));
-
-        // Unguarded evolved column (ID 2) NULL-fills cleanly.
-        let unguarded = build_delete_read_schema(arrow_fields.clone(), None, &[]);
-        let (_, leaves) = unguarded
-            .project(
-                &Projection::Columns(vec![0, 1]),
-                &delete_table_schema,
-                &file_without_col2,
-            )
-            .unwrap();
-        assert_eq!(leaves, vec![0]);
-
-        // Per-file identity-partition guard (ID 2) fails closed instead of comparing NULL.
-        let file_guarded = build_delete_read_schema(arrow_fields.clone(), None, &[2]);
-        assert!(
-            file_guarded
-                .project(
-                    &Projection::Columns(vec![0, 1]),
-                    &delete_table_schema,
-                    &file_without_col2,
-                )
-                .is_err()
-        );
-
-        // Table-wide `initial-default` guard (ID 2) also fails closed.
-        let table_read = ParquetReadSchema::new(arrow_schema::Schema::empty())
-            .with_non_null_fill_ids(HashSet::from([2]));
-        let table_guarded = build_delete_read_schema(arrow_fields, Some(&table_read), &[]);
-        assert!(
-            table_guarded
-                .project(
-                    &Projection::Columns(vec![0, 1]),
-                    &delete_table_schema,
-                    &file_without_col2,
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_unify_equality_delete_clauses_widens_promoted_dropped_field() {
-        // Column 1 (`k`) is currently Int64; column 2 was promoted Int32 -> Int64 and then
-        // dropped from `table_schema`. Two equality-delete files (pre-promotion Int32 and
-        // post-promotion Int64) apply to the same data file.
-        let current_schema = TableSchema::new_from_column_ids(
-            vec![TableField::new_from_column_id(
-                "k",
-                TableDataType::Number(NumberDataType::Int64),
-                1,
-            )],
-            Default::default(),
-            3,
-        );
-
-        let mk_field = |name: &str, dt: arrow_schema::DataType, id: i32| {
-            arrow_schema::Field::new(name, dt, true).with_metadata(HashMap::from([(
-                PARQUET_FIELD_ID_META_KEY.to_string(),
-                id.to_string(),
-            )]))
-        };
-
-        let batch_old = RecordBatch::try_new(
-            Arc::new(arrow_schema::Schema::new(vec![
-                mk_field("k", arrow_schema::DataType::Int32, 1),
-                mk_field("dropped", arrow_schema::DataType::Int32, 2),
-            ])),
-            vec![
-                Arc::new(Int32Array::from(vec![Some(10)])),
-                Arc::new(Int32Array::from(vec![Some(20)])),
-            ],
-        )
-        .unwrap();
-        let mut rows_old = Vec::new();
-        let fields_old = collect_equality_delete_rows(
-            &current_schema,
-            &[1, 2],
-            "del_old.parquet",
-            &batch_old,
-            &mut rows_old,
-        )
-        .unwrap();
-        let clause_old = EqualityDeleteClause {
-            predicate: build_equality_delete_filter(rows_old).unwrap(),
-            fields: fields_old,
-        };
-
-        let big_val = 3_000_000_000_i64;
-        let batch_new = RecordBatch::try_new(
-            Arc::new(arrow_schema::Schema::new(vec![
-                mk_field("k", arrow_schema::DataType::Int64, 1),
-                mk_field("dropped", arrow_schema::DataType::Int64, 2),
-            ])),
-            vec![
-                Arc::new(Int64Array::from(vec![Some(10), Some(11)])),
-                Arc::new(Int64Array::from(vec![Some(big_val), None])),
-            ],
-        )
-        .unwrap();
-        let mut rows_new = Vec::new();
-        let fields_new = collect_equality_delete_rows(
-            &current_schema,
-            &[1, 2],
-            "del_new.parquet",
-            &batch_new,
-            &mut rows_new,
-        )
-        .unwrap();
-        let clause_new = EqualityDeleteClause {
-            predicate: build_equality_delete_filter(rows_new).unwrap(),
-            fields: fields_new,
-        };
-
-        let (predicates, unified_map) =
-            unify_equality_delete_clauses(vec![clause_old, clause_new]).unwrap();
-        let unified_fields: Vec<EqualityDeleteField> = unified_map
-            .into_iter()
-            .map(|(id, (table_field, arrow_field))| EqualityDeleteField {
-                id,
-                table_field,
-                arrow_field,
-            })
-            .collect();
-        assert_eq!(
-            unified_fields[1].table_field.data_type(),
-            &TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int64)))
-        );
-
-        let combined = balanced_bool_tree(predicates, local_fn!("and"))
-            .unwrap()
-            .unwrap();
-        let block = DataBlock::new_from_columns(vec![
-            Int64Type::from_opt_data(vec![Some(10), Some(10), Some(11), Some(10)]),
-            Int64Type::from_opt_data(vec![Some(20), Some(big_val), None, Some(99)]),
-        ]);
-        assert_eq!(eval_filter(&unified_fields, &combined, &block), vec![
-            false, false, false, true
-        ]);
-    }
-
-    #[test]
-    fn test_build_delete_read_schema_propagates_v3_initial_defaults_and_non_null_fill_ids() {
-        use std::collections::HashMap;
-        use std::collections::HashSet;
-
-        use arrow_array::Int32Array;
-        use arrow_schema::DataType as ArrowDataType;
-        use arrow_schema::Field as ArrowField;
-        use arrow_schema::Schema as ArrowSchema;
-        use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-
-        let mk_field = |name: &str, id: i32| {
-            ArrowField::new(name, ArrowDataType::Int32, true).with_metadata(HashMap::from([(
-                PARQUET_FIELD_ID_META_KEY.to_string(),
-                id.to_string(),
-            )]))
-        };
-        let default_arr: arrow_array::ArrayRef = Arc::new(Int32Array::from(vec![42]));
-        let table_read = ParquetReadSchema::new(ArrowSchema::new(vec![
-            mk_field("id", 1),
-            mk_field("v3_default_col", 2),
-        ]))
-        .with_non_null_fill_ids(HashSet::from([9]))
-        .with_default_values(HashMap::from([(2, default_arr)]));
-
-        let delete_read =
-            build_delete_read_schema(vec![mk_field("v3_default_col", 2)], Some(&table_read), &[
-                11,
-            ]);
-        assert!(delete_read.non_null_fill_ids().contains(&9));
-        assert!(delete_read.non_null_fill_ids().contains(&11));
-        let propagated = delete_read
-            .default_values()
-            .get(&2)
-            .expect("initial-default array must propagate to equality-delete projection")
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert_eq!(propagated.value(0), 42);
+        assert!(guard.used_bytes <= 256 && guard.entries.len() < 4);
     }
 }

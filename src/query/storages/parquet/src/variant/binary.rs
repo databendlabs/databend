@@ -17,12 +17,9 @@
 //! Eliminates the `Variant -> UTF-8 JSON String -> JSONB` and `JSONB -> UTF-8 JSON String -> Variant`
 //! text serialization/parsing bridge on both scan and write paths.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::NaiveDate;
-use chrono::NaiveDateTime;
 use chrono::NaiveTime;
 use chrono::Timelike;
 use databend_common_exception::ErrorCode;
@@ -51,7 +48,6 @@ use parquet_variant::VariantDecimal4;
 use parquet_variant::VariantDecimal8;
 use parquet_variant::VariantDecimal16;
 use parquet_variant_compute::VariantArrayBuilder;
-use parquet_variant_json::JsonToVariant;
 
 const UNIX_EPOCH_DATE: NaiveDate = match NaiveDate::from_ymd_opt(1970, 1, 1) {
     Some(d) => d,
@@ -101,29 +97,21 @@ fn write_variant_node(
         Variant::String(s) => w.string(s),
         Variant::ShortString(s) => w.string(s.as_str()),
         Variant::Date(date) => {
-            let formatted = date.format("%Y-%m-%d").to_string();
-            w.string(&formatted)
+            let days = i32::try_from((*date - UNIX_EPOCH_DATE).num_days())
+                .map_err(|_| jsonb::Error::InvalidJsonb)?;
+            w.date(days)
         }
         Variant::TimestampMicros(ts) | Variant::TimestampNanos(ts) => {
-            let formatted = ts.to_rfc3339();
-            w.string(&formatted)
+            w.timestamp(ts.timestamp_micros())
         }
-        Variant::TimestampNtzMicros(ts) => {
-            let formatted = format_timestamp_ntz(*ts, 6);
-            w.string(&formatted)
-        }
-        Variant::TimestampNtzNanos(ts) => {
-            let formatted = format_timestamp_ntz(*ts, 9);
-            w.string(&formatted)
+        Variant::TimestampNtzMicros(ts) | Variant::TimestampNtzNanos(ts) => {
+            w.timestamp_ntz(ts.and_utc().timestamp_micros())
         }
         Variant::Time(time) => {
             let formatted = format_time_ntz(*time);
             w.string(&formatted)
         }
-        Variant::Binary(bytes) => {
-            let encoded = BASE64_STANDARD.encode(bytes);
-            w.string(&encoded)
-        }
+        Variant::Binary(bytes) => w.binary(bytes),
         Variant::Uuid(uuid) => {
             let formatted = uuid.to_string();
             w.string(&formatted)
@@ -170,22 +158,6 @@ fn write_variant_node(
                 )
             }
         }
-    }
-}
-
-fn format_timestamp_ntz(ts: NaiveDateTime, precision: usize) -> String {
-    let nanos = ts.nanosecond();
-    if nanos == 0 {
-        ts.format("%Y-%m-%dT%H:%M:%S").to_string()
-    } else if precision <= 6 {
-        let micros = nanos / 1_000;
-        let frac = format!("{micros:06}");
-        let trimmed = frac.trim_end_matches('0');
-        format!("{}.{}", ts.format("%Y-%m-%dT%H:%M:%S"), trimmed)
-    } else {
-        let frac = format!("{nanos:09}");
-        let trimmed = frac.trim_end_matches('0');
-        format!("{}.{}", ts.format("%Y-%m-%dT%H:%M:%S"), trimmed)
     }
 }
 
@@ -282,6 +254,31 @@ impl JsonbToVariantEncoder {
             return Ok(());
         }
 
+        if self.try_encode_binary_jsonb(raw_bytes, row, builder)? {
+            return Ok(());
+        }
+
+        // Fallback for non-binary raw UTF-8 JSON inputs: parse via `jsonb::parse_owned_jsonb`
+        // (preserving exact 256-bit decimals) and run the exact same lossless Variant encoder.
+        let owned = jsonb::parse_owned_jsonb(raw_bytes).map_err(|e| {
+            ErrorCode::BadDataValueType(format!(
+                "Invalid JSONB payload when encoding Parquet Variant at row {row}: {e}"
+            ))
+        })?;
+        if self.try_encode_binary_jsonb(owned.as_ref(), row, builder)? {
+            return Ok(());
+        }
+        Err(ErrorCode::BadDataValueType(format!(
+            "Failed to encode JSONB payload into Parquet Variant binary format at row {row}"
+        )))
+    }
+
+    fn try_encode_binary_jsonb(
+        &mut self,
+        raw_bytes: &[u8],
+        row: usize,
+        builder: &mut VariantArrayBuilder,
+    ) -> Result<bool> {
         self.tape.clear();
         let mut visitor = JsonbTapeVisitor {
             doc_base: raw_bytes.as_ptr() as usize,
@@ -289,7 +286,6 @@ impl JsonbToVariantEncoder {
             tape: &mut self.tape,
             key_outside_doc: false,
         };
-
         if RawJsonb::new(raw_bytes)
             .visit_leaves((), &mut visitor)
             .is_ok()
@@ -297,21 +293,10 @@ impl JsonbToVariantEncoder {
             && !self.tape.is_empty()
         {
             let mut cursor = 0usize;
-            return replay_root_value(&self.tape, &mut cursor, raw_bytes, row, builder);
+            replay_root_value(&self.tape, &mut cursor, raw_bytes, row, builder)?;
+            return Ok(true);
         }
-
-        // Legacy fallback for non-binary raw UTF-8 JSON inputs.
-        let jsonb_val = jsonb::from_slice(raw_bytes).map_err(|e| {
-            ErrorCode::BadDataValueType(format!(
-                "Invalid JSONB payload when encoding Parquet Variant at row {row}: {e}"
-            ))
-        })?;
-        let json_str = jsonb_val.to_string();
-        builder.append_json(&json_str).map_err(|e| {
-            ErrorCode::BadDataValueType(format!(
-                "Failed to encode JSON into Parquet Variant binary format at row {row}: {e}"
-            ))
-        })
+        Ok(false)
     }
 }
 
@@ -338,61 +323,77 @@ fn compact_int_variant(i: i64) -> Variant<'static, 'static> {
     }
 }
 
-fn number_to_variant(num: Number) -> Variant<'static, 'static> {
+fn encode_decimal_i128(
+    mut val: i128,
+    mut scale: u8,
+    row: usize,
+) -> Result<Variant<'static, 'static>> {
+    if let Ok(v32) = i32::try_from(val)
+        && let Ok(vd) = VariantDecimal4::try_new(v32, scale)
+    {
+        return Ok(Variant::Decimal4(vd));
+    }
+    if let Ok(v64) = i64::try_from(val)
+        && let Ok(vd) = VariantDecimal8::try_new(v64, scale)
+    {
+        return Ok(Variant::Decimal8(vd));
+    }
+    if let Ok(vd) = VariantDecimal16::try_new(val, scale) {
+        return Ok(Variant::Decimal16(vd));
+    }
+    // Strip trailing fractional zeros only when needed to fit Parquet Variant's 38-digit limit
+    // without losing mathematical precision.
+    while scale > 0 && val % 10 == 0 {
+        val /= 10;
+        scale -= 1;
+        if let Ok(vd) = VariantDecimal16::try_new(val, scale) {
+            return Ok(Variant::Decimal16(vd));
+        }
+    }
+    Err(ErrorCode::BadDataValueType(format!(
+        "Decimal value exceeds Parquet Variant 38-digit precision limit at row {row}"
+    )))
+}
+
+fn number_to_variant(num: Number, row: usize) -> Result<Variant<'static, 'static>> {
     match num {
-        Number::Int64(i) => compact_int_variant(i),
+        Number::Int64(i) => Ok(compact_int_variant(i)),
         Number::UInt64(u) => {
             if let Ok(i) = i64::try_from(u) {
-                compact_int_variant(i)
+                Ok(compact_int_variant(i))
             } else if let Ok(d) = VariantDecimal16::try_new(i128::from(u), 0) {
-                Variant::Decimal16(d)
+                Ok(Variant::Decimal16(d))
             } else {
-                Variant::Double(u as f64)
+                Err(ErrorCode::BadDataValueType(format!(
+                    "UInt64 value {u} exceeds Parquet Variant precision limit at row {row}"
+                )))
             }
         }
         Number::Float64(f) => {
             if f.is_finite() {
-                Variant::Double(f)
+                Ok(Variant::Double(f))
             } else {
-                Variant::Null
+                Ok(Variant::Null)
             }
         }
-        Number::Decimal64(d) => {
-            if let Ok(v32) = i32::try_from(d.value)
-                && let Ok(vd) = VariantDecimal4::try_new(v32, d.scale)
-            {
-                Variant::Decimal4(vd)
-            } else if let Ok(vd) = VariantDecimal8::try_new(d.value, d.scale) {
-                Variant::Decimal8(vd)
-            } else if let Ok(vd) = VariantDecimal16::try_new(i128::from(d.value), d.scale) {
-                Variant::Decimal16(vd)
-            } else {
-                Variant::Double(d.to_float64())
-            }
-        }
-        Number::Decimal128(d) => {
-            if let Ok(v32) = i32::try_from(d.value)
-                && let Ok(vd) = VariantDecimal4::try_new(v32, d.scale)
-            {
-                Variant::Decimal4(vd)
-            } else if let Ok(v64) = i64::try_from(d.value)
-                && let Ok(vd) = VariantDecimal8::try_new(v64, d.scale)
-            {
-                Variant::Decimal8(vd)
-            } else if let Ok(vd) = VariantDecimal16::try_new(d.value, d.scale) {
-                Variant::Decimal16(vd)
-            } else {
-                Variant::Double(d.to_float64())
-            }
-        }
+        Number::Decimal64(d) => encode_decimal_i128(i128::from(d.value), d.scale, row),
+        Number::Decimal128(d) => encode_decimal_i128(d.value, d.scale, row),
         Number::Decimal256(d) => {
-            if let Ok(v128) = i128::try_from(d.value)
-                && let Ok(vd) = VariantDecimal16::try_new(v128, d.scale)
-            {
-                Variant::Decimal16(vd)
-            } else {
-                Variant::Double(d.to_float64())
+            let mut val = d.value;
+            let mut scale = d.scale;
+            if let Ok(v128) = i128::try_from(val) {
+                return encode_decimal_i128(v128, scale, row);
             }
+            while scale > 0 && val % 10 == 0 {
+                val /= 10;
+                scale -= 1;
+                if let Ok(v128) = i128::try_from(val) {
+                    return encode_decimal_i128(v128, scale, row);
+                }
+            }
+            Err(ErrorCode::BadDataValueType(format!(
+                "Decimal256 value exceeds Parquet Variant 38-digit precision limit at row {row}"
+            )))
         }
     }
 }
@@ -434,7 +435,7 @@ fn decode_leaf_span<'a>(
         LeafValue::Null => DecodedScalar::Borrowed(Variant::Null),
         LeafValue::Bool(true) => DecodedScalar::Borrowed(Variant::BooleanTrue),
         LeafValue::Bool(false) => DecodedScalar::Borrowed(Variant::BooleanFalse),
-        LeafValue::Number(n) => DecodedScalar::Borrowed(number_to_variant(n)),
+        LeafValue::Number(n) => DecodedScalar::Borrowed(number_to_variant(n, row)?),
         LeafValue::String(s) => DecodedScalar::Borrowed(string_to_variant(s)),
         LeafValue::Extension(ext) => match ext {
             ExtensionValue::Binary(b) => DecodedScalar::Borrowed(Variant::Binary(b)),
@@ -701,5 +702,55 @@ mod tests {
                 cases[i]
             );
         }
+    }
+
+    #[test]
+    fn test_typed_extension_scalars_and_overflow_decimal_rejection() {
+        let mut typed_docs = Vec::new();
+        for writer_fn in [
+            (&|w: &mut ValueWriter<'_>| w.date(20_372))
+                as &dyn Fn(&mut ValueWriter<'_>) -> std::result::Result<(), jsonb::Error>,
+            &|w| w.timestamp(1_746_093_600_123_456),
+            &|w| w.timestamp_ntz(1_746_093_600_654_321),
+            &|w| w.binary(b"\x00\xffsynthetic_bin"),
+        ] {
+            let mut buf = Vec::new();
+            write_jsonb_to(&mut buf, |w| writer_fn(w)).unwrap();
+            typed_docs.push(buf);
+        }
+
+        let mut encoder = JsonbToVariantEncoder::new();
+        let mut builder = VariantArrayBuilder::new(typed_docs.len());
+        for (i, doc) in typed_docs.iter().enumerate() {
+            encoder.append_raw_jsonb(doc, i, &mut builder).unwrap();
+        }
+        let va = builder.build();
+
+        let mut out = Vec::new();
+        for (i, doc) in typed_docs.iter().enumerate() {
+            out.clear();
+            write_variant_to_jsonb_vec(&va.try_value(i).unwrap(), &mut out).unwrap();
+            assert_eq!(out, *doc, "typed scalar mismatch at index {i}");
+        }
+        assert!(RawJsonb::new(&typed_docs[0]).is_date().unwrap());
+        assert!(RawJsonb::new(&typed_docs[1]).is_timestamp().unwrap());
+        assert!(RawJsonb::new(&typed_docs[3]).is_binary().unwrap());
+
+        // >38 significant decimal digits must fail closed rather than silently rounding to f64.
+        let overflow =
+            jsonb::parse_owned_jsonb(b"1234567890123456789012345678901234567891").unwrap();
+        let mut err_builder = VariantArrayBuilder::new(1);
+        let err = encoder
+            .append_raw_jsonb(overflow.as_ref(), 0, &mut err_builder)
+            .unwrap_err();
+        assert!(err.to_string().contains("38-digit precision limit"));
+
+        // Trailing fractional zeros that reduce within 38 digits encode losslessly.
+        let reducible =
+            jsonb::parse_owned_jsonb(b"12345678901234567890.1234500000000000000000").unwrap();
+        let mut ok_builder = VariantArrayBuilder::new(1);
+        encoder
+            .append_raw_jsonb(reducible.as_ref(), 0, &mut ok_builder)
+            .unwrap();
     }
 }

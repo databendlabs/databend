@@ -40,9 +40,9 @@ use databend_common_expression::arrow::nested_struct_field;
 
 use crate::parquet_reader::utils::parquet_field_name_matches_path_name;
 use crate::read_schema::parquet_field_id;
-use crate::variant_codec::is_databend_variant_field;
-use crate::variant_codec::is_parquet_variant_struct_field;
-use crate::variant_codec::parquet_variant_array_to_jsonb;
+use crate::variant::codec::is_databend_variant_field;
+use crate::variant::codec::is_parquet_variant_struct_field;
+use crate::variant::codec::parquet_variant_array_to_jsonb;
 
 /// The caller selects identity semantics explicitly. Missing IDs are valid in
 /// path matching; ID matching never falls back to names or table/file positions.
@@ -1244,8 +1244,8 @@ mod tests {
         use arrow_array::StringArray;
         use arrow_array::builder::LargeBinaryBuilder;
 
-        use crate::variant_codec::jsonb_array_to_parquet_variant;
-        use crate::variant_codec::parquet_variant_struct_field;
+        use crate::variant::codec::jsonb_array_to_parquet_variant;
+        use crate::variant::codec::parquet_variant_struct_field;
 
         let mut jb_builder = LargeBinaryBuilder::new();
         jb_builder.append_value(

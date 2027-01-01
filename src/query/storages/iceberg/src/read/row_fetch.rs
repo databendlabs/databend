@@ -89,9 +89,9 @@ use crate::catalog::credential::build_iceberg_file_io;
 use crate::io::IcebergFileIO;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::peek_snapshot_manifest_index;
+use crate::meta::defaults::collect_initial_default_arrays;
 use crate::meta::manifest_index::SnapshotManifestIndex;
-use crate::meta::v3::collect_initial_default_arrays;
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
+use crate::meta::schema::iceberg_schema_to_parquet_arrow_schema;
 
 #[derive(Clone, Debug)]
 struct IcebergRowFetchFileEntry {

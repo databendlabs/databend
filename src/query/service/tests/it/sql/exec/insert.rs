@@ -485,61 +485,39 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
     let part_table = build_fixture("part_t", true)?;
     let unpart_table = build_fixture("unpart_t", false)?;
 
-    // Multi-node cluster: partitioned Iceberg INSERT SELECT routes partitions via TableWriteRoute + GlobalShuffle.
-    let (select, bindings) = dummy_select_plan(2);
-    let schema = select.output_schema()?;
-    let dist_part_plan = build_insert_select_physical_plan(
-        wrap_with_merge_exchange(select),
-        schema.clone(),
-        bindings,
-        schema,
-        part_table.clone(),
-        false,
-        false,
-        TableMetaTimestamps::new(None, Duration::hours(1)),
-        true,
-    )?;
-    assert_pk_write_route_shape(&dist_part_plan);
-
-    // Single-node standalone: skips physical GlobalShuffle (uses intra-node IcebergPartitionExchange).
-    let (select, bindings) = dummy_select_plan(2);
-    let schema = select.output_schema()?;
-    let local_part_plan = build_insert_select_physical_plan(
-        select,
-        schema.clone(),
-        bindings,
-        schema,
-        part_table,
-        false,
-        false,
-        TableMetaTimestamps::new(None, Duration::hours(1)),
-        false,
-    )?;
-    let local_text = format_plan(&local_part_plan);
-    assert!(
-        !local_text.contains("TableWriteRoute"),
-        "single-node Iceberg insert must not add cross-node TableWriteRoute:\n{local_text}"
-    );
-
-    // Unpartitioned Iceberg in cluster: no TableWriteRoute.
-    let (select, bindings) = dummy_select_plan(2);
-    let schema = select.output_schema()?;
-    let dist_unpart_plan = build_insert_select_physical_plan(
-        wrap_with_merge_exchange(select),
-        schema.clone(),
-        bindings,
-        schema,
-        unpart_table,
-        false,
-        false,
-        TableMetaTimestamps::new(None, Duration::hours(1)),
-        true,
-    )?;
-    let unpart_text = format_plan(&dist_unpart_plan);
-    assert!(
-        !unpart_text.contains("TableWriteRoute"),
-        "unpartitioned Iceberg insert must not contain TableWriteRoute:\n{unpart_text}"
-    );
+    for (tbl, multi_node, expect_route) in [
+        (part_table.clone(), true, true),
+        (part_table, false, false),
+        (unpart_table, true, false),
+    ] {
+        let (select, bindings) = dummy_select_plan(2);
+        let schema = select.output_schema()?;
+        let input = if multi_node {
+            wrap_with_merge_exchange(select)
+        } else {
+            select
+        };
+        let plan = build_insert_select_physical_plan(
+            input,
+            schema.clone(),
+            bindings,
+            schema,
+            tbl,
+            false,
+            false,
+            TableMetaTimestamps::new(None, Duration::hours(1)),
+            multi_node,
+        )?;
+        if expect_route {
+            assert_pk_write_route_shape(&plan);
+        } else {
+            let text = format_plan(&plan);
+            assert!(
+                !text.contains("TableWriteRoute"),
+                "unexpected TableWriteRoute:\n{text}"
+            );
+        }
+    }
 
     Ok(())
 }

@@ -52,10 +52,10 @@ use super::predicate::PredicateBuilder;
 use crate::io::IcebergFileIO;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::peek_snapshot_manifest_index;
+use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::meta::manifest_index::SnapshotManifestIndex;
 use crate::meta::manifest_io::load_manifest_cached;
 use crate::meta::manifest_io::load_manifest_list_with_io;
-use crate::meta::v3::resolve_manifest_entries_lineage;
 
 #[fastrace::trace]
 #[async_backtrace::framed]
@@ -563,27 +563,6 @@ pub(crate) fn append_parquet_file_parts(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn convert_file_scan_task(
-    task: iceberg::scan::FileScanTask,
-    rowgroup_hint_bytes: u64,
-    non_null_fill_ids: Vec<i32>,
-    file_stats: Option<ParquetFileStats>,
-    out: &mut Vec<PartInfoPtr>,
-) {
-    convert_file_scan_task_with_v3(
-        task,
-        rowgroup_hint_bytes,
-        non_null_fill_ids,
-        file_stats,
-        None,
-        None,
-        None,
-        None,
-        out,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn convert_file_scan_task_with_v3(
     task: iceberg::scan::FileScanTask,
@@ -733,10 +712,14 @@ mod tests {
         let hint = 128u64 << 20;
 
         let mut small_parts = Vec::new();
-        convert_file_scan_task(
+        convert_file_scan_task_with_v3(
             parquet_task(64 << 20, false),
             hint,
             vec![],
+            None,
+            None,
+            None,
+            None,
             None,
             &mut small_parts,
         );
@@ -745,10 +728,14 @@ mod tests {
         assert!(matches!(p0, ParquetPart::File(f) if f.bucket_option.is_none()));
 
         let mut large_parts = Vec::new();
-        convert_file_scan_task(
+        convert_file_scan_task_with_v3(
             parquet_task(400 << 20, true),
             hint,
             vec![2],
+            None,
+            None,
+            None,
+            None,
             None,
             &mut large_parts,
         );

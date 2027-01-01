@@ -63,9 +63,9 @@ use super::parquet_file_writer::IcebergParquetWriterBuilder;
 use super::partition_batch::PreparedPartitionBatch;
 use super::partition_batch::prepare_partition_batches;
 use crate::IcebergTable;
+use crate::meta::lineage::IcebergLineageWriteMode;
+use crate::meta::schema::iceberg_schema_to_parquet_arrow_schema_with_mode;
 use crate::meta::sort_order::sort_record_batches_by_iceberg_order;
-use crate::meta::v3::IcebergLineageWriteMode;
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_mode;
 
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_CODEC: &str = "write.parquet.compression-codec";
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_LEVEL: &str = "write.parquet.compression-level";

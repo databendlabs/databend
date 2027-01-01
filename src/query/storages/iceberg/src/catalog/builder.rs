@@ -40,10 +40,10 @@ use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 use lru::LruCache;
 use parking_lot::Mutex;
 
-use super::commit_client::NormalizingRestCatalog;
 use super::policy::azure_endpoint;
 use super::policy::ensure_secure_file_io;
 use super::policy::file_io_overrides;
+use super::rest_catalog::NormalizingRestCatalog;
 
 fn trim_props(raw: &HashMap<String, String>) -> HashMap<String, String> {
     raw.iter()

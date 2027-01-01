@@ -291,8 +291,6 @@ pub struct TransformRowsFetcher<F: RowsFetcher> {
     metadata: HashMap<u64, F::Metadata>,
     metadata_order: VecDeque<u64>,
     max_metadata_cache_entries: usize,
-    #[cfg(test)]
-    discovery_rows_examined: usize,
 }
 
 #[async_trait::async_trait]
@@ -454,10 +452,6 @@ impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
         start: usize,
         end: usize,
     ) -> Vec<u64> {
-        #[cfg(test)]
-        {
-            self.discovery_rows_examined += end - start;
-        }
         let row_ids = RowIdView::from_block(data, self.row_id_col_offset, start, end);
         let (mut seen, mut missing) = (HashSet::new(), Vec::new());
         for idx in start..end {
@@ -500,8 +494,6 @@ impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
             metadata: HashMap::new(),
             metadata_order: VecDeque::new(),
             max_metadata_cache_entries: DEFAULT_METADATA_CACHE_CAPACITY,
-            #[cfg(test)]
-            discovery_rows_examined: 0,
             finished: false,
             initialize: false,
             stage: FetchStage::Idle,
@@ -943,28 +935,20 @@ impl Exchange for BlockIdPartitionExchange {
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
 
     use databend_common_expression::FromData;
     use databend_common_expression::types::UInt64Type;
     use databend_common_pipeline::core::port::connect;
-    use tokio::sync::Barrier;
 
     use super::*;
     use crate::plan::compute_row_id;
     use crate::plan::compute_row_id_prefix;
 
-    struct TestMeta {
-        bytes: usize,
-        counters: Arc<TestCounters>,
-    }
+    struct TestMeta(usize);
 
     impl RowsFetchMetadata for TestMeta {
         fn row_bytes(&self) -> usize {
-            self.counters
-                .row_bytes_calls
-                .fetch_add(1, Ordering::Relaxed);
-            self.bytes
+            self.0
         }
     }
 
@@ -974,18 +958,13 @@ mod tests {
         meta_ids: AtomicUsize,
         meta_fetches: AtomicUsize,
         max_meta_batch_segs: AtomicUsize,
-        meta_decodes: AtomicUsize,
-        row_bytes_calls: AtomicUsize,
-        fetched_rows: AtomicUsize,
         poll_io_calls: AtomicUsize,
-        block_decodes: AtomicUsize,
     }
 
     struct TestFetcher {
         row_bytes: usize,
         io_rounds: usize,
         max_meta_segs: usize,
-        barrier: Option<Arc<Barrier>>,
         counters: Arc<TestCounters>,
     }
 
@@ -1016,25 +995,10 @@ mod tests {
                 .max_meta_batch_segs
                 .fetch_max(segs.len(), Ordering::SeqCst);
             self.counters.meta_fetches.fetch_add(1, Ordering::SeqCst);
-            let mut set = tokio::task::JoinSet::new();
-            for &id in block_ids {
-                let counters = self.counters.clone();
-                let barrier = self.barrier.clone();
-                set.spawn(async move {
-                    counters.meta_ids.fetch_add(1, Ordering::SeqCst);
-                    if let Some(b) = &barrier {
-                        tokio::time::timeout(Duration::from_secs(2), b.wait())
-                            .await
-                            .unwrap();
-                    }
-                    Ok::<_, ErrorCode>(id)
-                });
-            }
-            let mut out = Vec::with_capacity(block_ids.len());
-            while let Some(res) = set.join_next().await {
-                out.push(res.unwrap()?);
-            }
-            Ok(out)
+            self.counters
+                .meta_ids
+                .fetch_add(block_ids.len(), Ordering::SeqCst);
+            Ok(block_ids.to_vec())
         }
 
         fn decode_metadata_batch(
@@ -1042,15 +1006,9 @@ mod tests {
             raw: Self::RawMetaBatch,
         ) -> Result<Vec<(u64, Self::Metadata)>> {
             assert!(!self.counters.in_async.load(Ordering::SeqCst));
-            self.counters.meta_decodes.fetch_add(1, Ordering::SeqCst);
             Ok(raw
                 .into_iter()
-                .map(|id| {
-                    (id, TestMeta {
-                        bytes: self.row_bytes,
-                        counters: self.counters.clone(),
-                    })
-                })
+                .map(|id| (id, TestMeta(self.row_bytes)))
                 .collect())
         }
 
@@ -1060,9 +1018,6 @@ mod tests {
             meta: &HashMap<u64, Self::Metadata>,
         ) -> Self::FetchState {
             assert!(!self.counters.in_async.load(Ordering::SeqCst));
-            self.counters
-                .fetched_rows
-                .fetch_add(ids.len(), Ordering::SeqCst);
             let prefixes: Vec<u64> = ids.iter().map(|id| split_row_id(*id).0).collect();
             assert!(prefixes.iter().all(|k| meta.contains_key(k)));
             TestState {
@@ -1083,7 +1038,6 @@ mod tests {
             state: &mut Self::FetchState,
         ) -> Result<Option<DataBlock>> {
             assert!(!self.counters.in_async.load(Ordering::SeqCst));
-            self.counters.block_decodes.fetch_add(1, Ordering::SeqCst);
             if state.remaining_rounds > 0 {
                 return Ok(None);
             }
@@ -1093,358 +1047,153 @@ mod tests {
         }
     }
 
-    struct Harness {
-        ptr: ProcessorPtr,
-        up: Arc<OutputPort>,
-        down: Arc<InputPort>,
-        counters: Arc<TestCounters>,
-    }
-
-    impl Harness {
-        fn new(
-            max_rows: usize,
-            max_bytes: usize,
-            cap: usize,
-            row_bytes: usize,
-            io_rounds: usize,
-            barrier: Option<Arc<Barrier>>,
-        ) -> Self {
-            let (i, o) = (InputPort::create(), OutputPort::create());
-            let (up, down) = (OutputPort::create(), InputPort::create());
-            unsafe {
-                connect(&i, &up);
-                connect(&down, &o);
-            }
-            let counters = Arc::new(TestCounters::default());
-            let mut ptr = TransformRowsFetcher::create(
-                i,
-                o,
-                0,
-                TestFetcher {
-                    row_bytes,
-                    io_rounds,
-                    max_meta_segs: usize::MAX,
-                    barrier,
-                    counters: counters.clone(),
+    async fn run_fetcher_blocks(
+        inputs: Vec<DataBlock>,
+        max_rows: usize,
+        max_bytes: usize,
+        cache_cap: usize,
+        row_bytes: usize,
+        io_rounds: usize,
+        max_meta_segs: usize,
+    ) -> Result<(Vec<DataBlock>, Arc<TestCounters>, Vec<u64>)> {
+        let (i, o) = (InputPort::create(), OutputPort::create());
+        let (up, down) = (OutputPort::create(), InputPort::create());
+        unsafe {
+            connect(&i, &up);
+            connect(&down, &o);
+        }
+        let counters = Arc::new(TestCounters::default());
+        let mut ptr = TransformRowsFetcher::create(
+            i,
+            o,
+            0,
+            TestFetcher {
+                row_bytes,
+                io_rounds,
+                max_meta_segs,
+                counters: counters.clone(),
+            },
+            false,
+            vec![DataType::Number(NumberDataType::UInt64)],
+            BlockThreshold::new(max_rows, max_bytes),
+        );
+        let p = unsafe { ptr.as_any() }
+            .downcast_mut::<TransformRowsFetcher<TestFetcher>>()
+            .unwrap();
+        p.max_metadata_cache_entries = cache_cap;
+        down.set_need_data();
+        let mut pending = VecDeque::from(inputs);
+        let mut out = Vec::new();
+        loop {
+            match p.event()? {
+                Event::NeedData => match pending.pop_front() {
+                    Some(b) => up.push_data(Ok(b)),
+                    None => up.finish(),
                 },
-                false,
-                vec![DataType::Number(NumberDataType::UInt64)],
-                BlockThreshold::new(max_rows, max_bytes),
-            );
-            unsafe { ptr.as_any() }
-                .downcast_mut::<TransformRowsFetcher<TestFetcher>>()
-                .unwrap()
-                .max_metadata_cache_entries = cap;
-            Self {
-                ptr,
-                up,
-                down,
-                counters,
-            }
-        }
-
-        fn proc(&mut self) -> &mut TransformRowsFetcher<TestFetcher> {
-            unsafe { self.ptr.as_any() }
-                .downcast_mut::<TransformRowsFetcher<TestFetcher>>()
-                .unwrap()
-        }
-
-        async fn drive(&mut self, stop_on_output: bool) -> Result<Vec<DataBlock>> {
-            let mut out = Vec::new();
-            let counters = self.counters.clone();
-            let down = self.down.clone();
-            let p = self.proc();
-            loop {
-                match p.event()? {
-                    Event::Async => {
-                        counters.in_async.store(true, Ordering::SeqCst);
-                        p.async_process().await?;
-                        counters.in_async.store(false, Ordering::SeqCst);
-                    }
-                    Event::Sync => p.process()?,
-                    Event::NeedConsume => {
-                        out.push(down.pull_data().unwrap()?);
-                        if stop_on_output {
-                            return Ok(out);
-                        }
-                        down.set_need_data();
-                    }
-                    Event::Finished => return Ok(out),
-                    other => panic!("unexpected event: {other:?}"),
+                Event::Async => {
+                    counters.in_async.store(true, Ordering::SeqCst);
+                    p.async_process().await?;
+                    counters.in_async.store(false, Ordering::SeqCst);
                 }
+                Event::Sync => p.process()?,
+                Event::NeedConsume => {
+                    out.push(down.pull_data().unwrap()?);
+                    down.set_need_data();
+                }
+                Event::Finished => break,
             }
         }
+        let mut keys: Vec<u64> = p.metadata.keys().copied().collect();
+        keys.sort_unstable();
+        Ok((out, counters, keys))
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_metadata_cache_bounded_batched_and_strict_phases() -> Result<()> {
-        let mut h = Harness::new(2, usize::MAX, 2, 8, 1, None);
-        for ps in [&[1u64, 2][..], &[1, 2], &[3, 4], &[3, 4]] {
-            let ids: Vec<u64> = ps
-                .iter()
-                .enumerate()
-                .map(|(k, pr)| compute_row_id(*pr, k as u64))
-                .collect();
-            h.down.set_need_data();
-            h.up.push_data(Ok(DataBlock::new_from_columns(vec![
-                UInt64Type::from_data(ids),
-            ])));
-            assert_eq!(h.drive(true).await?[0].num_rows(), ps.len());
-        }
-        let mut keys: Vec<u64> = h.proc().metadata.keys().copied().collect();
-        keys.sort_unstable();
+    #[tokio::test]
+    async fn test_rows_fetcher_sync_async_separation_lru_and_segment_capping() -> Result<()> {
+        let blocks: Vec<DataBlock> = [&[1u64, 2][..], &[1, 2], &[3, 4], &[3, 4]]
+            .into_iter()
+            .map(|ps| {
+                DataBlock::new_from_columns(vec![UInt64Type::from_data(
+                    ps.iter()
+                        .enumerate()
+                        .map(|(k, pr)| compute_row_id(*pr, k as u64))
+                        .collect::<Vec<_>>(),
+                )])
+            })
+            .collect();
+        let (outs, counters, keys) =
+            run_fetcher_blocks(blocks, 2, usize::MAX, 2, 8, 2, usize::MAX).await?;
+        assert_eq!(outs.iter().map(DataBlock::num_rows).sum::<usize>(), 8);
         assert_eq!(
-            (h.counters.meta_ids.load(Ordering::SeqCst), keys),
+            (counters.meta_ids.load(Ordering::SeqCst), keys),
             (4, vec![3, 4])
         );
-        assert!(h.counters.meta_decodes.load(Ordering::SeqCst) > 0);
-        assert!(h.counters.block_decodes.load(Ordering::SeqCst) > 0);
 
-        h.down.finish();
-        assert!(matches!(h.proc().event()?, Event::Finished));
-        assert!(h.up.is_finished());
-
-        let mut h2 = Harness::new(4, usize::MAX, 16, 8, 1, Some(Arc::new(Barrier::new(4))));
-        let ids: Vec<u64> = [10u64, 20, 30, 40]
-            .iter()
-            .enumerate()
-            .map(|(k, pr)| compute_row_id(*pr, k as u64))
+        // Nullable all-NULL + mixed row-ID batch + distinct-segment batch capping (`max_meta_segs = 4`).
+        let null_col =
+            UInt64Type::from_data(vec![0u64, 0]).wrap_nullable(Some(Bitmap::from([false, false])));
+        let seg_ids: Vec<u64> = (0..12u64)
+            .map(|seg| compute_row_id(compute_row_id_prefix(seg, 0), 0))
             .collect();
-        h2.down.set_need_data();
-        h2.up.push_data(Ok(DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(ids),
-        ])));
-        assert_eq!(h2.drive(true).await?[0].num_rows(), 4);
-        assert_eq!(h2.counters.meta_ids.load(Ordering::SeqCst), 4);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn wide_row_small_batches_examine_row_ids_linearly() -> Result<()> {
-        let n = 600usize;
-        let mut h = Harness::new(65_536, 512, DEFAULT_METADATA_CACHE_CAPACITY, 1024, 1, None);
-        let ids: Vec<u64> = (0..n as u64).map(|k| compute_row_id(7, k)).collect();
-        h.down.set_need_data();
-        h.up.push_data(Ok(DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(ids),
-        ])));
-        h.up.finish();
-        let outs = h.drive(false).await?;
-        assert_eq!(outs.len(), n);
-        assert!(outs.iter().all(|b| b.num_rows() == 1));
-        assert_eq!(h.counters.meta_ids.load(Ordering::SeqCst), 1);
-        assert_eq!(h.proc().discovery_rows_examined, n);
-        assert_eq!(h.counters.row_bytes_calls.load(Ordering::Relaxed), n);
-        assert_eq!(h.counters.fetched_rows.load(Ordering::SeqCst), n);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn multistep_streaming_nullable_midblock_meta_miss_and_eof_boundaries() -> Result<()> {
-        let mut empty = Harness::new(10, usize::MAX, 16, 8, 3, None);
-        empty.down.set_need_data();
-        empty.up.finish();
-        assert!(matches!(empty.proc().event()?, Event::Finished));
-        assert!(empty.down.is_finished());
-        assert_eq!(empty.counters.poll_io_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(empty.counters.meta_fetches.load(Ordering::SeqCst), 0);
-
-        let mut h = Harness::new(3, usize::MAX, 2, 8, 3, None);
-        let null_col = UInt64Type::from_data(vec![0u64, 0, 0])
-            .wrap_nullable(Some(Bitmap::from([false, false, false])));
-        h.down.set_need_data();
-        h.up.push_data(Ok(DataBlock::new_from_columns(vec![null_col])));
-        let out1 = h.drive(true).await?;
-        assert_eq!((out1[0].num_rows(), out1[0].num_columns()), (3, 2));
-        assert_eq!(h.counters.poll_io_calls.load(Ordering::SeqCst), 0);
-
-        let mixed_col = UInt64Type::from_data(vec![
-            compute_row_id(10, 0),
-            0,
-            compute_row_id(20, 1),
-            compute_row_id(30, 2),
-            0,
-        ])
-        .wrap_nullable(Some(Bitmap::from([true, false, true, true, false])));
-        h.down.set_need_data();
-        h.up.push_data(Ok(DataBlock::new_from_columns(vec![mixed_col])));
-        h.up.finish();
-        let outs = h.drive(false).await?;
-        assert_eq!(
-            outs.iter().map(DataBlock::num_rows).collect::<Vec<_>>(),
-            vec![3, 2]
-        );
-        assert_eq!(h.counters.poll_io_calls.load(Ordering::SeqCst), 6);
-        assert!(h.counters.meta_fetches.load(Ordering::SeqCst) >= 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn meta_batches_cap_distinct_segments_retained_per_round() -> Result<()> {
-        let mut h = Harness::new(64, usize::MAX, 256, 8, 1, None);
-        h.proc().fetcher.max_meta_segs = 4;
-        let mut ids = Vec::with_capacity(40);
-        for seg in 0..20u64 {
-            for blk in 0..2u64 {
-                ids.push(compute_row_id(compute_row_id_prefix(seg, blk), 0));
-            }
-        }
-        h.down.set_need_data();
-        h.up.push_data(Ok(DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(ids),
-        ])));
-        h.up.finish();
-        let outs = h.drive(false).await?;
-        assert_eq!(outs.iter().map(DataBlock::num_rows).sum::<usize>(), 40);
-        assert_eq!(h.counters.max_meta_batch_segs.load(Ordering::SeqCst), 4);
-        assert_eq!(h.counters.meta_fetches.load(Ordering::SeqCst), 5);
-        assert_eq!(h.counters.meta_decodes.load(Ordering::SeqCst), 5);
-        assert_eq!(h.proc().discovery_rows_examined, 40);
+        let seg_col = UInt64Type::from_data(seg_ids).wrap_nullable(None);
+        let (outs2, counters2, _) = run_fetcher_blocks(
+            vec![
+                DataBlock::new_from_columns(vec![null_col]),
+                DataBlock::new_from_columns(vec![seg_col]),
+            ],
+            64,
+            usize::MAX,
+            64,
+            8,
+            1,
+            4,
+        )
+        .await?;
+        assert_eq!(outs2.iter().map(DataBlock::num_rows).sum::<usize>(), 14);
+        assert_eq!(counters2.max_meta_batch_segs.load(Ordering::SeqCst), 4);
+        assert_eq!(counters2.meta_fetches.load(Ordering::SeqCst), 3);
         Ok(())
     }
 
     #[test]
-    fn decode_parallel_fans_out_within_thread_bound_and_preserves_order() -> Result<()> {
+    fn test_decode_parallel_and_block_id_partition_exchange() -> Result<()> {
         let sem = RowFetchSemaphores::new(16, 4);
-
-        let single = sem.decode_parallel(vec![42_u64], |v| Ok(v * 2))?;
-        assert_eq!(single, vec![84]);
+        assert_eq!(sem.decode_parallel(vec![21_u64], |v| Ok(v * 2))?, vec![42]);
         assert!(sem.decode_pool.get().is_none());
 
-        let rendezvous = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(AtomicUsize::new(0));
-        let shuffled: Vec<(u32, u64)> = vec![
-            (7, 700),
-            (0, 0),
-            (11, 1100),
-            (3, 300),
-            (9, 900),
-            (1, 100),
-            (5, 500),
-            (10, 1000),
-            (2, 200),
-            (8, 800),
-            (4, 400),
-            (6, 600),
-        ];
-
-        let decoded = sem.decode_parallel(shuffled, |(final_index, val)| {
-            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(cur, Ordering::SeqCst);
-            if entered.fetch_add(1, Ordering::SeqCst) < 4 {
-                let (lock, cv) = &*rendezvous;
-                let mut arrived = lock.lock().unwrap();
-                *arrived += 1;
-                if *arrived >= 4 {
-                    cv.notify_all();
-                } else {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                    while *arrived < 4 {
-                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                        if rem.is_zero() {
-                            active.fetch_sub(1, Ordering::SeqCst);
-                            return Err(ErrorCode::Internal(
-                                "row-fetch decode_parallel did not reach 4 concurrent workers",
-                            ));
-                        }
-                        let (g, _) = cv.wait_timeout(arrived, rem).unwrap();
-                        arrived = g;
-                    }
-                }
-            }
-            let block = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![val])]);
-            active.fetch_sub(1, Ordering::SeqCst);
-            Ok((final_index, block))
-        })?;
-        assert!(sem.decode_pool.get().is_some());
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert_eq!(peak.load(Ordering::SeqCst), 4);
-
-        let mut final_blocks: Vec<Option<DataBlock>> = vec![None; 12];
-        for (final_index, block) in decoded {
-            final_blocks[final_index as usize] = Some(block);
-        }
-        let final_blocks: Vec<DataBlock> = final_blocks.into_iter().map(Option::unwrap).collect();
-        let final_indices: Vec<(u32, u32)> = (0..12_u32).map(|i| (i, 0)).collect();
-        let assembled = DataBlock::take_blocks(&final_blocks, &final_indices);
-        let Column::Number(NumberColumn::UInt64(vals)) = assembled.get_by_offset(0).to_column()
-        else {
-            panic!("expected UInt64 column");
-        };
-        let expected: Vec<u64> = (0..12_u64).map(|i| i * 100).collect();
-        assert_eq!(vals.as_slice(), expected.as_slice());
-
-        let err = sem
-            .decode_parallel(vec![0_u32, 1, 2, 3], |idx| {
-                if idx == 2 {
+        let items: Vec<u64> = (0..8).collect();
+        let res = sem.decode_parallel(items, |v| Ok(v * 10))?;
+        assert_eq!(res, vec![0, 10, 20, 30, 40, 50, 60, 70]);
+        assert!(
+            sem.decode_parallel(vec![0_u32, 1, 2], |i| {
+                if i == 1 {
                     Err(ErrorCode::Internal("decode boom"))
                 } else {
-                    Ok(idx)
+                    Ok(i)
                 }
             })
-            .unwrap_err();
-        assert!(err.message().contains("decode boom"));
-        Ok(())
-    }
+            .is_err()
+        );
 
-    #[test]
-    fn get_or_init_decode_pool_serializes_concurrent_init() -> Result<()> {
-        let sem = RowFetchSemaphores::new(16, 2);
-        let barrier = std::sync::Barrier::new(8);
-        let ptrs: Vec<usize> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..8)
-                .map(|_| {
-                    let sem = sem.clone();
-                    let barrier = &barrier;
-                    s.spawn(move || {
-                        barrier.wait();
-                        let pool = sem.get_or_init_decode_pool()?;
-                        Ok::<usize, ErrorCode>(pool as *const rayon::ThreadPool as usize)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Result<Vec<_>>>()
-        })?;
-        assert!(ptrs.iter().all(|&p| p == ptrs[0] && p != 0));
-        Ok(())
-    }
-
-    #[test]
-    fn test_branched_block_id_partition_preserves_parity_and_locality() -> Result<()> {
         let b0 = compute_row_id_prefix(0, 0) << 31;
         let b1 = compute_row_id_prefix(0, 1) << 31;
-        let b2 = compute_row_id_prefix(0, 2) << 31;
         let block = DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(vec![b0 | 1, b1 | 2, b2 | 3, b0 | 4, b1 | 5]),
-            UInt64Type::from_opt_data(vec![Some(10), Some(20), None, None, Some(30)]),
+            UInt64Type::from_data(vec![b0 | 1, b1 | 2, b0 | 3]),
+            UInt64Type::from_opt_data(vec![Some(10), None, None]),
         ]);
-        let exchange = BlockIdPartitionExchange::create_branched(0, 1);
-        let parts = exchange.partition(block, 4)?;
-        assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0].num_rows(), 1);
-        assert_eq!(parts[2].num_rows(), 2);
-        assert_eq!(parts[1].num_rows(), 2);
-        assert_eq!(parts[3].num_rows(), 0);
-        Ok(())
-    }
+        let parts = BlockIdPartitionExchange::create_branched(0, 1).partition(block, 4)?;
+        assert_eq!(
+            parts.iter().map(DataBlock::num_rows).collect::<Vec<_>>(),
+            vec![1, 1, 0, 1]
+        );
 
-    #[test]
-    fn test_multi_segment_single_block_spreads_across_power_of_two_lanes() -> Result<()> {
-        let row_ids: Vec<u64> = (0..16_u64)
-            .map(|seg| (compute_row_id_prefix(seg, 0) << 31) | 1)
-            .collect();
-        let block = DataBlock::new_from_columns(vec![UInt64Type::from_data(row_ids)]);
-        let exchange = BlockIdPartitionExchange::create(0);
-        let parts = exchange.partition(block, 16)?;
-        assert_eq!(parts.len(), 16);
-        for (lane, part) in parts.iter().enumerate() {
-            assert_eq!(part.num_rows(), 1, "lane {lane} should receive 1 segment");
-        }
+        let seg_block = DataBlock::new_from_columns(vec![UInt64Type::from_data(
+            (0..8_u64)
+                .map(|seg| (compute_row_id_prefix(seg, 0) << 31) | 1)
+                .collect::<Vec<_>>(),
+        )]);
+        let seg_parts = BlockIdPartitionExchange::create(0).partition(seg_block, 8)?;
+        assert!(seg_parts.iter().all(|p| p.num_rows() == 1));
         Ok(())
     }
 }

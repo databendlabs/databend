@@ -1,0 +1,482 @@
+statement ok
+DROP CATALOG IF EXISTS ctl_v3_suite;
+
+statement ok
+CREATE CATALOG ctl_v3_suite
+TYPE=ICEBERG
+CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:9002'
+);
+
+statement ok
+USE CATALOG ctl_v3_suite;
+
+statement ok
+CREATE DATABASE IF NOT EXISTS db_v3_suite;
+
+statement ok
+USE db_v3_suite;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_auto;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_events;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_lineage_snap;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_upgrade;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_shred_bloom;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_upd_src;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_compact_lineage;
+
+# ============================================================================
+# 1. Explicit & Auto-Promoted Format Version 3 + v2 Guard + Typed Variant Scalars
+#    & >38-Digit Decimal Lossless Rejection
+# ============================================================================
+
+statement error
+CREATE TABLE t_bad_v2 (id INT, payload VARIANT) PROPERTIES ("format-version" = '2');
+
+statement ok
+CREATE TABLE t_v3_auto (
+    k INT,
+    v VARIANT,
+    tags ARRAY(VARIANT),
+    tag VARCHAR DEFAULT 'auto_tag'
+);
+
+# >38 significant decimal digits inside VARIANT must fail closed rather than rounding to f64
+statement error
+INSERT INTO t_v3_auto (k, v, tags) VALUES (
+    99,
+    parse_json('1234567890123456789012345678901234567891'),
+    []
+);
+
+statement ok
+INSERT INTO t_v3_auto (k, v, tags) VALUES
+    (
+        1,
+        parse_json('{"auto":true,"n":7}'),
+        [parse_json('{"item":10}'), parse_json('"v3_nested"')]
+    ),
+    (
+        2,
+        to_variant(to_date('2025-10-11')),
+        [to_variant(to_timestamp('2025-05-01 10:00:00')), to_variant(to_binary('deadbeef', 'HEX'))]
+    );
+
+query IIIIII
+SELECT format_version, table_next_row_id, record_count, first_row_id, data_sequence_number, deleted_rows
+FROM iceberg_row_lineage('db_v3_suite', 't_v3_auto');
+----
+3 2 2 0 1 0
+
+query ITTTII
+SELECT k, v['auto']::STRING, tags[1]['item']::STRING, tag, _iceberg_row_id, _last_updated_sequence_number
+FROM t_v3_auto
+WHERE k = 1;
+----
+1 true 10 auto_tag 0 1
+
+# Typed VARIANT scalars (Date, Timestamp, Binary) preserve exact JSONB extension types on read-back
+query B?TBTBT
+SELECT
+    is_date(v),
+    as_date(v),
+    to_string(as_date(v)),
+    is_timestamp(tags[1]),
+    to_string(as_timestamp(tags[1])),
+    is_binary(tags[2]),
+    hex(as_binary(tags[2]))
+FROM t_v3_auto
+WHERE k = 2;
+----
+1 2025-10-11 2025-10-11 1 2025-05-01 10:00:00.000000 1 deadbeef
+
+# ============================================================================
+# 2. Partitioned v3 Table, Schema Evolution (ADD COLUMN DEFAULT + RENAME VARIANT),
+#    Puffin Binary Deletion Vectors (1-DV-per-file invariant), and Row Lineage
+# ============================================================================
+
+statement ok
+CREATE TABLE t_v3_events (
+    id BIGINT,
+    region VARCHAR DEFAULT 'US',
+    payload VARIANT
+) PARTITION BY (region) PROPERTIES ("format-version" = '3');
+
+statement ok
+INSERT INTO t_v3_events VALUES
+    (1, 'US', parse_json('{"user":"alice","items":[10,20],"ok":true}')),
+    (2, 'US', parse_json('{"user":"bob","score":99}')),
+    (3, 'EU', parse_json('{"user":"carol","tier":"pro"}')),
+    (4, 'US', NULL);
+
+# Partial column list exercises Iceberg v3 write-default (`region -> 'US'`)
+statement ok
+INSERT INTO t_v3_events (id, payload) VALUES
+    (5, parse_json('{"user":"dave","nested":{"k":"v5"}}'));
+
+statement ok
+ALTER TABLE t_v3_events ADD COLUMN priority INT NOT NULL DEFAULT 10;
+
+statement ok
+ALTER TABLE t_v3_events ADD COLUMN status VARCHAR DEFAULT 'open';
+
+statement ok
+ALTER TABLE t_v3_events RENAME COLUMN payload TO event_doc;
+
+statement ok
+INSERT INTO t_v3_events (id, region, event_doc) VALUES
+    (6, 'EU', parse_json('{"user":"frank"}'));
+
+statement ok
+INSERT INTO t_v3_events VALUES
+    (7, 'EU', parse_json('{"user":"grace"}'), 99, 'closed');
+
+query ITTIT rowsort
+SELECT id, region, event_doc['user']::STRING, priority, status FROM t_v3_events;
+----
+1 US alice 10 open
+2 US bob 10 open
+3 EU carol 10 open
+4 US NULL 10 open
+5 US dave 10 open
+6 EU frank 10 open
+7 EU grace 99 closed
+
+query IIT rowsort
+SELECT id, priority, status FROM t_v3_events WHERE status = 'open' AND priority = 10;
+----
+1 10 open
+2 10 open
+3 10 open
+4 10 open
+5 10 open
+6 10 open
+
+# Record pre-mutation row lineage for id IN (1, 5) + max(_iceberg_row_id)
+statement ok
+CREATE TABLE t_v3_lineage_snap AS
+SELECT id, _iceberg_row_id AS orig_rid, _last_updated_sequence_number AS orig_seq
+FROM t_v3_events;
+
+# Chained DELETEs on the SAME US data file must union & supersede into a single `.puffin` DV
+query I
+DELETE FROM t_v3_events WHERE id = 2;
+----
+1
+
+query I
+DELETE FROM t_v3_events WHERE id = 4;
+----
+1
+
+query III
+SELECT
+    count(deletion_vector_path),
+    sum(if(deletion_vector_path LIKE '%.puffin' AND deletion_vector_offset >= 4 AND deletion_vector_size > 0, 1, 0)),
+    sum(deleted_rows)
+FROM iceberg_row_lineage('db_v3_suite', 't_v3_events');
+----
+1 1 2
+
+# UPDATE on id=1 unions into that same single `.puffin` DV (deleted_rows=3) and preserves `_iceberg_row_id`
+query I
+UPDATE t_v3_events
+SET event_doc = parse_json('{"user":"alice_v2","updated":true}'), priority = 50
+WHERE id = 1;
+----
+1
+
+query III
+SELECT count(deletion_vector_path), max(deleted_rows), sum(deleted_rows)
+FROM iceberg_row_lineage('db_v3_suite', 't_v3_events');
+----
+1 3 3
+
+# Cross-catalog FUSE -> Iceberg v3 MERGE INTO (DELETE + UPDATE Variant + INSERT Variant)
+statement ok
+DROP TABLE IF EXISTS default.default.fuse_v3_merge_src_slt;
+
+statement ok
+CREATE TABLE default.default.fuse_v3_merge_src_slt (
+    id BIGINT,
+    region VARCHAR,
+    doc VARIANT,
+    prio INT,
+    op VARCHAR
+);
+
+statement ok
+INSERT INTO default.default.fuse_v3_merge_src_slt VALUES
+    (3, 'EU', parse_json('null'), 0, 'DEL'),
+    (5, 'US', parse_json('{"user":"dave_merged","merged":1}'), 77, 'UPD'),
+    (8, 'US', parse_json('{"user":"heidi","fresh":true}'), 33, 'INS');
+
+query III
+MERGE INTO t_v3_events t
+USING default.default.fuse_v3_merge_src_slt s
+ON t.id = s.id
+WHEN MATCHED AND s.op = 'DEL' THEN DELETE
+WHEN MATCHED THEN UPDATE SET event_doc = s.doc, priority = s.prio, status = 'merged'
+WHEN NOT MATCHED THEN INSERT (id, region, event_doc, priority, status) VALUES (s.id, s.region, s.doc, s.prio, 'inserted');
+----
+1 1 1
+
+statement ok
+DROP TABLE default.default.fuse_v3_merge_src_slt;
+
+query ITTIT rowsort
+SELECT id, region, event_doc['user']::STRING, priority, status FROM t_v3_events;
+----
+1 US alice_v2 50 open
+5 US dave_merged 77 merged
+6 EU frank 10 open
+7 EU grace 99 closed
+8 US heidi 33 inserted
+
+# Updated rows (id=1, id=5) kept original `_iceberg_row_id` with strictly higher sequence number;
+# newly inserted row (id=8) allocated a fresh `_iceberg_row_id`; all surviving row IDs are unique.
+query BBBBB
+SELECT
+    max(if(e.id = 1, e._iceberg_row_id = s.orig_rid AND e._last_updated_sequence_number > s.orig_seq, false)),
+    max(if(e.id = 5, e._iceberg_row_id = s.orig_rid AND e._last_updated_sequence_number > s.orig_seq, false)),
+    max(if(e.id = 6, e._iceberg_row_id = s.orig_rid AND e._last_updated_sequence_number = s.orig_seq, false)),
+    max(if(e.id = 8, e._iceberg_row_id > (SELECT max(orig_rid) FROM t_v3_lineage_snap), false)),
+    count(*) = count(DISTINCT e._iceberg_row_id)
+FROM t_v3_events e
+LEFT JOIN t_v3_lineage_snap s ON e.id = s.id;
+----
+1 1 1 1 1
+
+# ============================================================================
+# 3. v2 -> v3 Upgrade via ALTER TABLE SET/UNSET OPTIONS over Legacy v2 Pos-Deletes
+# ============================================================================
+
+statement ok
+CREATE TABLE t_v3_upgrade (id BIGINT, val VARCHAR);
+
+statement ok
+INSERT INTO t_v3_upgrade VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five');
+
+query I
+DELETE FROM t_v3_upgrade WHERE id = 2;
+----
+1
+
+query III
+SELECT format_version, deleted_rows, (SELECT count(*) FROM t_v3_upgrade)
+FROM iceberg_row_lineage('db_v3_suite', 't_v3_upgrade');
+----
+2 0 4
+
+statement ok
+ALTER TABLE t_v3_upgrade SET OPTIONS ("format-version" = '3', "write.parquet.compression-codec" = 'snappy');
+
+statement ok
+ALTER TABLE t_v3_upgrade UNSET OPTIONS ("write.parquet.compression-codec");
+
+statement error
+ALTER TABLE t_v3_upgrade SET OPTIONS ("format-version" = '2');
+
+statement error
+ALTER TABLE t_v3_upgrade UNSET OPTIONS ("format-version");
+
+statement ok
+ALTER TABLE t_v3_upgrade ADD COLUMN tag VARCHAR DEFAULT 'v3_up';
+
+statement ok
+ALTER TABLE t_v3_upgrade ADD COLUMN meta VARIANT;
+
+query I
+DELETE FROM t_v3_upgrade WHERE id = 4;
+----
+1
+
+statement ok
+ALTER TABLE t_v3_upgrade RENAME COLUMN tag TO v3_tag;
+
+query I
+UPDATE t_v3_upgrade SET val = 'three_v3', meta = parse_json('{"up":3}') WHERE id = 3;
+----
+1
+
+query IBTTT rowsort
+SELECT id, _iceberg_row_id IS NOT NULL, val, v3_tag, meta['up']::STRING FROM t_v3_upgrade;
+----
+1 1 one v3_up NULL
+3 1 three_v3 v3_up 3
+5 1 five v3_up NULL
+
+# ============================================================================
+# 4. Shredded Variant Subcolumn Pushdown, Parquet SBBF Bloom Pruning, RowFetch,
+#    Cross-Catalog VIEW, ANALYZE TABLE Puffin Stats, and OPTIMIZE TABLE Compaction
+# ============================================================================
+
+statement ok
+CREATE TABLE t_v3_shred_bloom (
+    id BIGINT,
+    price DECIMAL(18, 2),
+    doc VARIANT
+) PROPERTIES (
+    "format-version" = '3',
+    "write.parquet.bloom-filter-enabled.column.id" = 'true',
+    "write.parquet.bloom-filter-fpp.column.id" = '0.01'
+);
+
+statement ok
+INSERT INTO t_v3_shred_bloom VALUES
+    (10, 19.50, parse_json('{"is_test":false,"item":{"id":"SKU10","site":"US","seller_id":1001,"title":"Phone A"}}')),
+    (40, 89.00, parse_json('{"is_test":true,"item":{"id":"SKU40","site":"EU","seller_id":1002,"title":"Test Phone"}}'));
+
+statement ok
+INSERT INTO t_v3_shred_bloom VALUES
+    (25, 45.25, parse_json('{"is_test":false,"item":{"id":"SKU25","site":"US","seller_id":1003,"title":"Tablet B"}}')),
+    (60, 120.00, parse_json('{"is_test":false,"item":{"id":"SKU60","site":"AP","seller_id":"hetero_seller","title":"Laptop C"}}'));
+
+statement ok
+CREATE TABLE t_v3_upd_src (id BIGINT, new_price DECIMAL(18, 2)) PROPERTIES ("format-version" = '3');
+
+statement ok
+INSERT INTO t_v3_upd_src VALUES (25, 55.75), (60, 135.00);
+
+query IRTT
+SELECT id, price, doc['item']['id']::STRING, doc['item']['seller_id']::STRING
+FROM t_v3_shred_bloom
+WHERE id IN (25, 60, 999) AND TRY_CAST(doc['is_test'] AS BOOLEAN) = FALSE
+ORDER BY id;
+----
+25 45.25 SKU25 1003
+60 120.00 SKU60 hetero_seller
+
+query IT
+SELECT id, doc['item']['title']::STRING FROM t_v3_shred_bloom ORDER BY id DESC LIMIT 2;
+----
+60 Laptop C
+40 Test Phone
+
+query I
+UPDATE t_v3_shred_bloom AS t SET price = s.new_price FROM t_v3_upd_src AS s WHERE t.id = s.id;
+----
+2
+
+statement ok
+CREATE OR REPLACE VIEW default.default.v_ice_shred_slt AS
+SELECT id, price, doc['item']['id']::STRING AS item_code, doc['item']['title']::STRING AS item_title
+FROM ctl_v3_suite.db_v3_suite.t_v3_shred_bloom;
+
+query IRTT
+SELECT id, price, item_code, item_title FROM default.default.v_ice_shred_slt WHERE id >= 25 ORDER BY id;
+----
+25 55.75 SKU25 Tablet B
+40 89.00 SKU40 Test Phone
+60 135.00 SKU60 Laptop C
+
+statement ok
+DROP VIEW default.default.v_ice_shred_slt;
+
+# Snapshot pre-compaction lineage before ANALYZE + SortOrder + OPTIMIZE TABLE
+statement ok
+CREATE TABLE t_v3_compact_lineage AS
+SELECT id, _iceberg_row_id AS orig_rid, _last_updated_sequence_number AS orig_seq
+FROM t_v3_shred_bloom;
+
+query BII
+SELECT count(*) >= 3, sum(if(deletion_vector_path LIKE '%.puffin', 1, 0)), sum(deleted_rows)
+FROM iceberg_row_lineage('db_v3_suite', 't_v3_shred_bloom');
+----
+1 1 2
+
+statement ok
+ANALYZE TABLE t_v3_shred_bloom;
+
+statement ok
+ALTER TABLE t_v3_shred_bloom SET OPTIONS ("write.sort-order" = 'id ASC NULLS LAST');
+
+statement ok
+OPTIMIZE TABLE t_v3_shred_bloom;
+
+# After compaction: 1 sorted data file, 0 Puffin DVs, 0 deleted_rows, 100% row-lineage preserved!
+query III
+SELECT count(*), sum(if(deletion_vector_path LIKE '%.puffin', 1, 0)), sum(deleted_rows)
+FROM iceberg_row_lineage('db_v3_suite', 't_v3_shred_bloom');
+----
+1 0 0
+
+query TTT
+SELECT operation, summary['total-data-files'], summary['total-delete-files']
+FROM iceberg_snapshot('db_v3_suite', 't_v3_shred_bloom')
+ORDER BY committed_at DESC, snapshot_id DESC
+LIMIT 1;
+----
+replace 1 0
+
+query I
+SELECT count(*)
+FROM t_v3_shred_bloom a
+JOIN t_v3_compact_lineage b
+  ON a.id = b.id
+ AND a._iceberg_row_id = b.orig_rid
+ AND a._last_updated_sequence_number = b.orig_seq;
+----
+4
+
+# Re-running OPTIMIZE TABLE COMPACT on an already sort-compacted delete-free table commits 0 new snapshots
+query I
+SELECT count(*) FROM iceberg_snapshot('db_v3_suite', 't_v3_shred_bloom');
+----
+4
+
+statement ok
+OPTIMIZE TABLE t_v3_shred_bloom COMPACT;
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_v3_suite', 't_v3_shred_bloom');
+----
+4
+
+# Cleanup
+statement ok
+DROP TABLE t_v3_compact_lineage;
+
+statement ok
+DROP TABLE t_v3_upd_src;
+
+statement ok
+DROP TABLE t_v3_shred_bloom;
+
+statement ok
+DROP TABLE t_v3_upgrade;
+
+statement ok
+DROP TABLE t_v3_lineage_snap;
+
+statement ok
+DROP TABLE t_v3_events;
+
+statement ok
+DROP TABLE t_v3_auto;
+
+statement ok
+DROP DATABASE db_v3_suite;
+
+statement ok
+USE CATALOG default;
+
+statement ok
+DROP CATALOG ctl_v3_suite;

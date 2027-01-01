@@ -47,8 +47,8 @@ use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::VariantType;
 use parquet_variant_compute::unshred_variant;
 
-use crate::variant_binary::JsonbToVariantEncoder;
-use crate::variant_binary::write_variant_to_jsonb_vec;
+use super::binary::JsonbToVariantEncoder;
+use super::binary::write_variant_to_jsonb_vec;
 
 const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 const DATABEND_VARIANT_EXTENSION_NAME: &str = "Variant";

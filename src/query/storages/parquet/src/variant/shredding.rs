@@ -26,7 +26,6 @@
 //!    evaluates `PushDownInfo.virtual_column` directly into Databend `Column`s.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::Array;
@@ -34,7 +33,6 @@ use arrow_array::ArrayRef;
 use arrow_array::RecordBatch;
 use arrow_array::StructArray;
 use arrow_array::make_array;
-use arrow_array::new_null_array;
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::Field as ArrowField;
@@ -75,10 +73,10 @@ use parquet_variant_compute::VariantType;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::variant_get;
 
+use super::codec::is_parquet_variant_struct_field;
+use super::codec::parquet_variant_array_to_jsonb;
 use crate::read_schema::ParquetReadSchema;
 use crate::read_schema::parquet_field_id;
-use crate::variant_codec::is_parquet_variant_struct_field;
-use crate::variant_codec::parquet_variant_array_to_jsonb;
 
 const MAX_SHRED_SAMPLE_ROWS: usize = 128;
 const MAX_SHRED_DEPTH: usize = 3;
@@ -796,14 +794,10 @@ fn null_or_default_entry(target_data_type: &DataType, num_rows: usize) -> BlockE
     BlockEntry::new_const_column(target_data_type.clone(), scalar, num_rows)
 }
 
-#[allow(dead_code)]
-fn _keep_imports_used() {
-    let _ = new_null_array(&ArrowDataType::Null, 0);
-    let _ = HashMap::<i32, i32>::new();
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use arrow_array::Int64Array;
     use arrow_array::LargeBinaryArray;
     use arrow_array::StringArray;
@@ -815,9 +809,9 @@ mod tests {
     use parquet::arrow::ProjectionMask;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+    use super::super::codec::jsonb_array_to_parquet_variant;
+    use super::super::codec::parquet_variant_struct_field;
     use super::*;
-    use crate::variant_codec::jsonb_array_to_parquet_variant;
-    use crate::variant_codec::parquet_variant_struct_field;
 
     fn make_variant_col(jsons: &[Option<&str>]) -> ArrayRef {
         let mut jb_builder = LargeBinaryBuilder::new();

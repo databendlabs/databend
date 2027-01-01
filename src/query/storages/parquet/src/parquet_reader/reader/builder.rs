@@ -57,7 +57,7 @@ use crate::parquet_reader::utils::compute_output_read_plan_with_virtual_columns;
 use crate::read_schema::ParquetReadSchema;
 use crate::read_schema::ParquetSchemaResolver;
 use crate::read_schema::project_schema;
-use crate::variant_shredding::project_variant_virtual_leaves;
+use crate::variant::shredding::project_variant_virtual_leaves;
 
 pub struct ParquetReaderBuilder<'a> {
     ctx: Arc<dyn TableContext>,

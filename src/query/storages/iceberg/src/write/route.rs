@@ -43,7 +43,7 @@ use super::partition_batch::bind_partition_fields;
 use super::partition_batch::extract_partition_value;
 use super::partition_batch::instantiate_partition_sources;
 use super::rolling_writer::parse_target_file_size_bytes;
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
+use crate::meta::schema::iceberg_schema_to_parquet_arrow_schema;
 
 const MAX_TRACKED_PARTITIONS: usize = 4096;
 const MIN_FANOUT_RAMP_BYTES: u64 = 8 << 20;

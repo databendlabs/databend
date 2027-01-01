@@ -196,15 +196,6 @@ fn attach_internal_column_meta(
     block.add_meta(Some(Box::new(meta)))
 }
 
-#[cfg(test)]
-fn attach_row_id_meta(
-    block: DataBlock,
-    file_id: u32,
-    offsets: RoaringTreemap,
-) -> Result<DataBlock> {
-    attach_internal_column_meta(block, Some(file_id), offsets, (None, None))
-}
-
 impl SmallFileReader {
     fn next_block(
         &mut self,
@@ -1061,18 +1052,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_attach_row_id_meta_enforces_31_bit_offset_bound() {
+    fn test_attach_internal_column_meta_enforces_31_bit_offset_bound() {
         let mut valid = RoaringTreemap::new();
         valid.insert(0);
         valid.insert(MAX_ROW_ID_OFFSET);
-        assert!(attach_row_id_meta(DataBlock::new(vec![], 2), 7, valid).is_ok());
+        assert!(
+            attach_internal_column_meta(DataBlock::new(vec![], 2), Some(7), valid, (None, None))
+                .is_ok()
+        );
 
         let mut overflow = RoaringTreemap::new();
         overflow.insert(MAX_ROW_ID_OFFSET + 1);
-        let err = attach_row_id_meta(DataBlock::new(vec![], 1), 7, overflow).unwrap_err();
-        assert!(
-            err.message().contains("31-bit offset limit"),
-            "unexpected error: {err}"
-        );
+        let err =
+            attach_internal_column_meta(DataBlock::new(vec![], 1), Some(7), overflow, (None, None))
+                .unwrap_err();
+        assert!(err.message().contains("31-bit offset limit"));
     }
 }

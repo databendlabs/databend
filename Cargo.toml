@@ -371,7 +371,6 @@ parking_lot = "0.12.1"
 parquet = { version = "58.4.0", features = ["async", "variant_experimental"] }
 parquet-variant = { version = "58.4.0" }
 parquet-variant-compute = { version = "58.4.0" }
-parquet-variant-json = { version = "58.4.0" }
 paste = "1.0.15"
 percent-encoding = "2.3.1"
 petgraph = { version = "0.8.3", features = ["serde-1"] }
@@ -669,7 +668,6 @@ paimon = { git = "https://github.com/datafuse-extras/paimon-rust", branch = "dev
 parquet = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "6cfabec" }
 parquet-variant = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "6cfabec" }
 parquet-variant-compute = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "6cfabec" }
-parquet-variant-json = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "6cfabec" }
 recursive = { git = "https://github.com/datafuse-extras/recursive.git", rev = "16e433a" }
 reqwest-hickory-resolver = { git = "https://github.com/datafuse-extras/reqwest-hickory-resolver", rev = "5ad03257a3c702d34b9643878efb5a3536323d2d" }
 # Explicit unit return type in PromiseFuture::poll is required by never-type fallback.

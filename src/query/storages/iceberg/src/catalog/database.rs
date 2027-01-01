@@ -42,9 +42,9 @@ use iceberg::TableIdent;
 use iceberg::TableRequirement;
 use iceberg::TableUpdate;
 
+use super::aws_commit::create_glue_table;
 use super::commit_client::CatalogInfoCommitBackend;
 use super::commit_client::IcebergCommitBackend;
-use super::commit_client::create_glue_table;
 use super::credential::with_refreshing_credentials;
 use super::mutable_catalog::IcebergMutableCatalog;
 use crate::IcebergTable;
@@ -53,9 +53,9 @@ use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::cache::table_cache_key;
 use crate::meta::cache::try_iceberg_table_cache_reader;
+use crate::meta::lineage::resolve_create_format_version;
 use crate::meta::schema::build_table_creation_option;
 use crate::meta::schema::convert_table_schema;
-use crate::meta::v3::resolve_create_format_version;
 use crate::write::rolling_writer::build_parquet_writer_properties;
 
 const TABLE_LOAD_CONCURRENCY: usize = 16;

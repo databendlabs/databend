@@ -38,7 +38,7 @@ use parquet::schema::types::SchemaDescriptor;
 use crate::read_schema::ParquetReadSchema;
 use crate::transformer::FieldMatching;
 use crate::transformer::RecordBatchTransformer;
-use crate::variant_shredding::VariantVirtualExtractor;
+use crate::variant::shredding::VariantVirtualExtractor;
 
 pub type DataBlockIterator = Box<dyn Iterator<Item = Result<DataBlock>> + Send>;
 

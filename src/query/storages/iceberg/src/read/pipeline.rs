@@ -37,8 +37,8 @@ use super::schema_resolver::IcebergParquetSchemaResolver;
 use super::schema_resolver::NAME_MAPPING_PROPERTY;
 use crate::catalog::credential::build_iceberg_file_io;
 use crate::io::IcebergFileIO;
-use crate::meta::v3::collect_initial_default_arrays;
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
+use crate::meta::defaults::collect_initial_default_arrays;
+use crate::meta::schema::iceberg_schema_to_parquet_arrow_schema;
 
 const ICEBERG_TABLE_FORMAT_OPT: &str = "write.format.default";
 const ICEBERG_TABLE_FORMAT_OPT_ORC: &str = "orc";

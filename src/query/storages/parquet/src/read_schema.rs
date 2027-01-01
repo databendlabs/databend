@@ -31,7 +31,7 @@ use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescriptor;
 use parquet::schema::types::Type;
 
-use crate::variant_codec::is_parquet_variant_struct_field;
+use crate::variant::codec::is_parquet_variant_struct_field;
 
 /// Format-specific identity resolution is supplied by the table engine. The
 /// Parquet source does not interpret table properties or manufacture field IDs.
@@ -639,7 +639,7 @@ mod tests {
         use arrow_array::StringArray;
         use parquet::arrow::ArrowSchemaConverter;
 
-        use crate::variant_codec::parquet_variant_struct_field;
+        use crate::variant::codec::parquet_variant_struct_field;
 
         let logical = Schema::new(vec![
             field("id", DataType::Int64, 1).with_nullable(false),

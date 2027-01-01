@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod aws_commit;
 mod builder;
 pub(crate) mod commit_client;
 pub(crate) mod credential;
@@ -19,6 +20,7 @@ mod database;
 mod mutable_catalog;
 mod policy;
 mod properties;
+mod rest_catalog;
 mod schema_evolution;
 
 pub use mutable_catalog::ICEBERG_CATALOG;

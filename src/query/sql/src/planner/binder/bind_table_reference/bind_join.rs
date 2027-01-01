@@ -964,26 +964,21 @@ impl<'a> JoinConditionResolver<'a> {
             self.right_column_bindings,
             &mut join_context,
         );
-        let mut scalar_binder = ScalarBinder::new(
-            &mut join_context,
-            self.ctx.clone(),
-            self.name_resolution_ctx,
-            self.metadata.clone(),
-            &[],
-        );
-        // Given two tables: t1(a, b), t2(a, b)
-        // A predicate can be regarded as an equi-predicate iff:
-        //
-        //   - The predicate is literally an equivalence expression, e.g. `t1.a = t2.a`
-        //   - Each side of `=` only contains columns from one table and the both sides are disjoint.
-        //     For example, `t1.a + t1.b = t2.a` is a valid one while `t1.a + t2.a = t2.b` isn't.
-        //
-        // Only equi-predicate can be exploited by common join algorithms(e.g. sort-range join, hash join).
-
         let mut added = if let Some((left, right)) = split_equivalent_predicate_expr(predicate) {
-            let (left_scalar, _) = scalar_binder.bind(&left)?;
-            let (right_scalar, _) = scalar_binder.bind(&right)?;
+            let (left_scalar, right_scalar) = {
+                let mut scalar_binder = ScalarBinder::new(
+                    &mut join_context,
+                    self.ctx.clone(),
+                    self.name_resolution_ctx,
+                    self.metadata.clone(),
+                    &[],
+                );
+                let (left_scalar, _) = scalar_binder.bind(&left)?;
+                let (right_scalar, _) = scalar_binder.bind(&right)?;
+                (left_scalar, right_scalar)
+            };
             self.add_equi_conditions(
+                &join_context,
                 left_scalar,
                 right_scalar,
                 left_join_conditions,
@@ -995,45 +990,19 @@ impl<'a> JoinConditionResolver<'a> {
         if !added {
             added = self.add_other_conditions(predicate, other_join_conditions)?;
             if !added {
+                let mut scalar_binder = ScalarBinder::new(
+                    &mut join_context,
+                    self.ctx.clone(),
+                    self.name_resolution_ctx,
+                    self.metadata.clone(),
+                    &[],
+                );
                 let (predicate, _) = scalar_binder.bind(predicate)?;
                 non_equi_conditions.push(predicate);
             }
         }
-        self.merge_bound_virtual_columns(&join_context);
+        merge_bound_extra_columns(self.join_context, &join_context, true);
         Ok(())
-    }
-
-    fn merge_bound_virtual_columns(&mut self, join_context: &BindContext) {
-        if join_context.bound_virtual_columns.is_empty() {
-            return;
-        }
-        for (virtual_name, (column_id, column_index)) in join_context.bound_virtual_columns.iter() {
-            if self
-                .join_context
-                .bound_virtual_columns
-                .contains_key(virtual_name)
-            {
-                continue;
-            }
-            self.join_context
-                .bound_virtual_columns
-                .insert(virtual_name.clone(), (*column_id, *column_index));
-            if self
-                .join_context
-                .columns
-                .iter()
-                .any(|binding| binding.index == *column_index)
-            {
-                continue;
-            }
-            if let Some(binding) = join_context
-                .columns
-                .iter()
-                .find(|binding| binding.index == *column_index)
-            {
-                self.join_context.columns.push(binding.clone());
-            }
-        }
     }
 
     fn resolve_using(
@@ -1121,6 +1090,7 @@ impl<'a> JoinConditionResolver<'a> {
                 )?));
             } else {
                 self.add_equi_conditions(
+                    self.join_context,
                     left_scalar,
                     right_scalar,
                     left_join_conditions,
@@ -1133,6 +1103,7 @@ impl<'a> JoinConditionResolver<'a> {
 
     fn add_equi_conditions(
         &self,
+        join_context: &BindContext,
         left: ScalarExpr,
         right: ScalarExpr,
         left_join_conditions: &mut Vec<ScalarExpr>,
@@ -1140,7 +1111,7 @@ impl<'a> JoinConditionResolver<'a> {
     ) -> Result<bool> {
         let left_used_columns = left.used_columns();
         let right_used_columns = right.used_columns();
-        let (left_columns, right_columns) = self.left_right_columns()?;
+        let (left_columns, right_columns) = self.left_right_columns(join_context)?;
         if !left_used_columns.is_empty() && !right_used_columns.is_empty() {
             if left_used_columns.is_subset(&left_columns)
                 && right_used_columns.is_subset(&right_columns)
@@ -1161,7 +1132,7 @@ impl<'a> JoinConditionResolver<'a> {
     }
 
     fn add_other_conditions(
-        &self,
+        &mut self,
         predicate: &Expr,
         other_join_conditions: &mut Vec<ScalarExpr>,
     ) -> Result<bool> {
@@ -1171,59 +1142,73 @@ impl<'a> JoinConditionResolver<'a> {
             self.right_column_bindings,
             &mut join_context,
         );
-        let mut scalar_binder = ScalarBinder::new(
-            &mut join_context,
-            self.ctx.clone(),
-            self.name_resolution_ctx,
-            self.metadata.clone(),
-            &[],
-        );
-        let (predicate, _) = scalar_binder.bind(predicate)?;
+        let predicate = {
+            let mut scalar_binder = ScalarBinder::new(
+                &mut join_context,
+                self.ctx.clone(),
+                self.name_resolution_ctx,
+                self.metadata.clone(),
+                &[],
+            );
+            scalar_binder.bind(predicate)?.0
+        };
         let predicate_used_columns = predicate.used_columns();
-        let (left_columns, right_columns) = self.left_right_columns()?;
-        match self.join_op {
-            JoinOperator::LeftOuter => {
-                if predicate_used_columns.is_subset(&right_columns) {
-                    other_join_conditions.push(predicate);
-                    return Ok(true);
-                }
-            }
-            JoinOperator::RightOuter => {
-                if predicate_used_columns.is_subset(&left_columns) {
-                    other_join_conditions.push(predicate);
-                    return Ok(true);
-                }
-            }
+        let (left_columns, right_columns) = self.left_right_columns(&join_context)?;
+        let matched = match self.join_op {
+            JoinOperator::LeftOuter => predicate_used_columns.is_subset(&right_columns),
+            JoinOperator::RightOuter => predicate_used_columns.is_subset(&left_columns),
             JoinOperator::Inner => {
-                if predicate_used_columns.is_subset(&left_columns)
+                predicate_used_columns.is_subset(&left_columns)
                     || predicate_used_columns.is_subset(&right_columns)
-                {
-                    other_join_conditions.push(predicate);
-                    return Ok(true);
-                }
             }
-            _ => {
-                return Ok(false);
-            }
+            _ => false,
+        };
+        if matched {
+            merge_bound_extra_columns(self.join_context, &join_context, true);
+            other_join_conditions.push(predicate);
+            return Ok(true);
         }
         Ok(false)
     }
 
-    fn left_right_columns(&self) -> Result<(ColumnSet, ColumnSet)> {
-        let left_columns: ColumnSet =
+    fn left_right_columns(&self, join_context: &BindContext) -> Result<(ColumnSet, ColumnSet)> {
+        let mut left_tables = HashSet::new();
+        let mut left_columns: ColumnSet =
             self.left_column_bindings
                 .iter()
                 .fold(ColumnSet::new(), |mut acc, v| {
                     acc.insert(v.index);
+                    if let Some(t) = v.table_index {
+                        left_tables.insert(t);
+                    }
                     acc
                 });
-        let right_columns: ColumnSet =
+        let mut right_tables = HashSet::new();
+        let mut right_columns: ColumnSet =
             self.right_column_bindings
                 .iter()
                 .fold(ColumnSet::new(), |mut acc, v| {
                     acc.insert(v.index);
+                    if let Some(t) = v.table_index {
+                        right_tables.insert(t);
+                    }
                     acc
                 });
+        for ((table_index, _), &column_index) in &join_context.bound_internal_columns {
+            if left_tables.contains(table_index) && !right_tables.contains(table_index) {
+                left_columns.insert(column_index);
+            } else if right_tables.contains(table_index) && !left_tables.contains(table_index) {
+                right_columns.insert(column_index);
+            }
+        }
+        for (virtual_name, &(_, column_index)) in &join_context.bound_virtual_columns {
+            let table_index = &virtual_name.table_index;
+            if left_tables.contains(table_index) && !right_tables.contains(table_index) {
+                left_columns.insert(column_index);
+            } else if right_tables.contains(table_index) && !left_tables.contains(table_index) {
+                right_columns.insert(column_index);
+            }
+        }
         Ok((left_columns, right_columns))
     }
 
@@ -1298,6 +1283,35 @@ fn collect_context_tables(ctx: &BindContext, out: &mut HashSet<crate::IndexType>
     }
 }
 
+fn merge_bound_extra_columns(
+    dst: &mut BindContext,
+    src: &BindContext,
+    push_virtual_bindings: bool,
+) {
+    for (&key, &column_index) in &src.bound_internal_columns {
+        dst.bound_internal_columns
+            .entry(key)
+            .or_insert(column_index);
+    }
+    for (virtual_name, &(column_id, column_index)) in &src.bound_virtual_columns {
+        dst.bound_virtual_columns
+            .entry(virtual_name.clone())
+            .or_insert((column_id, column_index));
+        if push_virtual_bindings
+            && !dst
+                .columns
+                .iter()
+                .any(|binding| binding.index == column_index)
+            && let Some(binding) = src
+                .columns
+                .iter()
+                .find(|binding| binding.index == column_index)
+        {
+            dst.columns.push(binding.clone());
+        }
+    }
+}
+
 fn join_bind_context(
     join_type: JoinType,
     mut bind_context: BindContext,
@@ -1305,9 +1319,21 @@ fn join_bind_context(
     right_context: BindContext,
 ) -> BindContext {
     match join_type {
-        JoinType::LeftSemi | JoinType::LeftAnti => left_context,
-        JoinType::RightSemi | JoinType::RightAnti => right_context,
+        JoinType::LeftSemi | JoinType::LeftAnti => {
+            let mut out = left_context;
+            merge_bound_extra_columns(&mut out, &right_context, false);
+            merge_bound_extra_columns(&mut out, &bind_context, false);
+            out
+        }
+        JoinType::RightSemi | JoinType::RightAnti => {
+            let mut out = right_context;
+            merge_bound_extra_columns(&mut out, &left_context, false);
+            merge_bound_extra_columns(&mut out, &bind_context, false);
+            out
+        }
         _ => {
+            merge_bound_extra_columns(&mut bind_context, &left_context, true);
+            merge_bound_extra_columns(&mut bind_context, &right_context, true);
             bind_context
                 .null_padded_tables
                 .extend(left_context.null_padded_tables.iter().copied());

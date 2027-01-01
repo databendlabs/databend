@@ -1010,139 +1010,117 @@ async fn test_iceberg_lazy_materialization_and_variant_virtual_column_pushdown()
     let ctx = LiteTableContext::create().await?;
     ctx.set_cluster_node_num(2);
     ctx.set_table_warehouse_distribution(true);
-    ctx.register_table_sql_with_stats(
-        "CREATE TABLE target(k BIGINT, v BIGINT, doc VARIANT)",
-        Some(super::table_statistics(1_000_000)),
-        HashMap::new(),
-        HashMap::new(),
-    )
-    .await?;
-    ctx.register_table_sql_with_stats(
-        "CREATE TABLE source(k BIGINT, v BIGINT, doc VARIANT)",
-        Some(super::table_statistics(1_000)),
-        HashMap::new(),
-        HashMap::new(),
-    )
-    .await?;
+    for (ddl, rows) in [
+        (
+            "CREATE TABLE target(k BIGINT, v BIGINT, doc VARIANT)",
+            1_000_000,
+        ),
+        (
+            "CREATE TABLE source(k BIGINT, v BIGINT, doc VARIANT)",
+            1_000,
+        ),
+    ] {
+        ctx.register_table_sql_with_stats(
+            ddl,
+            Some(super::table_statistics(rows)),
+            HashMap::new(),
+            HashMap::new(),
+        )
+        .await?;
+    }
     ctx.set_table_engine("default", "target", "ICEBERG");
     ctx.set_table_engine("default", "source", "ICEBERG");
 
-    // 1. Iceberg Variant path accesses automatically bind typed VirtualColumns without `enable_virtual_column = true`.
-    let vc_sql = "SELECT k, doc['item']['id']::STRING FROM target WHERE TRY_CAST(doc['is_test'] AS BOOLEAN) = FALSE";
-    let vc_raw = ctx.bind_sql(vc_sql).await?;
-    let Plan::Query {
-        metadata: vc_meta, ..
-    } = &vc_raw
-    else {
-        unreachable!()
-    };
-    let vc_count = vc_meta.read().virtual_columns_by_table_index(0).count();
-    assert_eq!(
-        vc_count, 2,
-        "expected 2 pushed-down VirtualColumns on Iceberg VARIANT table, got {vc_count}"
-    );
-    let vc_opt_ctx =
-        OptimizerContext::new(ctx.clone(), vc_meta.clone(), ctx.get_function_context()?)
-            .with_settings(&ctx.get_settings())?;
-    vc_opt_ctx.set_enable_distributed_optimization(true);
-    let vc_opt = optimize(vc_opt_ctx, vc_raw).await?;
-    let Plan::Query {
-        s_expr: vc_expr,
-        metadata: vc_opt_meta,
-        ..
-    } = &vc_opt
-    else {
-        unreachable!()
-    };
-    vc_expr.planned()?.expr().validate_types(vc_opt_meta)?;
-    vc_expr
-        .planned()?
-        .expr()
-        .validate_column_scope(vc_opt_meta)?;
-
-    // 2. Top-N SELECT on Iceberg marks wide payload columns lazy (`RowFetch` late materialization).
-    let topn_raw = ctx
-        .bind_sql("SELECT k, doc FROM target ORDER BY k ASC LIMIT 20")
-        .await?;
-    let topn_meta = match &topn_raw {
-        Plan::Query { metadata, .. } => metadata.clone(),
-        _ => unreachable!(),
-    };
-    assert!(
-        topn_meta.read().row_id_index_by_table_index(0).is_some(),
-        "expected Iceberg Top-N query to bind _row_id for RowFetch"
-    );
-    let topn_opt_ctx =
-        OptimizerContext::new(ctx.clone(), topn_meta.clone(), ctx.get_function_context()?)
-            .with_settings(&ctx.get_settings())?;
-    topn_opt_ctx.set_enable_distributed_optimization(true);
-    let topn_opt = optimize(topn_opt_ctx, topn_raw).await?;
-    let topn_formatted = topn_opt.format_indent(Default::default(), &ctx.stat_context()?)?;
-    if let Plan::Query { s_expr, .. } = &topn_opt {
-        use databend_common_sql::plans::PhysicalRelOperator;
-        let root = s_expr.planned()?.expr();
-        let PhysicalRelOperator::TopN(topn) = root.plan() else {
-            panic!("expected root TopN:\n{topn_formatted}");
-        };
-        assert!(
-            !topn.lazy_columns.is_empty(),
-            "expected Iceberg Top-N root to carry lazy_columns:\n{topn_formatted}"
-        );
-    }
-
-    // 3. Partial UPDATE ... FROM on Iceberg marks target scan lazy (`is_lazy_table = true`),
-    //    deferring untouched `doc` to post-join `IcebergRowsFetcher`.
-    let upd_raw = ctx
-        .bind_sql("UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k")
-        .await?;
-    let upd_meta = match &upd_raw {
-        Plan::DataMutation { metadata, .. } => metadata.clone(),
-        _ => unreachable!(),
-    };
-    let upd_opt_ctx =
-        OptimizerContext::new(ctx.clone(), upd_meta.clone(), ctx.get_function_context()?)
-            .with_settings(&ctx.get_settings())?;
-    upd_opt_ctx.set_enable_distributed_optimization(true);
-    let upd_opt = optimize(upd_opt_ctx, upd_raw).await?;
-    let upd_formatted = upd_opt.format_indent(Default::default(), &ctx.stat_context()?)?;
-    if let Plan::DataMutation {
-        s_expr, metadata, ..
-    } = &upd_opt
-    {
-        use databend_common_sql::optimizer::ir::PExpr;
-        use databend_common_sql::plans::PhysicalRelOperator;
-
-        fn has_lazy_target_scan(node: &PExpr) -> bool {
-            if let PhysicalRelOperator::Scan(scan) = node.plan()
-                && scan.table_index == 0
-                && scan.is_lazy_table
-            {
-                return true;
+    let optimize_sql = |sql: &'static str| {
+        let ctx = ctx.clone();
+        async move {
+            let raw = ctx.bind_sql(sql).await?;
+            let meta = match &raw {
+                Plan::Query { metadata, .. } | Plan::DataMutation { metadata, .. } => {
+                    metadata.clone()
+                }
+                _ => unreachable!(),
+            };
+            let opt_ctx = OptimizerContext::new(ctx.clone(), meta, ctx.get_function_context()?)
+                .with_settings(&ctx.get_settings())?;
+            opt_ctx.set_enable_distributed_optimization(true);
+            let opt = optimize(opt_ctx, raw).await?;
+            let formatted = opt.format_indent(Default::default(), &ctx.stat_context()?)?;
+            match &opt {
+                Plan::Query {
+                    s_expr, metadata, ..
+                } => {
+                    let root = s_expr.planned()?;
+                    root.expr().validate_types(metadata)?;
+                    root.expr().validate_column_scope(metadata)?;
+                }
+                Plan::DataMutation {
+                    s_expr, metadata, ..
+                } => {
+                    let root = s_expr.planned()?;
+                    root.child(0)?.validate_types(metadata)?;
+                    root.child(0)?.validate_column_scope(metadata)?;
+                }
+                _ => {}
             }
-            node.children().any(has_lazy_target_scan)
+            Ok::<_, databend_common_exception::ErrorCode>((opt, formatted))
         }
+    };
 
-        let planned = s_expr.planned()?;
-        assert!(
-            has_lazy_target_scan(planned.child(0)?),
-            "expected Iceberg UPDATE ... FROM target scan to be marked lazy:\n{upd_formatted}"
-        );
-        planned.child(0)?.validate_types(metadata)?;
-        planned.child(0)?.validate_column_scope(metadata)?;
+    // 1. Iceberg Variant path expressions and internal columns (including inside JOIN ON)
+    //    bind pushed-down VirtualColumns / InternalColumns with valid column scopes.
+    let (vc_plan, _) = optimize_sql(
+        "SELECT k, doc['item']['id']::STRING FROM target WHERE TRY_CAST(doc['is_test'] AS BOOLEAN) = FALSE",
+    )
+    .await?;
+    if let Plan::Query { metadata, .. } = &vc_plan {
+        assert_eq!(metadata.read().virtual_columns_by_table_index(0).count(), 2);
+    }
+    optimize_sql(
+        "SELECT count(*) FROM target a JOIN source b ON a.k = b.k AND a._iceberg_row_id = b._iceberg_row_id",
+    )
+    .await?;
+    optimize_sql(
+        "SELECT count(*) FROM target a LEFT SEMI JOIN source b ON a.doc['item']['id']::STRING = b.doc['item']['id']::STRING",
+    )
+    .await?;
+
+    // 2. Top-N SELECT and partial UPDATE ... FROM enable `RowFetch` lazy materialization.
+    use databend_common_sql::optimizer::ir::PExpr;
+    use databend_common_sql::plans::PhysicalRelOperator;
+
+    let (topn_plan, topn_fmt) =
+        optimize_sql("SELECT k, doc FROM target ORDER BY k ASC LIMIT 20").await?;
+    if let Plan::Query {
+        s_expr, metadata, ..
+    } = &topn_plan
+    {
+        assert!(metadata.read().row_id_index_by_table_index(0).is_some());
+        let PhysicalRelOperator::TopN(topn) = s_expr.planned()?.expr().plan() else {
+            panic!("expected root TopN:\n{topn_fmt}");
+        };
+        assert!(!topn.lazy_columns.is_empty(), "{topn_fmt}");
     }
 
-    // 4. Default `OPTIMIZE TABLE` on Iceberg binds directly to single-stage `OptimizeCompactBlock`
-    //    (skipping FUSE-only `REFRESH` and segment compaction), matching explicit `COMPACT`.
-    let opt_default = ctx.bind_sql("OPTIMIZE TABLE target").await?;
-    assert!(
-        matches!(opt_default, Plan::OptimizeCompactBlock(_)),
-        "expected default OPTIMIZE TABLE on Iceberg to bind OptimizeCompactBlock, got: {opt_default:?}"
-    );
-    let opt_explicit = ctx.bind_sql("OPTIMIZE TABLE target COMPACT").await?;
-    assert!(
-        matches!(opt_explicit, Plan::OptimizeCompactBlock(_)),
-        "expected explicit OPTIMIZE TABLE ... COMPACT on Iceberg to bind OptimizeCompactBlock, got: {opt_explicit:?}"
-    );
+    fn has_lazy_target_scan(node: &PExpr) -> bool {
+        matches!(node.plan(), PhysicalRelOperator::Scan(s) if s.table_index == 0 && s.is_lazy_table)
+            || node.children().any(has_lazy_target_scan)
+    }
+    let (upd_plan, upd_fmt) =
+        optimize_sql("UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k").await?;
+    if let Plan::DataMutation { s_expr, .. } = &upd_plan {
+        assert!(
+            has_lazy_target_scan(s_expr.planned()?.child(0)?),
+            "{upd_fmt}"
+        );
+    }
 
+    // 3. Both default `OPTIMIZE TABLE` and `OPTIMIZE TABLE ... COMPACT` bind `OptimizeCompactBlock`.
+    for sql in ["OPTIMIZE TABLE target", "OPTIMIZE TABLE target COMPACT"] {
+        assert!(matches!(
+            ctx.bind_sql(sql).await?,
+            Plan::OptimizeCompactBlock(_)
+        ));
+    }
     Ok(())
 }

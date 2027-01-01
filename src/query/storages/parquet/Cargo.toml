@@ -14,7 +14,6 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 async-backtrace = { workspace = true }
 async-trait = { workspace = true }
-base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
@@ -46,7 +45,6 @@ parking_lot = { workspace = true }
 parquet = { workspace = true }
 parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
-parquet-variant-json = { workspace = true }
 roaring = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }

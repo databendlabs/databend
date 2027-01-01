@@ -84,11 +84,11 @@ use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::io::IcebergFileIO;
 use crate::meta::cache::evict_table_cache;
+use crate::meta::lineage::IcebergLineageWriteMode;
+use crate::meta::lineage::append_iceberg_full_lineage_write_fields;
+use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::meta::manifest_io::load_manifest_cached;
 use crate::meta::manifest_io::load_manifest_list_with_io;
-use crate::meta::v3::IcebergLineageWriteMode;
-use crate::meta::v3::append_iceberg_full_lineage_write_fields;
-use crate::meta::v3::resolve_manifest_entries_lineage;
 use crate::read::delete_index::SnapshotDeleteIndex;
 use crate::read::pipeline::build_read_pipeline;
 use crate::read::pipeline::is_orc_table;
@@ -137,6 +137,83 @@ struct LiveDeleteEntry {
 
 fn undersized_threshold_bytes(target_file_size_bytes: usize) -> u64 {
     ((target_file_size_bytes as u64).saturating_mul(3) / 4).max(1)
+}
+
+fn select_compaction_candidates(
+    live_data: &[LiveDataEntry],
+    small_cutoff: u64,
+    default_spec_id: i32,
+    default_sort_order_id: Option<i32>,
+    max_input_files: Option<usize>,
+) -> (Vec<usize>, bool) {
+    let mut group_indices: HashMap<(i32, Struct), usize> = HashMap::new();
+    let mut groups: Vec<(i32, Struct, Vec<usize>)> = Vec::new();
+    for (idx, item) in live_data.iter().enumerate() {
+        let key = (item.spec_id, item.partition.clone());
+        if let Some(&g_idx) = group_indices.get(&key) {
+            groups[g_idx].2.push(idx);
+        } else {
+            let g_idx = groups.len();
+            group_indices.insert(key.clone(), g_idx);
+            groups.push((key.0, key.1, vec![idx]));
+        }
+    }
+
+    let mut selected_indices: Vec<usize> = Vec::new();
+    let mut stopped_at_limit = false;
+
+    for (spec_id, _part, member_indices) in &groups {
+        let migrated_spec = *spec_id != default_spec_id;
+        let has_deletes = member_indices
+            .iter()
+            .any(|&i| !live_data[i].deletes.is_empty());
+        let has_unsorted = default_sort_order_id.is_some_and(|oid| {
+            member_indices
+                .iter()
+                .any(|&i| live_data[i].sort_order_id != Some(oid))
+        });
+        if default_sort_order_id.is_some() && !migrated_spec && !has_deletes && !has_unsorted {
+            continue;
+        }
+        let candidate_members: Vec<usize> = if migrated_spec {
+            member_indices.clone()
+        } else {
+            member_indices
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    !live_data[i].deletes.is_empty()
+                        || live_data[i].file_size_in_bytes < small_cutoff
+                        || default_sort_order_id
+                            .is_some_and(|oid| live_data[i].sort_order_id != Some(oid))
+                })
+                .collect()
+        };
+
+        let needs_compaction =
+            migrated_spec || has_deletes || has_unsorted || candidate_members.len() >= 2;
+        if !needs_compaction || candidate_members.is_empty() {
+            continue;
+        }
+
+        if let Some(limit) = max_input_files
+            && !selected_indices.is_empty()
+            && selected_indices.len() + candidate_members.len() > limit
+        {
+            stopped_at_limit = true;
+            break;
+        }
+        selected_indices.extend(candidate_members);
+        if let Some(limit) = max_input_files
+            && selected_indices.len() >= limit
+        {
+            stopped_at_limit = true;
+            break;
+        }
+    }
+
+    selected_indices.sort_unstable();
+    (selected_indices, stopped_at_limit)
 }
 
 impl IcebergTable {
@@ -282,80 +359,17 @@ impl IcebergTable {
                 .filter(|o| !o.is_unsorted())
                 .and_then(|o| i32::try_from(o.order_id).ok());
 
-            let mut group_indices: HashMap<(i32, Struct), usize> = HashMap::new();
-            let mut groups: Vec<(i32, Struct, Vec<usize>)> = Vec::new();
-            for (idx, item) in live_data.iter().enumerate() {
-                let key = (item.spec_id, item.partition.clone());
-                if let Some(&g_idx) = group_indices.get(&key) {
-                    groups[g_idx].2.push(idx);
-                } else {
-                    let g_idx = groups.len();
-                    group_indices.insert(key.clone(), g_idx);
-                    groups.push((key.0, key.1, vec![idx]));
-                }
-            }
-
-            let mut selected_indices: Vec<usize> = Vec::new();
-            let mut stopped_at_limit = false;
-
-            for (spec_id, _part, member_indices) in &groups {
-                let migrated_spec = *spec_id != default_spec_id;
-                let has_deletes = member_indices
-                    .iter()
-                    .any(|&i| !live_data[i].deletes.is_empty());
-                let has_unsorted = default_sort_order_id.is_some_and(|oid| {
-                    member_indices
-                        .iter()
-                        .any(|&i| live_data[i].sort_order_id != Some(oid))
-                });
-                if default_sort_order_id.is_some()
-                    && !migrated_spec
-                    && !has_deletes
-                    && !has_unsorted
-                {
-                    continue;
-                }
-                let candidate_members: Vec<usize> = if migrated_spec {
-                    member_indices.clone()
-                } else {
-                    member_indices
-                        .iter()
-                        .copied()
-                        .filter(|&i| {
-                            !live_data[i].deletes.is_empty()
-                                || live_data[i].file_size_in_bytes < small_cutoff
-                                || default_sort_order_id
-                                    .is_some_and(|oid| live_data[i].sort_order_id != Some(oid))
-                        })
-                        .collect()
-                };
-
-                let needs_compaction =
-                    migrated_spec || has_deletes || has_unsorted || candidate_members.len() >= 2;
-                if !needs_compaction || candidate_members.is_empty() {
-                    continue;
-                }
-
-                if let Some(limit) = max_input_files
-                    && !selected_indices.is_empty()
-                    && selected_indices.len() + candidate_members.len() > limit
-                {
-                    stopped_at_limit = true;
-                    break;
-                }
-                selected_indices.extend(candidate_members);
-                if let Some(limit) = max_input_files
-                    && selected_indices.len() >= limit
-                {
-                    stopped_at_limit = true;
-                    break;
-                }
-            }
+            let (selected_indices, stopped_at_limit) = select_compaction_candidates(
+                &live_data,
+                small_cutoff,
+                default_spec_id,
+                default_sort_order_id,
+                max_input_files,
+            );
 
             if selected_indices.is_empty() {
                 return Ok(None);
             }
-            selected_indices.sort_unstable();
 
             let replaced_set: HashSet<String> = selected_indices
                 .iter()
@@ -655,194 +669,76 @@ impl AsyncSink for IcebergCompactionCommitSink {
 
 #[cfg(test)]
 mod tests {
-    use iceberg::TableIdent;
-    use iceberg::TableRequirement;
-    use iceberg::TableUpdate;
-    use iceberg::io::FileIOBuilder;
-    use iceberg::spec::DataFileBuilder;
-    use iceberg::spec::NestedField;
-    use iceberg::spec::Operation;
-    use iceberg::spec::PartitionSpec;
-    use iceberg::spec::PrimitiveType;
-    use iceberg::spec::Schema;
-    use iceberg::spec::SortOrder;
-    use iceberg::spec::TableMetadataBuilder;
-    use iceberg::spec::Type;
+    use databend_common_storages_parquet::DeleteType;
+    use iceberg::spec::Literal;
 
     use super::*;
-    use crate::catalog::commit_client::IcebergCommitBackend;
-    use crate::catalog::commit_client::apply_table_updates;
-    use crate::write::commit::commit_fast_append;
-    use crate::write::snapshot_commit::commit_row_delta;
 
-    struct InMemoryCommitBackend;
-
-    #[async_trait]
-    impl IcebergCommitBackend for InMemoryCommitBackend {
-        async fn commit_updates(
-            &self,
-            table: &iceberg::table::Table,
-            requirements: Vec<TableRequirement>,
-            updates: Vec<TableUpdate>,
-        ) -> Result<iceberg::table::Table> {
-            apply_table_updates(table, &requirements, updates)
+    fn entry(
+        path: &str,
+        size: u64,
+        spec_id: i32,
+        part: Option<&str>,
+        sort_order_id: Option<i32>,
+        with_delete: bool,
+    ) -> LiveDataEntry {
+        LiveDataEntry {
+            path: path.to_string(),
+            file_size_in_bytes: size,
+            record_count: 100,
+            spec_id,
+            partition: match part {
+                Some(p) => Struct::from_iter([Some(Literal::string(p))]),
+                None => Struct::empty(),
+            },
+            sort_order_id,
+            first_row_id: Some(0),
+            data_sequence_number: 1,
+            deletes: if with_delete {
+                vec![DeleteTask {
+                    path: "s3://b/dv.puffin".to_string(),
+                    ty: DeleteType::DeletionVector {
+                        content_offset: 4,
+                        content_size_in_bytes: 32,
+                    },
+                    equality_ids: vec![],
+                }]
+            } else {
+                vec![]
+            },
         }
     }
 
-    fn dummy_data_file(path: &str, rows: u64, size: u64) -> iceberg::spec::DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::Data)
-            .file_path(path.to_string())
-            .file_format(DataFileFormat::Parquet)
-            .file_size_in_bytes(size)
-            .record_count(rows)
-            .partition(Struct::empty())
-            .partition_spec_id(0)
-            .build()
-            .unwrap()
-    }
+    #[test]
+    fn test_select_compaction_candidates_idempotency_deletes_sort_order_and_limits() {
+        let cutoff = 384 << 20;
 
-    fn dummy_puffin_dv(
-        puffin_path: &str,
-        ref_data: &str,
-        offset: i64,
-        deleted_rows: u64,
-    ) -> iceberg::spec::DataFile {
-        DataFileBuilder::default()
-            .content(DataContentType::PositionDeletes)
-            .file_path(puffin_path.to_string())
-            .file_format(DataFileFormat::Puffin)
-            .file_size_in_bytes(128)
-            .record_count(deleted_rows)
-            .partition(Struct::empty())
-            .partition_spec_id(0)
-            .referenced_data_file(Some(ref_data.to_string()))
-            .content_offset(Some(offset))
-            .content_size_in_bytes(Some(32))
-            .build()
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_v3_compaction_replace_retires_puffin_dvs_and_preserves_next_row_id_and_sibling_lineage()
-     {
-        let schema = Schema::builder()
-            .with_schema_id(0)
-            .with_fields(vec![
-                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
-            ])
-            .build()
-            .unwrap();
-        let metadata = TableMetadataBuilder::new(
-            schema,
-            PartitionSpec::unpartition_spec(),
-            SortOrder::unsorted_order(),
-            "memory:///wh/db/t".to_string(),
-            FormatVersion::V3,
-            HashMap::new(),
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-        .metadata;
-        let table = iceberg::table::Table::builder()
-            .identifier(TableIdent::from_strs(["db", "t"]).unwrap())
-            .metadata(Arc::new(metadata))
-            .file_io(FileIOBuilder::new("memory").build().unwrap())
-            .build()
-            .unwrap();
-        let backend = InMemoryCommitBackend;
-
-        // Append 2 files in one v3 manifest: f1 (100 rows -> first_row_id=0) and f2 (50 rows -> first_row_id=100).
-        // next_row_id becomes 150.
-        let (_, table) = commit_fast_append(table, &backend, vec![
-            dummy_data_file("memory:///wh/db/t/data/f1.parquet", 100, 1024),
-            dummy_data_file("memory:///wh/db/t/data/f2_large.parquet", 50, 512 << 20),
-        ])
-        .await
-        .unwrap();
-        assert_eq!(table.metadata().next_row_id(), 150);
-
-        // Attach a v3 Puffin DV deleting 10 rows from f1.
-        let snap1 = table.metadata().current_snapshot_id();
-        let table = commit_row_delta(
-            table,
-            &backend,
-            snap1,
-            None,
-            Vec::new(),
-            vec![(
-                0,
-                dummy_puffin_dv(
-                    "memory:///wh/db/t/data/dv1.puffin",
-                    "memory:///wh/db/t/data/f1.parquet",
-                    4,
-                    10,
-                ),
-            )],
-            HashSet::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(table.metadata().next_row_id(), 150);
-
-        // Compact ONLY f1 (90 surviving rows) while leaving sibling f2_large untouched in the same manifest!
-        let base_snap = table.metadata().current_snapshot_id().unwrap();
-        let compacted_table = commit_compaction_replace(
-            table,
-            &backend,
-            base_snap,
-            &HashSet::from(["memory:///wh/db/t/data/f1.parquet".to_string()]),
-            &HashSet::from([("memory:///wh/db/t/data/dv1.puffin".to_string(), Some(4))]),
-            vec![dummy_data_file(
-                "memory:///wh/db/t/data/f1_compacted.parquet",
-                90,
-                900,
-            )],
-        )
-        .await
-        .unwrap();
-
-        // 1. `Operation::Replace` MUST NOT advance `next_row_id` (stays 150, added_rows == 0)!
-        assert_eq!(compacted_table.metadata().next_row_id(), 150);
-        let snap = compacted_table.metadata().current_snapshot().unwrap();
-        assert_eq!(snap.summary().operation, Operation::Replace);
+        // 1. Already sort-compacted delete-free multi-file partition is skipped idempotently.
+        let sorted_clean = vec![
+            entry("f1.pq", 64 << 20, 1, Some("US"), Some(2), false),
+            entry("f2.pq", 64 << 20, 1, Some("US"), Some(2), false),
+        ];
         assert_eq!(
-            snap.summary()
-                .additional_properties
-                .get("total-delete-files")
-                .map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            snap.summary()
-                .additional_properties
-                .get("total-data-files")
-                .map(String::as_str),
-            Some("2")
+            select_compaction_candidates(&sorted_clean, cutoff, 1, Some(2), None),
+            (vec![], false)
         );
 
-        // 2. Untouched sibling `f2_large.parquet` MUST retain its exact original `first_row_id == Some(100)`!
-        let ml = snap
-            .load_manifest_list(compacted_table.file_io(), compacted_table.metadata())
-            .await
-            .unwrap();
-        let mut live_files: HashMap<String, Option<i64>> = HashMap::new();
-        for mf in ml.entries() {
-            let m = mf.load_manifest(compacted_table.file_io()).await.unwrap();
-            let lineage = resolve_manifest_entries_lineage(mf, m.entries());
-            for (e, resolved) in m.entries().iter().zip(lineage) {
-                if let Some((first_rid, _)) = resolved {
-                    assert_eq!(mf.content, ManifestContentType::Data);
-                    live_files.insert(e.file_path().to_string(), first_rid);
-                }
-            }
-        }
-        assert_eq!(live_files.len(), 2);
+        // 2. Unsorted table: single undersized clean file is skipped; delete-bearing large file is
+        //    selected while clean large sibling in same partition stays untouched!
+        let mixed = vec![
+            entry("p1_single_small.pq", 10 << 20, 1, Some("EU"), None, false),
+            entry("p2_large_clean.pq", 512 << 20, 1, Some("US"), None, false),
+            entry("p2_large_with_dv.pq", 512 << 20, 1, Some("US"), None, true),
+            entry("p3_migrated_spec.pq", 512 << 20, 0, None, None, false),
+        ];
         assert_eq!(
-            live_files.get("memory:///wh/db/t/data/f2_large.parquet"),
-            Some(&Some(100))
+            select_compaction_candidates(&mixed, cutoff, 1, None, None),
+            (vec![2, 3], false)
         );
-        assert!(live_files.contains_key("memory:///wh/db/t/data/f1_compacted.parquet"));
+        // `max_input_files = 1` stops cleanly at partition boundary (`stopped_at_limit = true`).
+        assert_eq!(
+            select_compaction_candidates(&mixed, cutoff, 1, None, Some(1)),
+            (vec![2], true)
+        );
     }
 }

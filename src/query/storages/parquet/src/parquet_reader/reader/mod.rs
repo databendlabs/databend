@@ -15,6 +15,7 @@
 mod builder;
 mod deletes;
 mod deletion_vector;
+mod equality_deletes;
 mod full_reader;
 mod row_group_read;
 mod row_group_reader;

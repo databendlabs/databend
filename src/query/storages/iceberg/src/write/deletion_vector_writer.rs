@@ -73,7 +73,7 @@ use uuid::Uuid;
 
 use super::position_delete::POS_DELETE_FILE_PATH_FIELD_ID;
 use super::position_delete::POS_DELETE_POS_FIELD_ID;
-use crate::meta::v3::resolve_manifest_entries_lineage;
+use crate::meta::lineage::resolve_manifest_entries_lineage;
 
 const MANIFEST_SCAN_CONCURRENCY: usize = 16;
 const LEGACY_POS_DELETE_BATCH_SIZE: usize = 8192;

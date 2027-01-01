@@ -312,15 +312,29 @@ fn eval_in_binding(binding: &SpecFieldBinding, scalars: &[&Scalar], partition: &
     };
     let mut allowed = Vec::with_capacity(scalars.len());
     for s in scalars {
-        let Some(datum) = scalar_to_source_datum(s, &binding.source_type) else {
+        let Some((low_datum, high_datum)) = scalar_to_source_datum_range(s, &binding.source_type)
+        else {
             return true;
         };
-        let Ok(Some(proj_datum)) = tf.transform_literal(&datum) else {
+        if low_datum != high_datum && !is_order_preserving(binding.transform) {
+            return true;
+        }
+        let (Ok(Some(proj_low)), Ok(Some(proj_high))) = (
+            tf.transform_literal(&low_datum),
+            tf.transform_literal(&high_datum),
+        ) else {
             return true;
         };
-        allowed.push(proj_datum.literal().clone());
+        allowed.push((proj_low.literal().clone(), proj_high.literal().clone()));
     }
-    allowed.iter().any(|cand| cand == actual_prim)
+    allowed.iter().any(|(low, high)| {
+        if low == high {
+            actual_prim == low
+        } else {
+            compare_primitive_literals(actual_prim, low).is_none_or(|o| o.is_ge())
+                && compare_primitive_literals(actual_prim, high).is_none_or(|o| o.is_le())
+        }
+    })
 }
 
 fn eval_cmp_binding(
@@ -349,42 +363,54 @@ fn eval_cmp_binding(
         return true;
     }
 
-    let Some(datum) = scalar_to_source_datum(scalar, &binding.source_type) else {
+    let Some((low_datum, high_datum)) = scalar_to_source_datum_range(scalar, &binding.source_type)
+    else {
         return true;
     };
+    let is_exact_point = low_datum == high_datum;
+    if !is_exact_point && (!is_order_preserving(binding.transform) || is_ne) {
+        return true;
+    }
     let Ok(tf) = create_transform_function(&binding.transform) else {
         return true;
     };
-    let Ok(Some(proj_datum)) = tf.transform_literal(&datum) else {
+    let (Ok(Some(proj_low)), Ok(Some(proj_high))) = (
+        tf.transform_literal(&low_datum),
+        tf.transform_literal(&high_datum),
+    ) else {
         return true;
     };
-    let target_prim = proj_datum.literal();
+    let low_prim = proj_low.literal();
+    let high_prim = proj_high.literal();
 
-    let Some(ord) = compare_primitive_literals(actual_prim, target_prim) else {
+    let (Some(ord_low), Some(ord_high)) = (
+        compare_primitive_literals(actual_prim, low_prim),
+        compare_primitive_literals(actual_prim, high_prim),
+    ) else {
         return true;
     };
 
     match op {
-        "eq" | "=" => ord.is_eq(),
-        "ne" | "noteq" | "!=" => ord.is_ne(),
-        // Monotonic non-decreasing transform `T`: `x < c => T(x) <= T(c)` (inclusive projection!).
-        // Strict `<` is valid ONLY for injective `Transform::Identity`.
+        "eq" | "=" => ord_low.is_ge() && ord_high.is_le(),
+        "ne" | "noteq" | "!=" => ord_low.is_ne(),
+        // Monotonic non-decreasing transform `T`: `x < c => T(x) <= T(c_high)` (inclusive projection!).
+        // Strict `<` is valid ONLY for injective `Transform::Identity` with an exact point literal.
         "lt" | "<" => {
-            if matches!(binding.transform, Transform::Identity) {
-                ord.is_lt()
+            if matches!(binding.transform, Transform::Identity) && is_exact_point {
+                ord_low.is_lt()
             } else {
-                ord.is_le()
+                ord_high.is_le()
             }
         }
-        "le" | "lte" | "<=" => ord.is_le(),
+        "le" | "lte" | "<=" => ord_high.is_le(),
         "gt" | ">" => {
-            if matches!(binding.transform, Transform::Identity) {
-                ord.is_gt()
+            if matches!(binding.transform, Transform::Identity) && is_exact_point {
+                ord_high.is_gt()
             } else {
-                ord.is_ge()
+                ord_low.is_ge()
             }
         }
-        "ge" | "gte" | ">=" => ord.is_ge(),
+        "ge" | "gte" | ">=" => ord_low.is_ge(),
         _ => true,
     }
 }
@@ -405,9 +431,27 @@ fn compare_primitive_literals(
     }
 }
 
-fn scalar_to_source_datum(scalar: &Scalar, source_type: &PrimitiveType) -> Option<Datum> {
+/// Projects a microsecond-precision SQL timestamp `ts_us` to an inclusive nanosecond interval
+/// `[low_ns, high_ns]` covering every nanosecond value that maps to `ts_us` under either
+/// Euclidean floor (`div_euclid(1_000)`) or truncation toward zero (`/ 1_000`).
+fn micros_to_nanos_inclusive_range(ts_us: i64) -> Option<(i64, i64)> {
+    let base = ts_us.checked_mul(1_000)?;
+    let low = if ts_us > 0 {
+        base
+    } else {
+        base.checked_sub(999)?
+    };
+    let high = base.checked_add(999)?;
+    Some((low, high))
+}
+
+fn scalar_to_source_datum_range(
+    scalar: &Scalar,
+    source_type: &PrimitiveType,
+) -> Option<(Datum, Datum)> {
+    let point = |d: Datum| Some((d.clone(), d));
     match (source_type, scalar) {
-        (PrimitiveType::Boolean, Scalar::Boolean(v)) => Some(Datum::bool(*v)),
+        (PrimitiveType::Boolean, Scalar::Boolean(v)) => point(Datum::bool(*v)),
         (PrimitiveType::Int, Scalar::Number(num)) => {
             let v: i32 = match num {
                 NumberScalar::Int8(x) => (*x).into(),
@@ -420,7 +464,7 @@ fn scalar_to_source_datum(scalar: &Scalar, source_type: &PrimitiveType) -> Optio
                 NumberScalar::UInt64(x) => i32::try_from(*x).ok()?,
                 _ => return None,
             };
-            Some(Datum::int(v))
+            point(Datum::int(v))
         }
         (PrimitiveType::Long, Scalar::Number(num)) => {
             let v: i64 = match num {
@@ -434,31 +478,40 @@ fn scalar_to_source_datum(scalar: &Scalar, source_type: &PrimitiveType) -> Optio
                 NumberScalar::UInt64(x) => i64::try_from(*x).ok()?,
                 _ => return None,
             };
-            Some(Datum::long(v))
+            point(Datum::long(v))
         }
-        (PrimitiveType::Date, Scalar::Date(d)) => Some(Datum::date(*d)),
+        (PrimitiveType::Date, Scalar::Date(d)) => point(Datum::date(*d)),
         (PrimitiveType::Timestamp, Scalar::Timestamp(ts) | Scalar::TimestampNtz(ts)) => {
-            Some(Datum::timestamp_micros(*ts))
+            point(Datum::timestamp_micros(*ts))
         }
         (PrimitiveType::Timestamptz, Scalar::Timestamp(ts) | Scalar::TimestampNtz(ts)) => {
-            Some(Datum::timestamptz_micros(*ts))
+            point(Datum::timestamptz_micros(*ts))
         }
         (PrimitiveType::Timestamptz, Scalar::TimestampTz(ts)) => {
-            Some(Datum::timestamptz_micros(ts.timestamp()))
+            point(Datum::timestamptz_micros(ts.timestamp()))
         }
         (PrimitiveType::TimestampNs, Scalar::Timestamp(ts) | Scalar::TimestampNtz(ts)) => {
-            Some(Datum::timestamp_nanos(ts.checked_mul(1_000)?))
+            let (low, high) = micros_to_nanos_inclusive_range(*ts)?;
+            Some((Datum::timestamp_nanos(low), Datum::timestamp_nanos(high)))
         }
         (PrimitiveType::TimestamptzNs, Scalar::Timestamp(ts) | Scalar::TimestampNtz(ts)) => {
-            Some(Datum::timestamptz_nanos(ts.checked_mul(1_000)?))
+            let (low, high) = micros_to_nanos_inclusive_range(*ts)?;
+            Some((
+                Datum::timestamptz_nanos(low),
+                Datum::timestamptz_nanos(high),
+            ))
         }
         (PrimitiveType::TimestamptzNs, Scalar::TimestampTz(ts)) => {
-            Some(Datum::timestamptz_nanos(ts.timestamp().checked_mul(1_000)?))
+            let (low, high) = micros_to_nanos_inclusive_range(ts.timestamp())?;
+            Some((
+                Datum::timestamptz_nanos(low),
+                Datum::timestamptz_nanos(high),
+            ))
         }
-        (PrimitiveType::String, Scalar::String(s)) => Some(Datum::string(s.as_str())),
-        (PrimitiveType::Binary, Scalar::Binary(b)) => Some(Datum::binary(b.clone())),
+        (PrimitiveType::String, Scalar::String(s)) => point(Datum::string(s.as_str())),
+        (PrimitiveType::Binary, Scalar::Binary(b)) => point(Datum::binary(b.clone())),
         (PrimitiveType::Fixed(len), Scalar::Binary(b)) if b.len() == *len as usize => {
-            Some(Datum::fixed(b.clone()))
+            point(Datum::fixed(b.clone()))
         }
         (PrimitiveType::Decimal { precision, scale }, Scalar::Decimal(dec)) => {
             let target_p = u8::try_from(*precision).ok()?;
@@ -478,7 +531,7 @@ fn scalar_to_source_datum(scalar: &Scalar, source_type: &PrimitiveType) -> Optio
                 }
                 raw / factor
             };
-            decimal_datum(rescaled, target_p, target_s)
+            point(decimal_datum(rescaled, target_p, target_s)?)
         }
         _ => None,
     }
@@ -659,5 +712,122 @@ mod tests {
             IcebergPartitionPruner::try_create(&metadata, &table_schema, &is_null_filter).unwrap();
         assert!(null_pruner.should_keep(spec_id, &null_part));
         assert!(!null_pruner.should_keep(spec_id, &matching_part));
+    }
+
+    #[test]
+    fn test_v3_nanosecond_timestamp_partition_pruner_projects_conservatively() {
+        let ice_schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::optional(
+                    1,
+                    "ts_ns",
+                    IcebergType::Primitive(PrimitiveType::TimestampNs),
+                )
+                .into(),
+                NestedField::optional(
+                    2,
+                    "tstz_ns",
+                    IcebergType::Primitive(PrimitiveType::TimestamptzNs),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(ice_schema.clone())
+            .with_spec_id(1)
+            .add_unbound_fields(vec![
+                UnboundPartitionField {
+                    source_id: 1,
+                    field_id: Some(1000),
+                    name: "ts_ns".to_string(),
+                    transform: Transform::Identity,
+                },
+                UnboundPartitionField {
+                    source_id: 2,
+                    field_id: Some(1001),
+                    name: "tstz_ns_bucket".to_string(),
+                    transform: Transform::Bucket(16),
+                },
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            ice_schema,
+            spec,
+            SortOrder::unsorted_order(),
+            "s3://b/wh/t_ns".to_string(),
+            FormatVersion::V3,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        let table_schema = TableSchema::new_from_column_ids(
+            vec![
+                TableField::new_from_column_id(
+                    "ts_ns",
+                    TableDataType::Nullable(Box::new(TableDataType::Timestamp)),
+                    1,
+                ),
+                TableField::new_from_column_id(
+                    "tstz_ns",
+                    TableDataType::Nullable(Box::new(TableDataType::Timestamp)),
+                    2,
+                ),
+            ],
+            Default::default(),
+            3,
+        );
+        let spec_id = metadata.default_partition_spec_id();
+
+        // Sub-microsecond `1,500 ns` maps to SQL `1 us` -> `WHERE ts_ns = 1` MUST keep `1,500 ns`
+        // and prune `5,000 ns`, while `Bucket(16)` on `tstz_ns = 1` stays unpruned conservatively.
+        let eq_one_us = call_fn("and", vec![
+            call_fn("eq", vec![
+                col_ref("ts_ns", DataType::Timestamp),
+                const_expr(Scalar::Timestamp(1), DataType::Timestamp),
+            ]),
+            call_fn("eq", vec![
+                col_ref("tstz_ns", DataType::Timestamp),
+                const_expr(Scalar::Timestamp(1), DataType::Timestamp),
+            ]),
+        ]);
+        let pruner =
+            IcebergPartitionPruner::try_create(&metadata, &table_schema, &eq_one_us).unwrap();
+        assert!(pruner.should_keep(
+            spec_id,
+            &Struct::from_iter([Some(Literal::long(1_500)), Some(Literal::int(7))])
+        ));
+        assert!(!pruner.should_keep(
+            spec_id,
+            &Struct::from_iter([Some(Literal::long(5_000)), Some(Literal::int(7))])
+        ));
+
+        // Pre-1970 negative sub-microsecond `-1,500 ns` maps to `-1 us` (truncation) or `-2 us`
+        // (Euclidean floor) -> both `= -1` and `= -2` keep `-1,500 ns`, while `= -5` prunes it.
+        for candidate_us in [-1_i64, -2_i64] {
+            let f = call_fn("eq", vec![
+                col_ref("ts_ns", DataType::Timestamp),
+                const_expr(Scalar::Timestamp(candidate_us), DataType::Timestamp),
+            ]);
+            let p = IcebergPartitionPruner::try_create(&metadata, &table_schema, &f).unwrap();
+            assert!(p.should_keep(
+                spec_id,
+                &Struct::from_iter([Some(Literal::long(-1_500)), Some(Literal::int(0))])
+            ));
+        }
+        let far_neg = call_fn("eq", vec![
+            col_ref("ts_ns", DataType::Timestamp),
+            const_expr(Scalar::Timestamp(-5), DataType::Timestamp),
+        ]);
+        let p_far = IcebergPartitionPruner::try_create(&metadata, &table_schema, &far_neg).unwrap();
+        assert!(!p_far.should_keep(
+            spec_id,
+            &Struct::from_iter([Some(Literal::long(-1_500)), Some(Literal::int(0))])
+        ));
     }
 }

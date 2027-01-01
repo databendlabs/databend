@@ -32,12 +32,12 @@ use super::commit_client::IcebergCommitBackend;
 use crate::IcebergTable;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
+use crate::meta::lineage::FORMAT_VERSION_PROP;
+use crate::meta::lineage::format_version_number;
+use crate::meta::lineage::parse_format_version;
 use crate::meta::sort_order::SORT_ORDER_PROP;
 use crate::meta::sort_order::extract_sort_order_property;
 use crate::meta::sort_order::is_sort_order_key;
-use crate::meta::v3::FORMAT_VERSION_PROP;
-use crate::meta::v3::format_version_number;
-use crate::meta::v3::parse_format_version;
 use crate::write::rolling_writer::build_parquet_writer_properties;
 
 fn is_format_version_key(key: &str) -> bool {

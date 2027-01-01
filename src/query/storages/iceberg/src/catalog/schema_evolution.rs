@@ -41,8 +41,8 @@ use super::commit_client::IcebergCommitBackend;
 use crate::IcebergTable;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
-use crate::meta::v3::build_added_v3_iceberg_field;
-use crate::meta::v3::evaluate_constant_default_sql;
+use crate::meta::defaults::evaluate_constant_default_sql;
+use crate::meta::schema::build_added_v3_iceberg_field;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IcebergAddColumnPosition {

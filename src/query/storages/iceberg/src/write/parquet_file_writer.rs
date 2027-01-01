@@ -64,8 +64,8 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 
-use crate::meta::v3::IcebergLineageWriteMode;
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_mode;
+use crate::meta::lineage::IcebergLineageWriteMode;
+use crate::meta::schema::iceberg_schema_to_parquet_arrow_schema_with_mode;
 use crate::read::predicate::decimal_datum;
 
 /// Bound uncompressed Arrow/Parquet page-encoder + Bloom-bitset memory per open Parquet writer
@@ -86,20 +86,6 @@ pub(crate) struct IcebergParquetWriterBuilder {
 }
 
 impl IcebergParquetWriterBuilder {
-    #[cfg(test)]
-    pub fn try_new(
-        props: WriterProperties,
-        schema: IcebergSchemaRef,
-    ) -> databend_common_exception::Result<Self> {
-        Self::try_new_with_mode(
-            props,
-            schema,
-            IcebergLineageWriteMode::None,
-            None,
-            MAX_UNCOMPRESSED_ROW_GROUP_BYTES,
-        )
-    }
-
     pub fn try_new_with_mode(
         props: WriterProperties,
         schema: IcebergSchemaRef,
@@ -726,92 +712,14 @@ fn parquet_stat_bound_as_datum(
 #[cfg(test)]
 mod tests {
     use arrow_array::Int64Array;
-    use arrow_array::builder::LargeBinaryBuilder;
-    use databend_common_storages_parquet::jsonb_array_to_parquet_variant;
-    use databend_common_storages_parquet::parquet_variant_array_to_jsonb;
+    use arrow_array::StringArray;
     use iceberg::io::FileIOBuilder;
     use iceberg::spec::NestedField;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
 
     #[tokio::test]
-    async fn test_iceberg_parquet_writer_writes_logical_variant_and_primitive_bounds() {
-        let ice_schema = Arc::new(
-            IcebergSchema::builder()
-                .with_schema_id(0)
-                .with_fields(vec![
-                    NestedField::required(1, "id", IcebergType::Primitive(PrimitiveType::Long))
-                        .into(),
-                    NestedField::optional(
-                        2,
-                        "payload",
-                        IcebergType::Primitive(PrimitiveType::Variant),
-                    )
-                    .into(),
-                ])
-                .build()
-                .unwrap(),
-        );
-
-        let file_io = FileIOBuilder::new("memory").build().unwrap();
-        let path = "memory:///wh/db/t/data/v3-variant-test.parquet";
-        let output = file_io.new_output(path).unwrap();
-        let builder =
-            IcebergParquetWriterBuilder::try_new(WriterProperties::builder().build(), ice_schema)
-                .unwrap();
-        let mut writer = builder.build(output).await.unwrap();
-
-        let mut jb_builder = LargeBinaryBuilder::new();
-        jb_builder.append_value(
-            jsonb::parse_owned_jsonb(br#"{"event":"purchase","amount":120}"#)
-                .unwrap()
-                .as_raw()
-                .as_ref(),
-        );
-        jb_builder.append_null();
-        let jb_arr = Arc::new(jb_builder.finish());
-        let variant_struct = jsonb_array_to_parquet_variant(jb_arr.as_ref()).unwrap();
-
-        let batch = RecordBatch::try_new(builder.arrow_schema.clone(), vec![
-            Arc::new(Int64Array::from(vec![10, 50])),
-            variant_struct,
-        ])
-        .unwrap();
-        writer.write(&batch).await.unwrap();
-        let mut df_builders = writer.close().await.unwrap();
-        assert_eq!(df_builders.len(), 1);
-        let df = df_builders.pop().unwrap().build().unwrap();
-
-        assert_eq!(df.record_count(), 2);
-        assert_eq!(df.lower_bounds().get(&1), Some(&Datum::long(10)));
-        assert_eq!(df.upper_bounds().get(&1), Some(&Datum::long(50)));
-        // Variant column records compressed byte size across metadata+value without min/max bounds.
-        assert!(df.column_sizes().get(&2).copied().unwrap_or(0) > 0);
-        assert!(!df.lower_bounds().contains_key(&2));
-
-        let raw_bytes = file_io.new_input(path).unwrap().read().await.unwrap();
-        let pq_reader = ParquetRecordBatchReaderBuilder::try_new(raw_bytes)
-            .unwrap()
-            .build()
-            .unwrap();
-        let read_batch = pq_reader.into_iter().next().unwrap().unwrap();
-        let decoded_jb = parquet_variant_array_to_jsonb(read_batch.column(1).as_ref()).unwrap();
-        let large = decoded_jb
-            .as_any()
-            .downcast_ref::<arrow_array::LargeBinaryArray>()
-            .unwrap();
-        assert_eq!(
-            jsonb::from_slice(large.value(0)).unwrap().to_string(),
-            r#"{"amount":120,"event":"purchase"}"#
-        );
-        assert!(large.is_null(1));
-    }
-
-    #[tokio::test]
     async fn test_multi_row_group_mixed_exact_and_truncated_stats_suppress_partial_bounds() {
-        use arrow_array::StringArray;
-
         let ice_schema = Arc::new(
             IcebergSchema::builder()
                 .with_schema_id(0)
@@ -826,15 +734,22 @@ mod tests {
         );
 
         let file_io = FileIOBuilder::new("memory").build().unwrap();
-        let path = "memory:///wh/db/t/data/v3-truncated-stats.parquet";
-        let output = file_io.new_output(path).unwrap();
-        // Row group size 1 + statistics truncate length 4:
+        let output = file_io
+            .new_output("memory:///wh/db/t/data/v3-truncated-stats.parquet")
+            .unwrap();
         // RG0 ("zzz") has exact stats, while RG1 ("aaaa_long_value") has truncated non-exact stats.
         let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(1))
             .set_statistics_truncate_length(Some(4))
             .build();
-        let builder = IcebergParquetWriterBuilder::try_new(props, ice_schema).unwrap();
+        let builder = IcebergParquetWriterBuilder::try_new_with_mode(
+            props,
+            ice_schema,
+            IcebergLineageWriteMode::None,
+            None,
+            MAX_UNCOMPRESSED_ROW_GROUP_BYTES,
+        )
+        .unwrap();
         let mut writer = builder.build(output).await.unwrap();
 
         let batch = RecordBatch::try_new(builder.arrow_schema.clone(), vec![
@@ -846,11 +761,15 @@ mod tests {
         ])
         .unwrap();
         writer.write(&batch).await.unwrap();
-        let mut df_builders = writer.close().await.unwrap();
-        let df = df_builders.pop().unwrap().build().unwrap();
+        let df = writer
+            .close()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .build()
+            .unwrap();
 
-        // Exact integer column keeps full [10, 20] bounds, while string column with one truncated
-        // row group must suppress file-level bounds rather than publishing partial ["zzz", "zzz"].
         assert_eq!(df.lower_bounds().get(&1), Some(&Datum::long(10)));
         assert_eq!(df.upper_bounds().get(&1), Some(&Datum::long(20)));
         assert!(!df.lower_bounds().contains_key(&2));

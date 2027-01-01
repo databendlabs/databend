@@ -85,11 +85,13 @@ pub async fn read_metadata_and_inline_bytes_cached(
         && size <= SMALL_PARQUET_INLINE_BYTES
     {
         let disk = DiskCachedStorage::new(operator.clone());
-        let bytes = if disk.uses_disk(CacheKind::of::<kinds::column::Data>(), CacheFill::ReadWrite)
+        let bytes = if ParquetChunkCache::is_cacheable_operator(operator)
+            && disk.uses_disk(CacheKind::of::<kinds::column::Data>(), CacheFill::ReadWrite)
         {
-            disk.read(
+            disk.read_versioned(
                 CacheKind::of::<kinds::column::Data>(),
                 path,
+                dedup_key,
                 Some(0..size),
                 CacheFill::ReadWrite,
             )
@@ -118,6 +120,7 @@ pub async fn read_metadata_and_inline_bytes_cached(
     let reader = ParquetMetaReader {
         operator: operator.clone(),
         prefix_len: location.len() - path.len(),
+        dedup_key_len: dedup_key.len(),
     };
     let meta = cache.get(&reader, (location, file_size)).await?;
     Ok((Arc::clone(&meta), None))
@@ -606,15 +609,17 @@ fn check_memory_usage(max_memory_usage: u64) -> Result<()> {
 }
 
 /// Reads the footer of an external parquet file. The key is the cache location (the file path
-/// behind a `prefix_len`-byte prefix that names the storage) and, when known, the file size.
+/// behind a `prefix_len`-byte prefix that names `dedup_key` and storage) and, when known, size.
 struct ParquetMetaReader {
     operator: Operator,
     prefix_len: usize,
+    dedup_key_len: usize,
 }
 
 async fn read_parquet_footer_via_disk_cache(
     disk: &DiskCachedStorage,
     path: &str,
+    version: &str,
     file_size: u64,
 ) -> Result<ParquetMetaData> {
     const FOOTER_TAIL_LEN: u64 = 8;
@@ -630,9 +635,10 @@ async fn read_parquet_footer_via_disk_cache(
     let tail_len = DEFAULT_FOOTER_READ_SIZE.min(file_size);
     let tail_start = file_size - tail_len;
     let tail_bytes = disk
-        .read(
+        .read_versioned(
             kind,
             path,
+            version,
             Some(tail_start..file_size),
             CacheFill::ReadWrite,
         )
@@ -666,9 +672,10 @@ async fn read_parquet_footer_via_disk_cache(
         let prefix_start = file_size - footer_len;
         let prefix_end = file_size - (tail_bytes.len() as u64);
         let prefix_bytes = disk
-            .read(
+            .read_versioned(
                 kind,
                 path,
+                version,
                 Some(prefix_start..prefix_end),
                 CacheFill::ReadWrite,
             )
@@ -702,9 +709,21 @@ impl Reader for ParquetMetaReader {
         _ctx: &CachePolicy,
     ) -> Result<Arc<ParquetMetaData>> {
         let path = &location[self.prefix_len..];
-        let size = match size {
-            Some(v) => *v,
-            None => self.operator.stat(path).await?.content_length(),
+        let dedup_key = &location[..self.dedup_key_len];
+        let (size, version): (u64, Cow<'_, str>) = match size {
+            Some(v) => (*v, Cow::Borrowed(dedup_key)),
+            None => {
+                let meta = self.operator.stat(path).await?;
+                let len = meta.content_length();
+                let ver = if let Some(etag) = meta.etag() {
+                    Cow::Owned(format!("{dedup_key}:{etag}:{len}"))
+                } else if let Some(lm) = meta.last_modified() {
+                    Cow::Owned(format!("{dedup_key}:{lm:?}:{len}"))
+                } else {
+                    Cow::Owned(format!("{dedup_key}:{len}"))
+                };
+                (len, ver)
+            }
         };
         let disk = DiskCachedStorage::new(self.operator.clone());
         if ParquetChunkCache::is_cacheable_operator(&self.operator)
@@ -714,7 +733,7 @@ impl Reader for ParquetMetaReader {
             )
         {
             return Ok(Arc::new(
-                read_parquet_footer_via_disk_cache(&disk, path, size).await?,
+                read_parquet_footer_via_disk_cache(&disk, path, &version, size).await?,
             ));
         }
         Ok(Arc::new(

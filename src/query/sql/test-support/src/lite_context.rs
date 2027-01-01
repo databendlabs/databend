@@ -72,6 +72,8 @@ use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::ICEBERG_ROW_ID_COLUMN_ID;
+use databend_common_expression::LAST_UPDATED_SEQ_NUM_COLUMN_ID;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
@@ -415,7 +417,10 @@ impl Table for FakeTable {
     // and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
         if self.table_info.engine().eq_ignore_ascii_case("ICEBERG") {
-            return column_id == ROW_ID_COLUMN_ID;
+            return matches!(
+                column_id,
+                ROW_ID_COLUMN_ID | ICEBERG_ROW_ID_COLUMN_ID | LAST_UPDATED_SEQ_NUM_COLUMN_ID
+            );
         }
         matches!(
             column_id,

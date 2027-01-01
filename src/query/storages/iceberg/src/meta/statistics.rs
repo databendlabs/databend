@@ -44,6 +44,7 @@ use iceberg::spec::PrimitiveType;
 use log::warn;
 use uuid::Uuid;
 
+use super::lineage::resolve_manifest_entries_lineage;
 use super::manifest_index::SnapshotManifestEntry;
 use super::manifest_index::SnapshotManifestIndex;
 use super::manifest_io::load_manifest_cached;
@@ -51,7 +52,6 @@ use super::manifest_io::load_manifest_list_with_io;
 use super::ndv::derive_column_ndv;
 use super::ndv::extract_puffin_ndvs;
 use super::schema::get_table_schema;
-use super::v3::resolve_manifest_entries_lineage;
 use crate::io::IcebergFileIO;
 use crate::read::delete_index::SnapshotDeleteIndex;
 use crate::read::file_stats::MAX_INDEXED_BYTES_PER_SNAPSHOT;

@@ -78,13 +78,6 @@ impl IcebergDataFileMeta {
     }
 }
 
-/// Top-level prunable primitive columns keyed by Iceberg field ID and expected logical `DataType`.
-/// Floats are excluded because SQL orders `NaN` above all numbers while Iceberg/Parquet bounds omit `NaN`.
-#[cfg(test)]
-pub(crate) fn collect_prunable_field_types(table_schema: &TableSchema) -> HashMap<i32, DataType> {
-    collect_prunable_field_types_excluding(table_schema, &HashSet::new())
-}
-
 pub(crate) fn collect_prunable_field_types_excluding(
     table_schema: &TableSchema,
     excluded_field_ids: &HashSet<i32>,
@@ -350,7 +343,7 @@ mod tests {
             metadata: Default::default(),
             next_column_id: 5,
         };
-        let prunable = collect_prunable_field_types(&schema);
+        let prunable = collect_prunable_field_types_excluding(&schema, &HashSet::new());
         assert_eq!(prunable.len(), 3);
         assert!(!prunable.contains_key(&4));
 

@@ -940,51 +940,23 @@ mod tests {
         ]);
         let read_schema = ParquetReadSchema::new(arrow_schema.as_ref().clone());
 
-        // Filter: `item_id = 999` (inside RG0's [10, 1000] min/max, but absent from RG0's SBBF!).
+        let col_item = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "item_id".to_string(),
+            data_type: DataType::Number(NumberDataType::Int64),
+            display_name: "item_id".to_string(),
+        });
+        let i64_const = |v: i64| {
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Number(NumberScalar::Int64(v)),
+                data_type: DataType::Number(NumberDataType::Int64),
+            })
+        };
+
         let eq_999 = local_fn!("eq")
-            .call(vec![
-                Expr::ColumnRef(ColumnRef {
-                    span: None,
-                    id: "item_id".to_string(),
-                    data_type: DataType::Number(NumberDataType::Int64),
-                    display_name: "item_id".to_string(),
-                }),
-                Expr::Constant(Constant {
-                    span: None,
-                    scalar: Scalar::Number(NumberScalar::Int64(999)),
-                    data_type: DataType::Number(NumberDataType::Int64),
-                }),
-            ])
+            .call(vec![col_item.clone(), i64_const(999)])
             .unwrap();
-
-        let pruner = ParquetBloomPruner::try_create(
-            FunctionContext::default(),
-            &table_schema,
-            &read_schema,
-            &[],
-            &eq_999,
-        )
-        .unwrap();
-
-        let mut surviving = vec![true, true];
-        let plan = pruner.plan_fetch(
-            &read_schema,
-            file_schema,
-            meta.row_groups(),
-            &surviving,
-            Some(raw_bytes.len() as u64),
-        );
-        assert_eq!(plan.ranges.len(), 2);
-        let slices: Vec<Bytes> = plan
-            .ranges
-            .iter()
-            .map(|r| raw_bytes.slice(r.start as usize..r.end as usize))
-            .collect();
-        pruner.evaluate_fetched(meta.row_groups(), &plan, &slices, &mut surviving);
-        assert_eq!(surviving, vec![false, true]);
-
-        // Multi-value `IN (...)` lowered to `contains(Constant(Array([11, 777])), item_id)`:
-        // RG0 ({10, 1000}) is pruned, RG1 ({11, 999}) survives!
         let in_arr_col = databend_common_expression::Column::from_arrow_rs(
             Arc::new(Int64Array::from(vec![11, 777])),
             &DataType::Number(NumberDataType::Int64),
@@ -997,84 +969,47 @@ mod tests {
                     scalar: Scalar::Array(in_arr_col),
                     data_type: DataType::Array(Box::new(DataType::Number(NumberDataType::Int64))),
                 }),
-                Expr::ColumnRef(ColumnRef {
-                    span: None,
-                    id: "item_id".to_string(),
-                    data_type: DataType::Number(NumberDataType::Int64),
-                    display_name: "item_id".to_string(),
-                }),
+                col_item.clone(),
             ])
             .unwrap();
-        let in_pruner = ParquetBloomPruner::try_create(
-            FunctionContext::default(),
-            &table_schema,
-            &read_schema,
-            &[],
-            &in_expr,
-        )
-        .unwrap();
-        let mut surviving_in = vec![true, true];
-        let plan_in = in_pruner.plan_fetch(
-            &read_schema,
-            file_schema,
-            meta.row_groups(),
-            &surviving_in,
-            Some(raw_bytes.len() as u64),
-        );
-        let slices_in: Vec<Bytes> = plan_in
-            .ranges
-            .iter()
-            .map(|r| raw_bytes.slice(r.start as usize..r.end as usize))
-            .collect();
-        in_pruner.evaluate_fetched(meta.row_groups(), &plan_in, &slices_in, &mut surviving_in);
-        assert_eq!(surviving_in, vec![false, true]);
+        let rt_inlist = local_fn!("or_filters")
+            .call(
+                [11_i64, 555, 9999]
+                    .into_iter()
+                    .map(|v| {
+                        local_fn!("eq")
+                            .call(vec![col_item.clone(), i64_const(v)])
+                            .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap();
 
-        // Join runtime `InList` (`or_filters(eq(col, v1), eq(col, v2), ...)`) coalesces into a
-        // single target slot and prunes RG0 while keeping RG1 (`item_id = 11`).
-        let rt_eqs: Vec<Expr<String>> = [11_i64, 555_i64, 9999_i64]
-            .into_iter()
-            .map(|v| {
-                local_fn!("eq")
-                    .call(vec![
-                        Expr::ColumnRef(ColumnRef {
-                            span: None,
-                            id: "item_id".to_string(),
-                            data_type: DataType::Number(NumberDataType::Int64),
-                            display_name: "item_id".to_string(),
-                        }),
-                        Expr::Constant(Constant {
-                            span: None,
-                            scalar: Scalar::Number(NumberScalar::Int64(v)),
-                            data_type: DataType::Number(NumberDataType::Int64),
-                        }),
-                    ])
-                    .unwrap()
-            })
-            .collect();
-        let rt_inlist = local_fn!("or_filters").call(rt_eqs).unwrap();
-        let rt_pruner = ParquetBloomPruner::try_create_all(
-            FunctionContext::default(),
-            &table_schema,
-            &read_schema,
-            &[],
-            [&rt_inlist],
-        )
-        .unwrap();
-        let mut surviving_rt = vec![true, true];
-        let plan_rt = rt_pruner.plan_fetch(
-            &read_schema,
-            file_schema,
-            meta.row_groups(),
-            &surviving_rt,
-            Some(raw_bytes.len() as u64),
-        );
-        assert_eq!(plan_rt.resolved_targets.len(), 1);
-        let slices_rt: Vec<Bytes> = plan_rt
-            .ranges
-            .iter()
-            .map(|r| raw_bytes.slice(r.start as usize..r.end as usize))
-            .collect();
-        rt_pruner.evaluate_fetched(meta.row_groups(), &plan_rt, &slices_rt, &mut surviving_rt);
-        assert_eq!(surviving_rt, vec![false, true]);
+        for (expr, expected_targets) in [(&eq_999, 1usize), (&in_expr, 1), (&rt_inlist, 1)] {
+            let pruner = ParquetBloomPruner::try_create_all(
+                FunctionContext::default(),
+                &table_schema,
+                &read_schema,
+                &[],
+                [expr],
+            )
+            .unwrap();
+            let mut surviving = vec![true, true];
+            let plan = pruner.plan_fetch(
+                &read_schema,
+                file_schema,
+                meta.row_groups(),
+                &surviving,
+                Some(raw_bytes.len() as u64),
+            );
+            assert_eq!(plan.resolved_targets.len(), expected_targets);
+            let slices: Vec<Bytes> = plan
+                .ranges
+                .iter()
+                .map(|r| raw_bytes.slice(r.start as usize..r.end as usize))
+                .collect();
+            pruner.evaluate_fetched(meta.row_groups(), &plan, &slices, &mut surviving);
+            assert_eq!(surviving, vec![false, true]);
+        }
     }
 }

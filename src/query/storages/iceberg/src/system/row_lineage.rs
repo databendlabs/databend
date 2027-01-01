@@ -60,8 +60,8 @@ use iceberg::spec::DataContentType;
 use iceberg::spec::ManifestContentType;
 
 use crate::IcebergTable;
-use crate::meta::v3::format_version_number;
-use crate::meta::v3::resolve_manifest_entries_lineage;
+use crate::meta::lineage::format_version_number;
+use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::read::delete_index::SnapshotDeleteIndex;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]

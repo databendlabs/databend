@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod analyze;
+pub(crate) mod arrow_convert;
 pub(crate) mod commit;
 pub(crate) mod compact;
 pub(crate) mod deletion_vector_writer;
