@@ -18,16 +18,13 @@ use databend_common_base::base::ProgressValues;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
-use super::basic::final_result_block;
-use super::left_join_semi::MAX_PEEL_ROUNDS;
-use super::left_join_semi::filter_and_peel_deferred;
-use super::left_join_semi::filter_and_peel_initial;
 use super::mark::MARK_FALSE;
 use super::mark::MARK_NULL;
 use super::mark::MARK_TRUE;
@@ -35,6 +32,8 @@ use super::mark::SubqueryFacts;
 use super::mark::eval_condition;
 use super::mark::mark_pairs;
 use super::mark::marker_entry;
+use super::peel::PairMarks;
+use super::peel::PairPeeler;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
@@ -104,6 +103,39 @@ impl Join for RightMarkHashJoin {
     }
 }
 
+/// The marks of the probe rows. Only a true pair decides a row: a row marked NULL so far becomes
+/// true when a later pair satisfies the condition.
+struct ProbeMarks<'a> {
+    markers: &'a mut [u8],
+    condition: &'a Expr,
+    function_ctx: &'a FunctionContext,
+}
+
+impl PairMarks for ProbeMarks<'_> {
+    type Key = u64;
+
+    #[inline]
+    fn key(probe_idx: u64, _: RowPtr) -> u64 {
+        probe_idx
+    }
+
+    #[inline]
+    fn is_decided(&self, probe_idx: u64, _: RowPtr) -> bool {
+        self.markers[probe_idx as usize] == MARK_TRUE
+    }
+
+    fn mark(&mut self, rows: &ProbedRows, pairs: &DataBlock) -> Result<usize> {
+        let (truth, validity) = eval_condition(pairs, self.condition, self.function_ctx)?;
+        mark_pairs(
+            self.markers,
+            rows.matched_probe.iter().map(|row| *row as usize),
+            &truth,
+            validity.as_ref(),
+        );
+        Ok(truth.true_count())
+    }
+}
+
 struct RightMarkStream<'a> {
     desc: Arc<HashJoinDesc>,
     state: Arc<BasicHashJoinState>,
@@ -119,8 +151,7 @@ struct RightMarkStream<'a> {
 
 impl RightMarkStream<'_> {
     fn mark_matched(&mut self, probe_block: &DataBlock) -> Result<()> {
-        let mut deferred_probe: Vec<u64> = Vec::new();
-        let mut deferred_build: Vec<RowPtr> = Vec::new();
+        let mut peeler = PairPeeler::default();
 
         loop {
             check_interrupt()?;
@@ -144,63 +175,18 @@ impl RightMarkStream<'_> {
                 continue;
             };
 
-            // Only `MARK_TRUE` is terminal; rows currently marked NULL still need evaluation so a
-            // later TRUE pair can override NULL.
-            filter_and_peel_initial(
+            peeler.eval_pairs(
+                &self.desc,
+                &self.state,
+                probe_block,
                 self.probed_rows,
-                &mut deferred_probe,
-                &mut deferred_build,
-                |probe_idx, _| probe_idx,
-                |probe_idx, _| self.markers[probe_idx as usize] == MARK_TRUE,
-            );
-
-            let mut peel_round = 0usize;
-            loop {
-                let active_len = self.probed_rows.matched_probe.len();
-                if active_len == 0 {
-                    break;
-                }
-
-                let probe_pairs = match probe_block.num_columns() {
-                    0 => None,
-                    _ => Some(DataBlock::take(
-                        probe_block,
-                        self.probed_rows.matched_probe.as_slice(),
-                    )?),
-                };
-                let build_pairs = self
-                    .state
-                    .take_build_block(self.probed_rows.matched_build.as_slice());
-                let pairs = final_result_block(&self.desc, probe_pairs, build_pairs, active_len);
-                self.batch_limit.observe(&pairs);
-
-                let (truth, validity) = eval_condition(&pairs, condition, &self.function_ctx)?;
-                let true_count = truth.true_count();
-                mark_pairs(
-                    &mut self.markers,
-                    self.probed_rows
-                        .matched_probe
-                        .iter()
-                        .map(|row| *row as usize),
-                    &truth,
-                    validity.as_ref(),
-                );
-
-                if deferred_probe.is_empty() {
-                    break;
-                }
-
-                peel_round += 1;
-                let allow_peel = peel_round < MAX_PEEL_ROUNDS && true_count * 4 >= active_len;
-                filter_and_peel_deferred(
-                    self.probed_rows,
-                    &mut deferred_probe,
-                    &mut deferred_build,
-                    allow_peel,
-                    |probe_idx, _| probe_idx,
-                    |probe_idx, _| self.markers[probe_idx as usize] == MARK_TRUE,
-                );
-            }
+                &mut self.batch_limit,
+                &mut ProbeMarks {
+                    markers: &mut self.markers,
+                    condition,
+                    function_ctx: &self.function_ctx,
+                },
+            )?;
         }
     }
 
@@ -251,7 +237,6 @@ mod tests {
     use databend_common_expression::ColumnRef;
     use databend_common_expression::DataField;
     use databend_common_expression::DataSchema;
-    use databend_common_expression::Expr;
     use databend_common_expression::FromData;
     use databend_common_expression::Symbol;
     use databend_common_expression::type_check::check_function;

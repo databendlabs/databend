@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::hints::assume;
@@ -101,6 +102,18 @@ impl BasicHashJoinState {
         } else {
             0
         }
+    }
+
+    /// The `scan_map` byte of a build row, shared by the threads that probe.
+    #[inline]
+    pub(super) fn scan_flag(&self, row_ptr: RowPtr) -> &AtomicU8 {
+        atomic_flag(&self.scan_map, row_ptr)
+    }
+
+    /// The `mark_nulls` byte of a build row, shared by the threads that probe.
+    #[inline]
+    pub(super) fn mark_null_flag(&self, row_ptr: RowPtr) -> &AtomicU8 {
+        atomic_flag(&self.mark_nulls, row_ptr)
     }
 
     #[inline]
@@ -192,5 +205,25 @@ impl BasicHashJoinState {
         let locked = self.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
         self.build_queue.as_mut().pop_front()
+    }
+}
+
+#[inline]
+fn atomic_flag(flags: &[Vec<u8>], row_ptr: RowPtr) -> &AtomicU8 {
+    let chunk = &flags[row_ptr.chunk_index as usize];
+    let row = row_ptr.row_index as usize;
+    assert!(row < chunk.len());
+    // Safety: `row` is in bounds, and the heap pointer comes from the `Vec` without a reference to
+    // its bytes. While a join that uses these flags probes, the lengths are frozen and every
+    // access to the bytes is atomic.
+    unsafe { AtomicU8::from_ptr(chunk.as_ptr().cast_mut().add(row)) }
+}
+
+/// Stores `value` unless the flag already has it, so that threads marking the same build row do
+/// not keep taking its cache line from each other.
+#[inline]
+pub(super) fn set_flag(flag: &AtomicU8, value: u8) {
+    if flag.load(Ordering::Relaxed) != value {
+        flag.store(value, Ordering::Relaxed);
     }
 }

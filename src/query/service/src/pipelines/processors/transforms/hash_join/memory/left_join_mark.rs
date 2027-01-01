@@ -13,22 +13,19 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
-use super::basic::final_result_block;
-use super::left_join_semi::MAX_PEEL_ROUNDS;
-use super::left_join_semi::filter_and_peel_deferred;
-use super::left_join_semi::filter_and_peel_initial;
+use super::basic_state::set_flag;
 use super::mark::MARK_FALSE;
 use super::mark::MARK_NULL;
 use super::mark::MARK_TRUE;
@@ -36,6 +33,8 @@ use super::mark::SubqueryFacts;
 use super::mark::eval_condition;
 use super::mark::marker_entry;
 use super::mark::non_null_keys;
+use super::peel::PairMarks;
+use super::peel::PairPeeler;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
@@ -50,28 +49,11 @@ const NULL_CONDITION: u8 = 1;
 /// The key of the build row is NULL.
 const NULL_KEY: u8 = 2;
 
-#[inline]
-fn scan_map_flag(state: &BasicHashJoinState, row_ptr: RowPtr) -> &AtomicU8 {
-    let flag =
-        &mut state.scan_map.as_mut()[row_ptr.chunk_index as usize][row_ptr.row_index as usize];
-    // Safety: during the probe phase of `LeftMarkHashJoin`, the outer/inner `Vec` lengths are
-    // frozen and every concurrent access to `scan_map` bytes goes through `AtomicU8::from_ptr`.
-    unsafe { AtomicU8::from_ptr(flag) }
-}
-
-#[inline]
-fn mark_null_flag(state: &BasicHashJoinState, row_ptr: RowPtr) -> &AtomicU8 {
-    let flag =
-        &mut state.mark_nulls.as_mut()[row_ptr.chunk_index as usize][row_ptr.row_index as usize];
-    // Safety: during the probe phase of `LeftMarkHashJoin`, the outer/inner `Vec` lengths are
-    // frozen and every concurrent access to `mark_nulls` bytes goes through `AtomicU8::from_ptr`.
-    unsafe { AtomicU8::from_ptr(flag) }
-}
-
 /// The `mark_nulls` of a chunk when its build finishes: only the NULL keys are known.
 ///
-/// Probe threads mark the same build row concurrently with plain stores, so `scan_map` records the
-/// true pairs and `mark_nulls` the reasons for NULL: one byte for both could lose a true pair.
+/// Probe threads mark the same build row concurrently with relaxed atomic stores that skip a flag
+/// already set, so `scan_map` records the true pairs and `mark_nulls` the reasons for NULL: one
+/// byte for both could lose a true pair.
 ///
 /// `keys` are those of the chunk after `final_build` moved the rows with NULL keys that never
 /// match to its end, so the rows past the keys have NULL keys.
@@ -142,8 +124,7 @@ impl Join for LeftMarkHashJoin {
             probed_rows: prepared.probed_rows,
             batch_limit,
             function_ctx,
-            deferred_probe: Vec::new(),
-            deferred_build: Vec::new(),
+            peeler: PairPeeler::default(),
         }))
     }
 
@@ -174,25 +155,40 @@ struct LeftMarkProbeStream<'a> {
     probed_rows: &'a mut ProbedRows,
     batch_limit: BatchRowLimit,
     function_ctx: FunctionContext,
-    deferred_probe: Vec<u64>,
-    deferred_build: Vec<RowPtr>,
+    peeler: PairPeeler,
 }
 
-impl LeftMarkProbeStream<'_> {
+/// The marks of the build rows. Only a true pair decides a row: a row marked NULL so far becomes
+/// true when a later pair satisfies the condition.
+struct BuildMarks<'a> {
+    state: &'a BasicHashJoinState,
+    condition: &'a Expr,
+    function_ctx: &'a FunctionContext,
+}
+
+impl PairMarks for BuildMarks<'_> {
+    type Key = RowPtr;
+
     #[inline]
-    fn mark_true(&self, row_ptr: RowPtr) {
-        let flag = scan_map_flag(&self.state, row_ptr);
-        if flag.load(Ordering::Relaxed) != MARK_TRUE {
-            flag.store(MARK_TRUE, Ordering::Relaxed);
-        }
+    fn key(_: u64, row_ptr: RowPtr) -> RowPtr {
+        row_ptr
     }
 
     #[inline]
-    fn mark_null_condition(&self, row_ptr: RowPtr) {
-        let flag = mark_null_flag(&self.state, row_ptr);
-        if flag.load(Ordering::Relaxed) != NULL_CONDITION {
-            flag.store(NULL_CONDITION, Ordering::Relaxed);
+    fn is_decided(&self, _: u64, row_ptr: RowPtr) -> bool {
+        self.state.scan_flag(row_ptr).load(Ordering::Relaxed) == MARK_TRUE
+    }
+
+    fn mark(&mut self, rows: &ProbedRows, pairs: &DataBlock) -> Result<usize> {
+        let (truth, validity) = eval_condition(pairs, self.condition, self.function_ctx)?;
+        for (pair, &row_ptr) in rows.matched_build.iter().enumerate() {
+            if truth.get_bit(pair) {
+                set_flag(self.state.scan_flag(row_ptr), MARK_TRUE);
+            } else if validity.as_ref().is_some_and(|v| !v.get_bit(pair)) {
+                set_flag(self.state.mark_null_flag(row_ptr), NULL_CONDITION);
+            }
         }
+        Ok(truth.true_count())
     }
 }
 
@@ -215,71 +211,23 @@ impl JoinStream for LeftMarkProbeStream<'_> {
 
             let Some(condition) = self.desc.mark_condition.as_ref() else {
                 for &row_ptr in &self.probed_rows.matched_build {
-                    self.mark_true(row_ptr);
+                    set_flag(self.state.scan_flag(row_ptr), MARK_TRUE);
                 }
                 continue;
             };
 
-            // Only `MARK_TRUE` is terminal; rows currently marked NULL still need to be evaluated
-            // because a later pair may satisfy the condition and promote the mark to TRUE.
-            filter_and_peel_initial(
+            self.peeler.eval_pairs(
+                &self.desc,
+                &self.state,
+                &self.probe_block,
                 self.probed_rows,
-                &mut self.deferred_probe,
-                &mut self.deferred_build,
-                |_, row_ptr| row_ptr,
-                |_, row_ptr| {
-                    scan_map_flag(&self.state, row_ptr).load(Ordering::Relaxed) == MARK_TRUE
+                &mut self.batch_limit,
+                &mut BuildMarks {
+                    state: &self.state,
+                    condition,
+                    function_ctx: &self.function_ctx,
                 },
-            );
-
-            let mut peel_round = 0usize;
-            loop {
-                let active_len = self.probed_rows.matched_build.len();
-                if active_len == 0 {
-                    break;
-                }
-
-                let probe_pairs = match self.probe_block.num_columns() {
-                    0 => None,
-                    _ => Some(DataBlock::take(
-                        &self.probe_block,
-                        self.probed_rows.matched_probe.as_slice(),
-                    )?),
-                };
-                let build_pairs = self
-                    .state
-                    .take_build_block(self.probed_rows.matched_build.as_slice());
-                let pairs = final_result_block(&self.desc, probe_pairs, build_pairs, active_len);
-                self.batch_limit.observe(&pairs);
-
-                let (truth, validity) = eval_condition(&pairs, condition, &self.function_ctx)?;
-                let mut true_count = 0usize;
-                for (pair, &row_ptr) in self.probed_rows.matched_build.iter().enumerate() {
-                    if truth.get_bit(pair) {
-                        self.mark_true(row_ptr);
-                        true_count += 1;
-                    } else if validity.as_ref().is_some_and(|v| !v.get_bit(pair)) {
-                        self.mark_null_condition(row_ptr);
-                    }
-                }
-
-                if self.deferred_build.is_empty() {
-                    break;
-                }
-
-                peel_round += 1;
-                let allow_peel = peel_round < MAX_PEEL_ROUNDS && true_count * 4 >= active_len;
-                filter_and_peel_deferred(
-                    self.probed_rows,
-                    &mut self.deferred_probe,
-                    &mut self.deferred_build,
-                    allow_peel,
-                    |_, row_ptr| row_ptr,
-                    |_, row_ptr| {
-                        scan_map_flag(&self.state, row_ptr).load(Ordering::Relaxed) == MARK_TRUE
-                    },
-                );
-            }
+            )?;
         }
     }
 }
@@ -360,7 +308,6 @@ mod tests {
     use databend_common_expression::ColumnRef;
     use databend_common_expression::DataField;
     use databend_common_expression::DataSchema;
-    use databend_common_expression::Expr;
     use databend_common_expression::FromData;
     use databend_common_expression::Symbol;
     use databend_common_expression::type_check::check_function;

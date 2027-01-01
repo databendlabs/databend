@@ -199,9 +199,7 @@ fn is_eligible_semi_anti_join(s_expr: &SExpr) -> Result<bool> {
     let Some(preserved) = preserved_side(join.join_type) else {
         return Ok(false);
     };
-    if join.marker_index.is_some()
-        || join.mark_nulls_from_key
-        || join.is_lateral
+    if join.is_lateral
         || join.single_to_inner.is_some()
         || join.build_side_cache_info.is_some()
         || join.spatial_join.is_some()

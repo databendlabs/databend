@@ -236,8 +236,8 @@ async fn test_reorder_semi_anti_join() -> Result<()> {
             sql: "SELECT p.k FROM big_probe p WHERE EXISTS (SELECT 1 FROM wide_sub w WHERE w.k = p.k) AND EXISTS (SELECT 1 FROM narrow_sub n WHERE n.k = p.k AND p.v + rand() > n.tag)",
         },
         ReorderCase {
-            name: "mark_join_barrier_not_crossed",
-            description: "An OR-ed EXISTS produces a mark join which acts as a barrier and is not reordered with an adjacent EXISTS.",
+            name: "exists_stays_above_filter_on_mark_join",
+            description: "An OR-ed EXISTS becomes a filter over a mark join. The filter ends the chain, so the selective EXISTS above it is not moved below.",
             sql: "SELECT p.k FROM big_probe p WHERE (EXISTS (SELECT 1 FROM wide_sub w WHERE w.k = p.k) OR p.v = 1) AND EXISTS (SELECT 1 FROM narrow_sub n WHERE n.k = p.k)",
         },
     ];

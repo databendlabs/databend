@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
@@ -26,10 +25,9 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
-use super::basic::final_result_block;
-use super::left_join_semi::MAX_PEEL_ROUNDS;
-use super::left_join_semi::filter_and_peel_deferred;
-use super::left_join_semi::filter_and_peel_initial;
+use super::basic_state::set_flag;
+use super::peel::PairMarks;
+use super::peel::PairPeeler;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
@@ -112,14 +110,37 @@ impl<const MATCH_FLAG: u8> Join for RightSemiAntiHashJoin<MATCH_FLAG> {
     }
 }
 
-#[inline]
-fn scan_map_flag(state: &BasicHashJoinState, row_ptr: RowPtr) -> &AtomicU8 {
-    let flag =
-        &mut state.scan_map.as_mut()[row_ptr.chunk_index as usize][row_ptr.row_index as usize];
-    // Safety: during the probe phase of `RightSemiAntiHashJoin`, the outer/inner `Vec`
-    // lengths are frozen and every concurrent access to `scan_map` bytes goes through
-    // `AtomicU8::from_ptr`.
-    unsafe { AtomicU8::from_ptr(flag) }
+/// The build rows with a passing pair, recorded in the scan map.
+struct BuildMatches<'a> {
+    state: &'a BasicHashJoinState,
+    filter_executor: &'a mut FilterExecutor,
+}
+
+impl PairMarks for BuildMatches<'_> {
+    type Key = RowPtr;
+
+    #[inline]
+    fn key(_: u64, row_ptr: RowPtr) -> RowPtr {
+        row_ptr
+    }
+
+    #[inline]
+    fn is_decided(&self, _: u64, row_ptr: RowPtr) -> bool {
+        self.state.scan_flag(row_ptr).load(Ordering::Relaxed) != 0
+    }
+
+    fn mark(&mut self, rows: &ProbedRows, pairs: &DataBlock) -> Result<usize> {
+        let result_count = self.filter_executor.select(pairs)?;
+        for idx in self
+            .filter_executor
+            .true_selection()
+            .iter()
+            .take(result_count)
+        {
+            set_flag(self.state.scan_flag(rows.matched_build[*idx as usize]), 1);
+        }
+        Ok(result_count)
+    }
 }
 
 struct SemiRightHashJoinStream<'a, const CONJUNCT: bool> {
@@ -130,8 +151,7 @@ struct SemiRightHashJoinStream<'a, const CONJUNCT: bool> {
     probed_rows: &'a mut ProbedRows,
     filter_executor: Option<&'a mut FilterExecutor>,
     batch_limit: BatchRowLimit,
-    deferred_probe: Vec<u64>,
-    deferred_build: Vec<RowPtr>,
+    peeler: PairPeeler,
 }
 
 impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUNCT> {
@@ -154,81 +174,22 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
             let Some(filter_executor) = CONJUNCT.then_some(self.filter_executor.as_mut()).flatten()
             else {
                 for &row_ptr in &self.probed_rows.matched_build {
-                    let flag = scan_map_flag(&self.join_state, row_ptr);
-                    if flag.load(Ordering::Relaxed) == 0 {
-                        flag.store(1, Ordering::Relaxed);
-                    }
+                    set_flag(self.join_state.scan_flag(row_ptr), 1);
                 }
                 continue;
             };
 
-            // Round 0: drop already-matched build rows in place and defer consecutive duplicates
-            // of the same build row so an early hit skips materialization and predicate evaluation
-            // for the rest of the run.
-            filter_and_peel_initial(
+            self.peeler.eval_pairs(
+                &self.desc,
+                &self.join_state,
+                &self.probe_data_block,
                 self.probed_rows,
-                &mut self.deferred_probe,
-                &mut self.deferred_build,
-                |_, row_ptr| row_ptr,
-                |_, row_ptr| scan_map_flag(&self.join_state, row_ptr).load(Ordering::Relaxed) != 0,
-            );
-
-            let mut peel_round = 0usize;
-            loop {
-                let active_len = self.probed_rows.matched_build.len();
-                if active_len == 0 {
-                    break;
-                }
-
-                let probe_block = match self.probe_data_block.num_columns() {
-                    0 => None,
-                    _ => Some(DataBlock::take(
-                        &self.probe_data_block,
-                        self.probed_rows.matched_probe.as_slice(),
-                    )?),
-                };
-
-                let build_block = self
-                    .join_state
-                    .take_build_block(self.probed_rows.matched_build.as_slice());
-
-                let result_block =
-                    final_result_block(&self.desc, probe_block, build_block, active_len);
-                self.batch_limit.observe(&result_block);
-
-                let mut matched_count = 0usize;
-                if !result_block.is_empty() {
-                    let result_count = filter_executor.select(&result_block)?;
-                    matched_count = result_count;
-                    for idx in filter_executor.true_selection().iter().take(result_count) {
-                        let row_ptr = self.probed_rows.matched_build[*idx as usize];
-                        let flag = scan_map_flag(&self.join_state, row_ptr);
-                        if flag.load(Ordering::Relaxed) == 0 {
-                            flag.store(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-
-                if self.deferred_build.is_empty() {
-                    break;
-                }
-
-                // Only keep peeling consecutive duplicates when the last round eliminated a
-                // meaningful share of candidates (>= 25%) and within the round cap; otherwise
-                // evaluate every remaining unmatched pair in one vectorized batch.
-                peel_round += 1;
-                let allow_peel = peel_round < MAX_PEEL_ROUNDS && matched_count * 4 >= active_len;
-                filter_and_peel_deferred(
-                    self.probed_rows,
-                    &mut self.deferred_probe,
-                    &mut self.deferred_build,
-                    allow_peel,
-                    |_, row_ptr| row_ptr,
-                    |_, row_ptr| {
-                        scan_map_flag(&self.join_state, row_ptr).load(Ordering::Relaxed) != 0
-                    },
-                );
-            }
+                &mut self.batch_limit,
+                &mut BuildMatches {
+                    state: &self.join_state,
+                    filter_executor,
+                },
+            )?;
         }
     }
 }
@@ -252,8 +213,7 @@ impl<'a, const CONJUNCT: bool> SemiRightHashJoinStream<'a, CONJUNCT> {
             probe_keys_stream,
             filter_executor,
             batch_limit,
-            deferred_probe: Vec::new(),
-            deferred_build: Vec::new(),
+            peeler: PairPeeler::default(),
         })
     }
 }

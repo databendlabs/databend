@@ -25,7 +25,8 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
-use super::basic::final_result_block;
+use super::peel::PairMarks;
+use super::peel::PairPeeler;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
@@ -36,80 +37,6 @@ use crate::pipelines::processors::transforms::hash_join::join::SelectedProbeEmit
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
-
-pub(super) const MAX_PEEL_ROUNDS: usize = 2;
-
-/// Compact `probed_rows` in place, dropping pairs for which `is_decided(probe, build)` is true,
-/// and deferring consecutive duplicates sharing the same `key_fn(probe, build)` into `deferred_*`.
-#[inline]
-pub(super) fn filter_and_peel_initial<K: Copy + PartialEq>(
-    probed_rows: &mut ProbedRows,
-    deferred_probe: &mut Vec<u64>,
-    deferred_build: &mut Vec<RowPtr>,
-    mut key_fn: impl FnMut(u64, RowPtr) -> K,
-    mut is_decided: impl FnMut(u64, RowPtr) -> bool,
-) {
-    deferred_probe.clear();
-    deferred_build.clear();
-    let mut keep = 0usize;
-    let mut last_kept: Option<K> = None;
-    let total = probed_rows.matched_build.len();
-    for i in 0..total {
-        let probe_idx = probed_rows.matched_probe[i];
-        let row_ptr = probed_rows.matched_build[i];
-        if is_decided(probe_idx, row_ptr) {
-            continue;
-        }
-        let key = key_fn(probe_idx, row_ptr);
-        if last_kept == Some(key) {
-            deferred_probe.push(probe_idx);
-            deferred_build.push(row_ptr);
-        } else {
-            probed_rows.matched_probe[keep] = probe_idx;
-            probed_rows.matched_build[keep] = row_ptr;
-            keep += 1;
-            last_kept = Some(key);
-        }
-    }
-    probed_rows.matched_probe.truncate(keep);
-    probed_rows.matched_build.truncate(keep);
-}
-
-/// Partition `deferred_*` into `probed_rows` (next active round) and remaining `deferred_*`
-/// in place, dropping pairs that became decided in the previous round.
-#[inline]
-pub(super) fn filter_and_peel_deferred<K: Copy + PartialEq>(
-    probed_rows: &mut ProbedRows,
-    deferred_probe: &mut Vec<u64>,
-    deferred_build: &mut Vec<RowPtr>,
-    allow_peel: bool,
-    mut key_fn: impl FnMut(u64, RowPtr) -> K,
-    mut is_decided: impl FnMut(u64, RowPtr) -> bool,
-) {
-    probed_rows.matched_probe.clear();
-    probed_rows.matched_build.clear();
-    let mut next_deferred = 0usize;
-    let mut last_kept: Option<K> = None;
-    for i in 0..deferred_build.len() {
-        let probe_idx = deferred_probe[i];
-        let row_ptr = deferred_build[i];
-        if is_decided(probe_idx, row_ptr) {
-            continue;
-        }
-        let key = key_fn(probe_idx, row_ptr);
-        if allow_peel && last_kept == Some(key) {
-            deferred_probe[next_deferred] = probe_idx;
-            deferred_build[next_deferred] = row_ptr;
-            next_deferred += 1;
-        } else {
-            probed_rows.matched_probe.push(probe_idx);
-            probed_rows.matched_build.push(row_ptr);
-            last_kept = Some(key);
-        }
-    }
-    deferred_probe.truncate(next_deferred);
-    deferred_build.truncate(next_deferred);
-}
 
 pub struct SemiLeftHashJoin {
     pub(crate) basic_hash_join: BasicHashJoin,
@@ -215,6 +142,48 @@ impl<'a> JoinStream for LeftSemiHashJoinStream<'a> {
     }
 }
 
+/// The probe rows that the join outputs. A passing pair selects the row of a semi join and drops
+/// that of an anti join.
+struct ProbeSelection<'a, const IS_SEMI: bool> {
+    selected: &'a mut [bool],
+    filter_executor: &'a mut FilterExecutor,
+}
+
+impl<const IS_SEMI: bool> PairMarks for ProbeSelection<'_, IS_SEMI> {
+    type Key = u64;
+
+    #[inline]
+    fn key(probe_idx: u64, _: RowPtr) -> u64 {
+        probe_idx
+    }
+
+    #[inline]
+    fn is_decided(&self, probe_idx: u64, _: RowPtr) -> bool {
+        assume((probe_idx as usize) < self.selected.len());
+        self.selected[probe_idx as usize] == IS_SEMI
+    }
+
+    fn mark(&mut self, rows: &ProbedRows, pairs: &DataBlock) -> Result<usize> {
+        let selected_rows = self.filter_executor.select(pairs)?;
+
+        if selected_rows == pairs.num_rows() {
+            for probe_idx in &rows.matched_probe {
+                assume((*probe_idx as usize) < self.selected.len());
+                self.selected[*probe_idx as usize] = IS_SEMI;
+            }
+        } else if selected_rows != 0 {
+            let selection = self.filter_executor.true_selection();
+            for idx in &selection[..selected_rows] {
+                assume((*idx as usize) < rows.matched_probe.len());
+                let idx = rows.matched_probe[*idx as usize];
+                assume((idx as usize) < self.selected.len());
+                self.selected[idx as usize] = IS_SEMI;
+            }
+        }
+        Ok(selected_rows)
+    }
+}
+
 pub(super) struct LeftSemiAntiFilterStream<'a, const IS_SEMI: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: Option<DataBlock>,
@@ -256,8 +225,7 @@ impl<'a, const IS_SEMI: bool> JoinStream for LeftSemiAntiFilterStream<'a, IS_SEM
         if let Some(probe_data_block) = self.probe_data_block.take() {
             let num_rows = probe_data_block.num_rows();
             let mut selected = vec![!IS_SEMI; num_rows];
-            let mut deferred_probe: Vec<u64> = Vec::new();
-            let mut deferred_build: Vec<RowPtr> = Vec::new();
+            let mut peeler = PairPeeler::default();
 
             loop {
                 check_interrupt()?;
@@ -274,78 +242,17 @@ impl<'a, const IS_SEMI: bool> JoinStream for LeftSemiAntiFilterStream<'a, IS_SEM
                     continue;
                 }
 
-                // Round 0: drop already-decided probe rows in place and defer duplicate build
-                // matches for the same probe row so the first passing pair skips the rest.
-                filter_and_peel_initial(
+                peeler.eval_pairs(
+                    &self.desc,
+                    &self.join_state,
+                    &probe_data_block,
                     self.probed_rows,
-                    &mut deferred_probe,
-                    &mut deferred_build,
-                    |probe_idx, _| probe_idx,
-                    |probe_idx, _| {
-                        assume((probe_idx as usize) < selected.len());
-                        selected[probe_idx as usize] == IS_SEMI
+                    &mut self.eval_batch_limit,
+                    &mut ProbeSelection::<IS_SEMI> {
+                        selected: &mut selected,
+                        filter_executor: self.filter_executor,
                     },
-                );
-
-                let mut peel_round = 0usize;
-                loop {
-                    let active_len = self.probed_rows.matched_build.len();
-                    if active_len == 0 {
-                        break;
-                    }
-
-                    let probe_block = match probe_data_block.num_columns() {
-                        0 => None,
-                        _ => Some(DataBlock::take(
-                            &probe_data_block,
-                            self.probed_rows.matched_probe.as_slice(),
-                        )?),
-                    };
-
-                    let build_block = self
-                        .join_state
-                        .take_build_block(self.probed_rows.matched_build.as_slice());
-
-                    let result_block =
-                        final_result_block(&self.desc, probe_block, build_block, active_len);
-                    self.eval_batch_limit.observe(&result_block);
-
-                    let selected_rows = self.filter_executor.select(&result_block)?;
-
-                    if selected_rows == result_block.num_rows() {
-                        for probe_idx in &self.probed_rows.matched_probe {
-                            assume((*probe_idx as usize) < selected.len());
-                            selected[*probe_idx as usize] = IS_SEMI;
-                        }
-                    } else if selected_rows != 0 {
-                        let selection = self.filter_executor.true_selection();
-                        for idx in &selection[..selected_rows] {
-                            assume((*idx as usize) < self.probed_rows.matched_probe.len());
-                            let idx = self.probed_rows.matched_probe[*idx as usize];
-                            assume((idx as usize) < selected.len());
-                            selected[idx as usize] = IS_SEMI;
-                        }
-                    }
-
-                    if deferred_probe.is_empty() {
-                        break;
-                    }
-
-                    peel_round += 1;
-                    let allow_peel =
-                        peel_round < MAX_PEEL_ROUNDS && selected_rows * 4 >= active_len;
-                    filter_and_peel_deferred(
-                        self.probed_rows,
-                        &mut deferred_probe,
-                        &mut deferred_build,
-                        allow_peel,
-                        |probe_idx, _| probe_idx,
-                        |probe_idx, _| {
-                            assume((probe_idx as usize) < selected.len());
-                            selected[probe_idx as usize] == IS_SEMI
-                        },
-                    );
-                }
+                )?;
             }
 
             self.emitter.init(probe_data_block, selected);
@@ -451,61 +358,6 @@ mod tests {
             Int64Type::from_opt_data(keys.iter().copied()),
             Int64Type::from_data(vals.iter().copied()),
         ])
-    }
-
-    #[test]
-    fn test_filter_and_peel_skips_decided_and_peels_consecutive_runs() {
-        let mut probed = ProbedRows::new(
-            Vec::with_capacity(16),
-            vec![0, 0, 0, 1, 1, 2, 2, 2],
-            (0..8)
-                .map(|r| RowPtr {
-                    chunk_index: 0,
-                    row_index: r,
-                })
-                .collect(),
-        );
-        let mut def_p = Vec::new();
-        let mut def_b = Vec::new();
-        let mut decided = [false, true, false];
-
-        // Row 1 is already decided -> skipped completely; rows 0 & 2 keep 1st item and defer rest.
-        filter_and_peel_initial(
-            &mut probed,
-            &mut def_p,
-            &mut def_b,
-            |p, _| p,
-            |p, _| decided[p as usize],
-        );
-        assert_eq!(probed.matched_probe, vec![0, 2]);
-        assert_eq!(def_p, vec![0, 0, 2, 2]);
-
-        // Suppose row 0 becomes decided in round 0, row 2 stays undecided.
-        decided[0] = true;
-        filter_and_peel_deferred(
-            &mut probed,
-            &mut def_p,
-            &mut def_b,
-            true,
-            |p, _| p,
-            |p, _| decided[p as usize],
-        );
-        assert_eq!(probed.matched_probe, vec![2]);
-        assert_eq!(def_p, vec![2]);
-
-        // Non-peeling fallback flushes all remaining undecided pairs in one batch.
-        filter_and_peel_deferred(
-            &mut probed,
-            &mut def_p,
-            &mut def_b,
-            false,
-            |p, _| p,
-            |p, _| decided[p as usize],
-        );
-        assert_eq!(probed.matched_probe, vec![2]);
-        assert!(def_p.is_empty());
-        // Original ProbedRows capacity must be preserved for unsafe `assume` checks in ProbeStream.
-        assert!(probed.matched_probe.capacity() >= 8);
     }
 
     #[test]
