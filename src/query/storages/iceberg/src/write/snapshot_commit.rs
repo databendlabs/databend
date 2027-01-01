@@ -177,7 +177,11 @@ fn clone_data_file_with_first_row_id(df: &DataFile, first_row_id: i64) -> Result
 
 /// Rewrites `mf` if any live entry satisfies `should_remove`, marking removed entries as
 /// `ManifestStatus::Deleted` while preserving live siblings (pinning inherited `first_row_id` on
-/// surviving v3 data entries) and optionally pinning `pinned_manifest_first_row_id`.
+/// surviving v3 data entries when already assigned) and returning `(manifest, removed_unassigned_v3_lineage)`.
+///
+/// When `mf` is a legacy pre-v3 data manifest (`mf.first_row_id == None`) with surviving entries
+/// that still lack an assigned `first_row_id`, `rewritten.first_row_id` is left `None` so
+/// `ManifestListWriter::v3` allocates a fresh row-ID range for those surviving entries.
 #[allow(clippy::too_many_arguments)]
 async fn rewrite_manifest_if_touched(
     table: &iceberg::table::Table,
@@ -191,14 +195,14 @@ async fn rewrite_manifest_if_touched(
     pinned_manifest_first_row_id: Option<u64>,
     summary_collector: &mut SnapshotSummaryCollector,
     should_remove: impl Fn(&ManifestEntryRef) -> bool,
-) -> Result<ManifestFile> {
+) -> Result<(ManifestFile, bool)> {
     let decoded = load_manifest_cached(ice_file_io, table.file_io(), &mf).await?;
     let touches_any = decoded
         .entries()
         .iter()
         .any(|entry| entry.is_alive() && should_remove(entry));
     if !touches_any {
-        return Ok(mf);
+        return Ok((mf, false));
     }
 
     let spec = metadata
@@ -218,12 +222,10 @@ async fn rewrite_manifest_if_touched(
     )?;
     *manifest_idx += 1;
 
-    let lineage = if mf.content == ManifestContentType::Data && format_version >= FormatVersion::V3
-    {
-        Some(resolve_manifest_entries_lineage(&mf, decoded.entries()))
-    } else {
-        None
-    };
+    let is_v3_data = mf.content == ManifestContentType::Data && format_version >= FormatVersion::V3;
+    let lineage = is_v3_data.then(|| resolve_manifest_entries_lineage(&mf, decoded.entries()));
+    let mut removed_unassigned_v3_lineage = false;
+    let mut has_surviving_unassigned_v3_lineage = false;
 
     for (idx, entry) in decoded.entries().iter().enumerate() {
         if !entry.is_alive() {
@@ -232,8 +234,18 @@ async fn rewrite_manifest_if_touched(
         let entry_snap_id = entry.snapshot_id().unwrap_or(mf.added_snapshot_id);
         let seq = entry.sequence_number().unwrap_or(mf.sequence_number);
         let file_seq = entry.file_sequence_number.unwrap_or(mf.sequence_number);
+        let resolved_fid = entry.data_file().first_row_id().or_else(|| {
+            lineage
+                .as_ref()
+                .and_then(|l| l.get(idx))
+                .and_then(|r| *r)
+                .and_then(|(fid, _)| fid)
+        });
 
         if should_remove(entry) {
+            if is_v3_data && resolved_fid.is_none() {
+                removed_unassigned_v3_lineage = true;
+            }
             summary_collector.remove_file(entry.data_file(), schema_for_spec.clone(), spec.clone());
             writer
                 .add_delete_file(entry.data_file().clone(), seq, Some(file_seq))
@@ -242,10 +254,12 @@ async fn rewrite_manifest_if_touched(
                 })?;
         } else {
             let mut existing_df = entry.data_file().clone();
-            if existing_df.first_row_id().is_none()
-                && let Some(Some((Some(fid), _))) = lineage.as_ref().and_then(|l| l.get(idx))
-            {
-                existing_df = clone_data_file_with_first_row_id(&existing_df, *fid)?;
+            if existing_df.first_row_id().is_none() {
+                if let Some(fid) = resolved_fid {
+                    existing_df = clone_data_file_with_first_row_id(&existing_df, fid)?;
+                } else if is_v3_data {
+                    has_surviving_unassigned_v3_lineage = true;
+                }
             }
             writer
                 .add_existing_file(existing_df, entry_snap_id, seq, Some(file_seq))
@@ -261,10 +275,12 @@ async fn rewrite_manifest_if_touched(
         .write_manifest_file()
         .await
         .map_err(|e| ErrorCode::Internal(format!("Failed to write rewritten manifest: {e:?}")))?;
-    if let Some(fid) = pinned_manifest_first_row_id {
+    if !has_surviving_unassigned_v3_lineage
+        && let Some(fid) = mf.first_row_id.or(pinned_manifest_first_row_id)
+    {
         rewritten.first_row_id = Some(fid);
     }
-    Ok(rewritten)
+    Ok((rewritten, removed_unassigned_v3_lineage))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -343,10 +359,16 @@ fn finalize_snapshot_summary(
 ) -> Summary {
     let mut props = collector.build();
     for (total_key, added_key, removed_key) in SUMMARY_TOTAL_TRIPLES {
-        let prev = previous_summary
-            .and_then(|s| s.additional_properties.get(total_key))
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
+        let prev = match previous_summary {
+            None => Some(0i64),
+            Some(s) => s
+                .additional_properties
+                .get(total_key)
+                .and_then(|v| v.parse::<i64>().ok()),
+        };
+        let Some(prev) = prev else {
+            continue;
+        };
         let added = props
             .get(added_key)
             .and_then(|v| v.parse::<i64>().ok())
@@ -565,6 +587,12 @@ pub(crate) async fn commit_replace_all(
             r#ref: MAIN_BRANCH.to_string(),
             snapshot_id: metadata.current_snapshot_id(),
         },
+        TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: metadata.current_schema_id(),
+        },
+        TableRequirement::DefaultSpecIdMatch {
+            default_spec_id: metadata.default_partition_spec_id(),
+        },
     ];
     let committed = write_manifest_list_and_commit(
         &table,
@@ -643,27 +671,26 @@ pub(crate) async fn commit_row_delta(
                 manifests.push(mf);
                 continue;
             }
-            manifests.push(
-                rewrite_manifest_if_touched(
-                    &table,
-                    &metadata,
-                    &ice_file_io,
-                    mf,
-                    snapshot_id,
-                    commit_uuid,
-                    &mut manifest_idx,
-                    effective_format,
-                    None,
-                    &mut summary_collector,
-                    |entry| {
-                        superseded_dvs.contains(&(
-                            entry.file_path().to_string(),
-                            entry.data_file().content_offset(),
-                        ))
-                    },
-                )
-                .await?,
-            );
+            let (rewritten, _) = rewrite_manifest_if_touched(
+                &table,
+                &metadata,
+                &ice_file_io,
+                mf,
+                snapshot_id,
+                commit_uuid,
+                &mut manifest_idx,
+                effective_format,
+                None,
+                &mut summary_collector,
+                |entry| {
+                    superseded_dvs.contains(&(
+                        entry.file_path().to_string(),
+                        entry.data_file().content_offset(),
+                    ))
+                },
+            )
+            .await?;
+            manifests.push(rewritten);
         }
     }
 
@@ -812,58 +839,63 @@ pub(crate) async fn commit_compaction_replace(
     let mut summary_collector = SnapshotSummaryCollector::default();
     let mut manifest_idx = 0u64;
     let mut manifests: Vec<ManifestFile> = Vec::with_capacity(existing_manifests.len() + 1);
+    let mut any_removed_unassigned_v3_lineage = false;
 
     for mf in existing_manifests {
         match mf.content {
             ManifestContentType::Data => {
-                manifests.push(
-                    rewrite_manifest_if_touched(
-                        &table,
-                        &metadata,
-                        &ice_file_io,
-                        mf,
-                        snapshot_id,
-                        commit_uuid,
-                        &mut manifest_idx,
-                        format_version,
-                        v3_manifest_row_id,
-                        &mut summary_collector,
-                        |entry| replaced_data_files.contains(entry.file_path()),
-                    )
-                    .await?,
-                );
+                let (rewritten, removed_unassigned) = rewrite_manifest_if_touched(
+                    &table,
+                    &metadata,
+                    &ice_file_io,
+                    mf,
+                    snapshot_id,
+                    commit_uuid,
+                    &mut manifest_idx,
+                    format_version,
+                    v3_manifest_row_id,
+                    &mut summary_collector,
+                    |entry| replaced_data_files.contains(entry.file_path()),
+                )
+                .await?;
+                any_removed_unassigned_v3_lineage |= removed_unassigned;
+                manifests.push(rewritten);
             }
             ManifestContentType::Deletes => {
                 if retired_delete_files.is_empty() {
                     manifests.push(mf);
                     continue;
                 }
-                manifests.push(
-                    rewrite_manifest_if_touched(
-                        &table,
-                        &metadata,
-                        &ice_file_io,
-                        mf,
-                        snapshot_id,
-                        commit_uuid,
-                        &mut manifest_idx,
-                        format_version,
-                        None,
-                        &mut summary_collector,
-                        |entry| {
-                            let path = entry.file_path().to_string();
-                            retired_delete_files
-                                .contains(&(path.clone(), entry.data_file().content_offset()))
-                                || retired_delete_files.contains(&(path, None))
-                        },
-                    )
-                    .await?,
-                );
+                let (rewritten, _) = rewrite_manifest_if_touched(
+                    &table,
+                    &metadata,
+                    &ice_file_io,
+                    mf,
+                    snapshot_id,
+                    commit_uuid,
+                    &mut manifest_idx,
+                    format_version,
+                    None,
+                    &mut summary_collector,
+                    |entry| {
+                        let path = entry.file_path().to_string();
+                        retired_delete_files
+                            .contains(&(path.clone(), entry.data_file().content_offset()))
+                            || retired_delete_files.contains(&(path, None))
+                    },
+                )
+                .await?;
+                manifests.push(rewritten);
             }
         }
     }
 
     if !added_data_files.is_empty() {
+        let added_pinned_first_row_id = if any_removed_unassigned_v3_lineage {
+            None
+        } else {
+            v3_manifest_row_id
+        };
         manifests.push(
             write_added_manifest(
                 &table,
@@ -875,7 +907,7 @@ pub(crate) async fn commit_compaction_replace(
                 metadata.default_partition_spec().clone(),
                 ManifestContentType::Data,
                 added_data_files,
-                v3_manifest_row_id,
+                added_pinned_first_row_id,
                 &mut summary_collector,
             )
             .await?,
@@ -1011,9 +1043,25 @@ mod tests {
                 DataContentType::PositionDeletes,
                 15,
             ),
-            schema,
-            spec,
+            schema.clone(),
+            spec.clone(),
         );
+        let initial_summary = finalize_snapshot_summary(Operation::Append, &collector, None);
+        assert_eq!(
+            initial_summary
+                .additional_properties
+                .get("total-records")
+                .map(String::as_str),
+            Some("40")
+        );
+        assert_eq!(
+            initial_summary
+                .additional_properties
+                .get("total-equality-deletes")
+                .map(String::as_str),
+            Some("0")
+        );
+
         let corrupted_prev = Summary {
             operation: Operation::Append,
             additional_properties: HashMap::from([
@@ -1036,6 +1084,13 @@ mod tests {
                 .get("total-records")
                 .map(String::as_str),
             Some("140")
+        );
+        // Unknown totals omitted by a previous snapshot writer must remain omitted rather than
+        // defaulting `prev` to 0 and publishing a false cumulative baseline.
+        assert!(
+            !summary
+                .additional_properties
+                .contains_key("total-files-size")
         );
 
         let table = make_table();
@@ -1088,5 +1143,172 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.message().contains("modified concurrently"));
+    }
+
+    struct InMemoryCommitBackend {
+        last_requirements: std::sync::Mutex<Vec<TableRequirement>>,
+    }
+
+    impl InMemoryCommitBackend {
+        fn new() -> Self {
+            Self {
+                last_requirements: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl IcebergCommitBackend for InMemoryCommitBackend {
+        async fn commit_updates(
+            &self,
+            table: &iceberg::table::Table,
+            requirements: Vec<TableRequirement>,
+            updates: Vec<TableUpdate>,
+        ) -> Result<iceberg::table::Table> {
+            *self.last_requirements.lock().unwrap() = requirements.clone();
+            crate::catalog::commit_client::apply_table_updates(table, &requirements, updates)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_commit_replace_all_enforces_schema_and_spec_requirements() {
+        let backend = InMemoryCommitBackend::new();
+        let (_, table) = commit_replace_all(
+            make_table(),
+            &backend,
+            vec![dummy_file(
+                "memory:///wh/db/t/data/f_init.parquet",
+                DataContentType::Data,
+                5,
+            )],
+            Operation::Overwrite,
+        )
+        .await
+        .unwrap();
+
+        let reqs = backend.last_requirements.lock().unwrap().clone();
+        assert!(reqs.iter().any(|r| matches!(
+            r,
+            TableRequirement::CurrentSchemaIdMatch { current_schema_id }
+                if *current_schema_id == table.metadata().current_schema_id()
+        )));
+        assert!(reqs.iter().any(|r| matches!(
+            r,
+            TableRequirement::DefaultSpecIdMatch { default_spec_id }
+                if *default_spec_id == table.metadata().default_partition_spec_id()
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_v2_to_v3_upgrade_immediate_partial_compaction_reserves_non_overlapping_row_ids() {
+        let backend = InMemoryCommitBackend::new();
+        // 1. Seed a v2 snapshot with one manifest containing two legacy files (`f1`: 10 rows, `f2`: 25 rows).
+        let v2_table = commit_row_delta(
+            make_table(),
+            &backend,
+            None,
+            None,
+            vec![
+                dummy_file(
+                    "memory:///wh/db/t/data/f1.parquet",
+                    DataContentType::Data,
+                    10,
+                ),
+                dummy_file(
+                    "memory:///wh/db/t/data/f2.parquet",
+                    DataContentType::Data,
+                    25,
+                ),
+            ],
+            vec![],
+            HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v2_table.metadata().format_version(), FormatVersion::V2);
+
+        // 2. Upgrade metadata to Format Version 3 (no manifest rewrite yet; `next_row_id == 0`).
+        let v3_table = backend
+            .commit_updates(&v2_table, vec![], vec![TableUpdate::UpgradeFormatVersion {
+                format_version: FormatVersion::V3,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(v3_table.metadata().format_version(), FormatVersion::V3);
+        assert_eq!(v3_table.metadata().next_row_id(), 0);
+        let base_snap_id = v3_table.metadata().current_snapshot_id().unwrap();
+
+        // 3. Immediately run partial compaction replacing ONLY `f1.parquet` (10 rows -> `f1_compact.parquet`)
+        //    while `f2.parquet` (25 rows) survives in the rewritten legacy manifest!
+        let compacted = commit_compaction_replace(
+            v3_table,
+            &backend,
+            base_snap_id,
+            &HashSet::from(["memory:///wh/db/t/data/f1.parquet".to_string()]),
+            &HashSet::new(),
+            vec![dummy_file(
+                "memory:///wh/db/t/data/f1_compact.parquet",
+                DataContentType::Data,
+                10,
+            )],
+        )
+        .await
+        .unwrap();
+
+        // Surviving `f2` (25 rows -> `[0..25)`) + compacted `f1_compact` (10 rows -> `[25..35)`)
+        // must both receive disjoint row-ID ranges and advance `next_row_id` to 35!
+        assert_eq!(compacted.metadata().next_row_id(), 35);
+
+        // 4. Subsequent append (`f3.parquet`: 7 rows) must start at row ID 35 (`[35..42)`).
+        let after_append = commit_row_delta(
+            compacted.clone(),
+            &backend,
+            compacted.metadata().current_snapshot_id(),
+            None,
+            vec![dummy_file(
+                "memory:///wh/db/t/data/f3.parquet",
+                DataContentType::Data,
+                7,
+            )],
+            vec![],
+            HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_append.metadata().next_row_id(), 42);
+
+        let snap = after_append.metadata().current_snapshot().unwrap();
+        let ice_io = IcebergFileIO::new(
+            after_append.file_io().clone(),
+            after_append.metadata().location(),
+        );
+        let ml = load_manifest_list_with_io(&after_append, snap, &ice_io)
+            .await
+            .unwrap();
+        let mut live_ranges: Vec<(String, i64, i64)> = Vec::new();
+        for mf in ml.entries() {
+            let m = load_manifest_cached(&ice_io, after_append.file_io(), mf)
+                .await
+                .unwrap();
+            let resolved = resolve_manifest_entries_lineage(mf, m.entries());
+            for (entry, res) in m.entries().iter().zip(resolved) {
+                if let Some((fid, _)) = res {
+                    let start =
+                        fid.expect("every v3 live file must resolve a non-null first_row_id");
+                    let end = start + entry.data_file().record_count() as i64;
+                    live_ranges.push((entry.file_path().to_string(), start, end));
+                }
+            }
+        }
+        live_ranges.sort_by_key(|(_, s, _)| *s);
+        assert_eq!(live_ranges, vec![
+            ("memory:///wh/db/t/data/f2.parquet".to_string(), 0, 25),
+            (
+                "memory:///wh/db/t/data/f1_compact.parquet".to_string(),
+                25,
+                35
+            ),
+            ("memory:///wh/db/t/data/f3.parquet".to_string(), 35, 42),
+        ]);
     }
 }

@@ -172,10 +172,11 @@ impl SnapshotDeleteIndex {
                         equality_ids,
                     },
                 };
-                let is_unpartitioned = match metadata.partition_spec_by_id(partition_spec_id) {
-                    Some(spec) => !spec_has_active_fields(spec),
-                    None => delete_file.partition().fields().is_empty(),
-                };
+                let is_unpartitioned = is_unpartitioned_delete_spec(
+                    metadata,
+                    partition_spec_id,
+                    delete_file.partition(),
+                );
                 if is_unpartitioned {
                     self.global_equality.push(entry);
                 } else {
@@ -266,6 +267,56 @@ fn spec_has_active_fields(spec: &PartitionSpec) -> bool {
     spec.fields()
         .iter()
         .any(|f| !matches!(f.transform, Transform::Void))
+}
+
+/// Returns `true` when `partition_spec_id` has no active (non-`Void`) partition fields, making
+/// equality deletes written under that spec global across all partition specs.
+pub(crate) fn is_unpartitioned_delete_spec(
+    metadata: &TableMetadata,
+    partition_spec_id: i32,
+    partition: &Struct,
+) -> bool {
+    match metadata.partition_spec_by_id(partition_spec_id) {
+        Some(spec) => !spec_has_active_fields(spec),
+        None => partition.fields().is_empty(),
+    }
+}
+
+/// Returns `true` when a delete entry at `(delete_content, delete_referenced_file, delete_spec_id,
+/// delete_partition, delete_unpartitioned_spec, delete_seq)` applies to the live data file at
+/// `(data_path, data_spec_id, data_partition, data_seq)` under Iceberg v2/v3 visibility rules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delete_entry_applies_to_data_file(
+    delete_content: DataContentType,
+    delete_referenced_file: Option<&str>,
+    delete_spec_id: i32,
+    delete_partition: &Struct,
+    delete_unpartitioned_spec: bool,
+    delete_seq: i64,
+    data_path: &str,
+    data_spec_id: i32,
+    data_partition: &Struct,
+    data_seq: i64,
+) -> bool {
+    match delete_content {
+        DataContentType::Data => false,
+        DataContentType::PositionDeletes => {
+            if delete_seq < data_seq {
+                return false;
+            }
+            match delete_referenced_file {
+                Some(ref_path) => ref_path == data_path,
+                None => data_spec_id == delete_spec_id && data_partition == delete_partition,
+            }
+        }
+        DataContentType::EqualityDeletes => {
+            if delete_seq <= data_seq {
+                return false;
+            }
+            delete_unpartitioned_spec
+                || (data_spec_id == delete_spec_id && data_partition == delete_partition)
+        }
+    }
 }
 
 #[cfg(test)]

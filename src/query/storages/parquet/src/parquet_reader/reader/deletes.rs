@@ -33,7 +33,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchema;
 use databend_common_functions::local_fn;
-use databend_common_storage::read_metadata_async;
 use databend_storages_common_cache::CacheManager;
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -67,6 +66,7 @@ use super::equality_deletes::unify_equality_delete_clauses;
 use crate::DeleteType;
 use crate::ParquetFileReader;
 use crate::meta::read_metadata_async_cached;
+use crate::meta::read_parquet_footer_uncached;
 use crate::parquet_part::DeleteTask;
 use crate::parquet_reader::chunk_cache::ParquetChunkCache;
 use crate::parquet_reader::predicate::ParquetPredicate;
@@ -465,7 +465,7 @@ pub(super) async fn read_delete_arrow_metadata(
     let meta = if GlobalInstance::try_get::<Arc<CacheManager>>().is_some() {
         read_metadata_async_cached(path, op, None, path).await?
     } else {
-        Arc::new(read_metadata_async(path, op, None).await?)
+        Arc::new(read_parquet_footer_uncached(op, path, None).await?)
     };
     Ok(ArrowReaderMetadata::try_new(
         meta,

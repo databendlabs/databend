@@ -91,3 +91,8 @@ run "SELECT id, region, price, doc['item']['title']::STRING FROM ${db}.t_glue_v3
 run "SELECT operation, summary['total-delete-files'] FROM iceberg_snapshot('${db}', 't_glue_v3') ORDER BY committed_at DESC, snapshot_id DESC LIMIT 1;"
 run "SELECT count(*), sum(price) FROM ${db}.t_glue_v3 AT (SNAPSHOT => '${snap_initial}');"
 run "SELECT count(*), sum(price) FROM ${db}.t_glue_v3 AT (SNAPSHOT => '${pre_compact_snap}');"
+
+# Schema evolution on Glue refreshes Glue StorageDescriptor.Columns alongside Iceberg metadata
+run "ALTER TABLE ${db}.t_glue_v3 ADD COLUMN status VARCHAR DEFAULT 'active';"
+run "ALTER TABLE ${db}.t_glue_v3 RENAME COLUMN status TO item_status;"
+run "SELECT id, item_status FROM ${db}.t_glue_v3 ORDER BY id LIMIT 1;"

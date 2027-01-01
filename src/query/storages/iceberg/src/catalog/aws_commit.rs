@@ -43,6 +43,7 @@ use iceberg::TableRequirement;
 use iceberg::TableUpdate;
 use iceberg::io::FileIO;
 use iceberg::spec::PrimitiveType;
+use iceberg::spec::TableMetadata;
 use iceberg::spec::TableMetadataBuilder;
 use iceberg::spec::Type as IcebergType;
 
@@ -114,7 +115,7 @@ pub(super) async fn commit_glue_table(
     let glue_tbl = get_out.table().ok_or_else(|| {
         ErrorCode::UnknownTable(format!("Glue table '{db_name}.{tbl_name}' missing"))
     })?;
-    let version_id = glue_tbl.version_id().map(str::to_string);
+    let version_id = require_glue_version_id(&db_name, tbl_name, glue_tbl.version_id())?;
     let prev_loc = glue_tbl
         .parameters()
         .and_then(|p| p.get("metadata_location"))
@@ -128,6 +129,7 @@ pub(super) async fn commit_glue_table(
     }
 
     let staged = apply_table_updates(table, &requirements, updates)?;
+    let glue_cols = build_glue_columns(staged.metadata())?;
     let new_loc = staged
         .metadata_location()
         .ok_or_else(|| ErrorCode::Internal("Staged Glue table missing metadata_location"))?;
@@ -142,11 +144,12 @@ pub(super) async fn commit_glue_table(
     params.insert("metadata_location".to_string(), new_loc.to_string());
     params.insert("previous_metadata_location".to_string(), prev_loc);
 
-    let sd = glue_tbl.storage_descriptor().cloned().unwrap_or_else(|| {
+    let mut sd = glue_tbl.storage_descriptor().cloned().unwrap_or_else(|| {
         StorageDescriptor::builder()
             .location(staged.metadata().location().to_string())
             .build()
     });
+    sd.columns = Some(glue_cols);
     let mut input_builder = TableInput::builder()
         .name(tbl_name)
         .set_parameters(Some(params))
@@ -163,7 +166,7 @@ pub(super) async fn commit_glue_table(
         .update_table()
         .database_name(&db_name)
         .set_skip_archive(Some(true))
-        .set_version_id(version_id)
+        .version_id(version_id)
         .table_input(table_input);
     if let Some(cid) = &catalog_id {
         upd_req = upd_req.catalog_id(cid);
@@ -223,6 +226,50 @@ pub(super) async fn commit_s3tables_table(
         .await
         .map_err(|e| ErrorCode::Internal(format!("S3Tables commit failed: {e:?}")))?;
     Ok(staged)
+}
+
+fn require_glue_version_id(
+    db_name: &str,
+    tbl_name: &str,
+    version_id: Option<&str>,
+) -> Result<String> {
+    version_id
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "Glue table '{db_name}.{tbl_name}' missing VersionId required for atomic CAS commit"
+            ))
+        })
+}
+
+fn build_glue_columns(metadata: &TableMetadata) -> Result<Vec<GlueColumn>> {
+    let fields = metadata.current_schema().as_struct().fields();
+    let mut glue_cols = Vec::with_capacity(fields.len());
+    for field in fields {
+        let col_params = HashMap::from([
+            ("iceberg.field.id".to_string(), field.id.to_string()),
+            (
+                "iceberg.field.optional".to_string(),
+                (!field.required).to_string(),
+            ),
+            ("iceberg.field.current".to_string(), "true".to_string()),
+        ]);
+        let mut col_builder = GlueColumn::builder()
+            .name(&field.name)
+            .r#type(iceberg_type_to_glue_hive_type(&field.field_type))
+            .set_parameters(Some(col_params));
+        if let Some(doc) = &field.doc {
+            col_builder = col_builder.comment(doc);
+        }
+        glue_cols.push(
+            col_builder
+                .build()
+                .map_err(|e| ErrorCode::Internal(format!("Invalid Glue column: {e:?}")))?,
+        );
+    }
+    Ok(glue_cols)
 }
 
 fn iceberg_type_to_glue_hive_type(ty: &IcebergType) -> String {
@@ -335,29 +382,7 @@ pub(super) async fn create_glue_table(
         .await
         .map_err(|e| ErrorCode::Internal(format!("Failed to write Glue metadata JSON: {e:?}")))?;
 
-    let mut glue_cols = Vec::with_capacity(metadata.current_schema().as_struct().fields().len());
-    for field in metadata.current_schema().as_struct().fields() {
-        let col_params = HashMap::from([
-            ("iceberg.field.id".to_string(), field.id.to_string()),
-            (
-                "iceberg.field.optional".to_string(),
-                (!field.required).to_string(),
-            ),
-            ("iceberg.field.current".to_string(), "true".to_string()),
-        ]);
-        let mut col_builder = GlueColumn::builder()
-            .name(&field.name)
-            .r#type(iceberg_type_to_glue_hive_type(&field.field_type))
-            .set_parameters(Some(col_params));
-        if let Some(doc) = &field.doc {
-            col_builder = col_builder.comment(doc);
-        }
-        glue_cols.push(
-            col_builder
-                .build()
-                .map_err(|e| ErrorCode::Internal(format!("Invalid Glue column: {e:?}")))?,
-        );
-    }
+    let glue_cols = build_glue_columns(&metadata)?;
 
     let mut params = metadata.properties().clone();
     let description = params.remove("comment");
@@ -399,4 +424,110 @@ pub(super) async fn create_glue_table(
         .load_table(&ident)
         .await
         .map_err(|e| ErrorCode::Internal(format!("Failed to load created Glue table: {e:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use iceberg::spec::FormatVersion;
+    use iceberg::spec::NestedField;
+    use iceberg::spec::PartitionSpec;
+    use iceberg::spec::Schema;
+    use iceberg::spec::SortOrder;
+
+    use super::*;
+
+    #[test]
+    fn test_require_glue_version_id_fails_closed_when_missing_or_blank() {
+        assert!(require_glue_version_id("db", "tbl", None).is_err());
+        assert!(require_glue_version_id("db", "tbl", Some("")).is_err());
+        assert!(require_glue_version_id("db", "tbl", Some("   ")).is_err());
+        assert_eq!(
+            require_glue_version_id("db", "tbl", Some("42")).unwrap(),
+            "42"
+        );
+    }
+
+    #[test]
+    fn test_build_glue_columns_tracks_evolved_iceberg_schema() {
+        let schema_v0 = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "id", IcebergType::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "old_tag", IcebergType::Primitive(PrimitiveType::String))
+                    .into(),
+                NestedField::optional(3, "doc", IcebergType::Primitive(PrimitiveType::Variant))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+        // Evolve: widen `id` Int -> Long, drop `old_tag`, rename `doc` -> `payload`, add `ts_ns`.
+        let schema_v1 = Schema::builder()
+            .with_schema_id(1)
+            .with_fields(vec![
+                NestedField::required(1, "id", IcebergType::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(3, "payload", IcebergType::Primitive(PrimitiveType::Variant))
+                    .with_doc("event payload")
+                    .into(),
+                NestedField::optional(
+                    4,
+                    "ts_ns",
+                    IcebergType::Primitive(PrimitiveType::TimestamptzNs),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let metadata = TableMetadataBuilder::new(
+            schema_v0,
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            "s3://b/wh/t".to_string(),
+            FormatVersion::V3,
+            HashMap::new(),
+        )
+        .unwrap()
+        .add_schema(schema_v1)
+        .unwrap()
+        .set_current_schema(-1)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        let cols = build_glue_columns(&metadata).unwrap();
+        type GlueColSummary<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let summary: Vec<GlueColSummary<'_>> = cols
+            .iter()
+            .map(|c| {
+                let p = c.parameters();
+                (
+                    c.name(),
+                    c.r#type(),
+                    p.and_then(|m| m.get("iceberg.field.id"))
+                        .map(String::as_str),
+                    p.and_then(|m| m.get("iceberg.field.optional"))
+                        .map(String::as_str),
+                    c.comment(),
+                )
+            })
+            .collect();
+        assert_eq!(summary, vec![
+            ("id", Some("bigint"), Some("1"), Some("false"), None),
+            (
+                "payload",
+                Some("string"),
+                Some("3"),
+                Some("true"),
+                Some("event payload")
+            ),
+            ("ts_ns", Some("timestamp"), Some("4"), Some("true"), None),
+        ]);
+    }
 }

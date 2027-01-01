@@ -34,6 +34,12 @@ statement ok
 DROP TABLE IF EXISTS t_v3_upgrade;
 
 statement ok
+DROP TABLE IF EXISTS t_v3_upgrade_immediate_compact;
+
+statement ok
+DROP TABLE IF EXISTS t_v3_upgrade_immediate_lineage;
+
+statement ok
 DROP TABLE IF EXISTS t_v3_shred_bloom;
 
 statement ok
@@ -323,6 +329,69 @@ SELECT id, _iceberg_row_id IS NOT NULL, val, v3_tag, meta['up']::STRING FROM t_v
 3 1 three_v3 v3_up 3
 5 1 five v3_up NULL
 
+# Immediate compaction as the VERY FIRST v3 snapshot after a v2 -> v3 upgrade (with both compacted
+# and untouched legacy v2 partitions) must allocate disjoint row-ID ranges and advance table
+# `next-row-id` so subsequent appends never reuse compacted legacy row IDs.
+statement ok
+CREATE TABLE t_v3_upgrade_immediate_compact (
+    id BIGINT,
+    part VARCHAR,
+    val VARCHAR
+) PARTITION BY (part);
+
+statement ok
+INSERT INTO t_v3_upgrade_immediate_compact VALUES (1, 'A', 'a1'), (2, 'A', 'a2');
+
+statement ok
+INSERT INTO t_v3_upgrade_immediate_compact VALUES (3, 'A', 'a3');
+
+statement ok
+INSERT INTO t_v3_upgrade_immediate_compact VALUES (4, 'B', 'b4');
+
+statement ok
+ALTER TABLE t_v3_upgrade_immediate_compact SET OPTIONS ("format-version" = '3');
+
+statement ok
+OPTIMIZE TABLE t_v3_upgrade_immediate_compact;
+
+statement ok
+INSERT INTO t_v3_upgrade_immediate_compact VALUES (5, 'A', 'a5'), (6, 'B', 'b6');
+
+statement ok
+INSERT INTO t_v3_upgrade_immediate_compact VALUES (7, 'A', 'a7');
+
+query IIIII
+SELECT
+    count(*),
+    count(_iceberg_row_id),
+    count(DISTINCT _iceberg_row_id),
+    min(_iceberg_row_id),
+    max(_iceberg_row_id)
+FROM t_v3_upgrade_immediate_compact;
+----
+7 7 7 0 6
+
+statement ok
+CREATE TABLE t_v3_upgrade_immediate_lineage AS
+SELECT id, _iceberg_row_id AS orig_rid
+FROM t_v3_upgrade_immediate_compact;
+
+statement ok
+ALTER TABLE t_v3_upgrade_immediate_compact SET OPTIONS ("write.sort-order" = 'id ASC NULLS LAST');
+
+statement ok
+OPTIMIZE TABLE t_v3_upgrade_immediate_compact;
+
+query II
+SELECT
+    count(*),
+    (SELECT max(table_next_row_id) FROM iceberg_row_lineage('db_v3_suite', 't_v3_upgrade_immediate_compact'))
+FROM t_v3_upgrade_immediate_compact a
+JOIN t_v3_upgrade_immediate_lineage b
+  ON a.id = b.id AND a._iceberg_row_id = b.orig_rid;
+----
+7 7
+
 # ============================================================================
 # 4. Shredded Variant Subcolumn Pushdown, Parquet SBBF Bloom Pruning, RowFetch,
 #    Cross-Catalog VIEW, ANALYZE TABLE Puffin Stats, and OPTIMIZE TABLE Compaction
@@ -480,6 +549,12 @@ DROP TABLE t_v3_upd_src;
 
 statement ok
 DROP TABLE t_v3_shred_bloom;
+
+statement ok
+DROP TABLE t_v3_upgrade_immediate_lineage;
+
+statement ok
+DROP TABLE t_v3_upgrade_immediate_compact;
 
 statement ok
 DROP TABLE t_v3_upgrade;

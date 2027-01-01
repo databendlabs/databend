@@ -90,6 +90,8 @@ use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::meta::manifest_io::load_manifest_cached;
 use crate::meta::manifest_io::load_manifest_list_with_io;
 use crate::read::delete_index::SnapshotDeleteIndex;
+use crate::read::delete_index::delete_entry_applies_to_data_file;
+use crate::read::delete_index::is_unpartitioned_delete_spec;
 use crate::read::pipeline::build_read_pipeline;
 use crate::read::pipeline::is_orc_table;
 use crate::read::plan::append_parquet_file_parts;
@@ -126,6 +128,7 @@ struct LiveDataEntry {
 
 #[derive(Clone, Debug)]
 struct LiveDeleteEntry {
+    content: DataContentType,
     path: String,
     content_offset: Option<i64>,
     referenced_data_file: Option<String>,
@@ -133,6 +136,39 @@ struct LiveDeleteEntry {
     partition: Struct,
     is_unpartitioned_spec: bool,
     sequence_number: i64,
+}
+
+fn select_retired_deletes(
+    live_data: &[LiveDataEntry],
+    live_deletes: &[LiveDeleteEntry],
+    replaced_set: &HashSet<String>,
+) -> Vec<SupersededDvKey> {
+    let mut retired_delete_set: HashSet<SupersededDvKey> = HashSet::new();
+    for del in live_deletes {
+        let all_covered = live_data
+            .iter()
+            .filter(|d| {
+                delete_entry_applies_to_data_file(
+                    del.content,
+                    del.referenced_data_file.as_deref(),
+                    del.spec_id,
+                    &del.partition,
+                    del.is_unpartitioned_spec,
+                    del.sequence_number,
+                    &d.path,
+                    d.spec_id,
+                    &d.partition,
+                    d.data_sequence_number,
+                )
+            })
+            .all(|d| replaced_set.contains(&d.path));
+        if all_covered {
+            retired_delete_set.insert((del.path.clone(), del.content_offset));
+        }
+    }
+    let mut retired: Vec<SupersededDvKey> = retired_delete_set.into_iter().collect();
+    retired.sort_unstable();
+    retired
 }
 
 fn undersized_threshold_bytes(target_file_size_bytes: usize) -> u64 {
@@ -290,9 +326,6 @@ impl IcebergTable {
 
             while let Some((mf, manifest)) = stream.try_next().await? {
                 let spec_id = mf.partition_spec_id;
-                let is_unpartitioned_spec = metadata
-                    .partition_spec_by_id(spec_id)
-                    .is_some_and(|s| s.fields().is_empty());
                 let lineage = resolve_manifest_entries_lineage(&mf, manifest.entries());
                 for (entry, resolved) in manifest.entries().iter().zip(lineage) {
                     let Some((first_row_id, data_seq)) = resolved else {
@@ -303,7 +336,10 @@ impl IcebergTable {
                         || df.content_type() != DataContentType::Data
                     {
                         delete_index.insert_delete_file(metadata, spec_id, data_seq, df)?;
+                        let is_unpartitioned_spec =
+                            is_unpartitioned_delete_spec(metadata, spec_id, df.partition());
                         live_deletes.push(LiveDeleteEntry {
+                            content: df.content_type(),
                             path: df.file_path().to_string(),
                             content_offset: df.content_offset(),
                             referenced_data_file: df.referenced_data_file(),
@@ -377,26 +413,8 @@ impl IcebergTable {
                 .collect();
 
             // Retire any delete entry whose entire scope of applicable live data files is replaced.
-            let mut retired_delete_set: HashSet<SupersededDvKey> = HashSet::new();
-            for del in &live_deletes {
-                let all_covered = match del.referenced_data_file.as_deref() {
-                    Some(ref_path) => {
-                        replaced_set.contains(ref_path)
-                            || !live_data.iter().any(|d| d.path == ref_path)
-                    }
-                    None => live_data
-                        .iter()
-                        .filter(|d| {
-                            d.data_sequence_number <= del.sequence_number
-                                && (del.is_unpartitioned_spec
-                                    || (d.spec_id == del.spec_id && d.partition == del.partition))
-                        })
-                        .all(|d| replaced_set.contains(&d.path)),
-                };
-                if all_covered {
-                    retired_delete_set.insert((del.path.clone(), del.content_offset));
-                }
-            }
+            let retired_delete_files =
+                select_retired_deletes(&live_data, &live_deletes, &replaced_set);
 
             let spec_ids_map: HashMap<i32, Vec<i32>> = metadata
                 .partition_specs_iter()
@@ -431,9 +449,6 @@ impl IcebergTable {
 
             let mut replaced_data_files: Vec<String> = replaced_set.into_iter().collect();
             replaced_data_files.sort_unstable();
-            let mut retired_delete_files: Vec<SupersededDvKey> =
-                retired_delete_set.into_iter().collect();
-            retired_delete_files.sort_unstable();
 
             Ok(Some(IcebergCompactionPlan {
                 base_snapshot_id,
@@ -739,6 +754,102 @@ mod tests {
         assert_eq!(
             select_compaction_candidates(&mixed, cutoff, 1, None, Some(1)),
             (vec![2], true)
+        );
+    }
+
+    #[test]
+    fn test_select_retired_deletes_preserves_evolved_void_spec_equality_delete_on_partial_compact()
+    {
+        use iceberg::spec::NestedField;
+        use iceberg::spec::PartitionSpec;
+        use iceberg::spec::PrimitiveType;
+        use iceberg::spec::Schema;
+        use iceberg::spec::SortOrder;
+        use iceberg::spec::TableMetadataBuilder;
+        use iceberg::spec::Transform;
+        use iceberg::spec::Type;
+
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                NestedField::optional(2, "region", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec_v1 = PartitionSpec::builder(schema.clone())
+            .with_spec_id(1)
+            .add_partition_field("region", "region", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let spec_v2_void = PartitionSpec::builder(schema.clone())
+            .with_spec_id(2)
+            .add_partition_field("region", "region_void", Transform::Void)
+            .unwrap()
+            .build()
+            .unwrap();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            spec_v1,
+            SortOrder::unsorted_order(),
+            "s3://b/wh/t".to_string(),
+            FormatVersion::V3,
+            HashMap::new(),
+        )
+        .unwrap()
+        .add_partition_spec(spec_v2_void.into())
+        .unwrap()
+        .set_default_partition_spec(-1)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        let void_spec_id = metadata.default_partition_spec_id();
+        let void_part = Struct::from_iter([None]);
+        assert!(is_unpartitioned_delete_spec(
+            &metadata,
+            void_spec_id,
+            &void_part
+        ));
+
+        let mut d_us = entry("s3://b/f_us.pq", 64 << 20, 1, Some("US"), None, false);
+        d_us.data_sequence_number = 1;
+        let mut d_eu = entry("s3://b/f_eu.pq", 64 << 20, 1, Some("EU"), None, false);
+        d_eu.data_sequence_number = 2;
+        let mut d_same_seq = entry("s3://b/f_new.pq", 64 << 20, void_spec_id, None, None, false);
+        d_same_seq.partition = void_part.clone();
+        d_same_seq.data_sequence_number = 5;
+
+        let live_data = vec![d_us, d_eu, d_same_seq];
+        let live_deletes = vec![LiveDeleteEntry {
+            content: DataContentType::EqualityDeletes,
+            path: "s3://b/eq_void.pq".to_string(),
+            content_offset: None,
+            referenced_data_file: None,
+            spec_id: void_spec_id,
+            partition: void_part,
+            is_unpartitioned_spec: true,
+            sequence_number: 5,
+        }];
+
+        // Partial compaction replacing only `f_us.pq` MUST NOT retire `eq_void.pq`, because
+        // `f_eu.pq` (seq 2 < 5) is still covered by the global all-Void equality delete.
+        let partial_replaced = HashSet::from(["s3://b/f_us.pq".to_string()]);
+        assert!(
+            select_retired_deletes(&live_data, &live_deletes, &partial_replaced).is_empty(),
+            "global all-Void equality delete must stay active while f_eu.pq remains uncompacted"
+        );
+
+        // Once both older files (`f_us.pq` and `f_eu.pq`) are replaced, `eq_void.pq` IS retired
+        // even though `f_new.pq` (seq 5 == delete_seq 5, where equality delete does not apply)
+        // remains untouched.
+        let full_replaced =
+            HashSet::from(["s3://b/f_us.pq".to_string(), "s3://b/f_eu.pq".to_string()]);
+        assert_eq!(
+            select_retired_deletes(&live_data, &live_deletes, &full_replaced),
+            vec![("s3://b/eq_void.pq".to_string(), None)]
         );
     }
 }

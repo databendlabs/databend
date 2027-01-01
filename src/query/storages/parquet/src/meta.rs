@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::FullParquetMeta;
@@ -25,7 +26,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableField;
 use databend_common_storage::parquet::decode_metadata_from_bytes;
-use databend_common_storage::read_metadata_async;
 use databend_storages_common_cache::CacheFill;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::CacheManager;
@@ -71,7 +71,7 @@ pub async fn read_metadata_and_inline_bytes_cached(
     // in memory, so skip footer caching to avoid stale metadata after equal-sized overwrites.
     if info.scheme() == opendal::Scheme::Memory.into_static() {
         return Ok((
-            Arc::new(read_metadata_async(path, operator, file_size).await?),
+            Arc::new(read_parquet_footer_uncached(operator, path, file_size).await?),
             None,
         ));
     }
@@ -107,6 +107,7 @@ pub async fn read_metadata_and_inline_bytes_cached(
         let owned_path = path.to_owned();
         let bytes_for_decode = bytes.clone();
         let parsed = GlobalQueryRuntime::run("decode_small_parquet_footer", async move {
+            GlobalIORuntime::debug_assert_not_on_io_runtime("decode_small_parquet_footer");
             Ok(Arc::new(decode_metadata_from_bytes(
                 &owned_path,
                 &bytes_for_decode,
@@ -521,7 +522,7 @@ async fn load_and_check_parquet_meta(
     let metadata = if enable_cache {
         read_metadata_async_cached(file, &op, Some(size), dedup_key).await?
     } else {
-        Arc::new(read_metadata_async(file, &op, Some(size)).await?)
+        Arc::new(read_parquet_footer_uncached(&op, file, Some(size)).await?)
     };
     check_parquet_schema(
         expect,
@@ -580,7 +581,7 @@ pub async fn read_parquet_metas_batch_for_copy(
 ) -> Result<Vec<Arc<FullParquetMeta>>> {
     let mut metas = Vec::with_capacity(file_infos.len());
     for (location, size) in file_infos {
-        let meta = Arc::new(read_metadata_async(&location, &op, Some(size)).await?);
+        let meta = Arc::new(read_parquet_footer_uncached(&op, &location, Some(size)).await?);
         if unlikely(meta.file_metadata().num_rows() == 0) {
             // Don't collect empty files
             continue;
@@ -616,12 +617,15 @@ struct ParquetMetaReader {
     dedup_key_len: usize,
 }
 
-async fn read_parquet_footer_via_disk_cache(
-    disk: &DiskCachedStorage,
+async fn read_parquet_footer_with_range_reader<F, Fut>(
     path: &str,
-    version: &str,
     file_size: u64,
-) -> Result<ParquetMetaData> {
+    mut read_range: F,
+) -> Result<ParquetMetaData>
+where
+    F: FnMut(std::ops::Range<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<Bytes>>,
+{
     const FOOTER_TAIL_LEN: u64 = 8;
     const DEFAULT_FOOTER_READ_SIZE: u64 = 64 * 1024;
 
@@ -631,18 +635,9 @@ async fn read_parquet_footer_via_disk_cache(
         )));
     }
 
-    let kind = CacheKind::of::<kinds::parquet::Meta>();
     let tail_len = DEFAULT_FOOTER_READ_SIZE.min(file_size);
     let tail_start = file_size - tail_len;
-    let tail_bytes = disk
-        .read_versioned(
-            kind,
-            path,
-            version,
-            Some(tail_start..file_size),
-            CacheFill::ReadWrite,
-        )
-        .await?;
+    let tail_bytes = read_range(tail_start..file_size).await?;
     if tail_bytes.len() < FOOTER_TAIL_LEN as usize {
         return Err(ErrorCode::BadBytes(format!(
             "Truncated parquet footer tail for '{path}': got {} bytes, expected {tail_len}",
@@ -671,15 +666,7 @@ async fn read_parquet_footer_via_disk_cache(
     } else {
         let prefix_start = file_size - footer_len;
         let prefix_end = file_size - (tail_bytes.len() as u64);
-        let prefix_bytes = disk
-            .read_versioned(
-                kind,
-                path,
-                version,
-                Some(prefix_start..prefix_end),
-                CacheFill::ReadWrite,
-            )
-            .await?;
+        let prefix_bytes = read_range(prefix_start..prefix_end).await?;
         let mut combined = Vec::with_capacity(prefix_bytes.len() + tail_bytes.len());
         combined.extend_from_slice(&prefix_bytes);
         combined.extend_from_slice(&tail_bytes);
@@ -687,9 +674,41 @@ async fn read_parquet_footer_via_disk_cache(
     };
 
     let owned_path = path.to_owned();
-    GlobalQueryRuntime::run("decode_cached_parquet_footer", async move {
+    GlobalQueryRuntime::run("decode_parquet_footer", async move {
+        GlobalIORuntime::debug_assert_not_on_io_runtime("decode_parquet_footer");
         parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&full_footer)
             .map_err(|e| ErrorCode::BadBytes(format!("Invalid Parquet file '{owned_path}': {e}")))
+    })
+    .await
+}
+
+async fn read_parquet_footer_via_disk_cache(
+    disk: &DiskCachedStorage,
+    path: &str,
+    version: &str,
+    file_size: u64,
+) -> Result<ParquetMetaData> {
+    let kind = CacheKind::of::<kinds::parquet::Meta>();
+    read_parquet_footer_with_range_reader(path, file_size, |range| async move {
+        disk.read_versioned(kind, path, version, Some(range), CacheFill::ReadWrite)
+            .await
+    })
+    .await
+}
+
+/// Reads a Parquet file's footer bytes from `operator` and decodes [`ParquetMetaData`] on
+/// [`GlobalQueryRuntime`] (never synchronously on `GlobalIORuntime`).
+pub(crate) async fn read_parquet_footer_uncached(
+    operator: &Operator,
+    path: &str,
+    file_size: Option<u64>,
+) -> Result<ParquetMetaData> {
+    let size = match file_size {
+        Some(n) => n,
+        None => operator.stat(path).await?.content_length(),
+    };
+    read_parquet_footer_with_range_reader(path, size, |range| async move {
+        Ok(operator.read_with(path).range(range).await?.to_bytes())
     })
     .await
 }
@@ -737,7 +756,7 @@ impl Reader for ParquetMetaReader {
             ));
         }
         Ok(Arc::new(
-            read_metadata_async(path, &self.operator, Some(size)).await?,
+            read_parquet_footer_uncached(&self.operator, path, Some(size)).await?,
         ))
     }
 }
@@ -972,5 +991,75 @@ mod tests {
         assert!(error.contains("could not be decoded and was rebuilt from the Arrow schema"));
         assert!(error.contains("when query nodes run different versions"));
         assert!(error.contains("rather than by the Parquet files"));
+    }
+
+    #[test]
+    fn test_uncached_parquet_footer_decode_offloads_off_io_runtime() {
+        use arrow_array::Int64Array;
+        use arrow_array::RecordBatch;
+        use arrow_schema::DataType as ArrowDataType;
+        use arrow_schema::Field as ArrowField;
+        use arrow_schema::Schema as ArrowSchema;
+        use databend_common_base::base::GlobalInstance;
+        use databend_common_base::runtime::GlobalIORuntime;
+        use databend_common_base::runtime::GlobalQueryRuntime;
+        use opendal::services::Memory;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::properties::WriterProperties;
+
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            GlobalInstance::init_production();
+            GlobalIORuntime::init(2).unwrap();
+            GlobalQueryRuntime::init(2).unwrap();
+        });
+
+        // Pad custom key-value metadata past 64 KiB so the 2-step prefix + tail uncached read
+        // path is exercised as well as `debug_assert_not_on_io_runtime` when called FROM IO-worker!
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "k",
+            ArrowDataType::Int64,
+            false,
+        )]));
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                "large_kv".to_string(),
+                Some("x".repeat(80 * 1024)),
+            )]))
+            .build();
+        let mut buf = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![10, 20, 30]))])
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let file_size = buf.len() as u64;
+
+        let op = opendal::Operator::new(Memory::default()).unwrap().finish();
+        let io_rt = GlobalIORuntime::instance();
+        let num_rows = io_rt
+            .block_on(async {
+                op.write("big_footer.parquet", buf).await.unwrap();
+                let rows = io_rt
+                    .spawn(async move {
+                        let meta = super::read_parquet_footer_uncached(
+                            &op,
+                            "big_footer.parquet",
+                            Some(file_size),
+                        )
+                        .await
+                        .unwrap();
+                        meta.file_metadata().num_rows()
+                    })
+                    .await
+                    .unwrap();
+                Ok::<_, databend_common_exception::ErrorCode>(rows)
+            })
+            .unwrap();
+        assert_eq!(num_rows, 3);
     }
 }
