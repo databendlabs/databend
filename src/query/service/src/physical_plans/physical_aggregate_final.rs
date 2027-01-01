@@ -68,6 +68,7 @@ use crate::pipelines::processors::transforms::aggregator::FinalSingleStateAggreg
 use crate::pipelines::processors::transforms::aggregator::HavingBound;
 use crate::pipelines::processors::transforms::aggregator::build_dense_sum_pipeline;
 use crate::pipelines::processors::transforms::aggregator::build_final_aggregates;
+use crate::pipelines::processors::transforms::aggregator::dense_sum_memory_budget;
 use crate::pipelines::processors::transforms::aggregator::scalar_to_exact_i128;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -681,11 +682,12 @@ impl PhysicalPlanBuilder {
         let arg_min = scalar_to_exact_i128(&arg_stat.min, arg_dt)?;
         let arg_max = scalar_to_exact_i128(&arg_stat.max, arg_dt)?;
 
-        let mut estimated_rows = if table_scan.source.statistics.read_rows > 0 {
+        let max_rows = if table_scan.source.statistics.read_rows > 0 {
             (table_scan.source.statistics.read_rows as u64).min(snapshot.summary.row_count)
         } else {
             snapshot.summary.row_count
         };
+        let mut estimated_rows = max_rows;
         if let Some(pd) = &table_scan.source.push_downs {
             if let Some(limit) = pd.limit {
                 estimated_rows = estimated_rows.min(limit as u64);
@@ -712,6 +714,7 @@ impl PhysicalPlanBuilder {
             key_max,
             arg_min,
             arg_max,
+            max_rows,
             estimated_rows,
             estimated_groups,
             having: HavingBound::unbounded(),
@@ -726,25 +729,6 @@ fn is_plain_sum(func: &AggregateFunctionDesc) -> bool {
         && func.sig.order_by.is_empty()
         && func.sig.args.len() == 1
         && func.arg_indices.len() == 1
-}
-
-fn dense_sum_memory_budget(settings: &databend_common_settings::Settings) -> Result<usize> {
-    let mut limit = usize::MAX;
-    let max_memory_usage = settings.get_max_memory_usage()? as usize;
-    let max_memory_ratio = settings.get_aggregate_spilling_memory_ratio()?;
-    if max_memory_usage != 0 && max_memory_ratio != 0 {
-        let ratio = (max_memory_ratio as f64 / 100.0).min(1.0);
-        limit = limit.min((max_memory_usage as f64 * ratio) as usize);
-    }
-    let max_query_memory_usage = settings.get_max_query_memory_usage()? as usize;
-    if max_query_memory_usage != 0 {
-        limit = limit.min(max_query_memory_usage);
-    }
-    Ok(if limit == usize::MAX {
-        usize::MAX
-    } else {
-        limit / 2
-    })
 }
 
 /// `AggregateExpand` injects NULLs into rolled-up grouping keys, so aggregate

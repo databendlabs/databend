@@ -464,20 +464,6 @@ impl NumberSumOps for F64 {
     }
 }
 
-#[inline]
-fn all_places_equal(places: &[StateAddr]) -> Option<StateAddr> {
-    let &first = places.first()?;
-    if places.last().copied()? != first {
-        return None;
-    }
-    let first_addr = first.as_usize();
-    let mut diff = 0usize;
-    for &p in places {
-        diff |= p.as_usize() ^ first_addr;
-    }
-    (diff == 0).then_some(first)
-}
-
 impl<T, R> UnaryState<NumberType<T>, NumberType<R>> for AggregateNumberSumState<NumberType<R>>
 where
     T: Number + AsPrimitive<R>,
@@ -568,7 +554,7 @@ where
             });
         }
 
-        let (places, offset) = states.typed_places::<Self>()?;
+        let (_places, offset) = states.typed_places::<Self>()?;
         let validity = validity.filter(|validity| validity.null_count() > 0);
         match states.dense() {
             Some(DenseGroupPlaces::Single(place)) => {
@@ -656,15 +642,7 @@ where
                 }
                 return Ok(());
             }
-            None => {
-                if let Some(single) = all_places_equal(places) {
-                    return single.next(offset).get::<Self>().add_batch(
-                        column,
-                        validity,
-                        function_info,
-                    );
-                }
-            }
+            None => {}
         }
 
         with_column_view_iter!(NumberType<T>, &column, |values| {
@@ -1003,18 +981,7 @@ impl DecimalSumOps for i64 {
                     places, offset, &column, validity,
                 );
             }
-            None => {
-                if let Some(single) = all_places_equal(places) {
-                    let state = single
-                        .next(offset)
-                        .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i64>>();
-                    return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
-                        &mut state.value,
-                        column,
-                        validity,
-                    );
-                }
-            }
+            None => {}
         }
         decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i64>(places, offset, &column, validity)
     }
@@ -1448,18 +1415,7 @@ impl DecimalSumOps for i128 {
                     places, offset, &column, validity,
                 );
             }
-            None => {
-                if let Some(single) = all_places_equal(places) {
-                    let state = single
-                        .next(offset)
-                        .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i128>>();
-                    return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
-                        &mut state.value,
-                        column,
-                        validity,
-                    );
-                }
-            }
+            None => {}
         }
         decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i128>(places, offset, &column, validity)
     }
@@ -1933,19 +1889,7 @@ impl DecimalSumOps for i256 {
                     }
                 }
             }
-            Some(DenseGroupPlaces::Indexed { .. }) => {}
-            None => {
-                if let Some(single) = all_places_equal(places) {
-                    let state = single
-                        .next(offset)
-                        .get::<AggregateDecimalSumState<SHOULD_CHECK_OVERFLOW, i256>>();
-                    return Self::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(
-                        &mut state.value,
-                        column,
-                        validity,
-                    );
-                }
-            }
+            Some(DenseGroupPlaces::Indexed { .. }) | None => {}
         }
         decimal_add_keys_fallback::<SHOULD_CHECK_OVERFLOW, i256>(places, offset, &column, validity)
     }

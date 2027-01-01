@@ -344,11 +344,13 @@ where T: DecimalSumOps + std::ops::AddAssign
 
 trait DecimalAvgFastOps: DecimalSumOps + std::ops::AddAssign {
     fn try_add_keys_dense<const SHOULD_CHECK_OVERFLOW: bool>(
-        offset: usize,
-        group_places: &[databend_common_expression::StateAddr],
-        group_ids: &[u8],
-        values: &ColumnView<DecimalType<Self>>,
-    ) -> Option<Result<()>>;
+        _offset: usize,
+        _group_places: &[databend_common_expression::StateAddr],
+        _group_ids: &[u8],
+        _values: &ColumnView<DecimalType<Self>>,
+    ) -> Option<Result<()>> {
+        None
+    }
 }
 
 impl DecimalAvgFastOps for i64 {
@@ -596,16 +598,7 @@ impl DecimalAvgFastOps for i128 {
     }
 }
 
-impl DecimalAvgFastOps for i256 {
-    fn try_add_keys_dense<const SHOULD_CHECK_OVERFLOW: bool>(
-        _offset: usize,
-        _group_places: &[databend_common_expression::StateAddr],
-        _group_ids: &[u8],
-        _values: &ColumnView<DecimalType<Self>>,
-    ) -> Option<Result<()>> {
-        None
-    }
-}
+impl DecimalAvgFastOps for i256 {}
 
 impl<const SHOULD_CHECK_OVERFLOW: bool, T> AvgState<DecimalType<T>, DecimalType<T>>
     for AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, T>

@@ -35,7 +35,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -69,6 +69,7 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
+use databend_common_settings::Settings;
 use log::info;
 use parking_lot::Mutex;
 
@@ -92,8 +93,11 @@ const FINISH_SLOTS: usize = 1 << 20;
 /// When HLL/ANALYZE proves fewer distinct groups than this (and far sparser than the key span),
 /// per-thread hash tables stay in cache and beat direct addressing.
 const MIN_ESTIMATED_GROUPS: u64 = 16_384;
-
-const I64_SIGN_BIT: u64 = 1u64 << 63;
+/// Partitioned mode buffers every input row until the barrier and cannot spill, while hash
+/// aggregation keeps one state per group. Above this many rows per slot the latter wins.
+const MAX_PARTITIONED_ROWS_PER_SLOT: i128 = 16;
+/// Memory budget when the session configures no memory limit at all.
+const DEFAULT_MEMORY_BUDGET: usize = 4 * 1024 * 1024 * 1024;
 
 /// Conservative inclusive bound `[min_inclusive, max_inclusive]` on the unscaled `SUM` value
 /// extracted from a `HAVING` filter above `AggregateFinal`.
@@ -438,6 +442,9 @@ pub struct DenseSumHint {
     pub key_max: i128,
     pub arg_min: i128,
     pub arg_max: i128,
+    /// Upper bound of the rows the scan reads, which bounds the buffered rows.
+    pub max_rows: u64,
+    /// Estimated rows left after the pushed down filters and limit, never above `max_rows`.
     pub estimated_rows: u64,
     pub estimated_groups: Option<u64>,
     #[serde(default)]
@@ -582,30 +589,36 @@ impl DenseSumPlan {
 
         let slots = width as usize;
         let threads = max_threads.max(1);
-        let budget = memory_budget_bytes as u128;
 
         let mode = if slots <= FAR_SLOTS {
-            if hint.arg_max > u32::MAX as i128 || (slots as u128) * 4 > budget {
+            if hint.arg_max > u32::MAX as i128 {
                 return None;
             }
             DenseSumMode::SmallRange
         } else if hint.arg_max <= PACKED_U32_MAX_ARG {
-            let est_bytes =
-                (hint.estimated_rows as u128) * 5 + (threads as u128) * (RANGE_SLOTS as u128 * 4);
-            if est_bytes > budget {
-                return None;
-            }
             DenseSumMode::PartitionedU32
         } else if hint.arg_max <= PACKED_U64_MAX_ARG {
-            let est_bytes =
-                (hint.estimated_rows as u128) * 9 + (threads as u128) * (RANGE_SLOTS as u128 * 8);
-            if est_bytes > budget {
-                return None;
-            }
             DenseSumMode::PartitionedU64
         } else {
             return None;
         };
+        let est_bytes = match mode {
+            DenseSumMode::SmallRange => slots as u128 * size_of::<u32>() as u128,
+            DenseSumMode::PartitionedU32 => {
+                partitioned_bytes(hint.max_rows, slots, threads, size_of::<u32>())
+            }
+            DenseSumMode::PartitionedU64 => {
+                partitioned_bytes(hint.max_rows, slots, threads, size_of::<u64>())
+            }
+        };
+        if est_bytes > memory_budget_bytes as u128 {
+            return None;
+        }
+        if mode != DenseSumMode::SmallRange
+            && hint.max_rows as i128 > width * MAX_PARTITIONED_ROWS_PER_SLOT
+        {
+            return None;
+        }
 
         Some(Self {
             key_index,
@@ -629,14 +642,39 @@ impl DenseSumPlan {
         self.slots.div_ceil(RANGE_SLOTS)
     }
 
-    #[inline]
-    fn ordered_base_u64(&self) -> u64 {
-        if self.key_type.is_signed() {
-            (self.key_min as i64 as u64) ^ I64_SIGN_BIT
-        } else {
-            self.key_min as u64
+    /// Largest argument accumulated on the fast path; any other value is an outlier.
+    fn max_fast_arg(&self) -> i128 {
+        match self.mode {
+            DenseSumMode::SmallRange => u32::MAX as i128,
+            DenseSumMode::PartitionedU32 | DenseSumMode::PartitionedU64 => self.arg_max,
         }
     }
+}
+
+/// Peak bytes of a partitioned mode: the packed rows with one byte per row of overhead, the
+/// partially filled run each thread keeps per range, and the array each thread reduces into.
+fn partitioned_bytes(max_rows: u64, slots: usize, threads: usize, entry_bytes: usize) -> u128 {
+    let entry_bytes = entry_bytes as u128;
+    let rows = max_rows as u128 * (entry_bytes + 1);
+    let run_slack = (slots.div_ceil(RANGE_SLOTS) * RUN_CAPACITY) as u128 * entry_bytes;
+    let reduce_array = RANGE_SLOTS as u128 * entry_bytes;
+    rows + threads as u128 * (run_slack + reduce_array)
+}
+
+/// Bytes a dense sum may hold: half of the tightest configured limit, as it cannot spill. A
+/// zero `aggregate_spilling_memory_ratio` disables spilling, not the memory limit.
+pub fn dense_sum_memory_budget(settings: &Settings) -> Result<usize> {
+    let max_memory_usage = settings.get_max_memory_usage()? as usize;
+    let max_query_memory_usage = settings.get_max_query_memory_usage()? as usize;
+    let aggregate_limit = match settings.get_aggregate_spilling_memory_ratio()? {
+        0 => max_memory_usage,
+        ratio => (max_memory_usage as f64 * (ratio as f64 / 100.0).min(1.0)) as usize,
+    };
+    Ok([aggregate_limit, max_query_memory_usage]
+        .into_iter()
+        .filter(|limit| *limit != 0)
+        .min()
+        .map_or(DEFAULT_MEMORY_BUDGET, |limit| limit / 2))
 }
 
 /// Extracts an exact integer from a FUSE column statistic `Scalar`.
@@ -725,17 +763,17 @@ pub fn build_dense_sum_pipeline(pipeline: &mut Pipeline, plan: DenseSumPlan) -> 
     })
 }
 
+/// A group summed in `i128` with every step checked against, or wrapped to, the `SUM` type.
 #[derive(Default, Clone, Copy)]
-struct OutlierGroup {
+struct ExactGroup {
     sum: i128,
     seen_non_null: bool,
 }
 
-impl OutlierGroup {
+impl ExactGroup {
     fn add(&mut self, value: Option<i128>, sum_return_type: &DataType) -> Result<()> {
         if let Some(v) = value {
-            let next = checked_sum_add(self.sum, v, sum_return_type)?;
-            self.sum = next;
+            self.sum = checked_sum_add(self.sum, v, sum_return_type)?;
             self.seen_non_null = true;
         }
         Ok(())
@@ -782,31 +820,12 @@ fn checked_sum_add(lhs: i128, rhs: i128, sum_return_type: &DataType) -> Result<i
     }
 }
 
-fn check_final_sum_bounds(sum: i128, sum_return_type: &DataType) -> Result<()> {
+/// Largest positive sum `sum_return_type` represents, capped to `u64`.
+fn max_positive_sum(sum_return_type: &DataType) -> u64 {
     match sum_return_type.remove_nullable() {
-        DataType::Decimal(size) if size.can_carried_by_64() => {
-            if sum > i64::DECIMAL_MAX as i128 || sum < i64::DECIMAL_MIN as i128 {
-                return Err(ErrorCode::Overflow(format!(
-                    "Decimal overflow: {} not in [{}, {}]",
-                    sum,
-                    i64::DECIMAL_MIN,
-                    i64::DECIMAL_MAX,
-                )));
-            }
-            Ok(())
-        }
-        DataType::Decimal(size) if size.can_carried_by_128() => {
-            if !(i128::DECIMAL_MIN..=i128::DECIMAL_MAX).contains(&sum) {
-                return Err(ErrorCode::Overflow(format!(
-                    "Decimal overflow: {} not in [{}, {}]",
-                    sum,
-                    i128::DECIMAL_MIN,
-                    i128::DECIMAL_MAX,
-                )));
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+        DataType::Decimal(size) if size.can_carried_by_64() => i64::DECIMAL_MAX as u64,
+        DataType::Number(NumberDataType::Int64) => i64::MAX as u64,
+        _ => u64::MAX,
     }
 }
 
@@ -822,34 +841,452 @@ fn decimal_overflow_err<T: Decimal>(lhs: i128, rhs: i128) -> ErrorCode {
     ))
 }
 
-type RangeOutliers = Vec<Mutex<Vec<(u32, Option<i128>)>>>;
+/// A row of a partitioned mode, `(value << RANGE_BITS) | slot`, also used as the sum of a slot.
+trait PackedWord: Copy + Default + Into<u64> + Send + Sync + 'static {
+    const MAX: u64;
+
+    fn pack(value: u64, slot: u64) -> Self;
+
+    fn slot(self) -> usize;
+
+    fn value(self) -> Self;
+
+    /// Adds `value` to this sum and returns whether it wrapped.
+    fn add_wrapped(&mut self, value: Self) -> bool;
+
+    /// Whether `lo <= self <= hi`, given `lo <= hi`.
+    fn in_range(self, lo: Self, hi: Self) -> bool;
+
+    fn having_range(having: &HavingBound) -> Option<(Self, Self)>;
+}
+
+macro_rules! impl_packed_word {
+    ($ty:ty, $having_range:ident) => {
+        impl PackedWord for $ty {
+            const MAX: u64 = <$ty>::MAX as u64;
+
+            #[inline(always)]
+            fn pack(value: u64, slot: u64) -> Self {
+                ((value as $ty) << RANGE_BITS) | slot as $ty
+            }
+
+            #[inline(always)]
+            fn slot(self) -> usize {
+                self as usize & RANGE_MASK
+            }
+
+            #[inline(always)]
+            fn value(self) -> Self {
+                self >> RANGE_BITS
+            }
+
+            #[inline(always)]
+            fn add_wrapped(&mut self, value: Self) -> bool {
+                let (sum, wrapped) = self.overflowing_add(value);
+                *self = sum;
+                wrapped
+            }
+
+            #[inline(always)]
+            fn in_range(self, lo: Self, hi: Self) -> bool {
+                self.wrapping_sub(lo) <= hi.wrapping_sub(lo)
+            }
+
+            fn having_range(having: &HavingBound) -> Option<(Self, Self)> {
+                having.$having_range()
+            }
+        }
+    };
+}
+
+impl_packed_word!(u32, u32_range);
+impl_packed_word!(u64, u64_range);
+
+/// The group keys of a block.
+trait KeySource {
+    fn rows(&self) -> usize;
+
+    /// `key - key_min`, or a value above every slot for a NULL or out-of-range key.
+    fn offset(&self, row: usize) -> u64;
+
+    fn key(&self, row: usize) -> Option<i128>;
+}
+
+struct Int64Keys<'a> {
+    keys: &'a [i64],
+    key_min: i64,
+}
+
+impl KeySource for Int64Keys<'_> {
+    #[inline(always)]
+    fn rows(&self) -> usize {
+        self.keys.len()
+    }
+
+    // `key_min + slots` fits the key type, so a key below `key_min` wraps above every slot.
+    #[inline(always)]
+    fn offset(&self, row: usize) -> u64 {
+        self.keys[row].wrapping_sub(self.key_min) as u64
+    }
+
+    fn key(&self, row: usize) -> Option<i128> {
+        Some(self.keys[row] as i128)
+    }
+}
+
+struct AnyKeys<'a> {
+    keys: &'a [i128],
+    validity: Option<&'a Bitmap>,
+    key_min: i128,
+}
+
+impl KeySource for AnyKeys<'_> {
+    fn rows(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn offset(&self, row: usize) -> u64 {
+        self.key(row)
+            .and_then(|key| u64::try_from(key - self.key_min).ok())
+            .unwrap_or(u64::MAX)
+    }
+
+    fn key(&self, row: usize) -> Option<i128> {
+        self.validity
+            .is_none_or(|validity| validity.get_bit(row))
+            .then(|| self.keys[row])
+    }
+}
+
+/// The `SUM` arguments of a block.
+trait ArgSource {
+    /// The value if it is in `1..=max_fast_arg`.
+    fn fast_value(&self, row: usize) -> Option<u64>;
+
+    fn value(&self, row: usize) -> Option<i128>;
+}
+
+struct Int64Args<'a> {
+    args: &'a [i64],
+    max_fast_arg: i64,
+}
+
+impl ArgSource for Int64Args<'_> {
+    #[inline(always)]
+    fn fast_value(&self, row: usize) -> Option<u64> {
+        let value = self.args[row];
+        (value > 0 && value <= self.max_fast_arg).then_some(value as u64)
+    }
+
+    fn value(&self, row: usize) -> Option<i128> {
+        Some(self.args[row] as i128)
+    }
+}
+
+/// Dictionary codes whose every dictionary value is a fast value.
+struct DictInt64Args<'a, K> {
+    codes: &'a [K],
+    dict: &'a [i64],
+}
+
+impl<'a, K: Copy + Into<u64>> DictInt64Args<'a, K> {
+    fn try_new(codes: &'a [K], dict: &'a [i64], max_fast_arg: i64) -> Option<Self> {
+        dict.iter()
+            .all(|&v| v > 0 && v <= max_fast_arg)
+            .then_some(Self { codes, dict })
+    }
+}
+
+impl<K: Copy + Into<u64>> ArgSource for DictInt64Args<'_, K> {
+    #[inline(always)]
+    fn fast_value(&self, row: usize) -> Option<u64> {
+        // SAFETY: dictionary codes are guaranteed in bounds of `dict`.
+        Some(unsafe { *self.dict.get_unchecked(self.codes[row].into() as usize) } as u64)
+    }
+
+    fn value(&self, row: usize) -> Option<i128> {
+        Some(self.dict[self.codes[row].into() as usize] as i128)
+    }
+}
+
+struct AnyArgs<'a> {
+    args: &'a [i128],
+    validity: Option<&'a Bitmap>,
+    max_fast_arg: i128,
+}
+
+impl ArgSource for AnyArgs<'_> {
+    fn fast_value(&self, row: usize) -> Option<u64> {
+        self.value(row)
+            .filter(|&v| v > 0 && v <= self.max_fast_arg)
+            .map(|v| v as u64)
+    }
+
+    fn value(&self, row: usize) -> Option<i128> {
+        self.validity
+            .is_none_or(|validity| validity.get_bit(row))
+            .then(|| self.args[row])
+    }
+}
+
+/// The groups of NULL and out-of-range keys.
+#[derive(Default)]
+struct OutOfRangeGroups(HashMap<Option<i128>, ExactGroup>);
+
+impl OutOfRangeGroups {
+    #[cold]
+    fn add(
+        &mut self,
+        key: Option<i128>,
+        value: Option<i128>,
+        sum_return_type: &DataType,
+    ) -> Result<()> {
+        self.0.entry(key).or_default().add(value, sum_return_type)
+    }
+}
+
+/// What the 32-bit total of a small-range slot does not hold.
+#[derive(Default, Clone, Copy)]
+struct SlotException {
+    /// Exact count of `2^32` wrap-arounds observed under concurrent `fetch_add`.
+    wraps: u64,
+    /// Unexpected rows with `arg <= 0`, `arg > u32::MAX`, or `NULL`.
+    outliers: ExactGroup,
+}
+
+struct SmallRangeState {
+    totals: Vec<AtomicU32>,
+    exceptions: Mutex<HashMap<usize, SlotException>>,
+    /// `exceptions` ordered by slot, frozen by the first emitter after the barrier.
+    frozen_exceptions: OnceLock<Vec<(usize, SlotException)>>,
+}
+
+impl SmallRangeState {
+    fn new(slots: usize) -> Self {
+        let mut totals = Vec::with_capacity(slots);
+        totals.resize_with(slots, || AtomicU32::new(0));
+        Self {
+            totals,
+            exceptions: Mutex::new(HashMap::new()),
+            frozen_exceptions: OnceLock::new(),
+        }
+    }
+
+    #[cold]
+    fn record_wrap(&self, slot: usize) {
+        self.exceptions.lock().entry(slot).or_default().wraps += 1;
+    }
+
+    #[cold]
+    fn record_outlier(
+        &self,
+        slot: usize,
+        value: Option<i128>,
+        sum_return_type: &DataType,
+    ) -> Result<()> {
+        let mut exceptions = self.exceptions.lock();
+        let exception = exceptions.entry(slot).or_default();
+        exception.outliers.add(value, sum_return_type)
+    }
+
+    fn ingest(
+        &self,
+        keys: &impl KeySource,
+        args: &impl ArgSource,
+        out_of_range: &mut OutOfRangeGroups,
+        sum_return_type: &DataType,
+    ) -> Result<()> {
+        let totals = self.totals.as_slice();
+        for row in 0..keys.rows() {
+            let offset = keys.offset(row);
+            if offset >= totals.len() as u64 {
+                out_of_range.add(keys.key(row), args.value(row), sum_return_type)?;
+                continue;
+            }
+            let slot = offset as usize;
+            let Some(value) = args.fast_value(row) else {
+                self.record_outlier(slot, args.value(row), sum_return_type)?;
+                continue;
+            };
+            let delta = value as u32;
+            let old = totals[slot].fetch_add(delta, Ordering::Relaxed);
+            if old > u32::MAX - delta {
+                self.record_wrap(slot);
+            }
+        }
+        Ok(())
+    }
+
+    fn frozen_exceptions(&self) -> &[(usize, SlotException)] {
+        self.frozen_exceptions.get_or_init(|| {
+            let mut exceptions = std::mem::take(&mut *self.exceptions.lock())
+                .into_iter()
+                .collect::<Vec<_>>();
+            exceptions.sort_unstable_by_key(|(slot, _)| *slot);
+            exceptions
+        })
+    }
+
+    fn emit_chunk(
+        &self,
+        chunk_idx: usize,
+        plan: &DenseSumPlan,
+        batch: &mut EmitBatchBuilder,
+    ) -> Result<()> {
+        let from = chunk_idx * FINISH_SLOTS;
+        let to = (from + FINISH_SLOTS).min(plan.slots);
+        let first_key = plan.key_min + from as i128;
+        let sums = self.totals[from..to]
+            .iter()
+            .map(|total| total.load(Ordering::Relaxed));
+
+        let exceptions = self.frozen_exceptions();
+        let exceptions = &exceptions[exceptions.partition_point(|(slot, _)| *slot < from)
+            ..exceptions.partition_point(|(slot, _)| *slot < to)];
+        if exceptions.is_empty() {
+            batch.push_dense(first_key, sums, &plan.having);
+            return Ok(());
+        }
+
+        let mut exceptions = exceptions.iter().peekable();
+        for (i, low) in sums.enumerate() {
+            let exception = exceptions.next_if(|(slot, _)| *slot == from + i);
+            if low == 0 && exception.is_none() {
+                continue;
+            }
+            let SlotException { wraps, outliers } = exception.map_or_default(|(_, e)| *e);
+            let total = low as i128 + ((wraps as i128) << 32);
+            let group = ExactGroup {
+                sum: checked_sum_add(total, outliers.sum, &plan.sum_return_type)?,
+                seen_non_null: total > 0 || outliers.seen_non_null,
+            };
+            batch.push_group(Some(first_key + i as i128), group, &plan.having);
+        }
+        Ok(())
+    }
+}
+
+/// The rows of one range in a partitioned mode.
+#[derive(Default)]
+struct RangeRows<W> {
+    runs: Vec<Vec<W>>,
+    /// Slots and arguments of the rows whose argument is not a fast value.
+    outliers: Vec<(u32, Option<i128>)>,
+}
+
+fn split_into_ranges<W: PackedWord>(
+    ranges: &mut [RangeRows<W>],
+    keys: &impl KeySource,
+    args: &impl ArgSource,
+    out_of_range: &mut OutOfRangeGroups,
+    plan: &DenseSumPlan,
+) -> Result<()> {
+    let slots = plan.slots as u64;
+    let rows = keys.rows();
+    let mut row = 0;
+    while row < rows {
+        let offset = keys.offset(row);
+        if offset >= slots {
+            out_of_range.add(keys.key(row), args.value(row), &plan.sum_return_type)?;
+            row += 1;
+            continue;
+        }
+        let range = (offset >> RANGE_BITS) as usize;
+        let RangeRows { runs, outliers } = &mut ranges[range];
+        if runs.last().is_none_or(|run| run.len() >= RUN_CAPACITY) {
+            runs.push(Vec::with_capacity(RUN_CAPACITY));
+        }
+        let run = runs.last_mut().unwrap();
+        while row < rows && run.len() < RUN_CAPACITY {
+            let offset = keys.offset(row);
+            if offset >= slots || (offset >> RANGE_BITS) as usize != range {
+                break;
+            }
+            let slot = offset & RANGE_MASK as u64;
+            match args.fast_value(row) {
+                Some(value) => run.push(W::pack(value, slot)),
+                None => outliers.push((slot as u32, args.value(row))),
+            }
+            row += 1;
+        }
+    }
+    Ok(())
+}
+
+fn hand_over_ranges<W>(local: &mut [RangeRows<W>], shared: &[Mutex<RangeRows<W>>]) {
+    for (local, shared) in local.iter_mut().zip(shared) {
+        if !local.runs.is_empty() {
+            let mut shared = shared.lock();
+            shared.runs.append(&mut local.runs);
+            shared.outliers.append(&mut local.outliers);
+        }
+    }
+}
+
+/// Sums `runs` into `sums` and returns whether every sum is exact and at most `max_sum`.
+fn sum_runs<W: PackedWord>(runs: &[Vec<W>], sums: &mut [W], max_sum: u64) -> bool {
+    let mut wrapped = false;
+    for run in runs {
+        for &row in run {
+            wrapped |= sums[row.slot()].add_wrapped(row.value());
+        }
+    }
+    !wrapped && (W::MAX <= max_sum || sums.iter().all(|&sum| sum.into() <= max_sum))
+}
+
+fn emit_range<W: PackedWord>(
+    ranges: &[Mutex<RangeRows<W>>],
+    range_idx: usize,
+    plan: &DenseSumPlan,
+    sums: &mut Vec<W>,
+    batch: &mut EmitBatchBuilder,
+) -> Result<()> {
+    let RangeRows { runs, outliers } = std::mem::take(&mut *ranges[range_idx].lock());
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let from = range_idx << RANGE_BITS;
+    let range_len = (plan.slots - from).min(RANGE_SLOTS);
+    let first_key = plan.key_min + from as i128;
+    let sum_ty = &plan.sum_return_type;
+
+    sums.clear();
+    sums.resize(range_len, W::default());
+    if outliers.is_empty() && sum_runs(&runs, sums, max_positive_sum(sum_ty)) {
+        drop(runs);
+        batch.push_dense(first_key, sums.iter().copied(), &plan.having);
+        return Ok(());
+    }
+
+    let mut groups: Vec<Option<ExactGroup>> = vec![None; range_len];
+    for row in runs.into_iter().flatten() {
+        groups[row.slot()]
+            .get_or_insert_default()
+            .add(Some(row.value().into() as i128), sum_ty)?;
+    }
+    for (slot, value) in outliers {
+        groups[slot as usize]
+            .get_or_insert_default()
+            .add(value, sum_ty)?;
+    }
+    for (i, group) in groups.into_iter().enumerate() {
+        if let Some(group) = group {
+            batch.push_group(Some(first_key + i as i128), group, &plan.having);
+        }
+    }
+    Ok(())
+}
 
 enum DenseModeState {
-    SmallRange {
-        totals: Vec<AtomicU32>,
-        /// Exact count of `2^32` wrap-arounds observed per slot under concurrent `fetch_add`.
-        carries: Mutex<HashMap<usize, u64>>,
-        /// Cold fallback for unexpected in-range rows with `arg <= 0`, `arg > u32::MAX`, or `NULL`.
-        in_range_outliers: Mutex<HashMap<usize, OutlierGroup>>,
-        has_carries_or_outliers: AtomicBool,
-    },
-    PartitionedU32 {
-        range_runs: Vec<Mutex<Vec<Vec<u32>>>>,
-        range_outliers: RangeOutliers,
-        has_range_outliers: AtomicBool,
-    },
-    PartitionedU64 {
-        range_runs: Vec<Mutex<Vec<Vec<u64>>>>,
-        range_outliers: RangeOutliers,
-        has_range_outliers: AtomicBool,
-    },
+    SmallRange(SmallRangeState),
+    PartitionedU32(Vec<Mutex<RangeRows<u32>>>),
+    PartitionedU64(Vec<Mutex<RangeRows<u64>>>),
 }
 
 struct DenseSumShared {
     plan: DenseSumPlan,
     mode_state: DenseModeState,
-    out_of_range_outliers: Mutex<HashMap<Option<i128>, OutlierGroup>>,
-    has_out_of_range: AtomicBool,
+    out_of_range: Mutex<OutOfRangeGroups>,
     total_work_units: usize,
     next_work: AtomicUsize,
 }
@@ -858,437 +1295,77 @@ impl DenseSumShared {
     fn new(plan: DenseSumPlan, total_work_units: usize) -> Self {
         let mode_state = match plan.mode {
             DenseSumMode::SmallRange => {
-                let mut totals = Vec::with_capacity(plan.slots);
-                totals.resize_with(plan.slots, || AtomicU32::new(0));
-                DenseModeState::SmallRange {
-                    totals,
-                    carries: Mutex::new(HashMap::new()),
-                    in_range_outliers: Mutex::new(HashMap::new()),
-                    has_carries_or_outliers: AtomicBool::new(false),
-                }
+                DenseModeState::SmallRange(SmallRangeState::new(plan.slots))
             }
-            DenseSumMode::PartitionedU32 => {
-                let ranges = plan.ranges();
-                DenseModeState::PartitionedU32 {
-                    range_runs: (0..ranges).map(|_| Mutex::new(Vec::new())).collect(),
-                    range_outliers: (0..ranges).map(|_| Mutex::new(Vec::new())).collect(),
-                    has_range_outliers: AtomicBool::new(false),
-                }
-            }
-            DenseSumMode::PartitionedU64 => {
-                let ranges = plan.ranges();
-                DenseModeState::PartitionedU64 {
-                    range_runs: (0..ranges).map(|_| Mutex::new(Vec::new())).collect(),
-                    range_outliers: (0..ranges).map(|_| Mutex::new(Vec::new())).collect(),
-                    has_range_outliers: AtomicBool::new(false),
-                }
-            }
+            DenseSumMode::PartitionedU32 => DenseModeState::PartitionedU32(
+                (0..plan.ranges()).map(|_| Mutex::default()).collect(),
+            ),
+            DenseSumMode::PartitionedU64 => DenseModeState::PartitionedU64(
+                (0..plan.ranges()).map(|_| Mutex::default()).collect(),
+            ),
         };
 
         Self {
             plan,
             mode_state,
-            out_of_range_outliers: Mutex::new(HashMap::new()),
-            has_out_of_range: AtomicBool::new(false),
+            out_of_range: Mutex::default(),
             total_work_units,
             next_work: AtomicUsize::new(0),
         }
     }
 }
 
-enum LocalSplit {
-    SmallRange,
-    PartitionedU32 {
-        runs: Vec<Vec<Vec<u32>>>,
-        range_outliers: Vec<Vec<(u32, Option<i128>)>>,
-    },
-    PartitionedU64 {
-        runs: Vec<Vec<Vec<u64>>>,
-        range_outliers: Vec<Vec<(u32, Option<i128>)>>,
-    },
+enum LocalRanges {
+    /// Small-range mode accumulates into the shared slots directly.
+    None,
+    PartitionedU32(Vec<RangeRows<u32>>),
+    PartitionedU64(Vec<RangeRows<u64>>),
 }
 
 struct DenseSumIngest {
     shared: Arc<DenseSumShared>,
-    local: LocalSplit,
-    local_out_of_range: HashMap<Option<i128>, OutlierGroup>,
+    local: LocalRanges,
+    out_of_range: OutOfRangeGroups,
     key_scratch: Vec<i128>,
     arg_scratch: Vec<i128>,
 }
 
 impl DenseSumIngest {
     fn new(shared: Arc<DenseSumShared>) -> Self {
+        let ranges = shared.plan.ranges();
         let local = match shared.plan.mode {
-            DenseSumMode::SmallRange => LocalSplit::SmallRange,
+            DenseSumMode::SmallRange => LocalRanges::None,
             DenseSumMode::PartitionedU32 => {
-                let ranges = shared.plan.ranges();
-                LocalSplit::PartitionedU32 {
-                    runs: (0..ranges).map(|_| Vec::new()).collect(),
-                    range_outliers: (0..ranges).map(|_| Vec::new()).collect(),
-                }
+                LocalRanges::PartitionedU32((0..ranges).map(|_| RangeRows::default()).collect())
             }
             DenseSumMode::PartitionedU64 => {
-                let ranges = shared.plan.ranges();
-                LocalSplit::PartitionedU64 {
-                    runs: (0..ranges).map(|_| Vec::new()).collect(),
-                    range_outliers: (0..ranges).map(|_| Vec::new()).collect(),
-                }
+                LocalRanges::PartitionedU64((0..ranges).map(|_| RangeRows::default()).collect())
             }
         };
         Self {
             shared,
             local,
-            local_out_of_range: HashMap::new(),
+            out_of_range: OutOfRangeGroups::default(),
             key_scratch: Vec::new(),
             arg_scratch: Vec::new(),
         }
     }
 
-    #[cold]
-    fn record_out_of_range(&mut self, key: Option<i128>, value: Option<i128>) -> Result<()> {
-        let entry = self.local_out_of_range.entry(key).or_default();
-        entry.add(value, &self.shared.plan.sum_return_type)
-    }
-
-    #[cold]
-    fn record_small_range_carry(&self, offset: usize) {
-        let DenseModeState::SmallRange {
-            carries,
-            has_carries_or_outliers,
-            ..
-        } = &self.shared.mode_state
-        else {
-            unreachable!()
-        };
-        has_carries_or_outliers.store(true, Ordering::Relaxed);
-        *carries.lock().entry(offset).or_insert(0) += 1;
-    }
-
-    #[cold]
-    fn record_small_range_outlier(&self, offset: usize, value: Option<i128>) -> Result<()> {
-        let DenseModeState::SmallRange {
-            in_range_outliers,
-            has_carries_or_outliers,
-            ..
-        } = &self.shared.mode_state
-        else {
-            unreachable!()
-        };
-        has_carries_or_outliers.store(true, Ordering::Relaxed);
-        let mut guard = in_range_outliers.lock();
-        guard
-            .entry(offset)
-            .or_default()
-            .add(value, &self.shared.plan.sum_return_type)
-    }
-
-    fn ingest_i64_keys_i64_args(&mut self, keys: &[i64], args: &[i64]) -> Result<()> {
-        let base_ord = self.shared.plan.ordered_base_u64();
-        let slots_u64 = self.shared.plan.slots as u64;
-        let top_i64 = self.shared.plan.arg_max.min(i64::MAX as i128) as i64;
-        let n = keys.len();
-
-        match self.shared.plan.mode {
-            DenseSumMode::SmallRange => {
-                let shared = Arc::clone(&self.shared);
-                let DenseModeState::SmallRange { totals, .. } = &shared.mode_state else {
-                    unreachable!()
-                };
-                let max_u32 = u32::MAX as i64;
-                for i in 0..n {
-                    let k = keys[i];
-                    let v = args[i];
-                    let off = ((k as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                    if off >= slots_u64 {
-                        self.record_out_of_range(Some(k as i128), Some(v as i128))?;
-                        continue;
-                    }
-                    if v <= 0 || v > max_u32 {
-                        self.record_small_range_outlier(off as usize, Some(v as i128))?;
-                        continue;
-                    }
-                    let delta = v as u32;
-                    let old = totals[off as usize].fetch_add(delta, Ordering::Relaxed);
-                    if old > u32::MAX - delta {
-                        self.record_small_range_carry(off as usize);
-                    }
-                }
+    fn ingest(&mut self, keys: impl KeySource, args: impl ArgSource) -> Result<()> {
+        let plan = &self.shared.plan;
+        let out_of_range = &mut self.out_of_range;
+        match (&mut self.local, &self.shared.mode_state) {
+            (_, DenseModeState::SmallRange(state)) => {
+                state.ingest(&keys, &args, out_of_range, &plan.sum_return_type)
             }
-            DenseSumMode::PartitionedU32 => {
-                let mut i = 0usize;
-                while i < n {
-                    let off = ((keys[i] as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                    if off >= slots_u64 {
-                        self.record_out_of_range(Some(keys[i] as i128), Some(args[i] as i128))?;
-                        i += 1;
-                        continue;
-                    }
-                    let range = (off >> RANGE_BITS) as usize;
-                    let LocalSplit::PartitionedU32 {
-                        runs,
-                        range_outliers,
-                    } = &mut self.local
-                    else {
-                        unreachable!()
-                    };
-                    let range_runs = &mut runs[range];
-                    if !range_runs.last().is_some_and(|r| r.len() < RUN_CAPACITY) {
-                        range_runs.push(Vec::with_capacity(RUN_CAPACITY));
-                    }
-                    let run = range_runs.last_mut().unwrap();
-                    let range_out = &mut range_outliers[range];
-                    while i < n && run.len() < RUN_CAPACITY {
-                        let off = ((keys[i] as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                        if off >= slots_u64 || (off >> RANGE_BITS) as usize != range {
-                            break;
-                        }
-                        let v = args[i];
-                        if v <= 0 || v > top_i64 {
-                            range_out.push(((off as usize & RANGE_MASK) as u32, Some(v as i128)));
-                            i += 1;
-                            continue;
-                        }
-                        run.push(((v as u32) << RANGE_BITS) | (off as u32 & RANGE_MASK as u32));
-                        i += 1;
-                    }
-                }
+            (LocalRanges::PartitionedU32(ranges), _) => {
+                split_into_ranges(ranges, &keys, &args, out_of_range, plan)
             }
-            DenseSumMode::PartitionedU64 => {
-                let mut i = 0usize;
-                while i < n {
-                    let off = ((keys[i] as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                    if off >= slots_u64 {
-                        self.record_out_of_range(Some(keys[i] as i128), Some(args[i] as i128))?;
-                        i += 1;
-                        continue;
-                    }
-                    let range = (off >> RANGE_BITS) as usize;
-                    let LocalSplit::PartitionedU64 {
-                        runs,
-                        range_outliers,
-                    } = &mut self.local
-                    else {
-                        unreachable!()
-                    };
-                    let range_runs = &mut runs[range];
-                    if !range_runs.last().is_some_and(|r| r.len() < RUN_CAPACITY) {
-                        range_runs.push(Vec::with_capacity(RUN_CAPACITY));
-                    }
-                    let run = range_runs.last_mut().unwrap();
-                    let range_out = &mut range_outliers[range];
-                    while i < n && run.len() < RUN_CAPACITY {
-                        let off = ((keys[i] as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                        if off >= slots_u64 || (off >> RANGE_BITS) as usize != range {
-                            break;
-                        }
-                        let v = args[i];
-                        if v <= 0 || v > top_i64 {
-                            range_out.push(((off as usize & RANGE_MASK) as u32, Some(v as i128)));
-                            i += 1;
-                            continue;
-                        }
-                        run.push(((v as u64) << RANGE_BITS) | (off & RANGE_MASK as u64));
-                        i += 1;
-                    }
-                }
+            (LocalRanges::PartitionedU64(ranges), _) => {
+                split_into_ranges(ranges, &keys, &args, out_of_range, plan)
             }
+            (LocalRanges::None, _) => unreachable!(),
         }
-        Ok(())
-    }
-
-    /// Zero-decode fast path when `keys` is plain `Int64` and `args` is dictionary-encoded
-    /// `Decimal64`/`Int64` (such as Parquet dictionary-encoded `l_quantity`).
-    fn ingest_i64_keys_dict_i64_args<K: Copy + Into<u64>>(
-        &mut self,
-        keys: &[i64],
-        arg_codes: &[K],
-        dict: &[i64],
-    ) -> Result<()> {
-        let base_ord = self.shared.plan.ordered_base_u64();
-        let slots_u64 = self.shared.plan.slots as u64;
-        let top_i64 = self.shared.plan.arg_max.min(i64::MAX as i128) as i64;
-        let n = keys.len();
-
-        // Pre-validate and pre-shift the small dictionary once per block.
-        if self.shared.plan.mode == DenseSumMode::PartitionedU32
-            && dict.iter().all(|&v| v > 0 && v <= top_i64)
-        {
-            let shifted: Vec<u32> = dict.iter().map(|&v| (v as u32) << RANGE_BITS).collect();
-            let mut i = 0usize;
-            while i < n {
-                let off = ((keys[i] as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                if off >= slots_u64 {
-                    let v = dict[arg_codes[i].into() as usize];
-                    self.record_out_of_range(Some(keys[i] as i128), Some(v as i128))?;
-                    i += 1;
-                    continue;
-                }
-                let range = (off >> RANGE_BITS) as usize;
-                let LocalSplit::PartitionedU32 { runs, .. } = &mut self.local else {
-                    unreachable!()
-                };
-                let range_runs = &mut runs[range];
-                if !range_runs.last().is_some_and(|r| r.len() < RUN_CAPACITY) {
-                    range_runs.push(Vec::with_capacity(RUN_CAPACITY));
-                }
-                let run = range_runs.last_mut().unwrap();
-                while i < n && run.len() < RUN_CAPACITY {
-                    let off = ((keys[i] as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                    if off >= slots_u64 || (off >> RANGE_BITS) as usize != range {
-                        break;
-                    }
-                    // SAFETY: dictionary codes are guaranteed in bounds of `dict`.
-                    let hi = unsafe { *shifted.get_unchecked(arg_codes[i].into() as usize) };
-                    run.push(hi | (off as u32 & RANGE_MASK as u32));
-                    i += 1;
-                }
-            }
-            return Ok(());
-        }
-
-        if self.shared.plan.mode == DenseSumMode::SmallRange
-            && dict.iter().all(|&v| v > 0 && v <= u32::MAX as i64)
-        {
-            let shared = Arc::clone(&self.shared);
-            let DenseModeState::SmallRange { totals, .. } = &shared.mode_state else {
-                unreachable!()
-            };
-            for i in 0..n {
-                let off = ((keys[i] as u64) ^ I64_SIGN_BIT).wrapping_sub(base_ord);
-                // SAFETY: dictionary codes are guaranteed in bounds of `dict`.
-                let v = unsafe { *dict.get_unchecked(arg_codes[i].into() as usize) };
-                if off >= slots_u64 {
-                    self.record_out_of_range(Some(keys[i] as i128), Some(v as i128))?;
-                    continue;
-                }
-                let delta = v as u32;
-                let old = totals[off as usize].fetch_add(delta, Ordering::Relaxed);
-                if old > u32::MAX - delta {
-                    self.record_small_range_carry(off as usize);
-                }
-            }
-            return Ok(());
-        }
-
-        // General path: materialize args into scratch and ingest.
-        self.arg_scratch.clear();
-        self.arg_scratch.reserve(n);
-        for &c in arg_codes {
-            self.arg_scratch.push(dict[c.into() as usize] as i128);
-        }
-        self.key_scratch.clear();
-        self.key_scratch.extend(keys.iter().map(|&k| k as i128));
-        self.ingest_generic_buffers(None, None)
-    }
-
-    fn ingest_generic_buffers(
-        &mut self,
-        key_validity: Option<&Bitmap>,
-        arg_validity: Option<&Bitmap>,
-    ) -> Result<()> {
-        let key_min = self.shared.plan.key_min;
-        let slots = self.shared.plan.slots as i128;
-        let top = self.shared.plan.arg_max;
-        let n = self.key_scratch.len();
-        let keys = std::mem::take(&mut self.key_scratch);
-        let args = std::mem::take(&mut self.arg_scratch);
-
-        let res = (|| -> Result<()> {
-            for i in 0..n {
-                let key_valid = key_validity.is_none_or(|b| b.get_bit(i));
-                let arg_valid = arg_validity.is_none_or(|b| b.get_bit(i));
-                let val_opt = arg_valid.then_some(args[i]);
-                if !key_valid {
-                    self.record_out_of_range(None, val_opt)?;
-                    continue;
-                }
-                let k = keys[i];
-                let off_i128 = k - key_min;
-                if off_i128 < 0 || off_i128 >= slots {
-                    self.record_out_of_range(Some(k), val_opt)?;
-                    continue;
-                }
-                let off = off_i128 as usize;
-                match self.shared.plan.mode {
-                    DenseSumMode::SmallRange => {
-                        let Some(v) = val_opt else {
-                            self.record_small_range_outlier(off, None)?;
-                            continue;
-                        };
-                        if v <= 0 || v > u32::MAX as i128 {
-                            self.record_small_range_outlier(off, Some(v))?;
-                            continue;
-                        }
-                        let DenseModeState::SmallRange { totals, .. } = &self.shared.mode_state
-                        else {
-                            unreachable!()
-                        };
-                        let delta = v as u32;
-                        let old = totals[off].fetch_add(delta, Ordering::Relaxed);
-                        if old > u32::MAX - delta {
-                            self.record_small_range_carry(off);
-                        }
-                    }
-                    DenseSumMode::PartitionedU32 => {
-                        let range = off >> RANGE_BITS;
-                        let at = (off & RANGE_MASK) as u32;
-                        let LocalSplit::PartitionedU32 {
-                            runs,
-                            range_outliers,
-                        } = &mut self.local
-                        else {
-                            unreachable!()
-                        };
-                        match val_opt {
-                            Some(v) if v > 0 && v <= top => {
-                                let range_runs = &mut runs[range];
-                                if !range_runs.last().is_some_and(|r| r.len() < RUN_CAPACITY) {
-                                    range_runs.push(Vec::with_capacity(RUN_CAPACITY));
-                                }
-                                range_runs
-                                    .last_mut()
-                                    .unwrap()
-                                    .push(((v as u32) << RANGE_BITS) | at);
-                            }
-                            other => {
-                                range_outliers[range].push((at, other));
-                            }
-                        }
-                    }
-                    DenseSumMode::PartitionedU64 => {
-                        let range = off >> RANGE_BITS;
-                        let at = (off & RANGE_MASK) as u32;
-                        let LocalSplit::PartitionedU64 {
-                            runs,
-                            range_outliers,
-                        } = &mut self.local
-                        else {
-                            unreachable!()
-                        };
-                        match val_opt {
-                            Some(v) if v > 0 && v <= top => {
-                                let range_runs = &mut runs[range];
-                                if !range_runs.last().is_some_and(|r| r.len() < RUN_CAPACITY) {
-                                    range_runs.push(Vec::with_capacity(RUN_CAPACITY));
-                                }
-                                range_runs
-                                    .last_mut()
-                                    .unwrap()
-                                    .push(((v as u64) << RANGE_BITS) | at as u64);
-                            }
-                            other => {
-                                range_outliers[range].push((at, other));
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        self.key_scratch = keys;
-        self.arg_scratch = args;
-        res
     }
 }
 
@@ -1383,8 +1460,11 @@ impl AccumulatingTransform for DenseSumIngest {
         if block.num_rows() == 0 {
             return Ok(vec![]);
         }
-        let key_entry = block.get_by_offset(self.shared.plan.key_index);
-        let arg_entry = block.get_by_offset(self.shared.plan.arg_index);
+        let plan = &self.shared.plan;
+        let key_min = plan.key_min;
+        let max_fast_arg = plan.max_fast_arg();
+        let key_entry = block.get_by_offset(plan.key_index);
+        let arg_entry = block.get_by_offset(plan.arg_index);
 
         let (key_col, key_val) = strip_nullable_entry(key_entry);
         let (arg_col, arg_val) = strip_nullable_entry(arg_entry);
@@ -1392,102 +1472,76 @@ impl AccumulatingTransform for DenseSumIngest {
         // Hot zero-copy paths for non-null `Int64` keys with plain or dictionary `Decimal64`/`Int64` args.
         if key_val.is_none()
             && arg_val.is_none()
-            && let Some(Column::Number(NumberColumn::Int64(key_buf))) = key_col
+            && let Some(Column::Number(NumberColumn::Int64(keys))) = key_col
+            && let Some(arg_col) = arg_col
         {
-            if let Some(arg_col) = arg_col {
-                if let Some(arg_slice) = i64_slice_of_arg(arg_col) {
-                    self.ingest_i64_keys_i64_args(key_buf.as_slice(), arg_slice)?;
-                    return Ok(vec![]);
-                }
-                if let Column::Encoded(EncodedColumn::Dict(dict_col)) = arg_col
-                    && let Some(dict_slice) = i64_slice_of_arg(&dict_col.values)
-                {
-                    with_narrow_buffer!(&dict_col.keys, |codes| {
-                        self.ingest_i64_keys_dict_i64_args(
-                            key_buf.as_slice(),
-                            codes.as_slice(),
-                            dict_slice,
-                        )
-                    })?;
-                    return Ok(vec![]);
-                }
+            let keys = Int64Keys {
+                keys,
+                key_min: key_min as i64,
+            };
+            let max_fast_arg = max_fast_arg.min(i64::MAX as i128) as i64;
+            if let Some(args) = i64_slice_of_arg(arg_col) {
+                self.ingest(keys, Int64Args { args, max_fast_arg })?;
+                return Ok(vec![]);
+            }
+            if let Column::Encoded(EncodedColumn::Dict(dict_col)) = arg_col
+                && let Some(dict) = i64_slice_of_arg(&dict_col.values)
+            {
+                with_narrow_buffer!(&dict_col.keys, |codes| {
+                    if let Some(args) = DictInt64Args::try_new(codes, dict, max_fast_arg) {
+                        self.ingest(keys, args)?;
+                        return Ok(vec![]);
+                    }
+                })
             }
         }
 
         // General path supporting all integer key types, all numeric/decimal arg types,
         // FOR/Dict/Const encodings, and unexpected NULLs.
-        let key_validity = read_keys_to_i128(key_entry, &mut self.key_scratch)?;
-        let arg_validity = read_args_to_i128(arg_entry, &mut self.arg_scratch)?;
-        self.ingest_generic_buffers(key_validity.as_ref(), arg_validity.as_ref())?;
+        let mut keys = std::mem::take(&mut self.key_scratch);
+        let mut args = std::mem::take(&mut self.arg_scratch);
+        let key_validity = read_keys_to_i128(key_entry, &mut keys)?;
+        let arg_validity = read_args_to_i128(arg_entry, &mut args)?;
+        self.ingest(
+            AnyKeys {
+                keys: &keys,
+                validity: key_validity.as_ref(),
+                key_min,
+            },
+            AnyArgs {
+                args: &args,
+                validity: arg_validity.as_ref(),
+                max_fast_arg,
+            },
+        )?;
+        self.key_scratch = keys;
+        self.arg_scratch = args;
         Ok(vec![])
     }
 
     fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
+        let mut local = std::mem::replace(&mut self.local, LocalRanges::None);
+        let out_of_range = std::mem::take(&mut self.out_of_range);
         if !output {
             // Cancelled downstream: drop thread-local buffers immediately.
-            self.local = LocalSplit::SmallRange;
-            self.local_out_of_range.clear();
             return Ok(vec![]);
         }
 
-        match (&mut self.local, &self.shared.mode_state) {
-            (
-                LocalSplit::PartitionedU32 {
-                    runs,
-                    range_outliers,
-                },
-                DenseModeState::PartitionedU32 {
-                    range_runs,
-                    range_outliers: shared_outliers,
-                    has_range_outliers,
-                },
-            ) => {
-                for (r, mine) in runs.iter_mut().enumerate() {
-                    if !mine.is_empty() {
-                        range_runs[r].lock().append(mine);
-                    }
-                }
-                for (r, mine) in range_outliers.iter_mut().enumerate() {
-                    if !mine.is_empty() {
-                        has_range_outliers.store(true, Ordering::Release);
-                        shared_outliers[r].lock().append(mine);
-                    }
-                }
+        match (&mut local, &self.shared.mode_state) {
+            (LocalRanges::PartitionedU32(local), DenseModeState::PartitionedU32(shared)) => {
+                hand_over_ranges(local, shared)
             }
-            (
-                LocalSplit::PartitionedU64 {
-                    runs,
-                    range_outliers,
-                },
-                DenseModeState::PartitionedU64 {
-                    range_runs,
-                    range_outliers: shared_outliers,
-                    has_range_outliers,
-                },
-            ) => {
-                for (r, mine) in runs.iter_mut().enumerate() {
-                    if !mine.is_empty() {
-                        range_runs[r].lock().append(mine);
-                    }
-                }
-                for (r, mine) in range_outliers.iter_mut().enumerate() {
-                    if !mine.is_empty() {
-                        has_range_outliers.store(true, Ordering::Release);
-                        shared_outliers[r].lock().append(mine);
-                    }
-                }
+            (LocalRanges::PartitionedU64(local), DenseModeState::PartitionedU64(shared)) => {
+                hand_over_ranges(local, shared)
             }
             _ => {}
         }
 
-        if !self.local_out_of_range.is_empty() {
-            self.shared.has_out_of_range.store(true, Ordering::Release);
-            let mut global = self.shared.out_of_range_outliers.lock();
-            for (k, g) in self.local_out_of_range.drain() {
-                let entry = global.entry(k).or_default();
-                if g.seen_non_null {
-                    entry.add(Some(g.sum), &self.shared.plan.sum_return_type)?;
-                }
+        if !out_of_range.0.is_empty() {
+            let sum_ty = &self.shared.plan.sum_return_type;
+            let mut shared = self.shared.out_of_range.lock();
+            for (key, group) in out_of_range.0 {
+                shared.add(key, group.seen_non_null.then_some(group.sum), sum_ty)?;
             }
         }
 
@@ -1563,6 +1617,33 @@ impl EmitBatchBuilder {
                 sv.push(false);
                 self.sums.push(0);
             }
+        }
+    }
+
+    /// Pushes the non-zero `sums` of the consecutive keys from `first_key` that pass `having`.
+    fn push_dense<W: PackedWord>(
+        &mut self,
+        first_key: i128,
+        sums: impl Iterator<Item = W>,
+        having: &HavingBound,
+    ) {
+        let Some((lo, hi)) = W::having_range(having) else {
+            return;
+        };
+        for (i, sum) in sums.enumerate() {
+            if sum.in_range(lo, hi) {
+                self.push_non_null(first_key + i as i128, sum.into() as i128);
+            }
+        }
+    }
+
+    fn push_group(&mut self, key: Option<i128>, group: ExactGroup, having: &HavingBound) {
+        if group.seen_non_null {
+            if having.matches_i128(group.sum) {
+                self.push_opt(key, Some(group.sum));
+            }
+        } else if having.is_unbounded() {
+            self.push_opt(key, None);
         }
     }
 
@@ -1687,287 +1768,25 @@ impl DenseSumEmit {
         })
     }
 
-    fn emit_small_range_chunk(&mut self, chunk_idx: usize) -> Result<()> {
-        let DenseModeState::SmallRange {
-            totals,
-            carries,
-            in_range_outliers,
-            has_carries_or_outliers,
-        } = &self.shared.mode_state
-        else {
-            unreachable!()
-        };
-        let from = chunk_idx * FINISH_SLOTS;
-        let to = (from + FINISH_SLOTS).min(self.shared.plan.slots);
-        let key_min = self.shared.plan.key_min;
-        let having = self.shared.plan.having;
-        let sum_ty = &self.shared.plan.sum_return_type;
-
-        if !has_carries_or_outliers.load(Ordering::Acquire) {
-            if let Some((lo_u32, hi_u32)) = having.u32_range() {
-                let span = hi_u32 - lo_u32;
-                let base = key_min + from as i128;
-                for (i, slot) in totals[from..to].iter().enumerate() {
-                    let sum = slot.load(Ordering::Relaxed);
-                    if sum.wrapping_sub(lo_u32) <= span {
-                        self.batch.push_non_null(base + i as i128, sum as i128);
-                    }
-                }
+    fn emit_work_unit(&mut self, idx: usize) -> Result<()> {
+        let plan = &self.shared.plan;
+        let batch = &mut self.batch;
+        match &self.shared.mode_state {
+            DenseModeState::SmallRange(state) => state.emit_chunk(idx, plan, batch),
+            DenseModeState::PartitionedU32(ranges) => {
+                emit_range(ranges, idx, plan, &mut self.sums_u32, batch)
             }
-            return Ok(());
-        }
-
-        let carries_guard = carries.lock();
-        let outliers_guard = in_range_outliers.lock();
-        for (i, slot) in totals[from..to].iter().enumerate() {
-            let off = from + i;
-            let base_sum = slot.load(Ordering::Relaxed) as u64;
-            let wrap_count = carries_guard.get(&off).copied().unwrap_or(0);
-            let outlier = outliers_guard.get(&off).copied();
-            if base_sum == 0 && wrap_count == 0 && outlier.is_none() {
-                continue;
-            }
-            let key = key_min + off as i128;
-            let mut total = (base_sum as i128) + ((wrap_count as i128) << 32);
-            let mut seen_non_null = base_sum > 0 || wrap_count > 0;
-            if let Some(o) = outlier
-                && o.seen_non_null
-            {
-                total = checked_sum_add(total, o.sum, sum_ty)?;
-                seen_non_null = true;
-            }
-            if seen_non_null {
-                check_final_sum_bounds(total, sum_ty)?;
-                if having.matches_i128(total) {
-                    self.batch.push_non_null(key, total);
-                }
-            } else if having.is_unbounded() {
-                self.batch.push_opt(Some(key), None);
+            DenseModeState::PartitionedU64(ranges) => {
+                emit_range(ranges, idx, plan, &mut self.sums_u64, batch)
             }
         }
-        Ok(())
     }
 
-    fn emit_partitioned_u32_range(&mut self, range_idx: usize) -> Result<()> {
-        let DenseModeState::PartitionedU32 {
-            range_runs,
-            range_outliers,
-            has_range_outliers,
-        } = &self.shared.mode_state
-        else {
-            unreachable!()
-        };
-        let from = range_idx << RANGE_BITS;
-        let range_len = (self.shared.plan.slots - from).min(RANGE_SLOTS);
-        let runs = std::mem::take(&mut *range_runs[range_idx].lock());
-        let outliers = if has_range_outliers.load(Ordering::Acquire) {
-            std::mem::take(&mut *range_outliers[range_idx].lock())
-        } else {
-            Vec::new()
-        };
-        if runs.is_empty() && outliers.is_empty() {
-            return Ok(());
+    fn emit_out_of_range(&mut self) {
+        let groups = std::mem::take(&mut *self.shared.out_of_range.lock());
+        for (key, group) in groups.0 {
+            self.batch.push_group(key, group, &self.shared.plan.having);
         }
-
-        if self.sums_u32.len() < range_len {
-            self.sums_u32.resize(range_len, 0);
-        }
-        let sums = &mut self.sums_u32[..range_len];
-        sums.fill(0);
-
-        let mut carry = 0u64;
-        for run in &runs {
-            for &packed in run {
-                let at = (packed as usize) & RANGE_MASK;
-                let next = sums[at] as u64 + (packed >> RANGE_BITS) as u64;
-                carry |= next >> 32;
-                sums[at] = next as u32;
-            }
-        }
-
-        let having = self.shared.plan.having;
-        let base = self.shared.plan.key_min + from as i128;
-
-        if carry == 0 && outliers.is_empty() {
-            drop(runs);
-            if let Some((lo_u32, hi_u32)) = having.u32_range() {
-                let span = hi_u32 - lo_u32;
-                for (i, &sum) in sums.iter().enumerate() {
-                    if sum.wrapping_sub(lo_u32) <= span {
-                        self.batch.push_non_null(base + i as i128, sum as i128);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        // Exact i128 re-reduction for this range when a 32-bit carry or outlier occurred.
-        let sum_ty = &self.shared.plan.sum_return_type;
-        let mut exact = vec![(0i128, false, false); range_len];
-        for run in runs {
-            for packed in run {
-                let at = (packed as usize) & RANGE_MASK;
-                let val = (packed >> RANGE_BITS) as i128;
-                let slot = &mut exact[at];
-                slot.0 = checked_sum_add(slot.0, val, sum_ty)?;
-                slot.1 = true;
-                slot.2 = true;
-            }
-        }
-        for (at, val_opt) in outliers {
-            let slot = &mut exact[at as usize];
-            slot.1 = true;
-            if let Some(val) = val_opt {
-                slot.0 = checked_sum_add(slot.0, val, sum_ty)?;
-                slot.2 = true;
-            }
-        }
-        for (i, (sum, seen_key, seen_non_null)) in exact.into_iter().enumerate() {
-            if !seen_key {
-                continue;
-            }
-            if seen_non_null {
-                check_final_sum_bounds(sum, sum_ty)?;
-                if having.matches_i128(sum) {
-                    self.batch.push_non_null(base + i as i128, sum);
-                }
-            } else if having.is_unbounded() {
-                self.batch.push_opt(Some(base + i as i128), None);
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_partitioned_u64_range(&mut self, range_idx: usize) -> Result<()> {
-        let DenseModeState::PartitionedU64 {
-            range_runs,
-            range_outliers,
-            has_range_outliers,
-        } = &self.shared.mode_state
-        else {
-            unreachable!()
-        };
-        let from = range_idx << RANGE_BITS;
-        let range_len = (self.shared.plan.slots - from).min(RANGE_SLOTS);
-        let runs = std::mem::take(&mut *range_runs[range_idx].lock());
-        let outliers = if has_range_outliers.load(Ordering::Acquire) {
-            std::mem::take(&mut *range_outliers[range_idx].lock())
-        } else {
-            Vec::new()
-        };
-        if runs.is_empty() && outliers.is_empty() {
-            return Ok(());
-        }
-
-        if self.sums_u64.len() < range_len {
-            self.sums_u64.resize(range_len, 0);
-        }
-        let sums = &mut self.sums_u64[..range_len];
-        sums.fill(0);
-
-        let mut overflow = false;
-        for run in &runs {
-            for &packed in run {
-                let at = (packed as usize) & RANGE_MASK;
-                let (next, wrapped) = sums[at].overflowing_add(packed >> RANGE_BITS);
-                overflow |= wrapped;
-                sums[at] = next;
-            }
-        }
-
-        let having = self.shared.plan.having;
-        let base = self.shared.plan.key_min + from as i128;
-        let sum_ty = &self.shared.plan.sum_return_type;
-        let is_decimal64 = matches!(
-            sum_ty.remove_nullable(),
-            DataType::Decimal(size) if size.can_carried_by_64()
-        );
-        let is_signed_i64 = matches!(
-            sum_ty.remove_nullable(),
-            DataType::Number(NumberDataType::Int64)
-        );
-        if is_signed_i64 && !overflow {
-            overflow = sums.iter().any(|&s| s > i64::MAX as u64);
-        }
-
-        if !overflow && outliers.is_empty() {
-            drop(runs);
-            if is_decimal64 {
-                for &sum in sums.iter() {
-                    if sum > i64::DECIMAL_MAX as u64 {
-                        return Err(ErrorCode::Overflow(format!(
-                            "Decimal overflow: {} not in [{}, {}]",
-                            sum,
-                            i64::DECIMAL_MIN,
-                            i64::DECIMAL_MAX,
-                        )));
-                    }
-                }
-            }
-            if let Some((lo_u64, hi_u64)) = having.u64_range() {
-                let span = hi_u64 - lo_u64;
-                for (i, &sum) in sums.iter().enumerate() {
-                    if sum.wrapping_sub(lo_u64) <= span {
-                        self.batch.push_non_null(base + i as i128, sum as i128);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        let mut exact = vec![(0i128, false, false); range_len];
-        for run in runs {
-            for packed in run {
-                let at = (packed as usize) & RANGE_MASK;
-                let val = (packed >> RANGE_BITS) as i128;
-                let slot = &mut exact[at];
-                slot.0 = checked_sum_add(slot.0, val, sum_ty)?;
-                slot.1 = true;
-                slot.2 = true;
-            }
-        }
-        for (at, val_opt) in outliers {
-            let slot = &mut exact[at as usize];
-            slot.1 = true;
-            if let Some(val) = val_opt {
-                slot.0 = checked_sum_add(slot.0, val, sum_ty)?;
-                slot.2 = true;
-            }
-        }
-        for (i, (sum, seen_key, seen_non_null)) in exact.into_iter().enumerate() {
-            if !seen_key {
-                continue;
-            }
-            if seen_non_null {
-                check_final_sum_bounds(sum, sum_ty)?;
-                if having.matches_i128(sum) {
-                    self.batch.push_non_null(base + i as i128, sum);
-                }
-            } else if having.is_unbounded() {
-                self.batch.push_opt(Some(base + i as i128), None);
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_out_of_range_outliers(&mut self) -> Result<()> {
-        if !self.shared.has_out_of_range.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let outliers = std::mem::take(&mut *self.shared.out_of_range_outliers.lock());
-        let having = self.shared.plan.having;
-        let sum_ty = &self.shared.plan.sum_return_type;
-        for (key, group) in outliers {
-            if group.seen_non_null {
-                check_final_sum_bounds(group.sum, sum_ty)?;
-                if having.matches_i128(group.sum) {
-                    self.batch.push_opt(key, Some(group.sum));
-                }
-            } else if having.is_unbounded() {
-                self.batch.push_opt(key, None);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -2031,13 +1850,9 @@ impl Processor for DenseSumEmit {
                 break;
             }
             if idx == total {
-                self.emit_out_of_range_outliers()?;
+                self.emit_out_of_range();
             } else {
-                match self.shared.plan.mode {
-                    DenseSumMode::SmallRange => self.emit_small_range_chunk(idx)?,
-                    DenseSumMode::PartitionedU32 => self.emit_partitioned_u32_range(idx)?,
-                    DenseSumMode::PartitionedU64 => self.emit_partitioned_u64_range(idx)?,
-                }
+                self.emit_work_unit(idx)?;
             }
             self.batch.flush_ready(&mut self.output_blocks)?;
         }
@@ -2056,6 +1871,7 @@ mod tests {
     use databend_common_expression::ScalarRef;
     use databend_common_expression::types::DictColumn;
     use databend_common_expression::types::NarrowBuffer;
+    use databend_common_meta_app::tenant::Tenant;
     use databend_common_pipeline::sources::BlocksSource;
 
     use super::*;
@@ -2312,6 +2128,7 @@ mod tests {
             key_max: 1_000_000,
             arg_min: 100,
             arg_max: 5000,
+            max_rows: 4_000_000,
             estimated_rows: 4_000_000,
             estimated_groups: Some(1_000_000),
             having: HavingBound::unbounded(),
@@ -2336,6 +2153,7 @@ mod tests {
             key_max: 600_000_000,
             arg_min: 100,
             arg_max: 5000,
+            max_rows: 600_037_902,
             estimated_rows: 600_037_902,
             estimated_groups: Some(150_000_000),
             having: HavingBound {
@@ -2401,6 +2219,7 @@ mod tests {
         let few_groups_hint = DenseSumHint {
             key_min: 1,
             key_max: 20_000_000,
+            max_rows: 40_000_000,
             estimated_rows: 40_000_000,
             estimated_groups: Some(1000),
             ..small_hint
@@ -2471,6 +2290,153 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn plan_partitioned(
+        width: u64,
+        max_rows: u64,
+        estimated_rows: u64,
+        budget: usize,
+        threads: usize,
+    ) -> Option<DenseSumMode> {
+        let hint = DenseSumHint {
+            key_min: 1,
+            key_max: width as i128,
+            arg_min: 100,
+            arg_max: 5000,
+            max_rows,
+            estimated_rows,
+            estimated_groups: None,
+            having: HavingBound::unbounded(),
+        };
+        DenseSumPlan::try_create(
+            0,
+            1,
+            &DataType::Number(NumberDataType::Int64),
+            &DataType::Decimal(DecimalSize::new_unchecked(15, 2)),
+            DataType::Decimal(DecimalSize::new_unchecked(18, 2)).wrap_nullable(),
+            &hint,
+            budget,
+            threads,
+            65536,
+        )
+        .map(|plan| plan.mode)
+    }
+
+    #[test]
+    fn test_partitioned_admission_bounds_buffered_rows() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        let u32_mode = Some(DenseSumMode::PartitionedU32);
+
+        // TPC-H Q18 at SF100: 1 row per slot over the sparse keys, 4 if they were dense.
+        let rows = 600_037_902;
+        assert_eq!(
+            plan_partitioned(600_000_000, rows, rows, 4 * GIB, 32),
+            u32_mode
+        );
+        assert_eq!(
+            plan_partitioned(150_000_000, rows, rows, 4 * GIB, 32),
+            u32_mode
+        );
+
+        // Many rows per slot stay on hash aggregation however large the budget is.
+        let width = 50_000_000;
+        assert_eq!(
+            plan_partitioned(width, width * 16, width * 16, usize::MAX, 32),
+            u32_mode
+        );
+        for rows in [width * 16 + 1, width * 100] {
+            assert_eq!(plan_partitioned(width, rows, rows, usize::MAX, 32), None);
+        }
+
+        // A low filter estimate does not lower the rows the budget must hold.
+        assert_eq!(
+            plan_partitioned(width, width * 10, width, 2 * GIB, 32),
+            None
+        );
+        assert_eq!(plan_partitioned(width, width, width, 2 * GIB, 32), u32_mode);
+
+        // The partially filled runs of each thread count: 3815 ranges of 4 KiB per thread.
+        let (width, rows) = (1_000_000_000, 500_000_000);
+        assert_eq!(plan_partitioned(width, rows, rows, 3 * GIB, 32), u32_mode);
+        assert_eq!(plan_partitioned(width, rows, rows, 3 * GIB, 256), None);
+    }
+
+    #[test]
+    fn test_memory_budget_is_always_finite() -> Result<()> {
+        let settings = Settings::create(Tenant::new_literal("dense_sum"));
+        let budget = |max_memory: u64, spill_ratio: u64, max_query_memory: u64| {
+            for (name, value) in [
+                ("max_memory_usage", max_memory),
+                ("aggregate_spilling_memory_ratio", spill_ratio),
+                ("max_query_memory_usage", max_query_memory),
+            ] {
+                settings.set_setting(name.to_string(), value.to_string())?;
+            }
+            dense_sum_memory_budget(&settings)
+        };
+
+        assert_eq!(budget(1000, 60, 0)?, 300);
+        assert_eq!(budget(1000, 0, 0)?, 500);
+        assert_eq!(budget(1000, 0, 400)?, 200);
+        assert_eq!(budget(0, 0, 400)?, 200);
+        assert_eq!(budget(0, 60, 0)?, DEFAULT_MEMORY_BUDGET);
+        assert_eq!(budget(0, 0, 0)?, DEFAULT_MEMORY_BUDGET);
+        Ok(())
+    }
+
+    #[test]
+    fn test_small_range_wraps_integer_sums_before_having() -> Result<()> {
+        for (sum_type, wraps, having, wrapped_sum) in [
+            (
+                NumberDataType::Int64,
+                1u64 << 31,
+                HavingBound {
+                    min_inclusive: i128::MIN,
+                    max_inclusive: -1,
+                },
+                i64::MIN as i128 + 5,
+            ),
+            (
+                NumberDataType::UInt64,
+                1u64 << 32,
+                HavingBound {
+                    min_inclusive: i128::MIN,
+                    max_inclusive: 5,
+                },
+                5,
+            ),
+        ] {
+            let plan = DenseSumPlan {
+                key_index: 0,
+                arg_index: 1,
+                key_type: DenseKeyType::Int64,
+                key_nullable: false,
+                arg_type: DenseArgType::Int64,
+                sum_return_type: DataType::Number(sum_type).wrap_nullable(),
+                key_min: 0,
+                slots: 100,
+                arg_max: u32::MAX as i128,
+                having,
+                mode: DenseSumMode::SmallRange,
+                max_threads: 1,
+                max_block_rows: 128,
+            };
+            let state = SmallRangeState::new(plan.slots);
+            state.totals[7].store(5, Ordering::Relaxed);
+            state.totals[8].store(6, Ordering::Relaxed);
+            state.exceptions.lock().entry(7).or_default().wraps = wraps;
+
+            let mut batch = EmitBatchBuilder::new(&plan);
+            state.emit_chunk(0, &plan, &mut batch)?;
+            let mut out = VecDeque::new();
+            batch.flush_all(&mut out)?;
+            assert_eq!(
+                collect_results(out.make_contiguous()),
+                BTreeMap::from([(Some(7), Some(wrapped_sum))])
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
