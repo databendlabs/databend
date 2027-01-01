@@ -370,6 +370,27 @@ SELECT id, doc['item']['title']::STRING FROM t_v3_shred_bloom ORDER BY id DESC L
 60 Laptop C
 40 Test Phone
 
+# ASOF JOIN on pushed-down Variant virtual columns (both typed `::STRING` and untyped `TRY_CAST`
+# over heterogeneous JSON values) keeps equality keys in the ASOF window partition.
+query II
+SELECT a.id, b.id
+FROM t_v3_shred_bloom a
+ASOF JOIN t_v3_shred_bloom b
+  ON a.doc['item']['site']::STRING = b.doc['item']['site']::STRING
+ AND a.id + 25 >= b.id
+WHERE a.id = 25;
+----
+25 25
+
+query I
+SELECT b.id
+FROM (SELECT 1003::BIGINT AS sid, 50::BIGINT AS ts) a
+ASOF JOIN t_v3_shred_bloom b
+  ON a.sid = b.doc['item']['seller_id']
+ AND a.ts >= b.id;
+----
+25
+
 query I
 UPDATE t_v3_shred_bloom AS t SET price = s.new_price FROM t_v3_upd_src AS s WHERE t.id = s.id;
 ----

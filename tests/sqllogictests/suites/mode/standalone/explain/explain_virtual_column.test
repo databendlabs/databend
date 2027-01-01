@@ -425,10 +425,10 @@ explain select t2.a, t2.v['b'] from t2 left outer join t1 on t2.v['b']['c'] = t1
 HashJoin
 ├── output columns: [t2.a (#0), t2.v['b'] (#5)]
 ├── join type: LEFT OUTER
-├── build keys: []
-├── probe keys: []
-├── keys is null equal: []
-├── filters: [TRY_CAST(t2.v['b']['c'] (#4) AS Int32 NULL) = t1.a (#2)]
+├── build keys: [t1.a (#2)]
+├── probe keys: [TRY_CAST(t2.v['b']['c'] (#4) AS Int32 NULL)]
+├── keys is null equal: [false]
+├── filters: []
 ├── estimated rows: 1.00
 ├── TableScan(Build)
 │   ├── table: default.test_virtual_db.t1
@@ -460,10 +460,12 @@ explain select t2.a, t2.v['b']['c'] from t2 left outer join t1 on t2.v['b']['c']
 HashJoin
 ├── output columns: [t2.a (#0), t2.v['b']['c'] (#4)]
 ├── join type: RIGHT OUTER
-├── build keys: []
-├── probe keys: []
-├── keys is null equal: []
-├── filters: [TRY_CAST(t2.v['b']['c'] (#4) AS Int32 NULL) = t1.a (#2)]
+├── build keys: [TRY_CAST(t2.v['b']['c'] (#4) AS Int32 NULL)]
+├── probe keys: [t1.a (#2)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:TRY_CAST(t2.v['b']['c'] (#4) AS Int32 NULL), probe targets:[t1.a (#2)@scan1], filter type:bloom,inlist,min_max
 ├── estimated rows: 0.20
 ├── Filter(Build)
 │   ├── output columns: [t2.a (#0), t2.v['b']['c'] (#4)]
@@ -491,6 +493,7 @@ HashJoin
     ├── partitions scanned: 1
     ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
     ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
     └── estimated rows: 1.00
 
 query T
@@ -587,7 +590,7 @@ AggregateFinal
         ├── output columns: [t2.v['b']['c'] (#4), t1.a (#2)]
         ├── join type: INNER
         ├── build keys: [t1.a (#2)]
-        ├── probe keys: [CAST(t2.v['b']['c'] (#4) AS Int32 NULL)]
+        ├── probe keys: [TRY_CAST(t2.v['b']['c'] (#4) AS Int32 NULL)]
         ├── keys is null equal: [false]
         ├── filters: []
         ├── estimated rows: 1.00
@@ -915,13 +918,13 @@ CommitSink
     └── HashJoin
         ├── output columns: [target._row_id (#7), reference_time (#3)]
         ├── join type: INNER
-        ├── build keys: [CAST(source.record_id (#1) AS String NULL), CAST(source.category_id (#2) AS String NULL)]
+        ├── build keys: [TRY_CAST(source.record_id (#1) AS String NULL), TRY_CAST(source.category_id (#2) AS String NULL)]
         ├── probe keys: [target.record_id (#4), target.category_id (#5)]
         ├── keys is null equal: [false, false]
         ├── filters: []
         ├── build join filters:
-        │   ├── filter id:0, build key:CAST(source.record_id (#1) AS String NULL), probe targets:[target.record_id (#4)@scan1], filter type:bloom,inlist,min_max
-        │   └── filter id:1, build key:CAST(source.category_id (#2) AS String NULL), probe targets:[target.category_id (#5)@scan1], filter type:bloom,inlist,min_max
+        │   ├── filter id:0, build key:TRY_CAST(source.record_id (#1) AS String NULL), probe targets:[target.record_id (#4)@scan1], filter type:bloom,inlist,min_max
+        │   └── filter id:1, build key:TRY_CAST(source.category_id (#2) AS String NULL), probe targets:[target.category_id (#5)@scan1], filter type:bloom,inlist,min_max
         ├── estimated rows: 1.00
         ├── EvalScalar(Build)
         │   ├── output columns: [data_staging.data_object['unique_key'] (#1), data_staging.data_object['metadata']['category_id'] (#2), reference_time (#3)]

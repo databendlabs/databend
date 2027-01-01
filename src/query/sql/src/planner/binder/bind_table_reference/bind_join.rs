@@ -25,6 +25,7 @@ use databend_common_ast::ast::split_equivalent_predicate_expr;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::auto_cast_rules::is_auto_try_cast;
 
 use crate::BindContext;
 use crate::ColumnBinding;
@@ -46,12 +47,14 @@ use crate::planner::binder::Binder;
 use crate::planner::binder::scalar::ScalarBinder;
 use crate::planner::semantic::NameResolutionContext;
 use crate::plans::BoundColumnRef;
+use crate::plans::CastExpr;
 use crate::plans::EvalScalar;
 use crate::plans::Filter;
 use crate::plans::FunctionCall;
 use crate::plans::HashJoinBuildCacheInfo;
 use crate::plans::Join;
 use crate::plans::JoinEquiCondition;
+use crate::plans::JoinKeyType;
 use crate::plans::JoinType;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
@@ -978,6 +981,7 @@ impl<'a> JoinConditionResolver<'a> {
                 (left_scalar, right_scalar)
             };
             self.add_equi_conditions(
+                &join_context,
                 left_scalar,
                 right_scalar,
                 left_join_conditions,
@@ -1089,6 +1093,7 @@ impl<'a> JoinConditionResolver<'a> {
                 )?));
             } else {
                 self.add_equi_conditions(
+                    self.join_context,
                     left_scalar,
                     right_scalar,
                     left_join_conditions,
@@ -1101,6 +1106,7 @@ impl<'a> JoinConditionResolver<'a> {
 
     fn add_equi_conditions(
         &self,
+        join_context: &BindContext,
         left: ScalarExpr,
         right: ScalarExpr,
         left_join_conditions: &mut Vec<ScalarExpr>,
@@ -1108,17 +1114,19 @@ impl<'a> JoinConditionResolver<'a> {
     ) -> Result<bool> {
         let left_used_columns = left.used_columns();
         let right_used_columns = right.used_columns();
-        let (left_columns, right_columns) = self.left_right_columns()?;
+        let (left_columns, right_columns) = self.left_right_columns(join_context)?;
         if !left_used_columns.is_empty() && !right_used_columns.is_empty() {
             if left_used_columns.is_subset(&left_columns)
                 && right_used_columns.is_subset(&right_columns)
             {
+                let (left, right) = coerce_auto_try_cast_equi_operands(left, right);
                 left_join_conditions.push(left);
                 right_join_conditions.push(right);
                 return Ok(true);
             } else if left_used_columns.is_subset(&right_columns)
                 && right_used_columns.is_subset(&left_columns)
             {
+                let (right, left) = coerce_auto_try_cast_equi_operands(right, left);
                 left_join_conditions.push(right);
                 right_join_conditions.push(left);
                 return Ok(true);
@@ -1150,7 +1158,7 @@ impl<'a> JoinConditionResolver<'a> {
             scalar_binder.bind(predicate)?.0
         };
         let predicate_used_columns = predicate.used_columns();
-        let (left_columns, right_columns) = self.left_right_columns()?;
+        let (left_columns, right_columns) = self.left_right_columns(&join_context)?;
         let matched = match self.join_op {
             JoinOperator::LeftOuter => predicate_used_columns.is_subset(&right_columns),
             JoinOperator::RightOuter => predicate_used_columns.is_subset(&left_columns),
@@ -1168,21 +1176,44 @@ impl<'a> JoinConditionResolver<'a> {
         Ok(false)
     }
 
-    fn left_right_columns(&self) -> Result<(ColumnSet, ColumnSet)> {
-        let left_columns: ColumnSet =
+    fn left_right_columns(&self, join_context: &BindContext) -> Result<(ColumnSet, ColumnSet)> {
+        let mut left_tables = HashSet::new();
+        let mut left_columns: ColumnSet =
             self.left_column_bindings
                 .iter()
                 .fold(ColumnSet::new(), |mut acc, v| {
                     acc.insert(v.index);
+                    if let Some(t) = v.table_index {
+                        left_tables.insert(t);
+                    }
                     acc
                 });
-        let right_columns: ColumnSet =
+        let mut right_tables = HashSet::new();
+        let mut right_columns: ColumnSet =
             self.right_column_bindings
                 .iter()
                 .fold(ColumnSet::new(), |mut acc, v| {
                     acc.insert(v.index);
+                    if let Some(t) = v.table_index {
+                        right_tables.insert(t);
+                    }
                     acc
                 });
+        for ((table_index, _), &column_index) in &join_context.bound_internal_columns {
+            if left_tables.contains(table_index) && !right_tables.contains(table_index) {
+                left_columns.insert(column_index);
+            } else if right_tables.contains(table_index) && !left_tables.contains(table_index) {
+                right_columns.insert(column_index);
+            }
+        }
+        for (virtual_name, &(_, column_index)) in &join_context.bound_virtual_columns {
+            let table_index = &virtual_name.table_index;
+            if left_tables.contains(table_index) && !right_tables.contains(table_index) {
+                left_columns.insert(column_index);
+            } else if right_tables.contains(table_index) && !left_tables.contains(table_index) {
+                right_columns.insert(column_index);
+            }
+        }
         Ok((left_columns, right_columns))
     }
 
@@ -1246,6 +1277,29 @@ impl RightColumnReplacements {
             }
         }
     }
+}
+
+fn coerce_auto_try_cast_equi_operands(
+    left: ScalarExpr,
+    right: ScalarExpr,
+) -> (ScalarExpr, ScalarExpr) {
+    let Some(key_type) = JoinKeyType::equality(&left.data_type(), &right.data_type()) else {
+        return (left, right);
+    };
+    let compare_type = key_type.compare_type();
+    let coerce = |expr: ScalarExpr| {
+        if is_auto_try_cast(&expr.data_type(), compare_type) {
+            ScalarExpr::CastExpr(CastExpr {
+                span: expr.span(),
+                is_try: true,
+                argument: Box::new(expr),
+                target_type: Box::new(compare_type.clone()),
+            })
+        } else {
+            expr
+        }
+    };
+    (coerce(left), coerce(right))
 }
 
 fn collect_context_tables(ctx: &BindContext, out: &mut HashSet<crate::IndexType>) {

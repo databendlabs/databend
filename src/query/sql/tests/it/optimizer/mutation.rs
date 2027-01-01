@@ -1089,9 +1089,50 @@ async fn test_iceberg_lazy_materialization_and_variant_virtual_column_pushdown()
     )
     .await?;
 
-    // 2. Top-N SELECT and partial UPDATE ... FROM enable `RowFetch` lazy materialization.
+    // 2. ASOF JOIN over pushed-down Variant virtual columns retains equality keys in
+    //    `Join::equi_conditions` and `Window::partition_by`, and preserves `TRY_CAST`
+    //    on untyped `Variant = <typed>` equality keys.
     use databend_common_sql::optimizer::ir::PExpr;
     use databend_common_sql::plans::PhysicalRelOperator;
+    use databend_common_sql::plans::ScalarExpr;
+
+    fn has_partitioned_window(node: &PExpr) -> bool {
+        matches!(node.plan(), PhysicalRelOperator::Window(w) if !w.partition_by.is_empty())
+            || node.children().any(has_partitioned_window)
+    }
+    fn has_try_cast_equi_join(node: &PExpr) -> bool {
+        matches!(
+            node.plan(),
+            PhysicalRelOperator::Join(j)
+                if j.equi_conditions.iter().any(|c| {
+                    matches!(&c.left, ScalarExpr::CastExpr(cast) if cast.is_try)
+                        || matches!(&c.right, ScalarExpr::CastExpr(cast) if cast.is_try)
+                })
+        ) || node.children().any(has_try_cast_equi_join)
+    }
+    let (asof_typed, asof_typed_fmt) = optimize_sql(
+        "SELECT a.k, b.k FROM target a ASOF JOIN source b ON a.doc['item']['id']::STRING = b.doc['item']['id']::STRING AND a.k >= b.k",
+    )
+    .await?;
+    if let Plan::Query { s_expr, .. } = &asof_typed {
+        assert!(
+            has_partitioned_window(s_expr.planned()?.expr()),
+            "{asof_typed_fmt}"
+        );
+    }
+    let (asof_untyped, asof_untyped_fmt) = optimize_sql(
+        "SELECT a.k, b.k FROM target a ASOF JOIN source b ON a.doc['item']['id'] = b.k AND a.k >= b.k",
+    )
+    .await?;
+    if let Plan::Query { s_expr, .. } = &asof_untyped {
+        let root = s_expr.planned()?.expr();
+        assert!(
+            has_partitioned_window(root) && has_try_cast_equi_join(root),
+            "{asof_untyped_fmt}"
+        );
+    }
+
+    // 3. Top-N SELECT and partial UPDATE ... FROM enable `RowFetch` lazy materialization.
 
     let (topn_plan, topn_fmt) =
         optimize_sql("SELECT k, doc FROM target ORDER BY k ASC LIMIT 20").await?;

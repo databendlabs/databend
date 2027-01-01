@@ -132,13 +132,13 @@ impl Interpreter for SetOptionsInterpreter {
             let table = catalog
                 .get_table(&self.ctx.get_tenant(), database, table_name)
                 .await?;
-            check_table_options_target(
-                table.as_ref(),
-                &self.plan.target,
-                self.plan.set_options.keys(),
-            )?;
             match StorageTable::from_table(table.as_ref()) {
                 StorageTable::Iceberg(iceberg_table) => {
+                    check_table_options_target(
+                        table.as_ref(),
+                        &self.plan.target,
+                        self.plan.set_options.keys(),
+                    )?;
                     iceberg_table
                         .set_table_properties(&self.plan.set_options)
                         .await?;
@@ -253,6 +253,11 @@ impl Interpreter for SetOptionsInterpreter {
                 FUSE_OPT_KEY_AUTO_COMPACTION_IMPERFECT_BLOCKS_THRESHOLD,
             )?;
 
+            check_table_options_target(
+                table.as_ref(),
+                &self.plan.target,
+                self.plan.set_options.keys(),
+            )?;
             is_valid_s3_storage_class(
                 &self.plan.set_options,
                 table.get_table_info().meta.storage_params.as_ref(),
