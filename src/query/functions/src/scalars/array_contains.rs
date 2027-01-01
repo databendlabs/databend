@@ -23,7 +23,6 @@ use databend_common_expression::EvalContext;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
-use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
@@ -35,6 +34,7 @@ use databend_common_expression::Value;
 use databend_common_expression::auto_cast_rules::is_variant_auto_cast_target;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::type_check::can_auto_cast_to;
 use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::boolean::BooleanDomain;
 use databend_common_expression::types::nullable::NullableDomain;
@@ -84,8 +84,10 @@ fn create_array_contains(
     let right_ty = unwrap_agg_state(right_ty);
     let left_outer_nullable = left_ty.is_nullable();
 
-    match left_ty.remove_nullable() {
-        DataType::EmptyArray => {
+    match (left_ty.remove_nullable(), right_ty) {
+        // With two untyped NULLs there is no element type to infer. The nullable
+        // wrapper returns NULL before evaluating the empty-array kernel.
+        (DataType::Null, DataType::Null) | (DataType::EmptyArray, _) => {
             let has_nullable = left_outer_nullable || right_ty.is_nullable_or_null();
             let right_base = if *right_ty == DataType::Null {
                 DataType::Boolean
@@ -105,144 +107,80 @@ fn create_array_contains(
                 has_nullable,
             )))
         }
-        DataType::Array(elem_ty) if !elem_ty.is_nullable_or_null() => {
-            let (target_base, right_requires_nullable) = if *right_ty == DataType::Null {
-                ((*elem_ty).clone(), true)
-            } else {
-                resolve_common_base_type(&elem_ty, right_ty, auto_cast_rules)?
-            };
-            // The former generic overload did not propagate NULL for element types that
-            // are not handled by a typed kernel (for example Binary, Tuple, and nested
-            // Array). Keep that behavior while retaining passthrough nullability for the
-            // original typed overloads.
-            let has_nullable = left_outer_nullable
-                || (supports_passthrough_nullable(&target_base)
-                    && (right_ty.is_nullable() || right_requires_nullable));
-            let typed_kernel = supports_passthrough_nullable(&target_base);
-            let signature = if typed_kernel {
-                FunctionSignature {
-                    name: "contains".to_string(),
-                    args_type: vec![
-                        DataType::Array(Box::new(target_base.clone())),
-                        target_base.clone(),
-                    ],
-                    return_type: DataType::Boolean,
-                }
-            } else {
-                FunctionSignature {
-                    name: "contains".to_string(),
-                    args_type: vec![
-                        maybe_nullable(
-                            DataType::Array(Box::new(target_base.clone())),
-                            left_outer_nullable,
-                        ),
-                        maybe_nullable(
-                            target_base.clone(),
-                            right_ty.is_nullable() || right_requires_nullable,
-                        ),
-                    ],
-                    return_type: DataType::Boolean,
-                }
-            };
-            let function = if typed_kernel {
-                Function::with_passthrough_nullable(
-                    signature,
-                    domain_evaluator(calc_contains_domain),
-                    build_eval(&target_base),
-                    None,
-                    has_nullable,
-                )
-            } else {
-                Function {
-                    signature,
-                    eval: FunctionEval::Scalar {
-                        calc_domain: domain_evaluator(calc_contains_domain),
-                        eval: build_eval(&target_base),
-                        derive_stat: None,
-                    },
-                }
-            };
-            Some(Arc::new(function))
-        }
-        DataType::Array(elem_ty) => {
-            let (target_base, left_elem_sig, right_sig) = if *elem_ty == DataType::Null
-                && *right_ty == DataType::Null
-            {
-                (DataType::Null, DataType::Null, DataType::Null)
-            } else {
-                let (target_base, right_requires_nullable) = if *elem_ty == DataType::Null {
-                    (right_ty.remove_nullable(), false)
-                } else if *right_ty == DataType::Null {
-                    (elem_ty.remove_nullable(), true)
-                } else {
-                    resolve_common_base_type(&elem_ty.remove_nullable(), right_ty, auto_cast_rules)?
-                };
-                let right_is_nullable = right_ty.is_nullable_or_null() || right_requires_nullable;
-                (
-                    target_base.clone(),
-                    target_base.clone().wrap_nullable(),
-                    maybe_nullable(target_base, right_is_nullable),
-                )
-            };
-            let left_sig = maybe_nullable(
-                DataType::Array(Box::new(left_elem_sig)),
-                left_outer_nullable,
-            );
+        (DataType::Array(elem_ty), _) => {
+            let target = comparison_type(
+                elem_ty.remove_nullable_ref(),
+                right_ty.remove_nullable_ref(),
+                auto_cast_rules,
+            )?;
+            let generic = target == DataType::Generic(0);
+            let nullable = right_ty.is_nullable_or_null() || target.is_nullable();
+            let target = target.remove_nullable();
+            let passthrough =
+                !elem_ty.is_nullable_or_null() && supports_passthrough_nullable(&target);
+            let element = maybe_nullable(target.clone(), !generic && elem_ty.is_nullable());
+            let array = DataType::Array(Box::new(element));
+            let args_type = vec![
+                maybe_nullable(array, !passthrough && left_outer_nullable),
+                maybe_nullable(target.clone(), !generic && !passthrough && nullable),
+            ];
             let signature = FunctionSignature {
                 name: "contains".to_string(),
-                args_type: vec![left_sig, right_sig],
+                args_type,
                 return_type: DataType::Boolean,
             };
-            Some(Arc::new(Function {
+            Some(Arc::new(Function::with_passthrough_nullable(
                 signature,
-                eval: FunctionEval::Scalar {
-                    calc_domain: domain_evaluator(calc_contains_domain),
-                    eval: build_eval(&target_base),
-                    derive_stat: None,
-                },
-            }))
+                domain_evaluator(calc_contains_domain),
+                build_eval(&target),
+                None,
+                passthrough && (left_outer_nullable || nullable),
+            )))
         }
         _ => None,
     }
 }
 
-/// Resolves the common non-nullable element type for `(elem_base, right_base)`,
-/// returning `(target_base, right_requires_nullable)`.
-fn resolve_common_base_type(
-    elem_base: &DataType,
-    right_base: &DataType,
-    auto_cast_rules: AutoCastRules<'_>,
-) -> Option<(DataType, bool)> {
-    if elem_base == right_base {
-        return Some((elem_base.clone(), false));
+/// Specialize (Array(T0), T0) to the element type when the needle can bind
+/// directly. Leave coercions that require generic unification to the binder.
+fn comparison_type(
+    elem: &DataType,
+    needle: &DataType,
+    rules: AutoCastRules<'_>,
+) -> Option<DataType> {
+    if !supports_passthrough_nullable(elem) && *elem != DataType::Binary {
+        return Some(DataType::Generic(0));
     }
-    if right_base.remove_nullable() == DataType::Variant {
-        if is_variant_auto_cast_target(elem_base) {
-            return Some((elem_base.clone(), true));
-        }
-        if matches!(elem_base, DataType::Decimal(_)) {
-            return Some((DataType::Number(NumberDataType::Float64), true));
-        }
-        return None;
+    if elem == needle || *needle == DataType::Null {
+        return Some(elem.clone());
     }
-    let target = match (elem_base, right_base.remove_nullable()) {
-        (DataType::Number(NumberDataType::Float32), DataType::Decimal(_))
-        | (DataType::Decimal(_), DataType::Number(NumberDataType::Float32)) => {
-            DataType::Number(NumberDataType::Float64)
-        }
+    match (elem, needle) {
         (DataType::Decimal(left), DataType::Decimal(right)) => {
+            // Do not cap the common precision at 38 when both inputs fit Decimal128.
             let scale = left.scale().max(right.scale());
             let precision = scale + left.leading_digits().max(right.leading_digits());
-            if precision > i128::MAX_PRECISION {
-                DataType::Decimal(DecimalSize::new(precision, scale).ok()?)
+            Some(DataType::Decimal(DecimalSize::new(precision, scale).ok()?))
+        }
+        (DataType::Decimal(_), DataType::Variant) => {
+            Some(DataType::Number(NumberDataType::Float64).wrap_nullable())
+        }
+        (_, DataType::Variant) if is_variant_auto_cast_target(elem) => Some(elem.wrap_nullable()),
+        (DataType::Number(NumberDataType::Float32), DataType::Decimal(_))
+        | (DataType::Decimal(_), DataType::Number(NumberDataType::Float32)) => {
+            Some(DataType::Number(NumberDataType::Float64))
+        }
+        _ if can_auto_cast_to(needle, elem, rules, &[]) => Some(elem.clone()),
+        _ => {
+            let target = common_super_type(elem.clone(), needle.clone(), rules)?;
+            if can_auto_cast_to(needle, &target, rules, &[])
+                && can_auto_cast_to(elem, &target, rules, &[])
+            {
+                Some(target)
             } else {
-                common_super_type(elem_base.clone(), right_base.clone(), auto_cast_rules)?
+                Some(DataType::Generic(0))
             }
         }
-        _ => common_super_type(elem_base.clone(), right_base.clone(), auto_cast_rules)?,
-    };
-    let right_requires_nullable = target.is_nullable();
-    Some((target.remove_nullable().clone(), right_requires_nullable))
+    }
 }
 
 fn supports_passthrough_nullable(ty: &DataType) -> bool {

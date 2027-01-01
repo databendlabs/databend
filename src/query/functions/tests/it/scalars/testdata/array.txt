@@ -464,6 +464,78 @@ output domain  : {TRUE}
 output         : true
 
 
+ast            : contains(NULL, NULL)
+raw expr       : contains(NULL, NULL)
+checked expr   : contains<Array(Nothing) NULL, Boolean NULL>(CAST<NULL>(NULL AS Array(Nothing) NULL), CAST<NULL>(NULL AS Boolean NULL))
+optimized expr : NULL
+output type    : Boolean NULL
+output domain  : {NULL}
+output         : NULL
+
+
+ast            : array_contains(NULL, NULL)
+raw expr       : array_contains(NULL, NULL)
+checked expr   : contains<Array(Nothing) NULL, Boolean NULL>(CAST<NULL>(NULL AS Array(Nothing) NULL), CAST<NULL>(NULL AS Boolean NULL))
+optimized expr : NULL
+output type    : Boolean NULL
+output domain  : {NULL}
+output         : NULL
+
+
+ast            : contains([1.5::FLOAT64], '1.5')
+raw expr       : contains(array(CAST(1.5 AS Float64)), '1.5')
+checked expr   : contains<T0=Float64><Array(T0), T0>(array<T0=Float64><T0>(CAST<Decimal(2, 1)>(1.5_d64(2,1) AS Float64)), CAST<String>("1.5" AS Float64))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : array_contains(['1.5'], 2.5::FLOAT64)
+raw expr       : array_contains(array('1.5'), CAST(2.5 AS Float64))
+checked expr   : contains<T0=Float64><Array(T0), T0>(CAST<Array(String)>(array<T0=String><T0>("1.5") AS Array(Float64)), CAST<Decimal(2, 1)>(2.5_d64(2,1) AS Float64))
+optimized expr : false
+output type    : Boolean
+output domain  : {FALSE}
+output         : false
+
+
+ast            : contains([1.5::FLOAT32], '1.5')
+raw expr       : contains(array(CAST(1.5 AS Float32)), '1.5')
+checked expr   : contains<T0=Float32><Array(T0), T0>(array<T0=Float32><T0>(CAST<Decimal(2, 1)>(1.5_d64(2,1) AS Float32)), CAST<String>("1.5" AS Float32))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : contains([['1.5']], [1.5::FLOAT64])
+raw expr       : contains(array(array('1.5')), array(CAST(1.5 AS Float64)))
+checked expr   : contains<T0=Array(Float64)><Array(T0), T0>(CAST<Array(Array(String))>(array<T0=Array(String)><T0>(array<T0=String><T0>("1.5")) AS Array(Array(Float64))), array<T0=Float64><T0>(CAST<Decimal(2, 1)>(1.5_d64(2,1) AS Float64)))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : contains([parse_json('1')], try_to_int64('1'))
+raw expr       : contains(array(parse_json('1')), try_to_int64('1'))
+checked expr   : contains<T0=Int64 NULL><Array(T0), T0>(CAST<Array(Variant)>(array<T0=Variant><T0>(CAST<String>("1" AS Variant)) AS Array(Int64 NULL)), try_to_int64<String>("1"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : contains([parse_json('1')], try_to_int64('2'))
+raw expr       : contains(array(parse_json('1')), try_to_int64('2'))
+checked expr   : contains<T0=Int64 NULL><Array(T0), T0>(CAST<Array(Variant)>(array<T0=Variant><T0>(CAST<String>("1" AS Variant)) AS Array(Int64 NULL)), try_to_int64<String>("2"))
+optimized expr : false
+output type    : Boolean
+output domain  : {FALSE}
+output         : false
+
+
 ast            : int8_col not in (1, 2, 3, 4, 5, null)
 raw expr       : not(contains(array(1, 2, 3, 4, 5), int8_col::Int8))
 checked expr   : not<Boolean>(contains<Array(Int16), Int16>(CAST<Array(UInt8)>(array<T0=UInt8><T0, T0, T0, T0, T0>(1_u8, 2_u8, 3_u8, 4_u8, 5_u8) AS Array(Int16)), CAST<Int8>(int8_col AS Int16)))
@@ -586,7 +658,7 @@ evaluation (internal):
 
 ast            : contains([(1,'2', 3, false), (1,'2', 4, true), null], (1,'2', 3, false))
 raw expr       : contains(array(tuple(1, '2', 3, false), tuple(1, '2', 4, true), NULL), tuple(1, '2', 3, false))
-checked expr   : contains<Array(Tuple(UInt8, String, UInt8, Boolean) NULL), Tuple(UInt8, String, UInt8, Boolean)>(array<T0=Tuple(UInt8, String, UInt8, Boolean) NULL><T0, T0, T0>(CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 4_u8, true) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<NULL>(NULL AS Tuple(UInt8, String, UInt8, Boolean) NULL)), tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false))
+checked expr   : contains<T0=Tuple(UInt8, String, UInt8, Boolean) NULL><Array(T0), T0>(array<T0=Tuple(UInt8, String, UInt8, Boolean) NULL><T0, T0, T0>(CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 4_u8, true) AS Tuple(UInt8, String, UInt8, Boolean) NULL), CAST<NULL>(NULL AS Tuple(UInt8, String, UInt8, Boolean) NULL)), CAST<Tuple(UInt8, String, UInt8, Boolean)>(tuple<UInt8, String, UInt8, Boolean>(1_u8, "2", 3_u8, false) AS Tuple(UInt8, String, UInt8, Boolean) NULL))
 optimized expr : true
 output type    : Boolean
 output domain  : {TRUE}

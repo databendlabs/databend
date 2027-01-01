@@ -248,6 +248,18 @@ fn test_contains(file: &mut impl Write) {
     run_ast(file, "false in (false, true)", &[]);
     run_ast(file, "'33' in ('1', '33', '23', '33')", &[]);
     run_ast(file, "contains([1,2,3], 2)", &[]);
+    for expr in [
+        "contains(NULL, NULL)",
+        "array_contains(NULL, NULL)",
+        "contains([1.5::FLOAT64], '1.5')",
+        "array_contains(['1.5'], 2.5::FLOAT64)",
+        "contains([1.5::FLOAT32], '1.5')",
+        "contains([['1.5']], [1.5::FLOAT64])",
+        "contains([parse_json('1')], try_to_int64('1'))",
+        "contains([parse_json('1')], try_to_int64('2'))",
+    ] {
+        run_ast(file, expr, &[]);
+    }
 
     let columns = [
         ("int8_col", Int8Type::from_data(vec![1i8, 2, 7, 8])),
