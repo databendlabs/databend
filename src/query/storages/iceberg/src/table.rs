@@ -285,6 +285,10 @@ impl Table for IcebergTable {
             && !crate::read::pipeline::is_orc_table(&self.table)
     }
 
+    fn optimize_table_compact_blocks_only(&self) -> bool {
+        true
+    }
+
     fn support_prewhere(&self) -> bool {
         !crate::read::pipeline::is_orc_table(&self.table)
     }

@@ -136,7 +136,6 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storages_basic::RecursiveCteMemoryTable;
 use databend_common_storages_basic::ResultScan;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_orc::OrcTable;
 use databend_common_storages_parquet::ParquetTable;
 use databend_common_storages_stream::stream_table::StreamTable;
@@ -156,6 +155,7 @@ use databend_storages_common_table_meta::meta::SnapshotTimestampValidationContex
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 use log::debug;
 use log::info;
 use log::warn;
@@ -183,7 +183,6 @@ use crate::sessions::SessionManager;
 use crate::sessions::query_affect::QueryAffect;
 use crate::sessions::query_ctx_shared::MemoryUpdater;
 use crate::sessions::query_status::Work;
-use crate::sql::binder::StageResolver;
 use crate::storages::Table;
 
 const MYSQL_VERSION: &str = "8.0.90";
@@ -939,24 +938,14 @@ impl QueryContext {
         self.check_data_sharing_license(table.get_table_info())?;
         // the better place to do this is in the QueryContextShared::get_table() method,
         // but there is no way to access dyn TableContext.
-        Ok(match table.engine() {
-            "PAIMON" => databend_common_storages_paimon::table_from_info(table.get_table_info())?,
-            "ICEBERG" => {
-                let sp = StageResolver::from_authorization_ref(
-                    self.get_tenant(),
-                    self.get_current_user()?.identity(),
-                    self.get_settings(),
-                    self,
-                    UserApiProvider::instance(),
-                    GlobalConfig::instance().storage.allow_insecure,
-                )?
-                .resolve_storage_params_from_options(table.options())
-                .await?;
-                let mut info = table.get_table_info().to_owned();
-                info.meta.storage_params = Some(sp);
-                IcebergTable::try_create(info)?.into()
+        Ok(match StorageEngineKind::from_engine(table.engine()) {
+            StorageEngineKind::Paimon => {
+                databend_common_storages_paimon::table_from_info(table.get_table_info())?
             }
-            _ => table,
+            StorageEngineKind::FuseBacked
+            | StorageEngineKind::Iceberg
+            | StorageEngineKind::ExternalFile
+            | StorageEngineKind::Other => table,
         })
     }
 

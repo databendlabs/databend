@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
@@ -32,13 +33,13 @@ use databend_common_sql::binder::verify_pexpr_source_lazy_tables;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::plans::SourceLazyTable;
 use databend_common_sql::plans::TruncateMode;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformMatchedBlockMutation;
 use databend_common_storages_fuse::operations::TransformMatchedBlockPrefetch;
 use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
 use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
 use databend_common_storages_fuse::operations::compute_matched_upload_width;
-use databend_common_storages_iceberg::IcebergTable;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
@@ -140,6 +141,7 @@ impl IPhysicalPlan for Mutation {
                 data_start..output_len,
                 &self.unmatched,
                 self.table_meta_timestamps,
+                false,
             )?;
         }
         if !self.need_match {
@@ -342,37 +344,45 @@ impl PhysicalPlanBuilder {
             );
         }
 
-        if let Some(in_place) = &mutation.in_place {
-            return self.build_mutation_in_place(
-                plan,
-                mutation,
-                in_place,
-                table.as_ref(),
-                mutation_build_info,
-                all_matched_guarded,
-                &active_source_lazy_tables,
-            );
-        }
-
-        if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
-            return self.build_iceberg_mutation(
+        match StorageTable::from_table(table.as_ref()) {
+            StorageTable::Fuse(_) => {
+                if let Some(in_place) = &mutation.in_place {
+                    return self.build_mutation_in_place(
+                        plan,
+                        mutation,
+                        in_place,
+                        table.as_ref(),
+                        mutation_build_info,
+                        all_matched_guarded,
+                        &active_source_lazy_tables,
+                    );
+                }
+                self.build_cow_mutation(
+                    plan,
+                    mutation,
+                    table.as_ref(),
+                    mutation_build_info,
+                    all_matched_guarded,
+                    &active_source_lazy_tables,
+                )
+            }
+            StorageTable::Iceberg(iceberg_table) => self.build_iceberg_mutation(
                 plan,
                 mutation,
                 iceberg_table,
                 mutation_build_info,
                 all_matched_guarded,
                 &active_source_lazy_tables,
-            );
+            ),
+            StorageTable::Paimon(_) | StorageTable::Other(_) => {
+                Err(ErrorCode::Unimplemented(format!(
+                    "table {}, engine type {}, does not support {}",
+                    table.name(),
+                    table.get_table_info().engine(),
+                    mutation.mutation_type,
+                )))
+            }
         }
-
-        self.build_cow_mutation(
-            plan,
-            mutation,
-            table.as_ref(),
-            mutation_build_info,
-            all_matched_guarded,
-            &active_source_lazy_tables,
-        )
     }
 
     /// Builds the copy-on-write row-ID mutation plan (`MutationSplit`, `RowFetch`,

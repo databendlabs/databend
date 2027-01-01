@@ -35,6 +35,7 @@ use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::planner::MetadataRef;
 use databend_common_sql::plans;
 use databend_common_sql::plans::Mutation;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_factory::Table;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_iceberg::IcebergTable;
@@ -237,35 +238,32 @@ pub async fn build_mutation_info(
     if materialized_view_refresh_target != Some(table.get_id()) {
         table.check_mutable()?;
     }
-    if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
-        if iceberg_table.snapshot_id.is_some() {
-            return Err(ErrorCode::TableEngineNotSupported(format!(
-                "{} is not supported on a time-travel Iceberg table snapshot",
-                mutation.mutation_type
-            )));
+    match StorageTable::from_table(table.as_ref()) {
+        StorageTable::Fuse(fuse_table) => {
+            build_fuse_mutation_info(&ctx, mutation, table.as_ref(), fuse_table, dry_run).await
         }
-        return Ok(MutationBuildInfo {
-            table_info: iceberg_table.get_table_info().clone(),
-            table_snapshot: None,
-            update_stream_meta: vec![],
-            partitions: Partitions::default(),
-            statistics: PartStatistics::default(),
-            table_meta_timestamps: TableMetaTimestamps::new(None, Duration::hours(1)),
-            partial_update: false,
-        });
-    }
-    let fuse_table = table.as_any().downcast_ref::<FuseTable>().ok_or_else(|| {
-        ErrorCode::Unimplemented(format!(
+        StorageTable::Iceberg(iceberg_table) => {
+            build_iceberg_mutation_info(mutation, iceberg_table)
+        }
+        StorageTable::Paimon(_) | StorageTable::Other(_) => Err(ErrorCode::Unimplemented(format!(
             "table {}, engine type {}, does not support {}",
             table.name(),
             table.get_table_info().engine(),
             mutation.mutation_type,
-        ))
-    })?;
+        ))),
+    }
+}
 
+async fn build_fuse_mutation_info(
+    ctx: &Arc<QueryContext>,
+    mutation: &Mutation,
+    table: &dyn Table,
+    fuse_table: &FuseTable,
+    dry_run: bool,
+) -> Result<MutationBuildInfo> {
     let table_snapshot = fuse_table.read_table_snapshot().await?;
     let table_info = fuse_table.get_table_info().clone();
-    let update_stream_meta = build_update_stream_reqs(&ctx, false).await?;
+    let update_stream_meta = build_update_stream_reqs(ctx, false).await?;
     let (statistics, partitions) = mutation_source_partitions(
         ctx.clone(),
         mutation,
@@ -275,8 +273,7 @@ pub async fn build_mutation_info(
     )
     .await?;
 
-    let table_meta_timestamps =
-        ctx.get_table_meta_timestamps(table.as_ref(), table_snapshot.clone())?;
+    let table_meta_timestamps = ctx.get_table_meta_timestamps(table, table_snapshot.clone())?;
 
     Ok(MutationBuildInfo {
         table_info,
@@ -285,6 +282,27 @@ pub async fn build_mutation_info(
         partitions,
         statistics,
         table_meta_timestamps,
+        partial_update: false,
+    })
+}
+
+fn build_iceberg_mutation_info(
+    mutation: &Mutation,
+    iceberg_table: &IcebergTable,
+) -> Result<MutationBuildInfo> {
+    if iceberg_table.snapshot_id.is_some() {
+        return Err(ErrorCode::TableEngineNotSupported(format!(
+            "{} is not supported on a time-travel Iceberg table snapshot",
+            mutation.mutation_type
+        )));
+    }
+    Ok(MutationBuildInfo {
+        table_info: iceberg_table.get_table_info().clone(),
+        table_snapshot: None,
+        update_stream_meta: vec![],
+        partitions: Partitions::default(),
+        statistics: PartStatistics::default(),
+        table_meta_timestamps: TableMetaTimestamps::new(None, Duration::hours(1)),
         partial_update: false,
     })
 }

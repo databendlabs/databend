@@ -32,10 +32,9 @@ use databend_common_pipeline_transforms::columns::TransformAddComputedColumns;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
 use databend_common_sql::DefaultExprBinder;
 use databend_common_sql::executor::physical_plans::MutationKind;
-use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
-use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_iceberg::append_iceberg_row_id_write_field;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
@@ -64,88 +63,82 @@ impl PipelineBuilder {
         outputs: Range<usize>,
         unmatched: &UnMatchedExprs,
         table_meta_timestamps: TableMetaTimestamps,
-    ) -> Result<()> {
-        let ctx = self.ctx.clone();
-        let Ok(table) = FuseTable::try_from_table(tbl.as_ref()) else {
-            return self.main_pipeline.build_on_outputs(outputs, |pipeline| {
-                fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched, false)?;
-                tbl.append_data(ctx.clone(), pipeline, table_meta_timestamps)
-            });
-        };
-        self.main_pipeline.build_on_outputs(outputs, |pipeline| {
-            fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched, false)?;
-
-            let stored_schema: DataSchemaRef = Arc::new(DataSchema::from(
-                &table.schema_with_stream().remove_virtual_computed_fields(),
-            ));
-            Self::build_table_write_layout_with_schema(
-                ctx.clone(),
-                pipeline,
-                table,
-                stored_schema.as_ref().clone(),
-            )?;
-            // Avoid writing many small blocks, which is slow on object storage. When hash write
-            // distribution is active, keep the hash-partitioned sorted lanes intact instead of
-            // funneling all partitions back through a single `BlockCompactBuilder`.
-            let block_thresholds = table.get_block_thresholds();
-            if table.use_hash_write_distribution() {
-                pipeline
-                    .add_accumulating_transformer(|| BlockCompactBuilder::new(block_thresholds));
-                pipeline.add_block_meta_transformer(|| TransformCompactBlock);
-            } else {
-                build_compact_block_pipeline(pipeline, block_thresholds)?;
-            }
-            let cluster_stats_gen = table.cluster_gen_for_append(
-                ctx.clone(),
-                pipeline,
-                block_thresholds,
-                Some(stored_schema),
-            )?;
-            if !table.use_hash_write_distribution() {
-                let max_threads = ctx.get_settings().get_max_threads()? as usize;
-                if pipeline.output_len() < max_threads {
-                    pipeline.try_resize(max_threads)?;
-                }
-            }
-            pipeline.add_transform(|input, output| {
-                TransformSerializeBlock::try_create(
-                    ctx.clone(),
-                    input,
-                    output,
-                    table,
-                    cluster_stats_gen.clone(),
-                    MutationKind::MergeInto,
-                    table_meta_timestamps,
-                )?
-                .into_processor()
-            })
-        })
-    }
-
-    pub(crate) fn build_iceberg_mutation_append(
-        &mut self,
-        tbl: &Arc<dyn Table>,
-        outputs: Range<usize>,
-        unmatched: &UnMatchedExprs,
-        table_meta_timestamps: TableMetaTimestamps,
         preserve_iceberg_row_id: bool,
     ) -> Result<()> {
         let ctx = self.ctx.clone();
-        let iceberg_table = IcebergTable::try_from_table(tbl.as_ref())?;
-        self.main_pipeline.build_on_outputs(outputs, |pipeline| {
-            fill_mutation_append_columns(
-                ctx.clone(),
-                pipeline,
-                tbl,
-                unmatched,
-                preserve_iceberg_row_id,
-            )?;
-            if preserve_iceberg_row_id {
-                iceberg_table.append_data_with_row_lineage(ctx.clone(), pipeline, true)
-            } else {
-                tbl.append_data(ctx.clone(), pipeline, table_meta_timestamps)
+        match StorageTable::from_table(tbl.as_ref()) {
+            StorageTable::Fuse(table) => self.main_pipeline.build_on_outputs(outputs, |pipeline| {
+                fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched, false)?;
+
+                let stored_schema: DataSchemaRef = Arc::new(DataSchema::from(
+                    &table.schema_with_stream().remove_virtual_computed_fields(),
+                ));
+                Self::build_table_write_layout_with_schema(
+                    ctx.clone(),
+                    pipeline,
+                    table,
+                    stored_schema.as_ref().clone(),
+                )?;
+                // Avoid writing many small blocks, which is slow on object storage. When hash write
+                // distribution is active, keep the hash-partitioned sorted lanes intact instead of
+                // funneling all partitions back through a single `BlockCompactBuilder`.
+                let block_thresholds = table.get_block_thresholds();
+                if table.use_hash_write_distribution() {
+                    pipeline.add_accumulating_transformer(|| {
+                        BlockCompactBuilder::new(block_thresholds)
+                    });
+                    pipeline.add_block_meta_transformer(|| TransformCompactBlock);
+                } else {
+                    build_compact_block_pipeline(pipeline, block_thresholds)?;
+                }
+                let cluster_stats_gen = table.cluster_gen_for_append(
+                    ctx.clone(),
+                    pipeline,
+                    block_thresholds,
+                    Some(stored_schema),
+                )?;
+                if !table.use_hash_write_distribution() {
+                    let max_threads = ctx.get_settings().get_max_threads()? as usize;
+                    if pipeline.output_len() < max_threads {
+                        pipeline.try_resize(max_threads)?;
+                    }
+                }
+                pipeline.add_transform(|input, output| {
+                    TransformSerializeBlock::try_create(
+                        ctx.clone(),
+                        input,
+                        output,
+                        table,
+                        cluster_stats_gen.clone(),
+                        MutationKind::MergeInto,
+                        table_meta_timestamps,
+                    )?
+                    .into_processor()
+                })
+            }),
+            StorageTable::Iceberg(iceberg_table) => {
+                self.main_pipeline.build_on_outputs(outputs, |pipeline| {
+                    fill_mutation_append_columns(
+                        ctx.clone(),
+                        pipeline,
+                        tbl,
+                        unmatched,
+                        preserve_iceberg_row_id,
+                    )?;
+                    if preserve_iceberg_row_id {
+                        iceberg_table.append_data_with_row_lineage(ctx.clone(), pipeline, true)
+                    } else {
+                        tbl.append_data(ctx.clone(), pipeline, table_meta_timestamps)
+                    }
+                })
             }
-        })
+            StorageTable::Paimon(_) | StorageTable::Other(_) => {
+                self.main_pipeline.build_on_outputs(outputs, |pipeline| {
+                    fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched, false)?;
+                    tbl.append_data(ctx.clone(), pipeline, table_meta_timestamps)
+                })
+            }
+        }
     }
 }
 

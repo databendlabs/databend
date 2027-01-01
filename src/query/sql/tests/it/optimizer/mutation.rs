@@ -1081,6 +1081,10 @@ async fn test_iceberg_lazy_materialization_and_variant_virtual_column_pushdown()
     )
     .await?;
     optimize_sql(
+        "SELECT array_transform([1], x -> a._iceberg_row_id) FROM target a JOIN source b ON a._iceberg_row_id = b.k",
+    )
+    .await?;
+    optimize_sql(
         "SELECT count(*) FROM target a LEFT SEMI JOIN source b ON a.doc['item']['id']::STRING = b.doc['item']['id']::STRING",
     )
     .await?;

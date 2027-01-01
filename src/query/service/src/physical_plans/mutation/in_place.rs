@@ -424,7 +424,13 @@ impl MutationInPlace {
                 pipeline.add_pipe(Pipe::create(width, width, items));
                 Ok(())
             })?;
-        builder.build_mutation_append(tbl, lanes, &self.unmatched, self.table_meta_timestamps)
+        builder.build_mutation_append(
+            tbl,
+            lanes,
+            &self.unmatched,
+            self.table_meta_timestamps,
+            false,
+        )
     }
 }
 

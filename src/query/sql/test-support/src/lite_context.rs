@@ -483,6 +483,10 @@ impl Table for FakeTable {
             || self.table_info.engine().eq_ignore_ascii_case("ICEBERG")
     }
 
+    fn optimize_table_compact_blocks_only(&self) -> bool {
+        self.table_info.engine().eq_ignore_ascii_case("ICEBERG")
+    }
+
     fn has_exact_total_row_count(&self) -> bool {
         true
     }

@@ -22,11 +22,8 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
-use databend_common_storages_iceberg::ICEBERG_ENGINE;
-use databend_common_storages_iceberg::IcebergTable;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_iceberg::TransformIcebergWriteRoute;
-use databend_common_storages_paimon::PAIMON_ENGINE;
-use databend_common_storages_paimon::PaimonTable;
 use databend_common_storages_paimon::TransformPaimonWriteRoute;
 
 use crate::physical_plans::format::PhysicalFormat;
@@ -123,29 +120,31 @@ impl IPhysicalPlan for TableWriteRoute {
         let table = builder
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
-        let engine = &self.table_info.meta.engine;
 
-        if engine.eq_ignore_ascii_case(PAIMON_ENGINE) {
-            let paimon_table = PaimonTable::try_from_table(table.as_ref())?;
-            let schema = paimon_table.paimon_schema().clone();
-            builder
-                .main_pipeline
-                .try_add_transformer(move || TransformPaimonWriteRoute::try_create(&schema))?;
-        } else if engine.eq_ignore_ascii_case(ICEBERG_ENGINE) {
-            let iceberg_table = IcebergTable::try_from_table(table.as_ref())?;
-            let inner = iceberg_table.iceberg_table().clone();
-            let for_compaction = self.for_compaction;
-            builder.main_pipeline.try_add_transformer(move || {
-                if for_compaction {
-                    TransformIcebergWriteRoute::try_create_for_compaction(&inner)
-                } else {
-                    TransformIcebergWriteRoute::try_create(&inner)
-                }
-            })?;
-        } else {
-            return Err(ErrorCode::UnsupportedEngineParams(format!(
-                "TableWriteRoute is not supported for engine {engine}"
-            )));
+        match StorageTable::from_table(table.as_ref()) {
+            StorageTable::Iceberg(iceberg_table) => {
+                let inner = iceberg_table.iceberg_table().clone();
+                let for_compaction = self.for_compaction;
+                builder.main_pipeline.try_add_transformer(move || {
+                    if for_compaction {
+                        TransformIcebergWriteRoute::try_create_for_compaction(&inner)
+                    } else {
+                        TransformIcebergWriteRoute::try_create(&inner)
+                    }
+                })?;
+            }
+            StorageTable::Paimon(paimon_table) => {
+                let schema = paimon_table.paimon_schema().clone();
+                builder
+                    .main_pipeline
+                    .try_add_transformer(move || TransformPaimonWriteRoute::try_create(&schema))?;
+            }
+            StorageTable::Fuse(_) | StorageTable::Other(_) => {
+                return Err(ErrorCode::UnsupportedEngineParams(format!(
+                    "TableWriteRoute is not supported for engine {}",
+                    self.table_info.meta.engine
+                )));
+            }
         }
 
         Ok(())

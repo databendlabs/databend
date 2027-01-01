@@ -29,7 +29,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_meta_app::schema::DatabaseType;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_storages_fuse::FuseLazyPartInfo;
-use databend_storages_common_table_meta::table::is_fuse_backed_engine;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 
 use crate::physical_plans::AggregateExpand;
 use crate::physical_plans::AggregateFinal;
@@ -102,13 +102,7 @@ fn is_eligible_storage_table_scan(scan: &TableScan) -> bool {
     ) {
         return false;
     }
-    let engine = table_info.meta.engine.as_str();
-    let shared_storage = is_fuse_backed_engine(engine)
-        || matches!(
-            engine.to_ascii_uppercase().as_str(),
-            "ICEBERG" | "PARQUET" | "HIVE"
-        );
-    if !shared_storage {
+    if !StorageEngineKind::from_engine(table_info.meta.engine.as_str()).is_shared_object_storage() {
         return false;
     }
     if matches!(

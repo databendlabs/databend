@@ -21,7 +21,7 @@ use databend_common_expression::DataSchema;
 use databend_common_meta_app::schema::DatabaseType;
 use databend_common_sql::plans::RenameTableColumnPlan;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
-use databend_common_storages_iceberg::IcebergTable;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_storages_common_table_meta::table::OPT_KEY_ANALYZE_FREQUENCY_COLUMNS;
 use databend_storages_common_table_meta::table::OPT_KEY_APPROX_DISTINCT_COLUMNS;
@@ -76,12 +76,31 @@ impl Interpreter for RenameTableColumnInterpreter {
             // check mutability
             table.check_mutable()?;
 
-            if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
-                is_valid_column(&self.plan.new_column)?;
-                iceberg_table
-                    .rename_column(&self.plan.old_column, &self.plan.new_column)
-                    .await?;
-                return Ok(PipelineBuildResult::create());
+            match StorageTable::from_table(table.as_ref()) {
+                StorageTable::Iceberg(iceberg_table) => {
+                    is_valid_column(&self.plan.new_column)?;
+                    iceberg_table
+                        .rename_column(&self.plan.old_column, &self.plan.new_column)
+                        .await?;
+                    return Ok(PipelineBuildResult::create());
+                }
+                StorageTable::Paimon(_) => {
+                    return Err(ErrorCode::TableEngineNotSupported(format!(
+                        "{}.{} engine is {} that doesn't support rename column name",
+                        self.plan.database,
+                        self.plan.table,
+                        table.engine()
+                    )));
+                }
+                StorageTable::Other(_) if catalog.is_external() => {
+                    return Err(ErrorCode::TableEngineNotSupported(format!(
+                        "{}.{} engine is {} that doesn't support rename column name",
+                        self.plan.database,
+                        self.plan.table,
+                        table.engine()
+                    )));
+                }
+                StorageTable::Fuse(_) | StorageTable::Other(_) => {}
             }
 
             let table_info = table.get_table_info();

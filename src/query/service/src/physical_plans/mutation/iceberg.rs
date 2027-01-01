@@ -123,7 +123,7 @@ impl IPhysicalPlan for IcebergMutation {
         let data_start = usize::from(self.need_match);
         let output_len = builder.main_pipeline.output_len();
         if data_start < output_len {
-            builder.build_iceberg_mutation_append(
+            builder.build_mutation_append(
                 &tbl,
                 data_start..output_len,
                 &self.unmatched,

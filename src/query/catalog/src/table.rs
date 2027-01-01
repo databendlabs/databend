@@ -246,6 +246,12 @@ pub trait Table: Sync + Send {
         false
     }
 
+    /// Whether bare `OPTIMIZE TABLE <t>` runs data-file/block compaction directly
+    /// instead of FUSE multi-stage index refresh and segment metadata compaction.
+    fn optimize_table_compact_blocks_only(&self) -> bool {
+        false
+    }
+
     /// Gather partitions to be scanned according to the push_downs
     #[async_backtrace::framed]
     async fn read_partitions(

@@ -54,12 +54,9 @@ use databend_common_sql::plans::Insert;
 use databend_common_sql::plans::InsertInputSource;
 use databend_common_sql::plans::InsertValue;
 use databend_common_sql::plans::Plan;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformConstraintVerify;
-use databend_common_storages_iceberg::ICEBERG_ENGINE;
-use databend_common_storages_iceberg::IcebergTable;
-use databend_common_storages_paimon::PAIMON_ENGINE;
-use databend_common_storages_paimon::PaimonTable;
 #[cfg(feature = "storage-stage")]
 use databend_query_storage_stage_support::build_streaming_load_pipeline;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -98,35 +95,12 @@ use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
 use crate::stream::DataBlockStream;
 
-fn is_fixed_bucket_primary_key(table: &Arc<dyn Table>) -> Result<bool> {
-    if !table
-        .get_table_info()
-        .meta
-        .engine
-        .eq_ignore_ascii_case(PAIMON_ENGINE)
-    {
-        return Ok(false);
+fn needs_table_write_route(table: &dyn Table, distributed: bool) -> bool {
+    match StorageTable::from_table(table) {
+        StorageTable::Fuse(_) | StorageTable::Other(_) => false,
+        StorageTable::Iceberg(iceberg) => distributed && iceberg.is_partitioned(),
+        StorageTable::Paimon(paimon) => paimon.is_fixed_bucket_primary_key(),
     }
-    match PaimonTable::try_from_table(table.as_ref()) {
-        Ok(paimon) => Ok(paimon.is_fixed_bucket_primary_key()),
-        Err(_) => Ok(false),
-    }
-}
-
-fn is_partitioned_iceberg(table: &Arc<dyn Table>) -> bool {
-    if !table
-        .get_table_info()
-        .meta
-        .engine
-        .eq_ignore_ascii_case(ICEBERG_ENGINE)
-    {
-        return false;
-    }
-    IcebergTable::try_from_table(table.as_ref()).is_ok_and(IcebergTable::is_partitioned)
-}
-
-fn needs_table_write_route(table: &Arc<dyn Table>, distributed: bool) -> Result<bool> {
-    Ok(is_fixed_bucket_primary_key(table)? || (distributed && is_partitioned_iceberg(table)))
 }
 
 fn wrap_table_write_distribution(
@@ -134,7 +108,7 @@ fn wrap_table_write_distribution(
     table: Arc<dyn Table>,
     distributed: bool,
 ) -> Result<PhysicalPlan> {
-    if !needs_table_write_route(&table, distributed)? {
+    if !needs_table_write_route(table.as_ref(), distributed) {
         return Ok(input);
     }
 
@@ -190,7 +164,7 @@ pub fn build_insert_select_physical_plan(
     distributed: bool,
 ) -> Result<PhysicalPlan> {
     let table_info = table.get_table_info().clone();
-    let needs_write_route = needs_table_write_route(&table, distributed)?;
+    let needs_write_route = needs_table_write_route(table.as_ref(), distributed);
 
     let prepare_and_route = |input: PhysicalPlan| -> Result<PhysicalPlan> {
         let prepared = prepare_table_write_input(
@@ -506,9 +480,9 @@ impl Interpreter for InsertInterpreter {
                     unreachable!()
                 }
                 InsertInputSource::Values(InsertValue::Values { rows }) => {
-                    // Fixed-bucket PK Paimon tables need route + GlobalHash Exchange; unify with
-                    // the SELECT insert physical plan so single-node uses local channel repartition.
-                    if is_fixed_bucket_primary_key(&table)? {
+                    // Engines requiring single-node write routing (e.g. fixed-bucket PK Paimon)
+                    // unify with the SELECT insert physical plan for local channel repartition.
+                    if needs_table_write_route(table.as_ref(), false) {
                         let insert_schema = self.plan.dest_schema();
                         let (values_plan, bindings) =
                             values_to_constant_scan(rows, insert_schema.clone())?;

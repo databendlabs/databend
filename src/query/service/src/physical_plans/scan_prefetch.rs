@@ -39,7 +39,7 @@ use databend_common_meta_app::schema::DatabaseType;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::plans::PhysicalRelOperator;
-use databend_storages_common_table_meta::table::is_fuse_backed_engine;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 use futures::StreamExt;
 use futures::stream;
 
@@ -79,11 +79,7 @@ fn is_prefetch_eligible_table(table: &dyn Table) -> bool {
     ) {
         return false;
     }
-    is_fuse_backed_engine(table.engine())
-        || matches!(
-            table.engine().to_ascii_uppercase().as_str(),
-            "ICEBERG" | "PARQUET" | "HIVE"
-        )
+    StorageEngineKind::from_engine(table.engine()).is_shared_object_storage()
 }
 
 fn has_constant_false_filter(push_downs: &PushDownInfo) -> bool {

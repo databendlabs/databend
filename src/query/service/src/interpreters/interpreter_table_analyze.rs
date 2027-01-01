@@ -31,6 +31,7 @@ use databend_common_sql::Planner;
 use databend_common_sql::plans::AnalyzeTablePlan;
 use databend_common_sql::plans::Plan;
 use databend_common_statistics::DEFAULT_HISTOGRAM_BUCKETS;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_factory::Table;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::AnalyzeHistogramInfo;
@@ -281,145 +282,150 @@ impl Interpreter for AnalyzeTableInterpreter {
             // check mutability
             table.check_mutable()?;
 
-            if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
-                self.execute_iceberg_analyze(iceberg_table).await?;
-                return Ok(PipelineBuildResult::create());
-            }
-
-            // Only fuse table can apply analyze
-            let table = match FuseTable::try_from_table(table.as_ref()) {
-                Ok(t) => t,
-                Err(_) => return Ok(PipelineBuildResult::create()),
-            };
-
-            let Some(snapshot) = table
-                .read_table_snapshot_with_policy(self.ctx.cache_policy())
-                .await?
-            else {
-                return Ok(PipelineBuildResult::create());
-            };
-
-            let mut build_res = PipelineBuildResult::create();
-            let table_options = table.get_table_info().options();
-            // After profiling, computing histogram is heavy and the bottleneck is window function(90%).
-            // It's possible to OOM if the table is too large and spilling isn't enabled.
-            //
-            // `enable_analyze_histogram` controls the default behavior. An explicit
-            // statement-level `WITH HISTOGRAM` clause or a table-level histogram policy
-            // opts in for this analyze job regardless of the default setting.
-            let histogram_algorithm = AnalyzeHistogramAlgorithm::from_policy(
-                &self.ctx.get_settings(),
-                plan.histogram_algorithm.as_deref(),
-                table_options,
-            )?;
-            let mut histogram_info = AnalyzeHistogramInfo::None;
-            let quote = self
-                .ctx
-                .get_settings()
-                .get_sql_dialect()?
-                .default_ident_quote();
-            let collect_histogram = plan.histogram_requested
-                || has_table_histogram_policy(table_options)
-                || self.ctx.get_settings().get_enable_analyze_histogram()?;
-            let mut options = AnalyzeOptions::from_table_options(table_options)?;
-            if collect_histogram {
-                if self.plan.no_scan {
-                    return Err(ErrorCode::BadArguments(
-                        "ANALYZE TABLE NOSCAN cannot be used with histogram collection because histogram collection must scan table data",
-                    ));
+            match StorageTable::from_table(table.as_ref()) {
+                StorageTable::Fuse(fuse_table) => self.execute_fuse_analyze(fuse_table).await,
+                StorageTable::Iceberg(iceberg_table) => {
+                    self.execute_iceberg_analyze(iceberg_table).await?;
+                    Ok(PipelineBuildResult::create())
                 }
-                match histogram_algorithm {
-                    AnalyzeHistogramAlgorithm::Window => {
-                        let mut histogram_info_receivers = HashMap::new();
-                        let histogram_sqls = table
-                    .schema()
-                    .fields()
-                    .iter()
-                    .filter(|f| RangeIndex::supported_type(&f.data_type().into()))
-                    .map(|f| {
-                        let col_name = format!("{quote}{}{quote}", f.name);
-                        (
-                            format!(
-                                "SELECT quantile, \
-                                    COUNT(DISTINCT {col_name}) AS ndv, \
-                                    MAX({col_name}) AS max_value, \
-                                    MIN({col_name}) AS min_value, \
-                                    COUNT() as count \
-                                FROM ( \
-                                    SELECT {col_name}, NTILE({}) OVER (ORDER BY {col_name}) AS quantile \
-                                    FROM {}.{} WHERE {col_name} IS DISTINCT FROM NULL \
-                                ) \
-                                GROUP BY quantile ORDER BY quantile",
-                                DEFAULT_HISTOGRAM_BUCKETS, plan.database, plan.table,
-                            ),
-                            f.column_id(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                        for (sql, col_id) in histogram_sqls.into_iter() {
-                            info!("Analyze histogram via sql: {sql}");
-                            let (histogram_plan, bind_context) = self.plan_sql(sql, true).await?;
-                            let mut histogram_build_res = build_query_pipeline(
-                                &QueryContext::create_from(self.ctx.as_ref()),
-                                &bind_context.columns,
-                                &histogram_plan,
-                                false,
-                            )
-                            .await?;
-                            let (tx, rx) = async_channel::unbounded();
-                            histogram_build_res.main_pipeline.add_sink(|input_port| {
-                                Ok(ProcessorPtr::create(HistogramInfoSink::create(
-                                    Some(tx.clone()),
-                                    input_port,
-                                )))
-                            })?;
-
-                            build_res
-                                .sources_pipelines
-                                .push(histogram_build_res.main_pipeline.finalize(None));
-                            build_res
-                                .sources_pipelines
-                                .extend(histogram_build_res.sources_pipelines);
-                            histogram_info_receivers.insert(col_id, rx);
-                        }
-                        histogram_info = AnalyzeHistogramInfo::Window(histogram_info_receivers);
-                    }
-                    AnalyzeHistogramAlgorithm::KllFast => {
-                        histogram_info = AnalyzeHistogramInfo::KllFast {
-                            relative_error: analyze_histogram_kll_relative_error(
-                                &self.ctx.get_settings(),
-                                plan.histogram_kll_relative_error,
-                                table_options,
-                            )?,
-                        };
-                    }
-                    AnalyzeHistogramAlgorithm::KllFull => {
-                        histogram_info = AnalyzeHistogramInfo::KllFull {
-                            relative_error: analyze_histogram_kll_relative_error(
-                                &self.ctx.get_settings(),
-                                plan.histogram_kll_relative_error,
-                                table_options,
-                            )?,
-                        };
-                    }
+                StorageTable::Paimon(_) | StorageTable::Other(_) => {
+                    Ok(PipelineBuildResult::create())
                 }
             }
-            if self.plan.no_scan {
-                if options.frequency.is_some() {
-                    return Err(ErrorCode::BadArguments(
-                        "ANALYZE TABLE NOSCAN cannot be used with frequency statistics collection because frequency statistics collection must scan table data",
-                    ));
-                }
-                options = options.no_scan();
-            }
-            options = options.with_histogram(histogram_info);
-            table.do_analyze(
-                self.ctx.clone(),
-                snapshot,
-                &mut build_res.main_pipeline,
-                options,
-            )?;
-            Ok(build_res)
         })
+    }
+}
+
+impl AnalyzeTableInterpreter {
+    async fn execute_fuse_analyze(&self, table: &FuseTable) -> Result<PipelineBuildResult> {
+        let plan = &self.plan;
+        let Some(snapshot) = table
+            .read_table_snapshot_with_policy(self.ctx.cache_policy())
+            .await?
+        else {
+            return Ok(PipelineBuildResult::create());
+        };
+
+        let mut build_res = PipelineBuildResult::create();
+        let table_options = table.get_table_info().options();
+        // After profiling, computing histogram is heavy and the bottleneck is window function(90%).
+        // It's possible to OOM if the table is too large and spilling isn't enabled.
+        //
+        // `enable_analyze_histogram` controls the default behavior. An explicit
+        // statement-level `WITH HISTOGRAM` clause or a table-level histogram policy
+        // opts in for this analyze job regardless of the default setting.
+        let histogram_algorithm = AnalyzeHistogramAlgorithm::from_policy(
+            &self.ctx.get_settings(),
+            plan.histogram_algorithm.as_deref(),
+            table_options,
+        )?;
+        let mut histogram_info = AnalyzeHistogramInfo::None;
+        let quote = self
+            .ctx
+            .get_settings()
+            .get_sql_dialect()?
+            .default_ident_quote();
+        let collect_histogram = plan.histogram_requested
+            || has_table_histogram_policy(table_options)
+            || self.ctx.get_settings().get_enable_analyze_histogram()?;
+        let mut options = AnalyzeOptions::from_table_options(table_options)?;
+        if collect_histogram {
+            if self.plan.no_scan {
+                return Err(ErrorCode::BadArguments(
+                    "ANALYZE TABLE NOSCAN cannot be used with histogram collection because histogram collection must scan table data",
+                ));
+            }
+            match histogram_algorithm {
+                AnalyzeHistogramAlgorithm::Window => {
+                    let mut histogram_info_receivers = HashMap::new();
+                    let histogram_sqls = table
+                        .schema()
+                        .fields()
+                        .iter()
+                        .filter(|f| RangeIndex::supported_type(&f.data_type().into()))
+                        .map(|f| {
+                            let col_name = format!("{quote}{}{quote}", f.name);
+                            (
+                                format!(
+                                    "SELECT quantile, \
+                                        COUNT(DISTINCT {col_name}) AS ndv, \
+                                        MAX({col_name}) AS max_value, \
+                                        MIN({col_name}) AS min_value, \
+                                        COUNT() as count \
+                                    FROM ( \
+                                        SELECT {col_name}, NTILE({}) OVER (ORDER BY {col_name}) AS quantile \
+                                        FROM {}.{} WHERE {col_name} IS DISTINCT FROM NULL \
+                                    ) \
+                                    GROUP BY quantile ORDER BY quantile",
+                                    DEFAULT_HISTOGRAM_BUCKETS, plan.database, plan.table,
+                                ),
+                                f.column_id(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    for (sql, col_id) in histogram_sqls.into_iter() {
+                        info!("Analyze histogram via sql: {sql}");
+                        let (histogram_plan, bind_context) = self.plan_sql(sql, true).await?;
+                        let mut histogram_build_res = build_query_pipeline(
+                            &QueryContext::create_from(self.ctx.as_ref()),
+                            &bind_context.columns,
+                            &histogram_plan,
+                            false,
+                        )
+                        .await?;
+                        let (tx, rx) = async_channel::unbounded();
+                        histogram_build_res.main_pipeline.add_sink(|input_port| {
+                            Ok(ProcessorPtr::create(HistogramInfoSink::create(
+                                Some(tx.clone()),
+                                input_port,
+                            )))
+                        })?;
+
+                        build_res
+                            .sources_pipelines
+                            .push(histogram_build_res.main_pipeline.finalize(None));
+                        build_res
+                            .sources_pipelines
+                            .extend(histogram_build_res.sources_pipelines);
+                        histogram_info_receivers.insert(col_id, rx);
+                    }
+                    histogram_info = AnalyzeHistogramInfo::Window(histogram_info_receivers);
+                }
+                AnalyzeHistogramAlgorithm::KllFast => {
+                    histogram_info = AnalyzeHistogramInfo::KllFast {
+                        relative_error: analyze_histogram_kll_relative_error(
+                            &self.ctx.get_settings(),
+                            plan.histogram_kll_relative_error,
+                            table_options,
+                        )?,
+                    };
+                }
+                AnalyzeHistogramAlgorithm::KllFull => {
+                    histogram_info = AnalyzeHistogramInfo::KllFull {
+                        relative_error: analyze_histogram_kll_relative_error(
+                            &self.ctx.get_settings(),
+                            plan.histogram_kll_relative_error,
+                            table_options,
+                        )?,
+                    };
+                }
+            }
+        }
+        if self.plan.no_scan {
+            if options.frequency.is_some() {
+                return Err(ErrorCode::BadArguments(
+                    "ANALYZE TABLE NOSCAN cannot be used with frequency statistics collection because frequency statistics collection must scan table data",
+                ));
+            }
+            options = options.no_scan();
+        }
+        options = options.with_histogram(histogram_info);
+        table.do_analyze(
+            self.ctx.clone(),
+            snapshot,
+            &mut build_res.main_pipeline,
+            options,
+        )?;
+        Ok(build_res)
     }
 }

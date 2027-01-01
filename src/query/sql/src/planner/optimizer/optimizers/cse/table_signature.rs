@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use databend_common_meta_app::schema::DatabaseType;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
-use databend_storages_common_table_meta::table::is_fuse_backed_engine;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 
 use crate::ColumnEntry;
 use crate::optimizer::ir::SExpr;
@@ -149,19 +149,15 @@ fn scan_signature(scan: &Scan, metadata: &Metadata) -> Option<ScanTargetKey> {
     }
 
     let column_count = scan.columns.len();
-    if is_fuse_backed_engine(table.engine()) {
-        return Some(ScanTargetKey::CatalogTable {
+    match StorageEngineKind::from_engine(table.engine()) {
+        StorageEngineKind::FuseBacked => Some(ScanTargetKey::CatalogTable {
             table_id: table.get_id(),
             snapshot_loc: table_info.options().get(OPT_KEY_SNAPSHOT_LOCATION).cloned(),
             column_count,
-        });
-    }
-
-    if matches!(
-        table.engine().to_ascii_uppercase().as_str(),
-        "ICEBERG" | "PARQUET" | "HIVE"
-    ) {
-        return Some(ScanTargetKey::ExternalTable {
+        }),
+        StorageEngineKind::Iceberg
+        | StorageEngineKind::Paimon
+        | StorageEngineKind::ExternalFile => Some(ScanTargetKey::ExternalTable {
             catalog_id: table_info.catalog_info.id.catalog_id,
             tenant: table_info.catalog_info.name_ident.tenant.clone(),
             catalog: table_entry.catalog().to_string(),
@@ -174,10 +170,9 @@ fn scan_signature(scan: &Scan, metadata: &Metadata) -> Option<ScanTargetKey> {
                 .get(ICEBERG_SNAPSHOT_ID_OPT)
                 .cloned(),
             column_count,
-        });
+        }),
+        StorageEngineKind::Other => None,
     }
-
-    None
 }
 
 fn is_supported_cross_join(join: &Join) -> bool {
