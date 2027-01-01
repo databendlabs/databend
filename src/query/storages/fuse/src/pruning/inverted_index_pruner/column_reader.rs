@@ -457,7 +457,6 @@ mod tests {
         assert_eq!(rows, vec![0, 2]);
         assert!(scores.is_none());
 
-        // Fuzzy query matches typo "runing" / "blu".
         let fuzzy = make_ephemeral(
             text_schema.clone(),
             vec![("body".to_string(), None)],
