@@ -1141,13 +1141,21 @@ async fn test_iceberg_lazy_materialization_and_variant_virtual_column_pushdown()
             "{non_null_variant_fmt}"
         );
     }
-    assert!(
-        optimize_sql(
+    use databend_common_sql::optimizer::ir::SExpr;
+    use databend_common_sql::plans::RelOperator;
+    fn has_bound_equi_join(node: &SExpr) -> bool {
+        matches!(node.plan(), RelOperator::Join(j) if j.equi_conditions.len() == 1)
+            || node.children().any(has_bound_equi_join)
+    }
+    let bound_incompatible_using = ctx
+        .bind_sql(
             "SELECT * FROM (SELECT true AS k) a JOIN (SELECT '2024-01-01'::DATE AS k) b USING (k)",
         )
-        .await
-        .is_err()
-    );
+        .await?;
+    let Plan::Query { s_expr, .. } = &bound_incompatible_using else {
+        unreachable!();
+    };
+    assert!(has_bound_equi_join(s_expr.logical()?));
 
     // 3. Top-N SELECT and partial UPDATE ... FROM enable `RowFetch` lazy materialization.
 
