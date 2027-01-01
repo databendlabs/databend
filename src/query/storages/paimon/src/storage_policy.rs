@@ -54,6 +54,7 @@ const ENDPOINT_OPTIONS: [&str; 2] = ["fs.oss.endpoint", "dlf.oss-endpoint"];
 /// catalog is used.
 pub(crate) async fn create_catalog(options: &HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
     let allow_insecure = StorageSecurityRegistry::allow_insecure();
+    ensure_warehouse_scheme_allowed(options)?;
     ensure_secure_catalog_options(options, allow_insecure)?;
     let paimon_options = options_from_map(options)?;
     if paimon_options
@@ -80,6 +81,7 @@ pub(crate) async fn load_table(
     identifier: &Identifier,
 ) -> Result<paimon::Table> {
     let table = map_paimon_result(catalog.get_table(identifier).await)?;
+    StorageSecurityRegistry::ensure_catalog_scheme_allowed(&location_scheme(table.location()))?;
     ensure_secure_table_location(
         table.location(),
         options,
@@ -200,19 +202,38 @@ fn ensure_secure_dlf_token_loader<'a>(get: &impl Fn(&str) -> Option<&'a str>) ->
     ensure_default_credentials_endpoint(&option(CatalogOptions::URI), CloudService::Dlf, uri)
 }
 
-/// Checks the scheme of a warehouse or table location; paths that are not
-/// URLs are on the local file system.
-fn ensure_secure_location(what: &str, location: &str) -> Result<()> {
+/// Applies `storage.allowed_external_schemes` to the warehouse of a catalog.
+/// The warehouse of a REST catalog is a name; its tables are checked when
+/// they are loaded.
+pub(crate) fn ensure_warehouse_scheme_allowed(options: &HashMap<String, String>) -> Result<()> {
+    let options = trim_keys(options);
+    if options.get(CatalogOptions::METASTORE).copied() == Some("rest") {
+        return Ok(());
+    }
+    let warehouse = options
+        .get(CatalogOptions::WAREHOUSE)
+        .copied()
+        .unwrap_or_default();
+    StorageSecurityRegistry::ensure_catalog_scheme_allowed(&location_scheme(warehouse))
+}
+
+/// The scheme of a warehouse or table location; paths that are not URLs are
+/// on the local file system.
+fn location_scheme(location: &str) -> String {
     let scheme = url::Url::parse(location)
         .map(|url| url.scheme().to_string())
         .unwrap_or_else(|_| "file".to_string());
     // A Windows drive letter parses as a one-letter scheme.
-    let scheme = if scheme.len() == 1 {
+    if scheme.len() == 1 {
         "file".to_string()
     } else {
         scheme
-    };
-    ensure_catalog_scheme(what, &scheme, &ALLOWED_SCHEMES)
+    }
+}
+
+/// Checks the scheme of a warehouse or table location.
+fn ensure_secure_location(what: &str, location: &str) -> Result<()> {
+    ensure_catalog_scheme(what, &location_scheme(location), &ALLOWED_SCHEMES)
 }
 
 fn option(key: &str) -> String {

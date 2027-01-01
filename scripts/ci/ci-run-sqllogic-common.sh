@@ -5,14 +5,16 @@
 sqllogic_filter() {
 	unset SQLLOGIC_FILTER
 	case "$1" in
-	all) SQLLOGIC_FILTER=() ;;
-	standalone-all) SQLLOGIC_FILTER=(--skip_dir management,ee,temp_table) ;;
-	skip-management-all) SQLLOGIC_FILTER=(--skip_dir management,ee) ;;
+	# external_storage_policy needs its own node config, see ci-run-sqllogic-tests.sh.
+	all) SQLLOGIC_FILTER=(--skip_dir external_storage_policy) ;;
+	standalone-all) SQLLOGIC_FILTER=(--skip_dir management,ee,temp_table,external_storage_policy) ;;
+	skip-management-all) SQLLOGIC_FILTER=(--skip_dir management,ee,external_storage_policy) ;;
 
 	base) SQLLOGIC_FILTER=(--run_suite base) ;;
 	crdb) SQLLOGIC_FILTER=(--run_suite crdb) ;;
 	duckdb) SQLLOGIC_FILTER=(--run_suite duckdb) ;;
 	ee) SQLLOGIC_FILTER=(--run_suite ee) ;;
+	external_storage_policy) SQLLOGIC_FILTER=(--run_suite external_storage_policy) ;;
 	http_handler) SQLLOGIC_FILTER=(--run_suite http_handler) ;;
 	management) SQLLOGIC_FILTER=(--run_suite management) ;;
 	no_table_meta_cache) SQLLOGIC_FILTER=(--run_suite no_table_meta_cache) ;;

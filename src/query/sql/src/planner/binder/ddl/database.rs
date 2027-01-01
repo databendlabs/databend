@@ -560,6 +560,7 @@ impl Binder {
                 ))
             })?;
 
+            crate::binder::ensure_inline_location_allowed(self.ctx.as_ref()).await?;
             // Parse and validate the URI location using parse_storage_params_from_uri
             // This enforces that the path must end with '/' (directory requirement)
             let storage_params = crate::binder::parse_storage_params_from_uri(
@@ -569,7 +570,10 @@ impl Binder {
             )
             .await
             .map_err(|e| {
-                if e.code() == ErrorCode::STORAGE_INSECURE {
+                if matches!(
+                    e.code(),
+                    ErrorCode::STORAGE_INSECURE | ErrorCode::STORAGE_UNSUPPORTED
+                ) {
                     return e;
                 }
                 ErrorCode::BadArguments(format!(

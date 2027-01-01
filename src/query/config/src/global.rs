@@ -39,7 +39,7 @@ impl GlobalConfig {
             .cloned()
             .collect();
         EndpointUrlPolicyRegistry::init(endpoint_url_policy)?;
-        StorageSecurityRegistry::init(config.storage.allow_insecure);
+        StorageSecurityRegistry::init(&config.storage);
         Ok(())
     }
 

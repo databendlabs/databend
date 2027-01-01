@@ -7,6 +7,7 @@ set -e
 source ./scripts/ci/ci-run-sqllogic-common.sh
 
 export STORAGE_ALLOW_INSECURE=true
+query_args=()
 
 if [ "${1:-}" = "query" ]; then
 	export SPILL_SPILL_LOCAL_DISK_PATH=''
@@ -22,6 +23,8 @@ access_key_id = "minioadmin"
 secret_access_key = "minioadmin"
 allow_insecure = true
 EOF
+elif [ "${1:-}" = "external_storage_policy" ]; then
+	query_args=("${@:2}" --storage-allowed-external-schemes s3 --storage-inline-location-roles inline_location_user)
 elif [ "${1:-}" = "tpch" ]; then
 	# Spill to a local directory, the only local storage left. The tpch suite has the
 	# spill tests that do not pin whether spill is local or remote.
@@ -36,7 +39,7 @@ EOF
 fi
 
 echo "Starting standalone DatabendQuery and DatabendMeta"
-./scripts/ci/deploy/databend-query-standalone.sh
+./scripts/ci/deploy/databend-query-standalone.sh "${query_args[@]}"
 
 TEST_HANDLERS=${TEST_HANDLERS:-"mysql,http"}
 TEST_PARALLEL=${TEST_PARALLEL:-8}

@@ -57,6 +57,10 @@ name = "predicate"
 path = "tests/predicate.rs"
 
 [[test]]
+name = "scheme_policy"
+path = "tests/scheme_policy.rs"
+
+[[test]]
 name = "security"
 path = "tests/security.rs"
 

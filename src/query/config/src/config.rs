@@ -46,6 +46,7 @@ use databend_common_storage::EndpointUrlPolicy;
 use databend_common_storage::EndpointUrlPolicyConfig;
 use databend_common_storage::StagePathTraversalPolicy;
 use databend_common_storage::StorageConfig as InnerStorageConfig;
+use databend_common_storage::normalize_external_schemes;
 use databend_common_tracing::CONFIG_DEFAULT_LOG_LEVEL;
 use databend_common_tracing::Config as InnerLogConfig;
 use databend_common_tracing::FileConfig as InnerFileLogConfig;
@@ -313,6 +314,26 @@ pub struct StorageConfig {
     #[clap(long = "storage-allow-insecure")]
     pub allow_insecure: bool,
 
+    /// Use the ambient credential chain (e.g. the EC2 instance profile) for
+    /// external stages, URI locations and external tables that configure no
+    /// credentials. Without it, such storage is accessed anonymously.
+    #[clap(long = "storage-external-credential-chain")]
+    pub external_credential_chain: bool,
+
+    /// URI schemes of external storage that may be used, e.g. `["s3"]`.
+    ///
+    /// Applies to URI locations, stages, connections and tables with an
+    /// external location, for every user. Unset allows every scheme.
+    #[clap(long = "storage-allowed-external-schemes", value_name = "VALUE", num_args = 0..)]
+    pub allowed_external_schemes: Option<Vec<String>>,
+
+    /// Roles that may use URI locations in SQL, e.g. `'s3://bucket/path/'`.
+    ///
+    /// Other users can only use the stages granted to them. `[]` disallows URI
+    /// locations for everyone. Unset allows them for every user.
+    #[clap(long = "storage-inline-location-roles", value_name = "VALUE", num_args = 0..)]
+    pub inline_location_roles: Option<Vec<String>>,
+
     /// Policy for validating external storage endpoint_url targets.
     ///
     /// `permissive` preserves backward compatibility. `strict` rejects
@@ -462,6 +483,9 @@ impl From<InnerStorageConfig> for StorageConfig {
             storage_num_cpus: inner.num_cpus,
             typ: "".to_string(),
             allow_insecure: inner.allow_insecure,
+            external_credential_chain: inner.external_credential_chain,
+            allowed_external_schemes: inner.allowed_external_schemes,
+            inline_location_roles: inner.inline_location_roles,
             endpoint_url_policy: (&inner.endpoint_url_policy.policy).into(),
             endpoint_url_allowed_hosts: inner.endpoint_url_policy.allowed_hosts,
             endpoint_url_allowed_cidrs: inner.endpoint_url_policy.allowed_cidrs,
@@ -608,9 +632,17 @@ impl StorageConfig {
         let storage_network_params = self.create_storage_network_params();
         let stage_path_traversal_policy =
             StagePathTraversalPolicy::from_str(&self.stage_path_traversal_policy)?;
+        let allowed_external_schemes = self
+            .allowed_external_schemes
+            .as_deref()
+            .map(normalize_external_schemes)
+            .transpose()?;
         Ok(InnerStorageConfig {
             num_cpus: self.storage_num_cpus,
             allow_insecure: self.allow_insecure,
+            external_credential_chain: self.external_credential_chain,
+            allowed_external_schemes,
+            inline_location_roles: self.inline_location_roles.clone(),
             endpoint_url_policy: self.create_endpoint_url_policy_config(),
             disable_config_load: self.disable_config_load,
             disable_instance_profile: self.disable_instance_profile,

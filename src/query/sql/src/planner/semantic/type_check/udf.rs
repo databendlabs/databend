@@ -509,7 +509,9 @@ impl UdfAdapter for FullTypeCheckAdapter {
 
         let stage_resolver = self.stage_resolver()?;
         let (stage_info, module_path) = self
-            .block_on(stage_resolver.resolve_file_location(&file_location, StagePathAccess::Read))
+            .block_on(
+                stage_resolver.resolve_defined_file_location(&file_location, StagePathAccess::Read),
+            )
             .map_err(|err| {
                 ErrorCode::SemanticError(format!("Failed to resolve code location {code:?}: {err}"))
             })?;

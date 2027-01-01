@@ -34,6 +34,7 @@ use databend_common_meta_app::schema::PaimonCatalogOption;
 use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
 use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageConfig;
 use databend_common_storage::StorageSecurityRegistry;
 use databend_common_storages_paimon::PaimonCatalog;
 use databend_common_storages_paimon::PaimonPartInfo;
@@ -62,7 +63,10 @@ impl TestWarehouse {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             GlobalInstance::init_production();
-            StorageSecurityRegistry::init(true);
+            StorageSecurityRegistry::init(&StorageConfig {
+                allow_insecure: true,
+                ..Default::default()
+            });
         });
         let dir = TempDir::new().expect("tempdir");
         let warehouse = dir.path().to_str().expect("utf8 path").to_string();

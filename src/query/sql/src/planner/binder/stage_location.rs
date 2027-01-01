@@ -36,6 +36,7 @@ use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
 use log::debug;
 
+use crate::binder::inline_location::ensure_inline_location_allowed;
 use crate::binder::insert::LEGACY_STREAMING_LOAD_PLACEHOLDER;
 use crate::binder::insert::streaming_load_placeholder_error;
 use crate::binder::location::apply_uri_connection;
@@ -254,6 +255,11 @@ where
         self.get_connection(name).await.map(|_| ())
     }
 
+    /// See [`ensure_inline_location_allowed`].
+    pub async fn ensure_inline_location_allowed(&self) -> Result<()> {
+        ensure_inline_location_allowed(&*self.authorization).await
+    }
+
     async fn get_connection(&self, name: &str) -> Result<UserDefinedConnection> {
         if self
             .settings
@@ -318,8 +324,25 @@ where
         Ok(())
     }
 
+    /// Resolves a location written in the statement, see
+    /// [`ensure_inline_location_allowed`] for URIs.
     #[async_backtrace::framed]
     pub async fn resolve_file_location(
+        &self,
+        location: &FileLocation,
+        access: StagePathAccess,
+    ) -> Result<(StageInfo, String)> {
+        if matches!(location, FileLocation::Uri(_)) {
+            self.ensure_inline_location_allowed().await?;
+        }
+        self.resolve_defined_file_location(location, access).await
+    }
+
+    /// Resolves a location stored in an object definition, such as the code
+    /// of a UDF. Its creator chose the location, so it is not an inline
+    /// location of the user who runs the statement.
+    #[async_backtrace::framed]
+    pub async fn resolve_defined_file_location(
         &self,
         location: &FileLocation,
         access: StagePathAccess,

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use opendal::Error;
 use opendal::ErrorKind;
 use opendal::Operator;
@@ -44,31 +46,47 @@ pub(crate) const FS_UNSUPPORTED: &str =
 /// An operator for `StorageParams::Fs` left in old meta, so the objects that refer to it can
 /// still be loaded and dropped. Every I/O fails.
 pub fn init_unsupported_fs_operator() -> Result<Operator> {
+    init_rejected_storage_operator(FS_UNSUPPORTED)
+}
+
+/// An operator for stored storage that the node no longer accepts, so the objects that refer to
+/// it can still be loaded and dropped. Every I/O fails with `reason`.
+pub fn init_rejected_storage_operator(reason: impl Into<Arc<str>>) -> Result<Operator> {
     Ok(Operator::new(services::Memory::default())?
-        .layer(UnsupportedFsLayer)
+        .layer(RejectedStorageLayer {
+            reason: reason.into(),
+        })
         .finish())
 }
 
-fn unsupported<T>() -> Result<T> {
-    Err(Error::new(ErrorKind::Unsupported, FS_UNSUPPORTED))
+struct RejectedStorageLayer {
+    reason: Arc<str>,
 }
 
-struct UnsupportedFsLayer;
-
-impl<A: Access> Layer<A> for UnsupportedFsLayer {
-    type LayeredAccess = UnsupportedFsAccessor<A>;
+impl<A: Access> Layer<A> for RejectedStorageLayer {
+    type LayeredAccess = RejectedStorageAccessor<A>;
 
     fn layer(&self, inner: A) -> Self::LayeredAccess {
-        UnsupportedFsAccessor { inner }
+        RejectedStorageAccessor {
+            inner,
+            reason: self.reason.clone(),
+        }
     }
 }
 
 #[derive(Debug)]
-struct UnsupportedFsAccessor<A> {
+struct RejectedStorageAccessor<A> {
     inner: A,
+    reason: Arc<str>,
 }
 
-impl<A: Access> LayeredAccess for UnsupportedFsAccessor<A> {
+impl<A> RejectedStorageAccessor<A> {
+    fn rejected<T>(&self) -> Result<T> {
+        Err(Error::new(ErrorKind::Unsupported, self.reason.as_ref()))
+    }
+}
+
+impl<A: Access> LayeredAccess for RejectedStorageAccessor<A> {
     type Inner = A;
     type Reader = A::Reader;
     type Writer = A::Writer;
@@ -80,45 +98,55 @@ impl<A: Access> LayeredAccess for UnsupportedFsAccessor<A> {
     }
 
     async fn create_dir(&self, _: &str, _: OpCreateDir) -> Result<RpCreateDir> {
-        unsupported()
+        self.rejected()
     }
 
     async fn read(&self, _: &str, _: OpRead) -> Result<(RpRead, Self::Reader)> {
-        unsupported()
+        self.rejected()
     }
 
     async fn write(&self, _: &str, _: OpWrite) -> Result<(RpWrite, Self::Writer)> {
-        unsupported()
+        self.rejected()
     }
 
     async fn copy(&self, _: &str, _: &str, _: OpCopy) -> Result<RpCopy> {
-        unsupported()
+        self.rejected()
     }
 
     async fn rename(&self, _: &str, _: &str, _: OpRename) -> Result<RpRename> {
-        unsupported()
+        self.rejected()
     }
 
     async fn stat(&self, _: &str, _: OpStat) -> Result<RpStat> {
-        unsupported()
+        self.rejected()
     }
 
     async fn delete(&self) -> Result<(RpDelete, Self::Deleter)> {
-        unsupported()
+        self.rejected()
     }
 
     async fn list(&self, _: &str, _: OpList) -> Result<(RpList, Self::Lister)> {
-        unsupported()
+        self.rejected()
     }
 
     async fn presign(&self, _: &str, _: OpPresign) -> Result<RpPresign> {
-        unsupported()
+        self.rejected()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_storage_operator_rejects_io() -> Result<()> {
+        let reason = "external storage gcs is not allowed";
+        let op = init_rejected_storage_operator(reason)?;
+        let err = op.read("a").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert!(err.to_string().contains(reason), "{err}");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn unsupported_fs_operator_rejects_io() -> Result<()> {

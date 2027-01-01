@@ -49,14 +49,13 @@ pub use presign::resolve_presign_expire;
 
 mod config;
 mod endpoint_policy;
+mod external_access;
 pub use config::EndpointPolicyScope;
 pub use config::EndpointUrlPolicy;
 pub use config::EndpointUrlPolicyConfig;
 pub use config::HistoryLogStorage;
 pub use config::StagePathTraversalPolicy;
 pub use config::StorageConfig;
-pub use config::StorageSecurityRegistry;
-pub use config::ensure_secure_storage_params;
 pub use config::history_log_storage_matches;
 pub use config::is_history_log_context;
 pub use config::is_history_log_location;
@@ -65,6 +64,9 @@ pub use config::is_history_log_table;
 pub use endpoint_policy::EndpointUrlPolicyRegistry;
 pub use endpoint_policy::check_storage_endpoint_url;
 pub use endpoint_policy::check_storage_params_endpoints;
+pub use external_access::StorageSecurityRegistry;
+pub use external_access::ensure_secure_storage_params;
+pub use external_access::normalize_external_schemes;
 
 mod adaptive_concurrency;
 pub use adaptive_concurrency::AdaptiveConcurrency;
@@ -135,8 +137,9 @@ pub use stage::init_stage_operator;
 pub use stage::internal_stage_storage_params;
 pub use stage::is_stage_path_traversal;
 
-mod unsupported_fs;
-pub use unsupported_fs::init_unsupported_fs_operator;
+mod rejected_storage;
+pub use rejected_storage::init_rejected_storage_operator;
+pub use rejected_storage::init_unsupported_fs_operator;
 
 mod subdir_layer;
 pub use subdir_layer::SubdirLayer;

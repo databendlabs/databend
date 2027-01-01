@@ -17,6 +17,7 @@ use databend_common_ast::ast::FileLocation;
 use databend_common_ast::ast::SelectStageOptions;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::UriLocation;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storage::StageFilesInfo;
 use databend_common_users::UserApiProvider;
@@ -62,7 +63,8 @@ impl Binder {
                     .allow_insecure,
             )?
             .resolve_data_file_location(&location, StagePathAccess::Read, file_format)
-            .await?;
+            .await
+            .map_err(|err| in_view_definition(err, &location, bind_context))?;
             let pattern = match &options.pattern {
                 None => None,
                 Some(pattern) => Some(Self::resolve_copy_pattern(self.ctx.clone(), pattern)?),
@@ -92,4 +94,25 @@ impl Binder {
             .await
         })
     }
+}
+
+/// Names the views being bound when a URI location in their definitions is
+/// denied: the view reads with the privileges of the user who queries it.
+fn in_view_definition(err: ErrorCode, location: &FileLocation, ctx: &BindContext) -> ErrorCode {
+    if err.code() != ErrorCode::PERMISSION_DENIED
+        || !matches!(location, FileLocation::Uri(_))
+        || ctx.binding_views.is_empty()
+    {
+        return err;
+    }
+    let mut views = ctx
+        .binding_views
+        .iter()
+        .map(|view| format!("{}.{}", view.database, view.name))
+        .collect::<Vec<_>>();
+    views.sort();
+    err.add_message_back(format!(
+        "The URI location is in the definition of view {}, which reads it as the querying user.",
+        views.join(", ")
+    ))
 }

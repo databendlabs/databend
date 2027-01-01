@@ -41,6 +41,7 @@ use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_app::storage::StorageWebhdfsConfig;
 use databend_common_storage::EndpointPolicyScope;
+use databend_common_storage::StorageSecurityRegistry;
 use databend_common_storage::auto_detect_storage_params;
 use databend_common_storage::check_storage_params_endpoints;
 use databend_common_storage::ensure_secure_storage_params;
@@ -537,6 +538,9 @@ async fn resolve_uri_location(
     is_history_log: bool,
 ) -> databend_common_exception::Result<(StorageParams, String)> {
     ensure_secure_storage_params(&sp, allow_insecure || is_history_log)?;
+    if !is_history_log {
+        StorageSecurityRegistry::ensure_scheme_allowed(&sp)?;
+    }
     let sp = probe_uri_storage_params(sp).await?;
     let sp = if is_history_log {
         allow_credential_chain(sp)
