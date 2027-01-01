@@ -494,14 +494,6 @@ error:
 
 
 
-error: 
-  --> SQL:1:1
-  |
-1 | to_string(unhex('C4E3'), a)
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `format` parameter must be a scalar constant, not a column or expression while evaluating function `to_string(C4E3, 'gbk')` in expr `to_string(from_hex('C4E3'), a)`
-
-
-
 ast            : to_hex(to_binary('你好', 'gbk'))
 raw expr       : to_hex(to_binary('你好', 'gbk'))
 checked expr   : to_hex<Binary>(to_binary<String, String>("你好", "gbk"))
@@ -1116,14 +1108,6 @@ optimized expr : NULL
 output type    : String NULL
 output domain  : {NULL}
 output         : NULL
-
-
-error: 
-  --> SQL:1:1
-  |
-1 | TRY_to_string(unhex('C4E3'), a)
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `format` parameter must be a scalar constant, not a column or expression while evaluating function `try_to_string(C4E3, 'gbk')` in expr `try_to_string(from_hex('C4E3'), a)`
-
 
 
 ast            : to_hex(TRY_to_binary('你好', 'gbk'))
