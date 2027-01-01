@@ -420,40 +420,44 @@ impl<E> HTTPSessionEndpoint<E> {
             None => None,
         };
         let is_bound_query = bound_query.is_some();
-        let (user_name, authenticated_query) = if let Some(query) = bound_query {
-            login_history.user_name = query.user_name.clone();
-            // Check header syntax and caller eligibility only. Polling must not reauthorize
-            // the task owner.
-            if TaskOwnerRole::from_headers(req.headers())?.is_some() {
-                check_task_owner_role_caller(&query.user_name)?;
-            }
-            // Repeating the submission credential grants access to this query
-            // even if the credential has since expired or changed.
-            session.set_current_tenant(query.owner_tenant.clone())?;
-            (query.user_name.clone(), Some(query))
-        } else {
-            let user_name = self.auth_manager.auth(&mut session, &credential).await?;
-            login_history.user_name = user_name.clone();
-            if let Some(owner) = TaskOwnerRole::from_headers(req.headers())? {
-                // Polling and session maintenance run no new statement, so skip owner-role
-                // authorization while still rejecting non-configured callers.
-                if matches!(
-                    self.endpoint_kind,
-                    EndpointKind::PollQuery | EndpointKind::HeartBeat | EndpointKind::Logout
-                ) {
-                    check_task_owner_role_caller(&user_name)?;
-                } else {
-                    run_as_task_owner_role(&session, &owner).await?;
+        let (user_name, authenticated_query, apply_network_policy) =
+            if let Some(query) = bound_query {
+                login_history.user_name = query.user_name.clone();
+                // Check header syntax and caller eligibility only. Polling must not reauthorize
+                // the task owner.
+                if TaskOwnerRole::from_headers(req.headers())?.is_some() {
+                    check_task_owner_role_caller(&query.user_name)?;
                 }
-            }
-            let query = if matches!(self.endpoint_kind, EndpointKind::PollQuery) {
-                req.raw_path_param("id")
-                    .and_then(|id| HttpQueryManager::instance().get_query(id))
+                // Repeating the submission credential grants access to this query
+                // even if the credential has since expired or changed.
+                session.set_current_tenant(query.owner_tenant.clone())?;
+                (query.user_name.clone(), Some(query), false)
             } else {
-                None
+                let user_name = self.auth_manager.auth(&mut session, &credential).await?;
+                login_history.user_name = user_name.clone();
+                // Evaluate against the authenticated caller before task owner-role stripping
+                // clears configured-user flags from the session's UserInfo.
+                let apply_network_policy = network_policy_applies(&session);
+                if let Some(owner) = TaskOwnerRole::from_headers(req.headers())? {
+                    // Polling and session maintenance run no new statement, so skip owner-role
+                    // authorization while still rejecting non-configured callers.
+                    if matches!(
+                        self.endpoint_kind,
+                        EndpointKind::PollQuery | EndpointKind::HeartBeat | EndpointKind::Logout
+                    ) {
+                        check_task_owner_role_caller(&user_name)?;
+                    } else {
+                        run_as_task_owner_role(&session, &owner).await?;
+                    }
+                }
+                let query = if matches!(self.endpoint_kind, EndpointKind::PollQuery) {
+                    req.raw_path_param("id")
+                        .and_then(|id| HttpQueryManager::instance().get_query(id))
+                } else {
+                    None
+                };
+                (user_name, query, apply_network_policy)
             };
-            (user_name, query)
-        };
         let authenticated_tenant = session.get_current_tenant();
 
         let mut client_session = match decoded_client_session {
@@ -496,7 +500,7 @@ impl<E> HTTPSessionEndpoint<E> {
         let credential_binding = credential_binding
             .filter(|_| matches!(self.endpoint_kind, EndpointKind::StartQuery))
             .and_then(|binding| {
-                if network_policy_applies(&session) {
+                if apply_network_policy {
                     binding.restrict_to_client_ip(client_host.as_deref())
                 } else {
                     Some(binding)
