@@ -149,8 +149,7 @@ async fn test_auth_role_reaches_every_node() -> anyhow::Result<()> {
     let err = received
         .create_query_ctx()
         .await
-        .err()
-        .expect("stale bound auth role must fail");
+        .expect_err("stale bound auth role must fail");
     assert_eq!(err.code(), ErrorCode::INVALID_ROLE);
     Ok(())
 }
