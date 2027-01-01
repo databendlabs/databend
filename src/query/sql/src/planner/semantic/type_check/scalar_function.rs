@@ -613,12 +613,10 @@ where A: TypeCheckAdapter
 
         // `to_x(a)` of a value of type X keeps the value, and so do the try functions that take a
         // value of their own type, as `X NULL`. They have no overload for it.
+        let family = BUILTIN_FUNCTIONS.family(func_name);
         let own_type = match args.as_slice() {
             [argument] if params.is_empty() => {
-                let name = BUILTIN_FUNCTIONS
-                    .aliases
-                    .get(func_name)
-                    .map_or(func_name, String::as_str);
+                let name = family.name();
                 let takes = |functions: &[(&str, DataType)]| {
                     functions.iter().any(|(function, data_type)| {
                         name.eq_ignore_ascii_case(function)
@@ -641,26 +639,22 @@ where A: TypeCheckAdapter
             return Ok(args.pop().unwrap());
         }
 
-        let mut placeholders = args
-            .iter()
-            .enumerate()
-            .map(|(index, arg)| Self::placeholder(index, &arg.scalar, &arg.facts))
-            .collect::<Vec<_>>();
-        let raw_expr = match own_type {
-            Some(dest_type) => RawExpr::Cast {
+        let expr = if let Some(dest_type) = own_type {
+            let raw = RawExpr::Cast {
                 span,
                 is_try: false,
-                expr: Box::new(placeholders.pop().unwrap()),
+                expr: Box::new(Self::placeholder(0, &args[0].scalar, &args[0].facts)),
                 dest_type,
-            },
-            None => RawExpr::FunctionCall {
+            };
+            type_check::check(raw, &BUILTIN_FUNCTIONS)?
+        } else {
+            self.check_bound_call(
                 span,
-                name: func_name.to_string(),
-                params: params.clone(),
-                args: placeholders,
-            },
+                &family,
+                &params,
+                args.iter().map(|arg| (&arg.scalar, &arg.facts)),
+            )?
         };
-        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
         self.check_context_independent(&expr)?;
         match type_check::rewrite_function_to_cast(expr, &BUILTIN_FUNCTIONS) {
             EExpr::FunctionCall(call) => self.fold_bound_call(span, func_name, params, call, args),
@@ -706,15 +700,5 @@ pub(super) fn builtin_scalar_function_name(func_name: &str) -> Option<&'static s
         return None;
     }
 
-    let functions: &'static databend_common_expression::FunctionRegistry = &BUILTIN_FUNCTIONS;
-    if let Some((name, _)) = functions.funcs.get_key_value(func_name) {
-        return Some(name.as_str());
-    }
-    if let Some((name, _)) = functions.factories.get_key_value(func_name) {
-        return Some(name.as_str());
-    }
-    if let Some((alias, _)) = functions.aliases.get_key_value(func_name) {
-        return Some(alias.as_str());
-    }
-    None
+    BUILTIN_FUNCTIONS.registered_name(func_name)
 }

@@ -56,6 +56,56 @@ impl FoldRules {
     /// Calls with more arguments are left unfolded to bound the folding cost.
     pub const MAX_FUNCTION_ARGS_TO_FOLD: usize = 4096;
 
+    /// A conservative output domain over all inputs, only when every node is
+    /// known not to throw. Unlike `function_domain`, successful evaluations
+    /// at monotonic endpoints are not proof that interior values are safe.
+    /// This checks neither determinism nor dependence on other rows.
+    #[recursive::recursive]
+    pub fn total_domain<Index: ColumnIndex>(
+        func_ctx: &FunctionContext,
+        fn_registry: &FunctionRegistry,
+        expr: &Expr<Index>,
+    ) -> Option<Domain> {
+        match expr {
+            Expr::Constant(c) => Some(c.scalar.as_ref().domain(&c.data_type)),
+            Expr::ColumnRef(c) => Some(Domain::full(&c.data_type)),
+            Expr::Cast(cast) => Self::cast_domain(
+                func_ctx,
+                fn_registry,
+                cast.expr.data_type(),
+                &cast.dest_type,
+                cast.is_try,
+                &Self::total_domain(func_ctx, fn_registry, &cast.expr)?,
+            ),
+            Expr::FunctionCall(call) => {
+                let FunctionEval::Scalar { calc_domain, .. } = &call.function.eval else {
+                    return None;
+                };
+                let domains = call
+                    .args
+                    .iter()
+                    .map(|arg| Self::total_domain(func_ctx, fn_registry, arg))
+                    .collect::<Option<Vec<_>>>()?;
+                // Filter combinators are evaluated specially; their registered
+                // domain callbacks are unreachable. All children are total here.
+                if matches!(
+                    call.function.signature.name.as_str(),
+                    "and_filters" | "or_filters"
+                ) {
+                    return Some(Domain::full(&call.return_type));
+                }
+                // Use the declared domain directly. In particular, do not use
+                // monotonicity on the interval endpoints as proof of no errors.
+                match calc_domain.domain_eval(func_ctx, &domains) {
+                    FunctionDomain::Domain(domain) => Some(domain),
+                    FunctionDomain::Full => Some(Domain::full(&call.return_type)),
+                    FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_) => None,
+                }
+            }
+            Expr::LambdaFunctionCall(_) => None,
+        }
+    }
+
     /// Domain of `CAST(expr AS dest_type)` (or `TRY_CAST`) from the domain of
     /// `expr`. Returns `None` when the cast may fail or its domain is unknown.
     /// For `TRY_CAST`, `dest_type` is the nullable result type, as produced by

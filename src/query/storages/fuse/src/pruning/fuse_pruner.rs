@@ -306,6 +306,7 @@ impl PruningContext {
                 read_settings,
                 ctx.cache_policy(),
                 push_down,
+                table_schema.clone(),
             )?
         };
 

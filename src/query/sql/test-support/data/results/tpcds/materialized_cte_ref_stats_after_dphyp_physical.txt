@@ -401,7 +401,7 @@ Exchange
     │                                                       │       │       │       ├── read size: 0
     │                                                       │       │       │       ├── partitions total: 0
     │                                                       │       │       │       ├── partitions scanned: 0
-    │                                                       │       │       │       ├── push downs: [filters: [item.i_current_price (#322) >= 24 and item.i_current_price (#322) <= 33 and contains(['blanched', 'medium', 'brown', 'chocolate', 'burlywood', 'drab'], item.i_color (#334))], limit: NONE]
+    │                                                       │       │       │       ├── push downs: [filters: [item.i_current_price (#322) >= 24.00 and item.i_current_price (#322) <= 33.00 and contains(['blanched', 'medium', 'brown', 'chocolate', 'burlywood', 'drab'], item.i_color (#334))], limit: NONE]
     │                                                       │       │       │       └── estimated rows: 1125.24
     │                                                       │       │       └── Filter(Probe)
     │                                                       │       │           ├── output columns: [catalog_sales.cs_item_sk (#58)]

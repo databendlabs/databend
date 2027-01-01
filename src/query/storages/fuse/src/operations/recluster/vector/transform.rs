@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_exception::Result;
+use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
@@ -36,6 +37,37 @@ const MAX_TRAINING_ROWS: usize = 16_384;
 const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 /// Blocks of `rows_per_block` rows the leaves of the model cover.
 const LAYOUT_BLOCK_BUDGET: usize = 64;
+
+/// Number of training rows for a [`VectorLayoutModel`], bounded by [`TRAINING_BYTES`].
+pub(super) fn layout_training_rows(dimension: usize) -> usize {
+    (TRAINING_BYTES / dimension.max(1) / std::mem::size_of::<f32>()).clamp(1, MAX_TRAINING_ROWS)
+}
+
+/// Appends valid layout vectors from every `step`-th row of `column` into `samples`,
+/// stopping once `samples` holds `limit` rows.
+pub(super) fn sample_layout_points(
+    column: &Column,
+    dimension: usize,
+    distance: VectorDistanceType,
+    step: usize,
+    limit: usize,
+    samples: &mut Vec<f32>,
+) -> Result<()> {
+    let step = step.max(1);
+    let mut row = 0usize;
+    for_each_vector_row(column, dimension, |point| {
+        let take = row.is_multiple_of(step);
+        row += 1;
+        if take && let Some(point) = point {
+            let start = samples.len();
+            samples.extend(point.iter().map(|v| v.0));
+            if !is_layout_point(&samples[start..], distance) {
+                samples.truncate(start);
+            }
+        }
+        samples.len() / dimension < limit
+    })
+}
 
 /// The layout model of one INSERT or recluster task, shared by its lanes. Each row
 /// gets its model leaf as sort key, so rows of all lanes and batches sort together:
@@ -68,8 +100,7 @@ impl SharedVectorLayout {
             .max(1)
             .saturating_mul(LAYOUT_BLOCK_BUDGET)
             .div_ceil(VECTOR_REFINE_PAGE_ROWS);
-        let training_rows = (TRAINING_BYTES / dimension.max(1) / std::mem::size_of::<f32>())
-            .clamp(1, MAX_TRAINING_ROWS);
+        let training_rows = layout_training_rows(dimension);
         Arc::new(Self {
             dimension,
             distance,
@@ -87,17 +118,14 @@ impl SharedVectorLayout {
         }
         let column = block.get_by_offset(input_offset).to_column();
         // Only the vectors that get a leaf are sampled.
-        let samples = &mut state.samples;
-        for_each_vector_row(&column, self.dimension, |row| {
-            if let Some(point) = row {
-                let start = samples.len();
-                samples.extend(point.iter().map(|v| v.0));
-                if !is_layout_point(&samples[start..], self.distance) {
-                    samples.truncate(start);
-                }
-            }
-            samples.len() / self.dimension < self.training_rows
-        })?;
+        sample_layout_points(
+            &column,
+            self.dimension,
+            self.distance,
+            1,
+            self.training_rows,
+            &mut state.samples,
+        )?;
         if state.samples.len() / self.dimension >= self.training_rows {
             self.freeze_locked(&mut state)?;
         }
@@ -222,7 +250,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use databend_common_expression::BlockEntry;
-    use databend_common_expression::Column;
     use databend_common_expression::ScalarRef;
     use databend_common_expression::types::F32;
     use databend_common_expression::types::Int32Type;

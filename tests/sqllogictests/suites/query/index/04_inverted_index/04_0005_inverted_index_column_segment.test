@@ -1,0 +1,47 @@
+# Column-oriented segments use the pipeline segment reader. The first segment
+# predates the index and none of the queries projects the searched text.
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE OR REPLACE TABLE fts_column_segment (id INT, body STRING) segment_format='column_oriented' storage_format='parquet' row_per_block=2
+
+statement ok
+INSERT INTO fts_column_segment VALUES (1, '北京'), (2, '上海'), (3, '北京 北京'), (4, NULL)
+
+statement ok
+CREATE INVERTED INDEX zh ON fts_column_segment(body) tokenizer='chinese' index_record='freq'
+
+query I
+SELECT count(*) FROM fts_column_segment WHERE match(body, '北京')
+----
+2
+
+query I
+SELECT id FROM fts_column_segment WHERE match(body, '北京') ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM fts_column_segment WHERE NOT match(body, '北京') ORDER BY id
+----
+2
+4
+
+# A synchronous index on new writes must not hide the older unindexed blocks.
+statement ok
+INSERT INTO fts_column_segment VALUES (5, '北京'), (6, '上海')
+
+query IB
+SELECT id, score() > 0 FROM fts_column_segment WHERE match(body, '北京') ORDER BY id
+----
+1 1
+3 1
+5 1
+
+statement ok
+DROP TABLE fts_column_segment
+
+statement ok
+UNSET enable_compact_after_write
