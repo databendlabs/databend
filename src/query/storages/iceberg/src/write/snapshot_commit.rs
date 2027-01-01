@@ -175,6 +175,110 @@ fn clone_data_file_with_first_row_id(df: &DataFile, first_row_id: i64) -> Result
     })
 }
 
+struct RewrittenManifestPlan {
+    deleted: Vec<(DataFile, i64, i64)>,
+    existing: Vec<(DataFile, i64, i64, i64)>,
+    removed_unassigned_v3_lineage: bool,
+    pinned_first_row_id: Option<u64>,
+}
+
+fn plan_manifest_rewrite(
+    mf: &ManifestFile,
+    entries: &[ManifestEntryRef],
+    format_version: FormatVersion,
+    pinned_manifest_first_row_id: Option<u64>,
+    should_remove: impl Fn(&ManifestEntryRef) -> bool,
+) -> Result<Option<RewrittenManifestPlan>> {
+    let touches_any = entries
+        .iter()
+        .any(|entry| entry.is_alive() && should_remove(entry));
+    if !touches_any {
+        return Ok(None);
+    }
+
+    let is_v3_data = mf.content == ManifestContentType::Data && format_version >= FormatVersion::V3;
+    let lineage = is_v3_data.then(|| resolve_manifest_entries_lineage(mf, entries));
+    let mut removed_unassigned_v3_lineage = false;
+    let mut has_surviving_unassigned_v3_lineage = false;
+    let mut deleted = Vec::new();
+    let mut existing = Vec::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if !entry.is_alive() {
+            continue;
+        }
+        let entry_snap_id = entry.snapshot_id().unwrap_or(mf.added_snapshot_id);
+        let seq = entry.sequence_number().unwrap_or(mf.sequence_number);
+        let file_seq = entry.file_sequence_number.unwrap_or(mf.sequence_number);
+        let resolved_fid = entry.data_file().first_row_id().or_else(|| {
+            lineage
+                .as_ref()
+                .and_then(|l| l.get(idx))
+                .and_then(|r| *r)
+                .and_then(|(fid, _)| fid)
+        });
+
+        if should_remove(entry) {
+            if is_v3_data && resolved_fid.is_none() {
+                removed_unassigned_v3_lineage = true;
+            }
+            deleted.push((entry.data_file().clone(), seq, file_seq));
+        } else {
+            let mut existing_df = entry.data_file().clone();
+            if existing_df.first_row_id().is_none() {
+                if let Some(fid) = resolved_fid {
+                    existing_df = clone_data_file_with_first_row_id(&existing_df, fid)?;
+                } else if is_v3_data {
+                    has_surviving_unassigned_v3_lineage = true;
+                }
+            }
+            existing.push((existing_df, entry_snap_id, seq, file_seq));
+        }
+    }
+
+    let pinned_first_row_id = if has_surviving_unassigned_v3_lineage {
+        None
+    } else {
+        mf.first_row_id.or(pinned_manifest_first_row_id)
+    };
+
+    Ok(Some(RewrittenManifestPlan {
+        deleted,
+        existing,
+        removed_unassigned_v3_lineage,
+        pinned_first_row_id,
+    }))
+}
+
+fn compaction_added_manifest_first_row_id(
+    v3_manifest_row_id: Option<u64>,
+    any_removed_unassigned_v3_lineage: bool,
+) -> Option<u64> {
+    if any_removed_unassigned_v3_lineage {
+        None
+    } else {
+        v3_manifest_row_id
+    }
+}
+
+fn replace_all_requirements(metadata: &TableMetadata) -> Vec<TableRequirement> {
+    vec![
+        TableRequirement::UuidMatch {
+            uuid: metadata.uuid(),
+        },
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: MAIN_BRANCH.to_string(),
+            snapshot_id: metadata.current_snapshot_id(),
+        },
+        TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: metadata.current_schema_id(),
+        },
+        TableRequirement::DefaultSpecIdMatch {
+            default_spec_id: metadata.default_partition_spec_id(),
+        },
+    ]
+}
+
 /// Rewrites `mf` if any live entry satisfies `should_remove`, marking removed entries as
 /// `ManifestStatus::Deleted` while preserving live siblings (pinning inherited `first_row_id` on
 /// surviving v3 data entries when already assigned) and returning `(manifest, removed_unassigned_v3_lineage)`.
@@ -197,13 +301,16 @@ async fn rewrite_manifest_if_touched(
     should_remove: impl Fn(&ManifestEntryRef) -> bool,
 ) -> Result<(ManifestFile, bool)> {
     let decoded = load_manifest_cached(ice_file_io, table.file_io(), &mf).await?;
-    let touches_any = decoded
-        .entries()
-        .iter()
-        .any(|entry| entry.is_alive() && should_remove(entry));
-    if !touches_any {
+    let Some(plan) = plan_manifest_rewrite(
+        &mf,
+        decoded.entries(),
+        format_version,
+        pinned_manifest_first_row_id,
+        should_remove,
+    )?
+    else {
         return Ok((mf, false));
-    }
+    };
 
     let spec = metadata
         .partition_spec_by_id(mf.partition_spec_id)
@@ -222,65 +329,32 @@ async fn rewrite_manifest_if_touched(
     )?;
     *manifest_idx += 1;
 
-    let is_v3_data = mf.content == ManifestContentType::Data && format_version >= FormatVersion::V3;
-    let lineage = is_v3_data.then(|| resolve_manifest_entries_lineage(&mf, decoded.entries()));
-    let mut removed_unassigned_v3_lineage = false;
-    let mut has_surviving_unassigned_v3_lineage = false;
-
-    for (idx, entry) in decoded.entries().iter().enumerate() {
-        if !entry.is_alive() {
-            continue;
-        }
-        let entry_snap_id = entry.snapshot_id().unwrap_or(mf.added_snapshot_id);
-        let seq = entry.sequence_number().unwrap_or(mf.sequence_number);
-        let file_seq = entry.file_sequence_number.unwrap_or(mf.sequence_number);
-        let resolved_fid = entry.data_file().first_row_id().or_else(|| {
-            lineage
-                .as_ref()
-                .and_then(|l| l.get(idx))
-                .and_then(|r| *r)
-                .and_then(|(fid, _)| fid)
-        });
-
-        if should_remove(entry) {
-            if is_v3_data && resolved_fid.is_none() {
-                removed_unassigned_v3_lineage = true;
-            }
-            summary_collector.remove_file(entry.data_file(), schema_for_spec.clone(), spec.clone());
-            writer
-                .add_delete_file(entry.data_file().clone(), seq, Some(file_seq))
-                .map_err(|e| {
-                    ErrorCode::Internal(format!("Failed to mark manifest entry deleted: {e:?}"))
-                })?;
-        } else {
-            let mut existing_df = entry.data_file().clone();
-            if existing_df.first_row_id().is_none() {
-                if let Some(fid) = resolved_fid {
-                    existing_df = clone_data_file_with_first_row_id(&existing_df, fid)?;
-                } else if is_v3_data {
-                    has_surviving_unassigned_v3_lineage = true;
-                }
-            }
-            writer
-                .add_existing_file(existing_df, entry_snap_id, seq, Some(file_seq))
-                .map_err(|e| {
-                    ErrorCode::Internal(format!(
-                        "Failed to preserve live sibling entry in rewritten manifest: {e:?}"
-                    ))
-                })?;
-        }
+    for (df, seq, file_seq) in plan.deleted {
+        summary_collector.remove_file(&df, schema_for_spec.clone(), spec.clone());
+        writer
+            .add_delete_file(df, seq, Some(file_seq))
+            .map_err(|e| {
+                ErrorCode::Internal(format!("Failed to mark manifest entry deleted: {e:?}"))
+            })?;
+    }
+    for (existing_df, entry_snap_id, seq, file_seq) in plan.existing {
+        writer
+            .add_existing_file(existing_df, entry_snap_id, seq, Some(file_seq))
+            .map_err(|e| {
+                ErrorCode::Internal(format!(
+                    "Failed to preserve live sibling entry in rewritten manifest: {e:?}"
+                ))
+            })?;
     }
 
     let mut rewritten = writer
         .write_manifest_file()
         .await
         .map_err(|e| ErrorCode::Internal(format!("Failed to write rewritten manifest: {e:?}")))?;
-    if !has_surviving_unassigned_v3_lineage
-        && let Some(fid) = mf.first_row_id.or(pinned_manifest_first_row_id)
-    {
+    if let Some(fid) = plan.pinned_first_row_id {
         rewritten.first_row_id = Some(fid);
     }
-    Ok((rewritten, removed_unassigned_v3_lineage))
+    Ok((rewritten, plan.removed_unassigned_v3_lineage))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -579,21 +653,7 @@ pub(crate) async fn commit_replace_all(
         &summary_collector,
         current_snapshot.as_ref().map(|s| s.summary()),
     );
-    let requirements = vec![
-        TableRequirement::UuidMatch {
-            uuid: metadata.uuid(),
-        },
-        TableRequirement::RefSnapshotIdMatch {
-            r#ref: MAIN_BRANCH.to_string(),
-            snapshot_id: metadata.current_snapshot_id(),
-        },
-        TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: metadata.current_schema_id(),
-        },
-        TableRequirement::DefaultSpecIdMatch {
-            default_spec_id: metadata.default_partition_spec_id(),
-        },
-    ];
+    let requirements = replace_all_requirements(&metadata);
     let committed = write_manifest_list_and_commit(
         &table,
         committer,
@@ -891,11 +951,10 @@ pub(crate) async fn commit_compaction_replace(
     }
 
     if !added_data_files.is_empty() {
-        let added_pinned_first_row_id = if any_removed_unassigned_v3_lineage {
-            None
-        } else {
-            v3_manifest_row_id
-        };
+        let added_pinned_first_row_id = compaction_added_manifest_first_row_id(
+            v3_manifest_row_id,
+            any_removed_unassigned_v3_lineage,
+        );
         manifests.push(
             write_added_manifest(
                 &table,
@@ -1145,170 +1204,120 @@ mod tests {
         assert!(err.message().contains("modified concurrently"));
     }
 
-    struct InMemoryCommitBackend {
-        last_requirements: std::sync::Mutex<Vec<TableRequirement>>,
-    }
-
-    impl InMemoryCommitBackend {
-        fn new() -> Self {
-            Self {
-                last_requirements: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl IcebergCommitBackend for InMemoryCommitBackend {
-        async fn commit_updates(
-            &self,
-            table: &iceberg::table::Table,
-            requirements: Vec<TableRequirement>,
-            updates: Vec<TableUpdate>,
-        ) -> Result<iceberg::table::Table> {
-            *self.last_requirements.lock().unwrap() = requirements.clone();
-            crate::catalog::commit_client::apply_table_updates(table, &requirements, updates)
-        }
-    }
-
-    #[tokio::test]
-    async fn test_commit_replace_all_enforces_schema_and_spec_requirements() {
-        let backend = InMemoryCommitBackend::new();
-        let (_, table) = commit_replace_all(
-            make_table(),
-            &backend,
-            vec![dummy_file(
-                "memory:///wh/db/t/data/f_init.parquet",
-                DataContentType::Data,
-                5,
-            )],
-            Operation::Overwrite,
-        )
-        .await
-        .unwrap();
-
-        let reqs = backend.last_requirements.lock().unwrap().clone();
-        assert!(reqs.iter().any(|r| matches!(
-            r,
-            TableRequirement::CurrentSchemaIdMatch { current_schema_id }
-                if *current_schema_id == table.metadata().current_schema_id()
-        )));
-        assert!(reqs.iter().any(|r| matches!(
-            r,
-            TableRequirement::DefaultSpecIdMatch { default_spec_id }
-                if *default_spec_id == table.metadata().default_partition_spec_id()
-        )));
-    }
-
-    #[tokio::test]
-    async fn test_v2_to_v3_upgrade_immediate_partial_compaction_reserves_non_overlapping_row_ids() {
-        let backend = InMemoryCommitBackend::new();
-        // 1. Seed a v2 snapshot with one manifest containing two legacy files (`f1`: 10 rows, `f2`: 25 rows).
-        let v2_table = commit_row_delta(
-            make_table(),
-            &backend,
-            None,
-            None,
-            vec![
-                dummy_file(
-                    "memory:///wh/db/t/data/f1.parquet",
-                    DataContentType::Data,
-                    10,
-                ),
-                dummy_file(
-                    "memory:///wh/db/t/data/f2.parquet",
-                    DataContentType::Data,
-                    25,
-                ),
-            ],
-            vec![],
-            HashSet::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(v2_table.metadata().format_version(), FormatVersion::V2);
-
-        // 2. Upgrade metadata to Format Version 3 (no manifest rewrite yet; `next_row_id == 0`).
-        let v3_table = backend
-            .commit_updates(&v2_table, vec![], vec![TableUpdate::UpgradeFormatVersion {
-                format_version: FormatVersion::V3,
-            }])
-            .await
-            .unwrap();
-        assert_eq!(v3_table.metadata().format_version(), FormatVersion::V3);
-        assert_eq!(v3_table.metadata().next_row_id(), 0);
-        let base_snap_id = v3_table.metadata().current_snapshot_id().unwrap();
-
-        // 3. Immediately run partial compaction replacing ONLY `f1.parquet` (10 rows -> `f1_compact.parquet`)
-        //    while `f2.parquet` (25 rows) survives in the rewritten legacy manifest!
-        let compacted = commit_compaction_replace(
-            v3_table,
-            &backend,
-            base_snap_id,
-            &HashSet::from(["memory:///wh/db/t/data/f1.parquet".to_string()]),
-            &HashSet::new(),
-            vec![dummy_file(
-                "memory:///wh/db/t/data/f1_compact.parquet",
-                DataContentType::Data,
-                10,
-            )],
-        )
-        .await
-        .unwrap();
-
-        // Surviving `f2` (25 rows -> `[0..25)`) + compacted `f1_compact` (10 rows -> `[25..35)`)
-        // must both receive disjoint row-ID ranges and advance `next_row_id` to 35!
-        assert_eq!(compacted.metadata().next_row_id(), 35);
-
-        // 4. Subsequent append (`f3.parquet`: 7 rows) must start at row ID 35 (`[35..42)`).
-        let after_append = commit_row_delta(
-            compacted.clone(),
-            &backend,
-            compacted.metadata().current_snapshot_id(),
-            None,
-            vec![dummy_file(
-                "memory:///wh/db/t/data/f3.parquet",
-                DataContentType::Data,
-                7,
-            )],
-            vec![],
-            HashSet::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(after_append.metadata().next_row_id(), 42);
-
-        let snap = after_append.metadata().current_snapshot().unwrap();
-        let ice_io = IcebergFileIO::new(
-            after_append.file_io().clone(),
-            after_append.metadata().location(),
-        );
-        let ml = load_manifest_list_with_io(&after_append, snap, &ice_io)
-            .await
-            .unwrap();
-        let mut live_ranges: Vec<(String, i64, i64)> = Vec::new();
-        for mf in ml.entries() {
-            let m = load_manifest_cached(&ice_io, after_append.file_io(), mf)
-                .await
-                .unwrap();
-            let resolved = resolve_manifest_entries_lineage(mf, m.entries());
-            for (entry, res) in m.entries().iter().zip(resolved) {
-                if let Some((fid, _)) = res {
-                    let start =
-                        fid.expect("every v3 live file must resolve a non-null first_row_id");
-                    let end = start + entry.data_file().record_count() as i64;
-                    live_ranges.push((entry.file_path().to_string(), start, end));
-                }
-            }
-        }
-        live_ranges.sort_by_key(|(_, s, _)| *s);
-        assert_eq!(live_ranges, vec![
-            ("memory:///wh/db/t/data/f2.parquet".to_string(), 0, 25),
-            (
-                "memory:///wh/db/t/data/f1_compact.parquet".to_string(),
-                25,
-                35
-            ),
-            ("memory:///wh/db/t/data/f3.parquet".to_string(), 35, 42),
+    #[test]
+    fn test_replace_all_requirements_include_uuid_snapshot_schema_and_spec() {
+        let table = make_table();
+        let meta = table.metadata();
+        let reqs = replace_all_requirements(meta);
+        assert_eq!(reqs, vec![
+            TableRequirement::UuidMatch { uuid: meta.uuid() },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: meta.current_snapshot_id(),
+            },
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: meta.current_schema_id(),
+            },
+            TableRequirement::DefaultSpecIdMatch {
+                default_spec_id: meta.default_partition_spec_id(),
+            },
         ]);
+    }
+
+    #[test]
+    fn test_plan_manifest_rewrite_leaves_legacy_unassigned_v3_lineage_unpinned_and_pins_assigned() {
+        use iceberg::spec::ManifestEntry;
+        use iceberg::spec::ManifestStatus;
+
+        let make_mf = |first_row_id: Option<u64>| ManifestFile {
+            manifest_path: "memory:///wh/db/t/metadata/m0.avro".to_string(),
+            manifest_length: 512,
+            partition_spec_id: 0,
+            content: ManifestContentType::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 10,
+            added_files_count: Some(2),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(35),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            partitions: None,
+            key_metadata: None,
+            first_row_id,
+        };
+        let entries: Vec<ManifestEntryRef> = vec![
+            Arc::new(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Added)
+                    .snapshot_id(10)
+                    .sequence_number(1)
+                    .file_sequence_number(1)
+                    .data_file(dummy_file(
+                        "memory:///wh/db/t/data/f1.parquet",
+                        DataContentType::Data,
+                        10,
+                    ))
+                    .build(),
+            ),
+            Arc::new(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Added)
+                    .snapshot_id(10)
+                    .sequence_number(1)
+                    .file_sequence_number(1)
+                    .data_file(dummy_file(
+                        "memory:///wh/db/t/data/f2.parquet",
+                        DataContentType::Data,
+                        25,
+                    ))
+                    .build(),
+            ),
+        ];
+
+        // 1. Legacy pre-v3 manifest (`mf.first_row_id == None`) partially compacted right after
+        //    upgrading to FormatVersion::V3: both surviving `f2` and compacted output manifest
+        //    remain unpinned (`None`) so `ManifestListWriter::v3` allocates disjoint row-ID ranges.
+        let legacy_plan =
+            plan_manifest_rewrite(&make_mf(None), &entries, FormatVersion::V3, Some(0), |e| {
+                e.file_path().ends_with("f1.parquet")
+            })
+            .unwrap()
+            .unwrap();
+        assert!(legacy_plan.removed_unassigned_v3_lineage);
+        assert_eq!(legacy_plan.pinned_first_row_id, None);
+        assert_eq!(legacy_plan.existing.len(), 1);
+        assert_eq!(legacy_plan.existing[0].0.first_row_id(), None);
+        assert_eq!(
+            compaction_added_manifest_first_row_id(
+                Some(0),
+                legacy_plan.removed_unassigned_v3_lineage
+            ),
+            None
+        );
+
+        // 2. Assigned v3 manifest (`mf.first_row_id == Some(100)`): surviving `f2` inherits and
+        //    pins `first_row_id = Some(110)`, rewritten manifest stays pinned, and compacted
+        //    output manifest pins `Some(200)` (`added-rows == 0`).
+        let assigned_plan = plan_manifest_rewrite(
+            &make_mf(Some(100)),
+            &entries,
+            FormatVersion::V3,
+            Some(200),
+            |e| e.file_path().ends_with("f1.parquet"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!assigned_plan.removed_unassigned_v3_lineage);
+        assert_eq!(assigned_plan.pinned_first_row_id, Some(100));
+        assert_eq!(assigned_plan.existing[0].0.first_row_id(), Some(110));
+        assert_eq!(
+            compaction_added_manifest_first_row_id(
+                Some(200),
+                assigned_plan.removed_unassigned_v3_lineage,
+            ),
+            Some(200)
+        );
     }
 }

@@ -138,30 +138,54 @@ struct LiveDeleteEntry {
     sequence_number: i64,
 }
 
+enum PathTarget<'a> {
+    Single(&'a LiveDataEntry),
+    Multiple(Vec<&'a LiveDataEntry>),
+}
+
 fn select_retired_deletes(
     live_data: &[LiveDataEntry],
     live_deletes: &[LiveDeleteEntry],
     replaced_set: &HashSet<String>,
 ) -> Vec<SupersededDvKey> {
+    let mut data_by_path: HashMap<&str, PathTarget<'_>> = HashMap::with_capacity(live_data.len());
+    for d in live_data {
+        data_by_path
+            .entry(d.path.as_str())
+            .and_modify(|slot| match slot {
+                PathTarget::Single(prev) => *slot = PathTarget::Multiple(vec![*prev, d]),
+                PathTarget::Multiple(list) => list.push(d),
+            })
+            .or_insert(PathTarget::Single(d));
+    }
+
+    let is_covered = |del: &LiveDeleteEntry, d: &LiveDataEntry| {
+        !delete_entry_applies_to_data_file(
+            del.content,
+            del.referenced_data_file.as_deref(),
+            del.spec_id,
+            &del.partition,
+            del.is_unpartitioned_spec,
+            del.sequence_number,
+            &d.path,
+            d.spec_id,
+            &d.partition,
+            d.data_sequence_number,
+        ) || replaced_set.contains(&d.path)
+    };
+
     let mut retired_delete_set: HashSet<SupersededDvKey> = HashSet::new();
     for del in live_deletes {
-        let all_covered = live_data
-            .iter()
-            .filter(|d| {
-                delete_entry_applies_to_data_file(
-                    del.content,
-                    del.referenced_data_file.as_deref(),
-                    del.spec_id,
-                    &del.partition,
-                    del.is_unpartitioned_spec,
-                    del.sequence_number,
-                    &d.path,
-                    d.spec_id,
-                    &d.partition,
-                    d.data_sequence_number,
-                )
-            })
-            .all(|d| replaced_set.contains(&d.path));
+        let all_covered = match (del.content, del.referenced_data_file.as_deref()) {
+            (DataContentType::PositionDeletes, Some(ref_path)) => {
+                match data_by_path.get(ref_path) {
+                    Some(PathTarget::Single(d)) => is_covered(del, d),
+                    Some(PathTarget::Multiple(ds)) => ds.iter().all(|d| is_covered(del, d)),
+                    None => true,
+                }
+            }
+            _ => live_data.iter().all(|d| is_covered(del, d)),
+        };
         if all_covered {
             retired_delete_set.insert((del.path.clone(), del.content_offset));
         }
@@ -823,22 +847,35 @@ mod tests {
         d_same_seq.data_sequence_number = 5;
 
         let live_data = vec![d_us, d_eu, d_same_seq];
-        let live_deletes = vec![LiveDeleteEntry {
-            content: DataContentType::EqualityDeletes,
-            path: "s3://b/eq_void.pq".to_string(),
-            content_offset: None,
-            referenced_data_file: None,
-            spec_id: void_spec_id,
-            partition: void_part,
-            is_unpartitioned_spec: true,
-            sequence_number: 5,
-        }];
+        let live_deletes = vec![
+            LiveDeleteEntry {
+                content: DataContentType::EqualityDeletes,
+                path: "s3://b/eq_void.pq".to_string(),
+                content_offset: None,
+                referenced_data_file: None,
+                spec_id: void_spec_id,
+                partition: void_part,
+                is_unpartitioned_spec: true,
+                sequence_number: 5,
+            },
+            LiveDeleteEntry {
+                content: DataContentType::PositionDeletes,
+                path: "s3://b/dv_us.puffin".to_string(),
+                content_offset: Some(4),
+                referenced_data_file: Some("s3://b/f_us.pq".to_string()),
+                spec_id: 1,
+                partition: Struct::from_iter([Some(Literal::string("US"))]),
+                is_unpartitioned_spec: false,
+                sequence_number: 3,
+            },
+        ];
 
-        // Partial compaction replacing only `f_us.pq` MUST NOT retire `eq_void.pq`, because
-        // `f_eu.pq` (seq 2 < 5) is still covered by the global all-Void equality delete.
+        // Partial compaction replacing only `f_us.pq` retires its file-scoped Puffin DV in O(1),
+        // while keeping `eq_void.pq` active because `f_eu.pq` (seq 2 < 5) remains uncompacted.
         let partial_replaced = HashSet::from(["s3://b/f_us.pq".to_string()]);
-        assert!(
-            select_retired_deletes(&live_data, &live_deletes, &partial_replaced).is_empty(),
+        assert_eq!(
+            select_retired_deletes(&live_data, &live_deletes, &partial_replaced),
+            vec![("s3://b/dv_us.puffin".to_string(), Some(4))],
             "global all-Void equality delete must stay active while f_eu.pq remains uncompacted"
         );
 
@@ -849,7 +886,10 @@ mod tests {
             HashSet::from(["s3://b/f_us.pq".to_string(), "s3://b/f_eu.pq".to_string()]);
         assert_eq!(
             select_retired_deletes(&live_data, &live_deletes, &full_replaced),
-            vec![("s3://b/eq_void.pq".to_string(), None)]
+            vec![
+                ("s3://b/dv_us.puffin".to_string(), Some(4)),
+                ("s3://b/eq_void.pq".to_string(), None),
+            ]
         );
     }
 }
