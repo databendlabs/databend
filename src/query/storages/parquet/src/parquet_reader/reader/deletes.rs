@@ -16,6 +16,7 @@
 //! selection assembly for [`RowGroupReader`].
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -317,8 +318,19 @@ impl RowGroupReader {
 
         GlobalQueryRuntime::run("Parquet::load_deletes", async move {
             let batch_size = reader.ctx.get_settings().get_parquet_max_block_size()? as usize;
+            let table_read_schema = reader
+                .schema_resolver
+                .as_ref()
+                .map(|resolver| resolver.read_schema());
+            let nanos_ts_field_ids = Arc::new(
+                table_read_schema
+                    .as_deref()
+                    .map(ParquetReadSchema::nanosecond_timestamp_field_ids)
+                    .unwrap_or_default(),
+            );
             let futures = delete_files.iter().map(|delete| {
                 let reader = reader.clone();
+                let nanos_ts_field_ids = nanos_ts_field_ids.clone();
                 let data_file_path = data_file_path.as_str();
                 async move {
                     let (op, path) = reader.op_registry.get_operator_path(&delete.path)?;
@@ -346,6 +358,7 @@ impl RowGroupReader {
                                 &reader.delete_cache,
                                 &scoped_key,
                                 &reader.table_schema,
+                                nanos_ts_field_ids.as_ref(),
                                 &delete.equality_ids,
                                 op,
                                 path,
@@ -425,10 +438,6 @@ impl RowGroupReader {
             let indices: Vec<usize> = (0..table_fields.len()).collect();
             let delete_table_schema =
                 TableSchema::new_from_column_ids(table_fields, Default::default(), 0);
-            let table_read_schema = reader
-                .schema_resolver
-                .as_ref()
-                .map(|resolver| resolver.read_schema());
             let delete_read_schema = build_delete_read_schema(
                 arrow_fields,
                 table_read_schema.as_deref(),
@@ -642,17 +651,41 @@ async fn load_equality_deletes_cached(
     cache: &DeleteCache,
     cache_key: &str,
     table_schema: &TableSchema,
+    nanos_ts_field_ids: &HashSet<i32>,
     equality_ids: &[i32],
     op: Operator,
     path: &str,
     batch_size: usize,
 ) -> Result<Option<EqualityDeleteClause>> {
-    let cell = cache.eq_clause_cell(cache_key, equality_ids);
+    let mut typed_key = String::with_capacity(cache_key.len() + equality_ids.len() * 16);
+    typed_key.push_str(cache_key);
+    for &id in equality_ids {
+        typed_key.push('|');
+        if nanos_ts_field_ids.contains(&id) {
+            typed_key.push_str("ts_ns");
+        } else if let Some(f) = table_schema
+            .fields()
+            .iter()
+            .find(|f| f.column_id() as i32 == id)
+        {
+            typed_key.push_str(&format!("{:?}", f.data_type().remove_nullable()));
+        }
+    }
+    let cell = cache.eq_clause_cell(&typed_key, equality_ids);
     let clause = cell
-        .get_or_try_init(|| load_equality_deletes(table_schema, equality_ids, op, path, batch_size))
+        .get_or_try_init(|| {
+            load_equality_deletes(
+                table_schema,
+                nanos_ts_field_ids,
+                equality_ids,
+                op,
+                path,
+                batch_size,
+            )
+        })
         .await?
         .clone();
-    cache.record_eq_clause(cache_key, equality_ids, &clause);
+    cache.record_eq_clause(&typed_key, equality_ids, &clause);
     Ok(clause)
 }
 
@@ -736,8 +769,6 @@ fn deletes_row_selectors(num_rows: u64, mut positional_deletes: Vec<i64>) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use arrow_array::Int32Array;
     use arrow_array::RecordBatch;
     use bytes::Bytes;

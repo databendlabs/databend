@@ -91,6 +91,21 @@ impl ParquetReadSchema {
         &self.default_values
     }
 
+    /// Returns top-level file field IDs whose logical Arrow type is nanosecond `Timestamp`.
+    pub fn nanosecond_timestamp_field_ids(&self) -> HashSet<i32> {
+        let mut ids = HashSet::new();
+        for field in self.schema.fields() {
+            if matches!(
+                field.data_type(),
+                DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _)
+            ) && let Ok(Some(id)) = parquet_field_id(field)
+            {
+                ids.insert(id);
+            }
+        }
+        ids
+    }
+
     pub fn field_id(&self, path: &str) -> Result<i32> {
         parquet_field_id(self.field(path)?)?.ok_or_else(|| {
             ErrorCode::TableSchemaMismatch(format!("Missing file field ID for {path}"))

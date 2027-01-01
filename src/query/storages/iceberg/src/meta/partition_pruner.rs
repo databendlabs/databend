@@ -513,6 +513,10 @@ fn scalar_to_source_datum_range(
         (PrimitiveType::Fixed(len), Scalar::Binary(b)) if b.len() == *len as usize => {
             point(Datum::fixed(b.clone()))
         }
+        (PrimitiveType::Uuid, Scalar::Binary(b)) => {
+            let bytes: [u8; 16] = b.as_slice().try_into().ok()?;
+            point(Datum::uuid(uuid::Uuid::from_bytes(bytes)))
+        }
         (PrimitiveType::Decimal { precision, scale }, Scalar::Decimal(dec)) => {
             let target_p = u8::try_from(*precision).ok()?;
             let target_s = u8::try_from(*scale).ok()?;

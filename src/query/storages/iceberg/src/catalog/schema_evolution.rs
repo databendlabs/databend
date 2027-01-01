@@ -39,9 +39,12 @@ use iceberg::spec::Transform;
 use super::commit_client::CatalogInfoCommitBackend;
 use super::commit_client::IcebergCommitBackend;
 use crate::IcebergTable;
+use crate::io::IcebergFileIO;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::defaults::evaluate_constant_default_sql;
+use crate::meta::manifest_io::load_manifest_cached;
+use crate::meta::manifest_io::load_manifest_list_with_io;
 use crate::meta::schema::build_added_v3_iceberg_field;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,15 +78,10 @@ async fn ensure_live_snapshot_files_are_parquet(table: &iceberg::table::Table) -
     let Some(snap) = meta.current_snapshot() else {
         return Ok(());
     };
-    let manifest_list = snap
-        .load_manifest_list(table.file_io(), meta)
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?;
+    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), meta.location());
+    let manifest_list = load_manifest_list_with_io(table, snap, &ice_file_io).await?;
     for mf in manifest_list.entries() {
-        let manifest = mf
-            .load_manifest(table.file_io())
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
+        let manifest = load_manifest_cached(&ice_file_io, table.file_io(), mf).await?;
         for entry in manifest.entries() {
             if entry.is_alive() && !is_supported_schema_evolution_file(entry.data_file()) {
                 return Err(ErrorCode::TableEngineNotSupported(format!(

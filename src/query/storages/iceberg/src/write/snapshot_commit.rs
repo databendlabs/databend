@@ -35,8 +35,6 @@ use iceberg::spec::ManifestContentType;
 use iceberg::spec::ManifestEntryRef;
 use iceberg::spec::ManifestFile;
 use iceberg::spec::ManifestListWriter;
-use iceberg::spec::ManifestWriter;
-use iceberg::spec::ManifestWriterBuilder;
 use iceberg::spec::Operation;
 use iceberg::spec::PartitionSpec;
 use iceberg::spec::SchemaRef;
@@ -55,6 +53,7 @@ use crate::catalog::commit_client::IcebergCommitBackend;
 use crate::io::IcebergFileIO;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::lineage::resolve_manifest_entries_lineage;
+use crate::meta::manifest_io::CompatManifestWriter;
 use crate::meta::manifest_io::load_manifest_cached;
 use crate::meta::manifest_io::load_manifest_list_with_io;
 
@@ -117,7 +116,7 @@ fn build_manifest_writer(
     schema: SchemaRef,
     spec: PartitionSpec,
     content: ManifestContentType,
-) -> Result<ManifestWriter> {
+) -> Result<CompatManifestWriter> {
     let path = format!(
         "{}/{}/{}-m{}.{}",
         table.metadata().location(),
@@ -126,21 +125,15 @@ fn build_manifest_writer(
         manifest_idx,
         DataFileFormat::Avro
     );
-    let output = table
-        .file_io()
-        .new_output(path)
-        .map_err(|e| ErrorCode::Internal(format!("Failed to open manifest output: {e:?}")))?;
-    let builder = ManifestWriterBuilder::new(output, Some(snapshot_id), None, schema, spec);
-    match (format_version, content) {
-        (FormatVersion::V1, ManifestContentType::Data) => Ok(builder.build_v1()),
-        (FormatVersion::V1, ManifestContentType::Deletes) => Err(ErrorCode::Internal(
-            "Iceberg format v1 does not support delete manifests".to_string(),
-        )),
-        (FormatVersion::V2, ManifestContentType::Data) => Ok(builder.build_v2_data()),
-        (FormatVersion::V2, ManifestContentType::Deletes) => Ok(builder.build_v2_deletes()),
-        (FormatVersion::V3, ManifestContentType::Data) => Ok(builder.build_v3_data()),
-        (FormatVersion::V3, ManifestContentType::Deletes) => Ok(builder.build_v3_deletes()),
-    }
+    CompatManifestWriter::try_new(
+        table.file_io(),
+        path,
+        snapshot_id,
+        format_version,
+        schema,
+        spec,
+        content,
+    )
 }
 
 fn clone_data_file_with_first_row_id(df: &DataFile, first_row_id: i64) -> Result<DataFile> {
@@ -331,26 +324,13 @@ async fn rewrite_manifest_if_touched(
 
     for (df, seq, file_seq) in plan.deleted {
         summary_collector.remove_file(&df, schema_for_spec.clone(), spec.clone());
-        writer
-            .add_delete_file(df, seq, Some(file_seq))
-            .map_err(|e| {
-                ErrorCode::Internal(format!("Failed to mark manifest entry deleted: {e:?}"))
-            })?;
+        writer.add_delete_file(df, seq, Some(file_seq))?;
     }
     for (existing_df, entry_snap_id, seq, file_seq) in plan.existing {
-        writer
-            .add_existing_file(existing_df, entry_snap_id, seq, Some(file_seq))
-            .map_err(|e| {
-                ErrorCode::Internal(format!(
-                    "Failed to preserve live sibling entry in rewritten manifest: {e:?}"
-                ))
-            })?;
+        writer.add_existing_file(existing_df, entry_snap_id, seq, Some(file_seq))?;
     }
 
-    let mut rewritten = writer
-        .write_manifest_file()
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("Failed to write rewritten manifest: {e:?}")))?;
+    let mut rewritten = writer.write_manifest_file().await?;
     if let Some(fid) = plan.pinned_first_row_id {
         rewritten.first_row_id = Some(fid);
     }
@@ -384,14 +364,9 @@ async fn write_added_manifest(
     *manifest_idx += 1;
     for df in files {
         summary_collector.add_file(&df, schema.clone(), spec.clone());
-        writer
-            .add_file(df, UNASSIGNED_SEQUENCE_NUMBER)
-            .map_err(|e| ErrorCode::Internal(format!("Failed to add manifest entry: {e:?}")))?;
+        writer.add_file(df, UNASSIGNED_SEQUENCE_NUMBER)?;
     }
-    let mut mf = writer
-        .write_manifest_file()
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("Failed to write manifest: {e:?}")))?;
+    let mut mf = writer.write_manifest_file().await?;
     if let Some(fid) = pinned_manifest_first_row_id {
         mf.first_row_id = Some(fid);
     }

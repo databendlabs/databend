@@ -276,6 +276,15 @@ fn iceberg_value_bytes(ty: &PrimitiveType, value: &PrimitiveLiteral) -> Result<V
         (PrimitiveType::Binary | PrimitiveType::Fixed(_), PrimitiveLiteral::Binary(v)) => v.clone(),
         (PrimitiveType::Decimal { .. }, PrimitiveLiteral::Int128(v)) => v.to_be_bytes().to_vec(),
         (PrimitiveType::Uuid, PrimitiveLiteral::UInt128(v)) => v.to_be_bytes().to_vec(),
+        (PrimitiveType::Uuid, PrimitiveLiteral::Binary(v)) => {
+            if v.len() != 16 {
+                return Err(ErrorCode::BadDataValueType(format!(
+                    "Invalid Iceberg UUID binary length {}, expected 16 bytes",
+                    v.len()
+                )));
+            }
+            v.clone()
+        }
         (ty, value) => {
             return Err(ErrorCode::TableEngineNotSupported(format!(
                 "Iceberg cannot use partition source value {value:?} as type {ty}"
@@ -290,7 +299,7 @@ fn transform_partition_literal(
     source_type: &PrimitiveType,
     transform: &dyn TransformFunction,
 ) -> Result<Option<Literal>> {
-    let Some(literal) = scalar_to_iceberg_literal(scalar)? else {
+    let Some(literal) = scalar_to_iceberg_literal(scalar, source_type)? else {
         return Ok(None);
     };
     let primitive = literal.as_primitive_literal().ok_or_else(|| {
@@ -308,7 +317,23 @@ fn transform_partition_literal(
     Ok(transformed.map(Literal::from))
 }
 
-fn scalar_to_iceberg_literal(scalar: Option<ScalarRef>) -> Result<Option<Literal>> {
+fn scale_micros_to_nanos_literal(micros: i64) -> Result<Literal> {
+    let nanos = micros.checked_mul(1_000).ok_or_else(|| {
+        ErrorCode::BadDataValueType(format!(
+            "Timestamp value {micros} microseconds overflows Iceberg nanosecond range"
+        ))
+    })?;
+    Ok(Literal::long(nanos))
+}
+
+fn scalar_to_iceberg_literal(
+    scalar: Option<ScalarRef>,
+    source_type: &PrimitiveType,
+) -> Result<Option<Literal>> {
+    let is_nanos_ts = matches!(
+        source_type,
+        PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs
+    );
     match scalar {
         None => Ok(None),
         Some(s) => {
@@ -343,8 +368,20 @@ fn scalar_to_iceberg_literal(scalar: Option<ScalarRef>) -> Result<Option<Literal
                 ScalarRef::String(v) => Literal::string(v),
                 ScalarRef::Binary(v) => Literal::binary(v.to_vec()),
                 ScalarRef::Date(v) => Literal::date(v),
-                ScalarRef::Timestamp(v) | ScalarRef::TimestampNtz(v) => Literal::timestamp(v),
-                ScalarRef::TimestampTz(v) => Literal::timestamptz(v.timestamp()),
+                ScalarRef::Timestamp(v) | ScalarRef::TimestampNtz(v) => {
+                    if is_nanos_ts {
+                        scale_micros_to_nanos_literal(v)?
+                    } else {
+                        Literal::timestamp(v)
+                    }
+                }
+                ScalarRef::TimestampTz(v) => {
+                    if is_nanos_ts {
+                        scale_micros_to_nanos_literal(v.timestamp())?
+                    } else {
+                        Literal::timestamptz(v.timestamp())
+                    }
+                }
                 _ => {
                     return Err(ErrorCode::Unimplemented(format!(
                         "Unsupported partition column type: {:?}",
@@ -426,6 +463,93 @@ mod tests {
         assert_eq!(
             transform_value(ScalarRef::Null, PrimitiveType::Int, Transform::Bucket(10)),
             None
+        );
+
+        // Iceberg v3 nanosecond timestamps (`TimestampNs` / `TimestamptzNs`) scale SQL microsecond
+        // scalars by 1,000 while keeping compaction's raw `Int64` nanosecond values lossless.
+        for micros in [0_i64, 1_000_000, -1_000_001] {
+            let expected_ns = micros * 1_000;
+            for src_ty in [PrimitiveType::TimestampNs, PrimitiveType::TimestamptzNs] {
+                assert_eq!(
+                    transform_value(
+                        ScalarRef::Timestamp(micros),
+                        src_ty.clone(),
+                        Transform::Identity
+                    ),
+                    Some(Literal::Primitive(PrimitiveLiteral::Long(expected_ns)))
+                );
+                let bucket_fn = create_transform_function(&Transform::Bucket(16)).unwrap();
+                let datum = match src_ty {
+                    PrimitiveType::TimestampNs => Datum::timestamp_nanos(expected_ns),
+                    PrimitiveType::TimestamptzNs => Datum::timestamptz_nanos(expected_ns),
+                    _ => unreachable!(),
+                };
+                let expected_bucket = bucket_fn
+                    .transform_literal(&datum)
+                    .unwrap()
+                    .map(Literal::from);
+                assert_eq!(
+                    transform_value(
+                        ScalarRef::Timestamp(micros),
+                        src_ty.clone(),
+                        Transform::Bucket(16)
+                    ),
+                    expected_bucket
+                );
+                assert_eq!(
+                    transform_value(
+                        ScalarRef::Number(NumberScalar::Int64(expected_ns)),
+                        src_ty,
+                        Transform::Bucket(16)
+                    ),
+                    expected_bucket
+                );
+            }
+        }
+        // Sub-microsecond compaction nanosecond timestamps preserve exact nanosecond identity.
+        assert_eq!(
+            transform_value(
+                ScalarRef::Number(NumberScalar::Int64(1_700_000_000_123_456_789)),
+                PrimitiveType::TimestampNs,
+                Transform::Identity
+            ),
+            Some(Literal::Primitive(PrimitiveLiteral::Long(
+                1_700_000_000_123_456_789
+            )))
+        );
+
+        // UUID partition transforms decode 16-byte Databend Binary scalars into canonical Iceberg UUIDs
+        // and reject malformed lengths.
+        let uuid = uuid::Uuid::parse_str("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap();
+        let expected_uuid_bucket = create_transform_function(&Transform::Bucket(16))
+            .unwrap()
+            .transform_literal(&Datum::uuid(uuid))
+            .unwrap()
+            .map(Literal::from);
+        assert_eq!(
+            transform_value(
+                ScalarRef::Binary(uuid.as_bytes()),
+                PrimitiveType::Uuid,
+                Transform::Bucket(16)
+            ),
+            expected_uuid_bucket
+        );
+        assert_eq!(
+            transform_value(
+                ScalarRef::Binary(uuid.as_bytes()),
+                PrimitiveType::Uuid,
+                Transform::Identity
+            ),
+            Some(Literal::uuid(uuid))
+        );
+        let id_fn = create_transform_function(&Transform::Identity).unwrap();
+        assert!(
+            transform_partition_literal(
+                Some(ScalarRef::Binary(&[1, 2, 3])),
+                &PrimitiveType::Uuid,
+                id_fn.as_ref(),
+            )
+            .is_err()
         );
 
         let ice_schema = Arc::new(

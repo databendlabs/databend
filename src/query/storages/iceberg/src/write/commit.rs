@@ -44,6 +44,7 @@ use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::catalog::commit_client::IcebergCommitBackend;
 use crate::catalog::commit_client::is_retryable_commit_conflict;
 use crate::meta::cache::evict_table_cache;
+use crate::meta::manifest_io::normalize_nanos_partition_struct_type;
 
 const MAX_APPEND_COMMIT_ATTEMPTS: usize = 8;
 const INITIAL_APPEND_BACKOFF_MS: u64 = 20;
@@ -84,7 +85,8 @@ pub(crate) fn deserialize_data_files(
 ) -> Result<Vec<DataFile>> {
     let metadata = table.metadata();
     let spec_id = metadata.default_partition_spec_id();
-    let partition_type = metadata.default_partition_type().clone();
+    let (partition_type, _) =
+        normalize_nanos_partition_struct_type(metadata.default_partition_type());
     let current_schema = metadata.current_schema().clone();
 
     let mut data_files = Vec::with_capacity(data_files_json.len());
@@ -454,5 +456,79 @@ mod tests {
             non_retry_attempts.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[test]
+    fn test_deserialize_data_files_supports_v3_nanosecond_and_uuid_partitions() {
+        use iceberg::spec::DataContentType;
+        use iceberg::spec::DataFileBuilder;
+        use iceberg::spec::DataFileFormat;
+        use iceberg::spec::Datum;
+        use iceberg::spec::Literal;
+        use iceberg::spec::Struct;
+        use iceberg::spec::Transform;
+        use iceberg::spec::UnboundPartitionSpec;
+
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "ts_ns", Type::Primitive(PrimitiveType::TimestampNs))
+                    .into(),
+                NestedField::required(2, "u", Type::Primitive(PrimitiveType::Uuid)).into(),
+            ])
+            .build()
+            .unwrap();
+        let spec = UnboundPartitionSpec::builder()
+            .with_spec_id(1)
+            .add_partition_field(1, "ts_ns", Transform::Identity)
+            .unwrap()
+            .add_partition_field(2, "u", Transform::Identity)
+            .unwrap()
+            .build();
+        let metadata = TableMetadataBuilder::new(
+            schema,
+            spec,
+            SortOrder::unsorted_order(),
+            "memory:///wh/db/t_v3".to_string(),
+            FormatVersion::V3,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let table = iceberg::table::Table::builder()
+            .identifier(TableIdent::from_strs(["db", "t_v3"]).unwrap())
+            .metadata(Arc::new(metadata))
+            .file_io(FileIOBuilder::new("memory").build().unwrap())
+            .build()
+            .unwrap();
+
+        let ns = 1_700_000_000_123_456_789_i64;
+        let uuid_val = uuid::Uuid::parse_str("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap();
+        let df = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("s3://bucket/f0.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::from_iter([
+                Some(Literal::long(ns)),
+                Some(Literal::uuid(uuid_val)),
+            ]))
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .record_count(1)
+            .file_size_in_bytes(256)
+            .lower_bounds(HashMap::from([(1, Datum::timestamp_nanos(ns))]))
+            .upper_bounds(HashMap::from([(1, Datum::timestamp_nanos(ns))]))
+            .build()
+            .unwrap();
+        let json = iceberg::spec::serialize_data_file_to_json(
+            df.clone(),
+            table.metadata().default_partition_type(),
+            FormatVersion::V3,
+        )
+        .unwrap();
+
+        let round_tripped = deserialize_data_files(&table, &[json]).unwrap();
+        assert_eq!(round_tripped, vec![df]);
     }
 }

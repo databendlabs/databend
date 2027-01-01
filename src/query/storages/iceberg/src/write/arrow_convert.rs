@@ -60,6 +60,41 @@ pub(crate) fn block_to_record_batch(
     Ok(RecordBatch::try_new(arrow_schema, arrays)?)
 }
 
+fn field_requires_recursive_conversion(
+    source_type: &ArrowDataType,
+    target_field: &ArrowField,
+) -> bool {
+    if is_parquet_variant_struct_field(target_field) {
+        return true;
+    }
+    if source_type == &ArrowDataType::Int64
+        && matches!(
+            target_field.data_type(),
+            ArrowDataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _)
+        )
+    {
+        return true;
+    }
+    match (source_type, target_field.data_type()) {
+        (ArrowDataType::Struct(src_children), ArrowDataType::Struct(tgt_children))
+            if src_children.len() == tgt_children.len() =>
+        {
+            src_children
+                .iter()
+                .zip(tgt_children.iter())
+                .any(|(s, t)| field_requires_recursive_conversion(s.data_type(), t.as_ref()))
+        }
+        (
+            ArrowDataType::List(src_elem) | ArrowDataType::LargeList(src_elem),
+            ArrowDataType::List(tgt_elem) | ArrowDataType::LargeList(tgt_elem),
+        ) => field_requires_recursive_conversion(src_elem.data_type(), tgt_elem.as_ref()),
+        (ArrowDataType::Map(src_entries, _), ArrowDataType::Map(tgt_entries, _)) => {
+            field_requires_recursive_conversion(src_entries.data_type(), tgt_entries.as_ref())
+        }
+        _ => field_contains_parquet_variant(target_field),
+    }
+}
+
 fn field_contains_parquet_variant(field: &ArrowField) -> bool {
     if is_parquet_variant_struct_field(field) {
         return true;
@@ -114,7 +149,20 @@ fn convert_arrow_array_to_iceberg_field_masked(
             target_field.is_nullable(),
         );
     }
-    if !field_contains_parquet_variant(target_field) {
+    if let (Some(i64_arr), ArrowDataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, tz)) = (
+        array.as_any().downcast_ref::<arrow_array::Int64Array>(),
+        target_field.data_type(),
+    ) {
+        let mut ts = arrow_array::TimestampNanosecondArray::new(
+            i64_arr.values().clone(),
+            i64_arr.nulls().cloned(),
+        );
+        if let Some(tz_str) = tz {
+            ts = ts.with_timezone(tz_str.clone());
+        }
+        return Ok(Arc::new(ts));
+    }
+    if !field_requires_recursive_conversion(array.data_type(), target_field) {
         if array.data_type() == target_field.data_type() {
             return Ok(array.clone());
         }
@@ -466,5 +514,112 @@ mod tests {
             .unwrap();
         assert!(opt_struct.is_null(0) && !opt_struct.is_null(1) && opt_struct.is_null(2));
         assert_eq!(opt_struct.column(1).null_count(), 0);
+    }
+
+    #[test]
+    fn test_compaction_int64_epoch_nanos_preserve_exact_v3_nanosecond_timestamps() {
+        use arrow_array::TimestampNanosecondArray;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::NumberDataType;
+        use iceberg::spec::ListType;
+        use iceberg::spec::NestedField;
+        use iceberg::spec::PrimitiveType;
+        use iceberg::spec::Schema as IcebergSchema;
+        use iceberg::spec::StructType;
+        use iceberg::spec::Type as IcebergType;
+
+        let ice_schema = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(
+                    1,
+                    "ts_ns",
+                    IcebergType::Primitive(PrimitiveType::TimestampNs),
+                )
+                .into(),
+                NestedField::optional(
+                    2,
+                    "tstz_ns",
+                    IcebergType::Primitive(PrimitiveType::TimestamptzNs),
+                )
+                .into(),
+                NestedField::optional(
+                    3,
+                    "nested",
+                    IcebergType::Struct(StructType::new(vec![
+                        NestedField::required(
+                            4,
+                            "inner_ns",
+                            IcebergType::Primitive(PrimitiveType::TimestampNs),
+                        )
+                        .into(),
+                    ])),
+                )
+                .into(),
+                NestedField::optional(
+                    5,
+                    "arr_ns",
+                    IcebergType::List(ListType::new(
+                        NestedField::required(
+                            6,
+                            "element",
+                            IcebergType::Primitive(PrimitiveType::TimestamptzNs),
+                        )
+                        .into(),
+                    )),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let arrow_schema = Arc::new(iceberg_schema_to_parquet_arrow_schema(&ice_schema).unwrap());
+
+        let t1 = 1_700_000_000_123_456_789_i64;
+        let t2 = -1_000_000_999_i64;
+        let tup_col = Column::Tuple(vec![Int64Type::from_data(vec![t1, t2])]);
+        let arr_dt = DataType::Array(Box::new(DataType::Number(NumberDataType::Int64)));
+        let mut arr_builder = ColumnBuilder::with_capacity(&arr_dt, 2);
+        arr_builder.push(Scalar::Array(Int64Type::from_data(vec![t1, t2])).as_ref());
+        arr_builder.push(Scalar::Array(Int64Type::from_data(vec![t2])).as_ref());
+
+        let block = DataBlock::new_from_columns(vec![
+            Int64Type::from_data(vec![t1, t2]),
+            Int64Type::from_opt_data(vec![Some(t2), None]),
+            tup_col,
+            arr_builder.build(),
+        ]);
+
+        let rb = block_to_record_batch(block, arrow_schema).unwrap();
+        let col0 = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(col0.values().as_ref(), &[t1, t2]);
+
+        let col1 = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(col1.value(0), t2);
+        assert!(col1.is_null(1));
+        assert!(col1.timezone().is_some());
+
+        let col2 = rb.column(2).as_any().downcast_ref::<StructArray>().unwrap();
+        let inner = col2
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(inner.values().as_ref(), &[t1, t2]);
+
+        let col3 = rb.column(3).as_any().downcast_ref::<ListArray>().unwrap();
+        let elems = col3
+            .values()
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(elems.values().as_ref(), &[t1, t2, t2]);
     }
 }

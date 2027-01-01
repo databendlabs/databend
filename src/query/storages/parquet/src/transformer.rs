@@ -477,8 +477,39 @@ fn align_field(
                 *ordered,
             )?))
         }
+        _ if target == &DataType::Int64
+            && matches!(array.data_type(), DataType::Timestamp(_, _)) =>
+        {
+            timestamp_array_to_nanos_i64(array.as_ref())
+        }
         _ => Ok(cast(array.as_ref(), target)?),
     }
+}
+
+/// Converts an Arrow `Timestamp(*, tz)` array into a zero-copy or scaled `Int64Array` of signed
+/// 64-bit epoch nanoseconds for lossless Iceberg v3 compaction rewrites and equality-delete keys.
+pub(crate) fn timestamp_array_to_nanos_i64(array: &dyn arrow_array::Array) -> Result<ArrayRef> {
+    if let Some(ns) = array
+        .as_any()
+        .downcast_ref::<arrow_array::TimestampNanosecondArray>()
+    {
+        return Ok(Arc::new(arrow_array::Int64Array::new(
+            ns.values().clone(),
+            ns.nulls().cloned(),
+        )));
+    }
+    let as_ns = cast(
+        array,
+        &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+    )?;
+    let ns = as_ns
+        .as_any()
+        .downcast_ref::<arrow_array::TimestampNanosecondArray>()
+        .ok_or_else(|| ErrorCode::Internal("Expected TimestampNanosecondArray after cast"))?;
+    Ok(Arc::new(arrow_array::Int64Array::new(
+        ns.values().clone(),
+        ns.nulls().cloned(),
+    )))
 }
 
 #[cfg(test)]

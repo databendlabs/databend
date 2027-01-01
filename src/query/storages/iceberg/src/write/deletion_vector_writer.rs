@@ -73,7 +73,10 @@ use uuid::Uuid;
 
 use super::position_delete::POS_DELETE_FILE_PATH_FIELD_ID;
 use super::position_delete::POS_DELETE_POS_FIELD_ID;
+use crate::io::IcebergFileIO;
 use crate::meta::lineage::resolve_manifest_entries_lineage;
+use crate::meta::manifest_io::load_manifest_cached;
+use crate::meta::manifest_io::load_manifest_list_with_io;
 
 const MANIFEST_SCAN_CONCURRENCY: usize = 16;
 const LEGACY_POS_DELETE_BATCH_SIZE: usize = 8192;
@@ -573,10 +576,11 @@ async fn scan_partitions_and_existing_dvs(
             table.identifier()
         ))
     })?;
-    let manifest_list = snapshot
-        .load_manifest_list(table.file_io(), metadata)
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?;
+    let ice_file_io = Arc::new(IcebergFileIO::new(
+        table.file_io().clone(),
+        metadata.location(),
+    ));
+    let manifest_list = load_manifest_list_with_io(table, snapshot, ice_file_io.as_ref()).await?;
 
     let entries: Vec<_> = manifest_list.entries().to_vec();
     let concurrency = MANIFEST_SCAN_CONCURRENCY.min(entries.len()).max(1);
@@ -584,12 +588,10 @@ async fn scan_partitions_and_existing_dvs(
 
     let mut manifest_stream = stream::iter(entries)
         .map(|mf| {
+            let ice_file_io = ice_file_io.clone();
             let file_io = file_io.clone();
             async move {
-                let manifest = mf
-                    .load_manifest(&file_io)
-                    .await
-                    .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
+                let manifest = load_manifest_cached(ice_file_io.as_ref(), &file_io, &mf).await?;
                 Ok::<_, ErrorCode>((mf, manifest))
             }
         })

@@ -52,6 +52,9 @@ use uuid::Uuid;
 use super::rolling_writer::build_parquet_writer_properties;
 use super::rolling_writer::parse_target_file_size_bytes;
 use super::snapshot_commit::schema_for_partition_spec;
+use crate::io::IcebergFileIO;
+use crate::meta::manifest_io::load_manifest_cached;
+use crate::meta::manifest_io::load_manifest_list_with_io;
 
 pub(crate) const POS_DELETE_FILE_PATH_FIELD_ID: i32 = 2147483546;
 pub(crate) const POS_DELETE_POS_FIELD_ID: i32 = 2147483545;
@@ -100,10 +103,8 @@ async fn resolve_target_file_partitions(
             "Base snapshot {snap_id} not found in Iceberg metadata"
         )));
     };
-    let manifest_list = snapshot
-        .load_manifest_list(table.file_io(), metadata)
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("Failed to load base manifest list: {e:?}")))?;
+    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), metadata.location());
+    let manifest_list = load_manifest_list_with_io(table, snapshot, &ice_file_io).await?;
 
     let mut found: HashMap<String, (i32, IcebergStruct)> =
         HashMap::with_capacity(needed_paths.len());
@@ -111,10 +112,7 @@ async fn resolve_target_file_partitions(
         if mf.content != ManifestContentType::Data {
             continue;
         }
-        let manifest = mf
-            .load_manifest(table.file_io())
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to load data manifest: {e:?}")))?;
+        let manifest = load_manifest_cached(&ice_file_io, table.file_io(), mf).await?;
         for entry in manifest.entries() {
             if entry.is_alive() && needed_paths.contains(entry.file_path()) {
                 found.insert(

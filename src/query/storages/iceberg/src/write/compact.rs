@@ -52,8 +52,10 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::ICEBERG_ROW_ID_COL_NAME;
 use databend_common_expression::LAST_UPDATED_SEQ_NUM_COL_NAME;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::Int64Type;
+use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::Pipeline;
@@ -276,14 +278,133 @@ fn select_compaction_candidates(
     (selected_indices, stopped_at_limit)
 }
 
+fn map_nanos_timestamps_to_i64(dt: &TableDataType, ice_ty: &iceberg::spec::Type) -> TableDataType {
+    match dt {
+        TableDataType::Nullable(inner) => TableDataType::Nullable(Box::new(
+            map_nanos_timestamps_to_i64(inner.as_ref(), ice_ty),
+        )),
+        TableDataType::Timestamp
+            if matches!(
+                ice_ty,
+                iceberg::spec::Type::Primitive(
+                    iceberg::spec::PrimitiveType::TimestampNs
+                        | iceberg::spec::PrimitiveType::TimestamptzNs
+                )
+            ) =>
+        {
+            TableDataType::Number(NumberDataType::Int64)
+        }
+        TableDataType::Tuple {
+            fields_name,
+            fields_type,
+        } => {
+            if let iceberg::spec::Type::Struct(st) = ice_ty
+                && st.fields().len() == fields_type.len()
+            {
+                let mapped = fields_type
+                    .iter()
+                    .zip(st.fields().iter())
+                    .map(|(f_dt, ice_f)| {
+                        map_nanos_timestamps_to_i64(f_dt, ice_f.field_type.as_ref())
+                    })
+                    .collect();
+                TableDataType::Tuple {
+                    fields_name: fields_name.clone(),
+                    fields_type: mapped,
+                }
+            } else {
+                dt.clone()
+            }
+        }
+        TableDataType::Array(elem_dt) => {
+            if let iceberg::spec::Type::List(list) = ice_ty {
+                TableDataType::Array(Box::new(map_nanos_timestamps_to_i64(
+                    elem_dt.as_ref(),
+                    list.element_field.field_type.as_ref(),
+                )))
+            } else {
+                dt.clone()
+            }
+        }
+        TableDataType::Map(entry_dt) => {
+            if let (
+                TableDataType::Tuple {
+                    fields_name,
+                    fields_type,
+                },
+                iceberg::spec::Type::Map(map),
+            ) = (entry_dt.as_ref(), ice_ty)
+                && fields_type.len() == 2
+            {
+                let k =
+                    map_nanos_timestamps_to_i64(&fields_type[0], map.key_field.field_type.as_ref());
+                let v = map_nanos_timestamps_to_i64(
+                    &fields_type[1],
+                    map.value_field.field_type.as_ref(),
+                );
+                TableDataType::Map(Box::new(TableDataType::Tuple {
+                    fields_name: fields_name.clone(),
+                    fields_type: vec![k, v],
+                }))
+            } else {
+                dt.clone()
+            }
+        }
+        _ => dt.clone(),
+    }
+}
+
+fn to_compaction_base_schema(
+    table_schema: &TableSchema,
+    iceberg_schema: &iceberg::spec::Schema,
+) -> TableSchema {
+    let fields = table_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let Some(ice_field) = i32::try_from(field.column_id)
+                .ok()
+                .and_then(|id| iceberg_schema.field_by_id(id))
+            else {
+                return field.clone();
+            };
+            let mapped_dt =
+                map_nanos_timestamps_to_i64(&field.data_type, ice_field.field_type.as_ref());
+            if mapped_dt == field.data_type {
+                field.clone()
+            } else {
+                let mut cloned = field.clone();
+                cloned.data_type = mapped_dt;
+                cloned
+            }
+        })
+        .collect();
+    TableSchema {
+        fields,
+        metadata: table_schema.metadata.clone(),
+        next_column_id: table_schema.next_column_id,
+    }
+}
+
 impl IcebergTable {
+    /// Returns the base `TableSchema` used during compaction scans, representing Iceberg v3
+    /// `timestamp_ns` / `timestamptz_ns` fields as 64-bit `Int64` epoch nanoseconds so compaction
+    /// rewrites preserve sub-microsecond precision losslessly.
+    pub fn compaction_base_schema(&self) -> TableSchema {
+        to_compaction_base_schema(
+            self.schema().as_ref(),
+            self.table.metadata().current_schema().as_ref(),
+        )
+    }
+
     /// Returns the write `TableSchema` emitted by compaction scans (appending trailing
     /// `_iceberg_row_id` and `_last_updated_sequence_number` `Int64` columns on Format Version 3).
     pub fn compaction_write_schema(&self) -> TableSchema {
+        let base = self.compaction_base_schema();
         if self.table.metadata().format_version() >= FormatVersion::V3 {
-            append_iceberg_full_lineage_write_fields(self.schema().as_ref())
+            append_iceberg_full_lineage_write_fields(&base)
         } else {
-            self.schema().as_ref().clone()
+            base
         }
     }
 
@@ -516,9 +637,10 @@ impl IcebergTable {
                 ),
             ])
         });
+        let base_schema = Arc::new(self.compaction_base_schema());
         let source_plan = DataSourcePlan {
             source_info: DataSourceInfo::TableSource(self.get_table_info().clone()),
-            output_schema: self.schema(),
+            output_schema: base_schema.clone(),
             parts: partitions.clone(),
             statistics: PartStatistics::default(),
             description: format!("IcebergCompactScan({})", self.name()),
@@ -534,7 +656,7 @@ impl IcebergTable {
         build_read_pipeline(
             &self.table,
             self.catalog().clone(),
-            self.get_table_info().schema(),
+            base_schema,
             ctx,
             &source_plan,
             pipeline,
@@ -890,6 +1012,73 @@ mod tests {
                 ("s3://b/dv_us.puffin".to_string(), Some(4)),
                 ("s3://b/eq_void.pq".to_string(), None),
             ]
+        );
+    }
+
+    #[test]
+    fn test_to_compaction_base_schema_maps_only_nanosecond_timestamps_to_int64() {
+        use iceberg::spec::MapType;
+        use iceberg::spec::NestedField;
+        use iceberg::spec::PrimitiveType;
+        use iceberg::spec::Schema;
+        use iceberg::spec::Type;
+
+        use crate::meta::schema::iceberg_schema_to_databend_fields;
+
+        let ice_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::required(1, "ts_us", Type::Primitive(PrimitiveType::Timestamp)).into(),
+                NestedField::optional(2, "ts_ns", Type::Primitive(PrimitiveType::TimestampNs))
+                    .into(),
+                NestedField::optional(
+                    3,
+                    "m_ns",
+                    Type::Map(MapType::new(
+                        NestedField::required(4, "key", Type::Primitive(PrimitiveType::String))
+                            .into(),
+                        NestedField::optional(
+                            5,
+                            "value",
+                            Type::Primitive(PrimitiveType::TimestamptzNs),
+                        )
+                        .into(),
+                    )),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let sql_schema = TableSchema::new_from_column_ids(
+            iceberg_schema_to_databend_fields(&ice_schema).unwrap(),
+            BTreeMap::new(),
+            6,
+        );
+        let compact_schema = to_compaction_base_schema(&sql_schema, &ice_schema);
+
+        // Microsecond `timestamp` stays `TableDataType::Timestamp`, while top-level and nested
+        // v3 nanosecond timestamps become lossless `Int64`.
+        assert_eq!(
+            compact_schema.fields()[0].data_type,
+            TableDataType::Timestamp
+        );
+        assert_eq!(
+            compact_schema.fields()[1].data_type,
+            TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int64)))
+        );
+        assert_eq!(
+            compact_schema.fields()[2].data_type,
+            TableDataType::Nullable(Box::new(TableDataType::Map(Box::new(
+                TableDataType::Tuple {
+                    fields_name: vec!["key".to_string(), "value".to_string()],
+                    fields_type: vec![
+                        TableDataType::String,
+                        TableDataType::Nullable(Box::new(TableDataType::Number(
+                            NumberDataType::Int64
+                        ))),
+                    ],
+                }
+            ))))
         );
     }
 }

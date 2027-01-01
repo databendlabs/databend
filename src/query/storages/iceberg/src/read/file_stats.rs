@@ -63,6 +63,7 @@ impl IcebergDataFileMeta {
     pub fn approx_mem_bytes(&self, path_len: usize) -> usize {
         let scalar_extra = |s: &Scalar| match s {
             Scalar::String(v) => v.capacity(),
+            Scalar::Binary(v) => v.capacity(),
             _ => 0,
         };
         let cols_bytes: usize = self
@@ -181,6 +182,14 @@ fn coerce_manifest_bound(scalar: Scalar, expected: &DataType) -> Option<Scalar> 
     }
 }
 
+fn is_oversized_byte_bound(scalar: &Scalar) -> bool {
+    match scalar {
+        Scalar::String(s) => s.len() > MAX_STRING_BOUND_BYTES,
+        Scalar::Binary(b) => b.len() > MAX_STRING_BOUND_BYTES,
+        _ => false,
+    }
+}
+
 /// Extracts per-file prunable column bounds and returns `(meta, filter_direct_plan_safe)`.
 ///
 /// For `Transform::Identity` partition fields whose column min/max bounds were omitted in the
@@ -220,9 +229,7 @@ pub(crate) fn extract_data_file_meta(
         ) else {
             continue;
         };
-        if matches!(&min, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
-            || matches!(&max, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
-        {
+        if is_oversized_byte_bound(&min) || is_oversized_byte_bound(&max) {
             continue;
         }
         columns.push(ParquetFileColumnBounds {
@@ -263,9 +270,7 @@ pub(crate) fn extract_data_file_meta(
                 ) else {
                     continue;
                 };
-                if matches!(&min_val, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
-                    || matches!(&max_val, Scalar::String(s) if s.len() > MAX_STRING_BOUND_BYTES)
-                {
+                if is_oversized_byte_bound(&min_val) || is_oversized_byte_bound(&max_val) {
                     continue;
                 }
                 columns.push(ParquetFileColumnBounds {

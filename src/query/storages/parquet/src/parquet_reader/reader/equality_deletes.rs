@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use arrow_array::RecordBatch;
 use arrow_cast::cast;
@@ -46,6 +47,7 @@ use parquet::arrow::ParquetRecordBatchStreamBuilder;
 
 use super::deletes::read_delete_arrow_metadata;
 use crate::ParquetFileReader;
+use crate::transformer::timestamp_array_to_nanos_i64;
 
 #[derive(Clone, Debug)]
 pub(super) struct EqualityDeleteField {
@@ -85,6 +87,7 @@ pub(super) fn estimate_eq_clause_bytes(clause: &Option<EqualityDeleteClause>) ->
 
 pub(super) async fn load_equality_deletes(
     table_schema: &TableSchema,
+    nanos_ts_field_ids: &HashSet<i32>,
     equality_ids: &[i32],
     op: Operator,
     path: &str,
@@ -106,6 +109,7 @@ pub(super) async fn load_equality_deletes(
         }
         let batch_fields = collect_equality_delete_rows(
             table_schema,
+            nanos_ts_field_ids,
             equality_ids,
             path,
             &record_batch,
@@ -165,6 +169,7 @@ fn eq_delete_col_name(field_id: i32) -> String {
 
 fn collect_equality_delete_rows(
     table_schema: &TableSchema,
+    nanos_ts_field_ids: &HashSet<i32>,
     equality_ids: &[i32],
     path: &str,
     record_batch: &RecordBatch,
@@ -201,16 +206,27 @@ fn collect_equality_delete_rows(
                 }
             })?;
 
+        let raw_col = record_batch.column(field_idx);
+        let compare_as_epoch_nanos = matches!(
+            raw_col.data_type(),
+            arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _)
+        ) || (nanos_ts_field_ids.contains(&field_id)
+            && matches!(raw_col.data_type(), arrow_schema::DataType::Timestamp(_, _)));
+
         let col_name = eq_delete_col_name(field_id);
-        let target_data_type = match table_schema
-            .fields()
-            .iter()
-            .find(|field| field.column_id() as i32 == field_id)
-        {
-            Some(table_field) => table_field.data_type().wrap_nullable(),
-            None => TableField::from_foreign_arrow(schema.field(field_idx))?
-                .data_type()
-                .wrap_nullable(),
+        let target_data_type = if compare_as_epoch_nanos {
+            TableDataType::Number(NumberDataType::Int64).wrap_nullable()
+        } else {
+            match table_schema
+                .fields()
+                .iter()
+                .find(|field| field.column_id() as i32 == field_id)
+            {
+                Some(table_field) => table_field.data_type().wrap_nullable(),
+                None => TableField::from_foreign_arrow(schema.field(field_idx))?
+                    .data_type()
+                    .wrap_nullable(),
+            }
         };
         let target_table_field =
             TableField::new_from_column_id(&col_name, target_data_type, field_id as u32);
@@ -218,8 +234,9 @@ fn collect_equality_delete_rows(
             HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())]),
         );
 
-        let raw_col = record_batch.column(field_idx);
-        let aligned_col = if raw_col.data_type() == target_arrow_field.data_type() {
+        let aligned_col = if compare_as_epoch_nanos {
+            timestamp_array_to_nanos_i64(raw_col.as_ref())?
+        } else if raw_col.data_type() == target_arrow_field.data_type() {
             raw_col.clone()
         } else {
             cast(raw_col.as_ref(), target_arrow_field.data_type())?
@@ -547,10 +564,18 @@ mod tests {
         ])
         .unwrap();
 
+        let no_nanos = HashSet::new();
         for bad_ids in [&[][..], &[99][..]] {
             assert!(
-                collect_equality_delete_rows(&table_schema, bad_ids, "del.pq", &batch, &mut vec![])
-                    .is_err()
+                collect_equality_delete_rows(
+                    &table_schema,
+                    &no_nanos,
+                    bad_ids,
+                    "del.pq",
+                    &batch,
+                    &mut vec![],
+                )
+                .is_err()
             );
         }
 
@@ -570,15 +595,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            collect_equality_delete_rows(&table_schema, &[4], "del.pq", &nested_batch, &mut vec![])
-                .unwrap_err()
-                .code(),
+            collect_equality_delete_rows(
+                &table_schema,
+                &no_nanos,
+                &[4],
+                "del.pq",
+                &nested_batch,
+                &mut vec![],
+            )
+            .unwrap_err()
+            .code(),
             ErrorCode::UNIMPLEMENTED
         );
 
         let mut row_matches = Vec::new();
         let fields = collect_equality_delete_rows(
             &table_schema,
+            &no_nanos,
             &[1, 2],
             "del.pq",
             &batch,
@@ -617,9 +650,11 @@ mod tests {
             ],
         )
         .unwrap();
+        let no_nanos = HashSet::new();
         let mut rows_old = Vec::new();
         let fields_old = collect_equality_delete_rows(
             &current_schema,
+            &no_nanos,
             &[1, 2],
             "del_old.pq",
             &batch_old,
@@ -642,6 +677,7 @@ mod tests {
         let mut rows_new = Vec::new();
         let fields_new = collect_equality_delete_rows(
             &current_schema,
+            &no_nanos,
             &[1, 2],
             "del_new.pq",
             &batch_new,
@@ -678,5 +714,102 @@ mod tests {
         assert_eq!(eval_filter(&unified_fields, &combined, &block), vec![
             false, false, false, true
         ]);
+    }
+
+    #[test]
+    fn test_nanosecond_timestamp_equality_delete_preserves_sub_microsecond_distinct_rows() {
+        use arrow_array::TimestampNanosecondArray;
+        use databend_common_catalog::plan::PrewhereInfo;
+        use databend_common_catalog::plan::Projection;
+        use parquet::arrow::ArrowSchemaConverter;
+
+        use crate::parquet_reader::predicate::build_predicate;
+        use crate::read_schema::ParquetReadSchema;
+
+        // Table schema maps Iceberg v3 `timestamp_ns` to `TableDataType::Timestamp` (microseconds),
+        // yet equality-delete evaluation must compare at full 64-bit nanosecond precision!
+        let table_schema = TableSchema::new_from_column_ids(
+            vec![TableField::new_from_column_id(
+                "ts_ns",
+                TableDataType::Timestamp,
+                1,
+            )],
+            Default::default(),
+            2,
+        );
+        let arrow_ts_field = mk_field(
+            "ts_ns",
+            arrow_schema::DataType::Timestamp(
+                arrow_schema::TimeUnit::Nanosecond,
+                Some("UTC".into()),
+            ),
+            1,
+        );
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_ts_field]));
+
+        // Delete ONLY `1_000_000_001` ns and `-1_000_000_001` ns.
+        let del_batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
+            TimestampNanosecondArray::from(vec![Some(1_000_000_001_i64), Some(-1_000_000_001_i64)])
+                .with_timezone("UTC"),
+        )])
+        .unwrap();
+        let nanos_ids = HashSet::from([1]);
+        let mut row_matches = Vec::new();
+        let eq_fields = collect_equality_delete_rows(
+            &table_schema,
+            &nanos_ids,
+            &[1],
+            "del_ns.pq",
+            &del_batch,
+            &mut row_matches,
+        )
+        .unwrap();
+        let filter = build_equality_delete_filter(row_matches).unwrap();
+
+        let (del_table_fields, del_arrow_fields): (Vec<_>, Vec<_>) = eq_fields
+            .into_iter()
+            .map(|f| (f.table_field, f.arrow_field))
+            .unzip();
+        let del_table_schema =
+            TableSchema::new_from_column_ids(del_table_fields, Default::default(), 0);
+        let del_read_schema = ParquetReadSchema::new(arrow_schema::Schema::new(del_arrow_fields));
+        let prewhere = PrewhereInfo {
+            output_columns: Projection::Columns(vec![0]),
+            prewhere_columns: Projection::Columns(vec![0]),
+            remain_columns: Projection::Columns(vec![]),
+            filter: filter.as_remote_expr(),
+            virtual_column_ids: None,
+        };
+        let schema_desc = ArrowSchemaConverter::new()
+            .convert(arrow_schema.as_ref())
+            .unwrap();
+        let (predicate, _) = build_predicate(
+            FunctionContext::default(),
+            &prewhere,
+            &del_table_schema,
+            &schema_desc,
+            Some(arrow_schema.as_ref()),
+            Some(&del_read_schema),
+        )
+        .unwrap();
+
+        // Data batch has rows differing ONLY in sub-microsecond nanoseconds (`001` vs `999`)!
+        let data_batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(
+            TimestampNanosecondArray::from(vec![
+                Some(1_000_000_001_i64),
+                Some(1_000_000_999_i64),
+                Some(-1_000_000_001_i64),
+                Some(-1_000_000_999_i64),
+            ])
+            .with_timezone("UTC"),
+        )])
+        .unwrap();
+        let kept: Vec<bool> = predicate
+            .evaluate(&data_batch)
+            .unwrap()
+            .iter()
+            .map(|v| v.unwrap())
+            .collect();
+        assert_eq!(kept, vec![false, true, false, true]);
     }
 }

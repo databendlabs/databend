@@ -37,7 +37,6 @@ use databend_common_catalog::table_args::TableArgs;
 use databend_common_catalog::table_args::parse_db_tb_args;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_catalog::table_function::TableFunction;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
@@ -60,8 +59,11 @@ use iceberg::spec::DataContentType;
 use iceberg::spec::ManifestContentType;
 
 use crate::IcebergTable;
+use crate::io::IcebergFileIO;
 use crate::meta::lineage::format_version_number;
 use crate::meta::lineage::resolve_manifest_entries_lineage;
+use crate::meta::manifest_io::load_manifest_cached;
+use crate::meta::manifest_io::load_manifest_list_with_io;
 use crate::read::delete_index::SnapshotDeleteIndex;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -281,19 +283,16 @@ impl AsyncSource for IcebergRowLineageSource {
             let Some(snapshot) = meta.current_snapshot() else {
                 return Ok(None);
             };
-            let manifest_list = snapshot
-                .load_manifest_list(ice_tbl.table.file_io(), meta)
-                .await
-                .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?;
+            let ice_file_io = IcebergFileIO::new(ice_tbl.table.file_io().clone(), meta.location());
+            let manifest_list =
+                load_manifest_list_with_io(&ice_tbl.table, snapshot, &ice_file_io).await?;
 
             let mut delete_index = SnapshotDeleteIndex::default();
             let mut data_entries: Vec<(String, i64, Option<i64>, i64)> = Vec::new();
 
             for mf in manifest_list.entries() {
-                let manifest = mf
-                    .load_manifest(ice_tbl.table.file_io())
-                    .await
-                    .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
+                let manifest =
+                    load_manifest_cached(&ice_file_io, ice_tbl.table.file_io(), mf).await?;
                 let lineage = resolve_manifest_entries_lineage(mf, manifest.entries());
                 for (entry, resolved) in manifest.entries().iter().zip(lineage) {
                     let Some((first_row_id, data_seq)) = resolved else {

@@ -42,7 +42,6 @@ use iceberg::spec::ManifestContentType;
 use iceberg::spec::PrimitiveLiteral;
 use iceberg::spec::PrimitiveType;
 use log::warn;
-use uuid::Uuid;
 
 use super::lineage::resolve_manifest_entries_lineage;
 use super::manifest_index::SnapshotManifestEntry;
@@ -608,10 +607,8 @@ pub(crate) fn parse_primitive_literal_bound(
             ),
         ),
         (_, PrimitiveLiteral::Int128(_)) => None,
-        // Iceberg use u128 to represent uuid
-        (_, PrimitiveLiteral::UInt128(v)) => {
-            Some(Scalar::String(Uuid::from_u128(*v).as_simple().to_string()))
-        }
+        // Iceberg UUID columns map to 16-byte big-endian Binary in Databend.
+        (_, PrimitiveLiteral::UInt128(v)) => Some(Scalar::Binary(v.to_be_bytes().to_vec())),
         (_, PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin) => None,
     }
 }

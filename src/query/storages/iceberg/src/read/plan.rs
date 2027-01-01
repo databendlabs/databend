@@ -56,6 +56,8 @@ use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::meta::manifest_index::SnapshotManifestIndex;
 use crate::meta::manifest_io::load_manifest_cached;
 use crate::meta::manifest_io::load_manifest_list_with_io;
+use crate::meta::manifest_io::normalize_avro_compat_partition_struct_type;
+use crate::meta::partition_pruner::IcebergPartitionPruner;
 
 #[fastrace::trace]
 #[async_backtrace::framed]
@@ -124,6 +126,12 @@ pub(crate) async fn plan_read_partitions(
 
     let mut select_fields_opt = None;
     let mut filter_predicate_opt = None;
+    let fallback_partition_pruner = push_downs
+        .as_ref()
+        .and_then(|p| p.effective_filters(&BUILTIN_FUNCTIONS))
+        .and_then(|filter| {
+            IcebergPartitionPruner::try_create(metadata, table_schema, &filter.filter)
+        });
     if let Some(push_downs) = &push_downs {
         if let Some(projection) = &push_downs.projection {
             let select_fields = projection_to_iceberg_select_fields(projection, table_schema)?
@@ -146,28 +154,75 @@ pub(crate) async fn plan_read_partitions(
     }
 
     let table = table.clone();
+    let snapshot_schema_for_fallback = snapshot_schema.clone();
     let plan_fut = async move {
-        let mut scan = if let Some(snapshot_id) = snapshot_id {
-            table.scan().snapshot_id(snapshot_id)
+        let has_nanos_part = table_has_nanos_partition_spec(table.metadata());
+        let mut preloaded_v3_ctx = if has_nanos_part {
+            let ctx = load_fallback_v3_file_context(&table, snapshot_id).await?;
+            ctx.0
+                .values()
+                .all(|m| m.file_format == DataFileFormat::Parquet)
+                .then_some(ctx)
         } else {
-            table.scan()
+            None
         };
-        if let Some(select_fields) = select_fields_opt {
-            scan = scan.select(select_fields);
-        }
-        if let Some(predicate) = filter_predicate_opt {
-            scan = scan.with_filter(predicate);
-        }
 
-        let tasks: Vec<iceberg::scan::FileScanTask> = scan
-            .build()
-            .map_err(|err| ErrorCode::Internal(format!("iceberg table scan build: {err:?}")))?
-            .plan_files()
-            .await
-            .map_err(|err| ErrorCode::Internal(format!("iceberg table scan plan: {err:?}")))?
-            .try_collect()
-            .await
-            .map_err(|err| ErrorCode::Internal(format!("iceberg table scan collect: {err:?}")))?;
+        let tasks: Vec<iceberg::scan::FileScanTask> = if let Some((file_map, _)) = &preloaded_v3_ctx
+        {
+            let mut paths: Vec<&String> = file_map.keys().collect();
+            paths.sort_unstable();
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    let meta = &file_map[path];
+                    if let Some(pruner) = &fallback_partition_pruner
+                        && !pruner.should_keep(meta.partition_spec_id, &meta.partition)
+                    {
+                        return None;
+                    }
+                    Some(iceberg::scan::FileScanTask {
+                        start: 0,
+                        length: meta.file_size_in_bytes,
+                        record_count: Some(meta.record_count),
+                        data_file_path: path.clone(),
+                        data_file_format: meta.file_format,
+                        schema: snapshot_schema_for_fallback.clone(),
+                        project_field_ids: Vec::new(),
+                        predicate: None,
+                        deletes: Vec::new(),
+                        partition: Some(meta.partition.clone()),
+                        partition_spec: table
+                            .metadata()
+                            .partition_spec_by_id(meta.partition_spec_id)
+                            .cloned(),
+                        name_mapping: None,
+                        case_sensitive: true,
+                    })
+                })
+                .collect()
+        } else {
+            let mut scan = if let Some(snapshot_id) = snapshot_id {
+                table.scan().snapshot_id(snapshot_id)
+            } else {
+                table.scan()
+            };
+            if let Some(select_fields) = select_fields_opt {
+                scan = scan.select(select_fields);
+            }
+            if let Some(predicate) = filter_predicate_opt {
+                scan = scan.with_filter(predicate);
+            }
+            scan.build()
+                .map_err(|err| ErrorCode::Internal(format!("iceberg table scan build: {err:?}")))?
+                .plan_files()
+                .await
+                .map_err(|err| ErrorCode::Internal(format!("iceberg table scan plan: {err:?}")))?
+                .try_collect()
+                .await
+                .map_err(|err| {
+                    ErrorCode::Internal(format!("iceberg table scan collect: {err:?}"))
+                })?
+        };
 
         let mut read_rows = 0usize;
         let mut read_bytes = 0usize;
@@ -184,12 +239,15 @@ pub(crate) async fn plan_read_partitions(
         } else {
             None
         };
-        let fallback_v3_ctx =
-            if total_files > 0 && table.metadata().format_version() >= FormatVersion::V3 {
-                Some(load_fallback_v3_file_context(&table, snapshot_id).await?)
-            } else {
-                None
-            };
+        let fallback_v3_ctx = if total_files == 0 {
+            None
+        } else if let Some(ctx) = preloaded_v3_ctx.take() {
+            Some(ctx)
+        } else if table.metadata().format_version() >= FormatVersion::V3 {
+            Some(load_fallback_v3_file_context(&table, snapshot_id).await?)
+        } else {
+            None
+        };
         let per_task_identity_ids = resolve_tasks_identity_source_ids(
             &table,
             snapshot_id,
@@ -417,7 +475,21 @@ async fn resolve_tasks_identity_source_ids(
         .collect())
 }
 
+fn table_has_nanos_partition_spec(metadata: &TableMetadata) -> bool {
+    metadata.partition_specs_iter().any(|spec| {
+        metadata.schemas_iter().any(|schema| {
+            spec.partition_type(schema).is_ok_and(|pt| {
+                let (_, has_nanos, has_uuid) = normalize_avro_compat_partition_struct_type(&pt);
+                has_nanos || has_uuid
+            })
+        })
+    })
+}
+
 struct FallbackV3FileMeta {
+    file_format: DataFileFormat,
+    record_count: u64,
+    file_size_in_bytes: u64,
     partition_spec_id: i32,
     partition: Struct,
     first_row_id: Option<i64>,
@@ -458,6 +530,9 @@ async fn load_fallback_v3_file_context(
                 )?;
             } else {
                 file_map.insert(entry.file_path().to_string(), FallbackV3FileMeta {
+                    file_format: entry.data_file().file_format(),
+                    record_count: entry.data_file().record_count(),
+                    file_size_in_bytes: entry.data_file().file_size_in_bytes(),
                     partition_spec_id: mf.partition_spec_id,
                     partition: entry.data_file().partition().clone(),
                     first_row_id,
