@@ -36,6 +36,7 @@ use crate::framework::golden::SqlTestCase;
 use crate::framework::golden::open_golden_file;
 use crate::framework::golden::write_case_header;
 
+const GIB: u64 = 1024 * 1024 * 1024;
 const EVENTS_TABLE: &str = "CREATE TABLE events(item BIGINT NOT NULL, name VARCHAR NULL, value BIGINT NOT NULL, score DOUBLE NOT NULL)";
 const LARGE_HITS_TABLE: &str = "CREATE TABLE large_hits(user_id BIGINT NOT NULL, region_id BIGINT NOT NULL, client_ip INT NOT NULL, url VARCHAR NOT NULL, val BIGINT NOT NULL)";
 const UNANALYZED_TABLE: &str = "CREATE TABLE unanalyzed(item BIGINT NOT NULL, name VARCHAR NULL)";
@@ -235,6 +236,9 @@ async fn write_optimized_case(
     let ctx_settings = ctx.get_settings();
     // The cost heuristics apply unless a case sets the value 2.
     ctx_settings.set_setting("enable_heavy_hitter_aggregate".to_string(), "1".to_string())?;
+    // The defaults depend on the memory of the host; these leave the cache at its 1 GiB cap.
+    ctx_settings.set_max_memory_usage(32 * GIB)?;
+    ctx_settings.set_setting("max_query_memory_usage".to_string(), (16 * GIB).to_string())?;
     for (name, value) in settings {
         ctx_settings.set_setting(name.to_string(), value.to_string())?;
     }
@@ -297,6 +301,12 @@ async fn test_heavy_hitter_aggregate_outcomes() -> Result<()> {
         SqlTestCase {
             name: "q16_wide_fixed_key_within_1gib_is_rewritten",
             description: "Unfiltered fixed-width keys within 1 GiB raw bytes (e.g. 8B * 100M UserID = 763 MiB, ClickBench Q16) fit inside the 1 GiB Pass-1 RAM cache and are rewritten.",
+            setup_sqls: &[],
+            sql: "SELECT user_id, count(*) AS c FROM large_hits GROUP BY user_id ORDER BY c DESC LIMIT 10",
+        },
+        SqlTestCase {
+            name: "q16_wide_fixed_key_over_memory_limited_cache_is_not_rewritten",
+            description: "max_query_memory_usage = 4 GiB shrinks the Pass-1 RAM cache to 512 MiB, so the same 763 MiB key would overflow it and is not rewritten.",
             setup_sqls: &[],
             sql: "SELECT user_id, count(*) AS c FROM large_hits GROUP BY user_id ORDER BY c DESC LIMIT 10",
         },
@@ -480,6 +490,9 @@ async fn test_heavy_hitter_aggregate_outcomes() -> Result<()> {
         let settings: &[(&str, &str)] = match case.name {
             "top_count_sort_with_limit" => &[("enable_top_n", "0")],
             "forced_unique_key_is_rewritten" => &[("enable_heavy_hitter_aggregate", "2")],
+            "q16_wide_fixed_key_over_memory_limited_cache_is_not_rewritten" => {
+                &[("max_query_memory_usage", "4294967296")]
+            }
             _ => &[],
         };
         write_optimized_case(&mut file, case, settings).await?;

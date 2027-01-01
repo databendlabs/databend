@@ -15,7 +15,6 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -60,14 +59,11 @@ use crate::pipelines::executor::PipelinePullingExecutor;
 use crate::sessions::QueryContext;
 use crate::stream::PullingExecutorStream;
 
-/// Hard upper bound for the in-memory Pass-1 post-filter chunk cache (`1 GiB`).
-const MAX_PASS1_CACHE_BYTES: usize = 1024 * 1024 * 1024;
-
 /// Local, adaptive two-pass exact `u16` hash-bucket Top-K aggregation.
 ///
 /// Its child is an unchanged exact aggregation (`AggregateFinal(AggregatePartial(input))`).
 /// Pass 1 tallies 65536 L2-resident `u16` hash buckets per worker over `input` while caching
-/// post-filter `DataBlock`s up to `min(1 GiB, memory_limit / 8)`.
+/// post-filter `DataBlock`s up to `Settings::get_heavy_hitter_cache_bytes`.
 ///
 /// When Pass 1 completes without overflowing the cache, Pass 2 (and any fallback aggregation)
 /// replays directly from the in-memory cached chunks across parallel workers — avoiding a
@@ -170,76 +166,73 @@ impl IPhysicalPlan for AdaptiveTopKCount {
     }
 }
 
-/// Computes the byte cap for the Pass-1 post-filter chunk cache:
-/// `min(1 GiB, memory_limit / 8)`.
-fn pass1_cache_budget(settings: &Settings) -> Result<usize> {
-    let mut budget = MAX_PASS1_CACHE_BYTES;
-    let max_mem = settings.get_max_memory_usage()? as usize;
-    if max_mem > 0 {
-        budget = budget.min(max_mem / 8);
+/// Post-filter Pass-1 blocks, whose bytes stay reserved in the query-wide counter until they
+/// are dropped.
+#[derive(Debug, Default)]
+struct CachedBlocks {
+    blocks: Vec<DataBlock>,
+    bytes: usize,
+    query_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for CachedBlocks {
+    fn drop(&mut self) {
+        self.query_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
     }
-    let max_query_mem = settings.get_max_query_memory_usage()? as usize;
-    if max_query_mem > 0 {
-        budget = budget.min(max_query_mem / 8);
-    }
-    Ok(budget)
 }
 
 /// Bounded shared cache of post-filter Pass-1 `DataBlock`s.
 ///
-/// Uses lock-free `AtomicUsize` byte reservation on the hot path; the first block that
-/// exceeds `budget` flips `overflowed` and immediately clears/drops all cached blocks so
-/// RAM is released before Pass 1 continues.
+/// All adaptive aggregations of a query reserve from one budget. The first block that does not
+/// fit drops the cached blocks at once, so RAM is released before Pass 1 continues.
 struct SharedPass1Cache {
     budget: usize,
-    used_bytes: AtomicUsize,
-    overflowed: AtomicBool,
-    blocks: Mutex<Vec<DataBlock>>,
+    query_bytes: Arc<AtomicUsize>,
+    /// `None` once a block did not fit.
+    cached: Mutex<Option<CachedBlocks>>,
 }
 
 impl SharedPass1Cache {
-    fn new(budget: usize) -> Self {
+    fn new(budget: usize, query_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             budget,
-            used_bytes: AtomicUsize::new(0),
-            overflowed: AtomicBool::new(budget == 0),
-            blocks: Mutex::new(Vec::new()),
+            cached: Mutex::new(Some(CachedBlocks {
+                blocks: vec![],
+                bytes: 0,
+                query_bytes: query_bytes.clone(),
+            })),
+            query_bytes,
         }
     }
 
     fn try_push(&self, block: DataBlock) {
-        if block.is_empty() || self.overflowed.load(Ordering::Relaxed) {
+        if block.is_empty() {
             return;
         }
         let bytes = block.memory_size().max(block.num_rows());
-        let prev = self.used_bytes.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) > self.budget {
-            if !self.overflowed.swap(true, Ordering::AcqRel) {
-                let mut guard = self.blocks.lock();
-                guard.clear();
-                guard.shrink_to_fit();
-            }
+        let mut guard = self.cached.lock();
+        let Some(cached) = guard.as_mut() else {
             return;
+        };
+        let reserved = self
+            .query_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|used| *used <= self.budget)
+            })
+            .is_ok();
+        if reserved {
+            cached.bytes += bytes;
+            cached.blocks.push(block);
+        } else {
+            *guard = None;
         }
-        let mut guard = self.blocks.lock();
-        // Re-check under lock in case another worker overflowed concurrently.
-        if self.overflowed.load(Ordering::Acquire) {
-            guard.clear();
-            guard.shrink_to_fit();
-            return;
-        }
-        guard.push(block);
     }
 
     /// Returns all cached blocks if Pass 1 finished without overflowing the budget.
     /// Must only be called after every Pass-1 worker has completed cleanly (never after
     /// early abort).
-    fn take_if_complete(&self) -> Option<Arc<Vec<DataBlock>>> {
-        if self.overflowed.load(Ordering::Acquire) {
-            return None;
-        }
-        let blocks = std::mem::take(&mut *self.blocks.lock());
-        Some(Arc::new(blocks))
+    fn take_if_complete(&self) -> Option<Arc<CachedBlocks>> {
+        self.cached.lock().take().map(Arc::new)
     }
 }
 
@@ -256,13 +249,15 @@ impl AccumulatingTransform for BucketCountTransform {
     const NAME: &'static str = "Pass1BucketCount";
 
     fn transform(&mut self, block: DataBlock) -> Result<Vec<DataBlock>> {
-        if self.counter.add_block(&block, &self.keys)? {
+        let flat = self.counter.add_block(&block, &self.keys)?;
+        // Pass 1 goes on unless enough workers signal, so the cache needs this block too.
+        self.cache.try_push(block);
+        if flat {
             // Wake coordinator to check if enough workers sampled a flat/unique stream.
             return Ok(vec![DataBlock::new_from_columns(vec![
                 UInt8Type::from_data(vec![1]),
             ])]);
         }
-        self.cache.try_push(block);
         Ok(vec![])
     }
 
@@ -357,7 +352,7 @@ struct AdaptiveTopKCountProcessor {
     likely_candidates: bool,
     /// Complete post-filter Pass-1 blocks when they fit inside the Pass-1 cache budget.
     /// Reused by Pass 2 and (if Pass 2 fails to settle) by full fallback for 1.0x storage I/O.
-    cached_blocks: Option<Arc<Vec<DataBlock>>>,
+    cached_blocks: Option<Arc<CachedBlocks>>,
     state: State,
     ready_block: Option<DataBlock>,
 }
@@ -424,7 +419,10 @@ impl AdaptiveTopKCountProcessor {
         );
         let mut pipelines = builder.finalize(&self.input)?;
         let shared = Arc::new(SharedBucketCounts::new());
-        let cache = Arc::new(SharedPass1Cache::new(pass1_cache_budget(&self.settings)?));
+        let cache = Arc::new(SharedPass1Cache::new(
+            self.settings.get_heavy_hitter_cache_bytes()? as usize,
+            self.ctx.heavy_hitter_cached_bytes(),
+        ));
         let keys = self.keys.clone();
         let enable_early_abort = !self.likely_candidates;
         let shared_for_workers = shared.clone();
@@ -465,10 +463,10 @@ impl AdaptiveTopKCountProcessor {
         let partial = AggregatePartial::from_physical_plan(&final_agg.input)
             .ok_or_else(|| ErrorCode::Internal("Missing adaptive partial aggregation"))?;
         let source_plan = match &self.cached_blocks {
-            Some(blocks) => PhysicalPlan::new(CachedBlocksInput {
+            Some(cached) => PhysicalPlan::new(CachedBlocksInput {
                 meta: partial.input.get_meta().clone(),
                 schema: partial.input.output_schema()?,
-                blocks: blocks.clone(),
+                cached: cached.clone(),
             }),
             None => partial.input.clone(),
         };
@@ -509,17 +507,17 @@ impl AdaptiveTopKCountProcessor {
 
     fn start_fallback(&mut self) -> Result<PullingExecutorStream> {
         let fallback_plan = match self.cached_blocks.take() {
-            Some(blocks) => {
+            Some(cached) => {
                 let final_agg = AggregateFinal::from_physical_plan(&self.fallback)
                     .ok_or_else(|| ErrorCode::Internal("Missing adaptive final aggregation"))?;
                 let partial = AggregatePartial::from_physical_plan(&final_agg.input)
                     .ok_or_else(|| ErrorCode::Internal("Missing adaptive partial aggregation"))?;
-                let cached = PhysicalPlan::new(CachedBlocksInput {
+                let source_plan = PhysicalPlan::new(CachedBlocksInput {
                     meta: partial.input.get_meta().clone(),
                     schema: partial.input.output_schema()?,
-                    blocks,
+                    cached,
                 });
-                let partial_plan = final_agg.input.derive(vec![cached]);
+                let partial_plan = final_agg.input.derive(vec![source_plan]);
                 self.fallback.derive(vec![partial_plan])
             }
             None => self.fallback.clone(),
@@ -740,7 +738,7 @@ impl Processor for AdaptiveTopKCountProcessor {
 /// Lock-free work-stealing replay of cached Pass-1 post-filter `DataBlock`s across worker
 /// threads (`Event::Sync` on `QueryWorkerPool`). Does not re-record scan progress.
 struct SharedBlockStream {
-    blocks: Arc<Vec<DataBlock>>,
+    cached: Arc<CachedBlocks>,
     next_idx: AtomicUsize,
 }
 
@@ -754,7 +752,7 @@ impl SyncSource for CachedBlocksSource {
 
     fn generate(&mut self) -> Result<Option<DataBlock>> {
         let idx = self.stream.next_idx.fetch_add(1, Ordering::Relaxed);
-        Ok(self.stream.blocks.get(idx).cloned())
+        Ok(self.stream.cached.blocks.get(idx).cloned())
     }
 }
 
@@ -765,7 +763,7 @@ struct CachedBlocksInput {
     meta: PhysicalPlanMeta,
     schema: DataSchemaRef,
     #[serde(skip)]
-    blocks: Arc<Vec<DataBlock>>,
+    cached: Arc<CachedBlocks>,
 }
 
 #[typetag::serde]
@@ -791,10 +789,10 @@ impl IPhysicalPlan for CachedBlocksInput {
     }
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         let threads = (builder.settings.get_max_threads()? as usize)
-            .min(self.blocks.len())
+            .min(self.cached.blocks.len())
             .max(1);
         let stream = Arc::new(SharedBlockStream {
-            blocks: self.blocks.clone(),
+            cached: self.cached.clone(),
             next_idx: AtomicUsize::new(0),
         });
         let progress = Arc::new(Progress::create());
@@ -877,59 +875,72 @@ mod tests {
     }
 
     #[test]
-    fn shared_pass1_cache_keeps_within_budget_and_clears_on_overflow() {
+    fn pass1_cache_keeps_within_budget_and_clears_on_overflow() {
         let block = sample_block(1000);
         let one_size = block.memory_size();
         assert!(one_size >= 8000);
+        let query_bytes = Arc::new(AtomicUsize::new(0));
 
-        // Within budget: stores all pushed blocks and hands them off cleanly.
-        let cache = SharedPass1Cache::new(one_size * 3);
-        cache.try_push(block.clone());
-        cache.try_push(block.clone());
-        cache.try_push(block.clone());
+        let cache = SharedPass1Cache::new(one_size * 3, query_bytes.clone());
+        for _ in 0..3 {
+            cache.try_push(block.clone());
+        }
         let taken = cache.take_if_complete().expect("must fit within budget");
-        assert_eq!(taken.len(), 3);
+        assert_eq!(taken.blocks.len(), 3);
+        assert_eq!(query_bytes.load(Ordering::Relaxed), one_size * 3);
+        drop(taken);
+        assert_eq!(query_bytes.load(Ordering::Relaxed), 0);
 
-        // Overflow: immediately marks overflowed, frees cached blocks, and returns None.
-        let cache = SharedPass1Cache::new(one_size * 2);
-        cache.try_push(block.clone());
-        cache.try_push(block.clone());
-        assert_eq!(cache.blocks.lock().len(), 2);
-        cache.try_push(block);
-        assert!(cache.overflowed.load(Ordering::Acquire));
-        assert!(
-            cache.blocks.lock().is_empty(),
-            "overflow must immediately clear all cached blocks"
+        let cache = SharedPass1Cache::new(one_size * 2, query_bytes.clone());
+        for _ in 0..3 {
+            cache.try_push(block.clone());
+        }
+        assert_eq!(
+            query_bytes.load(Ordering::Relaxed),
+            0,
+            "overflow must immediately drop all cached blocks"
         );
+        cache.try_push(block);
         assert!(cache.take_if_complete().is_none());
     }
 
     #[test]
-    fn pass1_cache_budget_caps_at_1gib_and_one_eighth_memory_limit() -> Result<()> {
-        let settings = Settings::create(databend_common_meta_app::tenant::Tenant {
-            tenant: "test".to_string(),
-        });
-        settings.set_setting(
-            "max_memory_usage".to_string(),
-            (16u64 * 1024 * 1024 * 1024).to_string(),
-        )?;
-        settings.set_setting(
-            "max_query_memory_usage".to_string(),
-            (16u64 * 1024 * 1024 * 1024).to_string(),
-        )?;
-        assert_eq!(pass1_cache_budget(&settings)?, 1024 * 1024 * 1024);
+    fn pass1_caches_of_one_query_share_the_budget() {
+        let block = sample_block(1000);
+        let one_size = block.memory_size();
+        let query_bytes = Arc::new(AtomicUsize::new(0));
+        let first = SharedPass1Cache::new(one_size * 3, query_bytes.clone());
+        let second = SharedPass1Cache::new(one_size * 3, query_bytes.clone());
 
-        // Tighter memory limit shrinks cache cap to memory_limit / 8.
-        settings.set_setting(
-            "max_query_memory_usage".to_string(),
-            (4u64 * 1024 * 1024 * 1024).to_string(),
-        )?;
-        assert_eq!(pass1_cache_budget(&settings)?, 512 * 1024 * 1024);
+        first.try_push(block.clone());
+        first.try_push(block.clone());
+        second.try_push(block.clone());
+        assert_eq!(query_bytes.load(Ordering::Relaxed), one_size * 3);
 
-        // Zero (unlimited) does not force budget to zero.
-        settings.set_setting("max_memory_usage".to_string(), "0".to_string())?;
-        settings.set_setting("max_query_memory_usage".to_string(), "0".to_string())?;
-        assert_eq!(pass1_cache_budget(&settings)?, 1024 * 1024 * 1024);
+        // Only the cache that overflows is dropped, and its bytes are free again.
+        second.try_push(block.clone());
+        assert!(second.take_if_complete().is_none());
+        assert_eq!(query_bytes.load(Ordering::Relaxed), one_size * 2);
+        first.try_push(block);
+        assert_eq!(first.take_if_complete().unwrap().blocks.len(), 3);
+        assert_eq!(query_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pass1_caches_the_block_that_signals_a_flat_sample() -> Result<()> {
+        let rows = 100_000;
+        let shared = Arc::new(SharedBucketCounts::new());
+        let cache = Arc::new(SharedPass1Cache::new(usize::MAX, Default::default()));
+        let mut transform = BucketCountTransform {
+            keys: vec![0],
+            counter: BucketCounter::new(shared, 1, true),
+            cache: cache.clone(),
+        };
+        let signal = transform.transform(sample_block(rows))?;
+        assert_eq!(signal.len(), 1, "a unique sample must signal");
+        let cached = cache.take_if_complete().unwrap();
+        let cached_rows: usize = cached.blocks.iter().map(DataBlock::num_rows).sum();
+        assert_eq!(cached_rows, rows);
         Ok(())
     }
 }

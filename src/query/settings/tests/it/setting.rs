@@ -527,3 +527,27 @@ async fn test_max_memory_usage_default_is_server_memory_limit() {
         default_server_memory_limit()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_heavy_hitter_cache_bytes() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let settings = Settings::create(Tenant::new_literal("test"));
+    for (max_memory_usage, max_query_memory_usage, expect) in [
+        (32 * GIB, 16 * GIB, GIB),
+        (32 * GIB, 4 * GIB, GIB / 2),
+        (4 * GIB, 16 * GIB, GIB / 2),
+        // Zero means unlimited, not an empty cache.
+        (0, 0, GIB),
+        (0, 4 * GIB, GIB / 2),
+    ] {
+        for (name, value) in [
+            ("max_memory_usage", max_memory_usage),
+            ("max_query_memory_usage", max_query_memory_usage),
+        ] {
+            settings
+                .set_setting(name.to_string(), value.to_string())
+                .unwrap();
+        }
+        assert_eq!(settings.get_heavy_hitter_cache_bytes().unwrap(), expect);
+    }
+}

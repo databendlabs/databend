@@ -458,6 +458,22 @@ impl Settings {
         Ok(self.try_get_u64("enable_heavy_hitter_aggregate")? == 2)
     }
 
+    /// Bytes of input blocks the heavy hitter aggregations of a query may cache in memory:
+    /// `min(1 GiB, memory_limit / 8)`, where a zero memory limit means unlimited.
+    ///
+    /// The planner admits only keys expected to fit, and the executor enforces it.
+    pub fn get_heavy_hitter_cache_bytes(&self) -> Result<u64> {
+        const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+        Ok([
+            self.get_max_memory_usage()?,
+            self.get_max_query_memory_usage()?,
+        ]
+        .into_iter()
+        .filter(|limit| *limit != 0)
+        .map(|limit| limit / 8)
+        .fold(MAX_CACHE_BYTES, u64::min))
+    }
+
     pub fn get_enable_partitioned_count_distinct(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_partitioned_count_distinct")? != 0)
     }

@@ -258,6 +258,47 @@ TopN
             └── limit: NONE
 
 
+=== q16_wide_fixed_key_over_memory_limited_cache_is_not_rewritten ===
+description: max_query_memory_usage = 4 GiB shrinks the Pass-1 RAM cache to 512 MiB, so the same 763 MiB key would overflow it and is not rewritten.
+sql: SELECT user_id, count(*) AS c FROM large_hits GROUP BY user_id ORDER BY c DESC LIMIT 10
+raw_plan:
+Limit
+├── limit: [10]
+├── offset: [0]
+└── Sort
+    ├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+    ├── limit: [NONE]
+    └── EvalScalar
+        ├── scalars: [large_hits.user_id (#0) AS (#0), COUNT(*) (#5) AS (#5)]
+        └── Aggregate(Initial)
+            ├── group items: [large_hits.user_id (#0) AS (#0)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [large_hits.user_id (#0) AS (#0)]
+                └── Scan
+                    ├── table: default.large_hits (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+TopN
+├── sort keys: [COUNT(*) (#5) DESC NULLS LAST]
+├── limit: [10]
+├── offset: [0]
+└── Aggregate(Final)
+    ├── group items: [large_hits.user_id (#0) AS (#0)]
+    ├── aggregate functions: [count() AS (#5)]
+    └── Aggregate(Partial)
+        ├── group items: [large_hits.user_id (#0) AS (#0)]
+        ├── aggregate functions: [count() AS (#5)]
+        └── Scan
+            ├── table: default.large_hits (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
 === two_wide_fixed_keys_over_1gib_are_not_rewritten ===
 description: Unfiltered fixed-width keys exceeding 1 GiB raw bytes (16B * 100M = 1.49 GiB) skip two-pass to avoid 2x S3 I/O.
 sql: SELECT user_id, region_id, count(*) AS c FROM large_hits GROUP BY user_id, region_id ORDER BY c DESC LIMIT 10

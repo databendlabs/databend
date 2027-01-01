@@ -9,8 +9,8 @@ insert into t_heavy_hitter_explain select number % 50000, number from numbers(10
 statement ok
 set enable_heavy_hitter_aggregate = 2
 
-# A local pure COUNT uses bounded exact counting. Its unchanged full aggregation is a
-# lazy fallback; it is not built or scanned when the runtime proof succeeds.
+# A local pure COUNT counts hash buckets and aggregates only the heaviest ones. Its unchanged
+# full aggregation is a lazy fallback; it is not built when the bucket counts prove the result.
 query T
 explain select k, count(*) c from t_heavy_hitter_explain where v > 10 group by k order by c desc limit 10
 ----

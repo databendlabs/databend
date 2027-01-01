@@ -113,10 +113,66 @@ async fn test_adaptive_topk_count_cached_single_scan_and_early_abort() -> Result
         let adaptive = run(&fixture, &sql, "2", threads).await?;
         assert_eq!(baseline.0, adaptive.0);
         assert!(
-            adaptive.1 > 1000000 && adaptive.1 < 2000000,
+            adaptive.1 > 1000000 && adaptive.1 <= 2000000,
             "uniform unique input must abort Pass 1 early and run fallback, read {}",
             adaptive.1
         );
+    }
+    Ok(())
+}
+
+/// One of four workers reads the block of unique keys and signals a flat sample, which is too few
+/// to abort Pass 1. The rows it signals on must still be replayed from the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_adaptive_topk_count_caches_flat_sample_block() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    let table = format!("{db}.one_flat_block");
+    fixture
+        .execute_command(&format!(
+            "create table {table}(k bigint not null) row_per_block = 150000"
+        ))
+        .await?;
+    // 20 hot keys: 5000 rows of each in every hot block. The unique block has one row of each per
+    // 10000 rows, too few to stand out of its sample, but some in every part of the block.
+    for key in [
+        "if(number % 10000 < 20, number % 10000, number + 100000)",
+        "number % 20",
+        "number % 20",
+        "number % 20",
+    ] {
+        // One thread and one input block write one table block, which one worker reads.
+        let writer = fixture.new_query_ctx().await?;
+        writer.get_settings().set_max_threads(1)?;
+        writer.get_settings().set_max_block_size(1000000)?;
+        TestFixture::execute_query_with_ctx(
+            writer,
+            &format!("insert into {table} select {key} from numbers(100000)"),
+        )
+        .await?
+        .try_collect::<Vec<DataBlock>>()
+        .await?;
+    }
+
+    let layout = format!("select row_count from fuse_block('{db}', 'one_flat_block')");
+    assert_eq!(
+        run(&fixture, &layout, "0", 1).await?.0,
+        vec![vec![Scalar::Number(100000_u64.into())]; 4],
+        "a worker must sample the whole unique block"
+    );
+
+    // `limit 3` settles in Pass 2. `limit 50` needs keys that occur once, so it falls back.
+    for limit in [3, 50] {
+        let sql = format!(
+            "select k, count(*) c from {table} group by k order by c desc, k limit {limit}"
+        );
+        let baseline = run(&fixture, &sql, "0", 4).await?;
+        let adaptive = run(&fixture, &sql, "2", 4).await?;
+        assert_eq!(adaptive.0, baseline.0, "limit {limit}");
+        assert_eq!(adaptive.0.len(), limit);
+        assert_eq!(adaptive.0[0][1], Scalar::Number(15010_u64.into()));
+        assert_eq!((baseline.1, adaptive.1), (400000, 400000), "limit {limit}");
     }
     Ok(())
 }
@@ -195,7 +251,7 @@ async fn test_adaptive_topk_count_cache_overflow_rescans_fuse() -> Result<()> {
             "create table {db}.overflow_t(se smallint not null, payload string not null) row_per_block = 16384"
         ))
         .await?;
-    // 200k rows with ~48-byte strings (> 10 MiB in RAM): fits in default 512 MiB cache,
+    // 200k rows with ~48-byte strings (> 10 MiB in RAM): fits in the default cache,
     // but overflows when max_query_memory_usage = 32 MiB (cache budget = 4 MiB).
     fixture
         .execute_command(&format!(

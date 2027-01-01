@@ -295,7 +295,7 @@ pub fn choose_buckets_from_counts(
     non_zero[..=max_m].sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
 
     // Candidate prefix sizes from smallest (fewest surviving rows) to widest.
-    let few = (limit.saturating_mul(4)).clamp(16, max_m);
+    let few = limit.saturating_mul(4).max(16).min(max_m);
     let mut candidates = [few, 64, 256, 1024, MAX_SELECTED_BUCKETS];
     for m in &mut candidates {
         *m = (*m).min(max_m);
@@ -571,8 +571,7 @@ impl BucketCounter {
             None => {
                 with_narrow_buffer!(&dict.keys, |keys| {
                     for &k in keys.as_slice() {
-                        // SAFETY: dict keys are always in bounds of `dict.values`.
-                        unsafe { *self.code_counts.get_unchecked_mut(k as usize) += 1 };
+                        self.code_counts[k as usize] += 1;
                     }
                 });
             }
@@ -580,7 +579,7 @@ impl BucketCounter {
                 with_narrow_buffer!(&dict.keys, |keys| {
                     for (&k, valid) in keys.as_slice().iter().zip(validity.iter()) {
                         if valid {
-                            unsafe { *self.code_counts.get_unchecked_mut(k as usize) += 1 };
+                            self.code_counts[k as usize] += 1;
                         } else {
                             nulls += 1;
                         }
@@ -765,12 +764,10 @@ impl BucketFilter {
             let bitmap = with_narrow_buffer!(&dict.keys, |keys| {
                 let keys = keys.as_slice();
                 match validity {
-                    None => Bitmap::collect_bool(num_rows, |i| unsafe {
-                        *pick.get_unchecked(*keys.get_unchecked(i) as usize) != 0
-                    }),
-                    Some(validity) => Bitmap::collect_bool(num_rows, |i| unsafe {
-                        if validity.get_bit_unchecked(i) {
-                            *pick.get_unchecked(*keys.get_unchecked(i) as usize) != 0
+                    None => Bitmap::collect_bool(num_rows, |i| pick[keys[i] as usize] != 0),
+                    Some(validity) => Bitmap::collect_bool(num_rows, |i| {
+                        if validity.get_bit(i) {
+                            pick[keys[i] as usize] != 0
                         } else {
                             keep_null
                         }
@@ -1001,13 +998,11 @@ fn hash_dict_slice<const IS_FIRST: bool>(
             None => {
                 if IS_FIRST {
                     for (dst, &k) in hashes.iter_mut().zip(keys.iter()) {
-                        // SAFETY: dict keys are in bounds of `dict.values`.
-                        *dst = unsafe { *dict_hashes.get_unchecked(k as usize) };
+                        *dst = dict_hashes[k as usize];
                     }
                 } else {
                     for (dst, &k) in hashes.iter_mut().zip(keys.iter()) {
-                        let h = unsafe { *dict_hashes.get_unchecked(k as usize) };
-                        *dst = merge_hash(*dst, h);
+                        *dst = merge_hash(*dst, dict_hashes[k as usize]);
                     }
                 }
             }
@@ -1018,7 +1013,7 @@ fn hash_dict_slice<const IS_FIRST: bool>(
                         hashes.iter_mut().zip(keys.iter()).zip(valid_slice.iter())
                     {
                         *dst = if valid {
-                            unsafe { *dict_hashes.get_unchecked(k as usize) }
+                            dict_hashes[k as usize]
                         } else {
                             NULL_HASH_VAL
                         };
@@ -1028,7 +1023,7 @@ fn hash_dict_slice<const IS_FIRST: bool>(
                         hashes.iter_mut().zip(keys.iter()).zip(valid_slice.iter())
                     {
                         let h = if valid {
-                            unsafe { *dict_hashes.get_unchecked(k as usize) }
+                            dict_hashes[k as usize]
                         } else {
                             NULL_HASH_VAL
                         };
@@ -1122,6 +1117,7 @@ fn hash_for_slice<const IS_FIRST: bool>(
 mod tests {
     use std::collections::HashMap;
 
+    use databend_common_base::runtime::catch_unwind;
     use databend_common_expression::FromData;
     use databend_common_expression::ProjectedBlock;
     use databend_common_expression::Scalar;
@@ -1132,6 +1128,7 @@ mod tests {
     use databend_common_expression::types::Int16Type;
     use databend_common_expression::types::Int32Type;
     use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NarrowBuffer;
     use databend_common_expression::types::StringType;
     use databend_common_expression::types::TimestampType;
     use databend_common_expression::types::UInt16Type;
@@ -1373,6 +1370,84 @@ mod tests {
         };
         assert!(sel_plateau.selected_buckets >= 63);
         assert!(sel_plateau.outside < 750);
+
+        // 7. Fewer non-empty buckets than the smallest candidate prefix.
+        let few = |values: &[u64]| {
+            let mut counts = vec![0u64; NUM_BUCKETS];
+            counts[..values.len()].copy_from_slice(values);
+            counts
+        };
+        let skewed = few(&[5000, 4000, 10, 10, 9]);
+        let tied = few(&[20_000; 5]);
+        for has_secondary_sort in [false, true] {
+            let BucketPlan::Selected(sel) =
+                choose_buckets_from_counts(&skewed, 9029, 2, has_secondary_sort)
+            else {
+                panic!("expected Selected for 5 skewed buckets");
+            };
+            assert_eq!((sel.selected_buckets, sel.outside), (4, 9));
+            assert!(sel.contains_bucket(0) && sel.contains_bucket(1));
+        }
+        assert!(matches!(
+            choose_buckets_from_counts(&tied, 100_000, 2, false),
+            BucketPlan::Selected(sel) if sel.outside == 20_000
+        ));
+        assert_eq!(
+            choose_buckets_from_counts(&tied, 100_000, 2, true),
+            BucketPlan::Fallback
+        );
+        for buckets in 1..=18 {
+            let counts = few(&vec![100; buckets]);
+            for limit in 1..=buckets {
+                for has_secondary_sort in [false, true] {
+                    choose_buckets_from_counts(
+                        &counts,
+                        100 * buckets as u64,
+                        limit,
+                        has_secondary_sort,
+                    );
+                }
+            }
+        }
+    }
+
+    /// `DictColumn` only debug-asserts its keys, so a corrupt one must panic, not read or write
+    /// out of bounds.
+    #[test]
+    fn out_of_range_dict_key_panics() {
+        let rows = 4;
+        let corrupt = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn {
+            keys: NarrowBuffer::U8(vec![0u8, 1, 200, 0].into()),
+            values: StringType::from_data(vec!["a", "b"]),
+        })));
+        let validity: Bitmap = (0..rows).map(|i| i != 0).collect();
+        let mut hash = [0u64; 1];
+        group_hash_entry(
+            &BlockEntry::from(StringType::from_data(vec!["a"])),
+            &mut hash,
+            true,
+        );
+        // Keeps one of the two values, so the filter has to look at every key.
+        let selection =
+            BucketSelection::from_buckets([hash_to_bucket(hash[0]) as u16], 1, rows as u64);
+
+        for dict in [corrupt.clone(), corrupt.wrap_nullable(Some(validity))] {
+            let block = DataBlock::new_from_columns(vec![
+                dict,
+                Int32Type::from_data((0..rows).collect::<Vec<_>>()),
+            ]);
+            for keys in [vec![0], vec![0, 1], vec![1, 0]] {
+                let count = catch_unwind(|| {
+                    BucketCounter::new(Arc::new(SharedBucketCounts::new()), keys.len(), false)
+                        .add_block(&block, &keys)
+                });
+                assert!(count.is_err(), "pass 1 keys={keys:?}");
+                let filter = catch_unwind(|| {
+                    BucketFilter::new(keys.len()).filter_block(block.clone(), &keys, &selection)
+                });
+                assert!(filter.is_err(), "pass 2 keys={keys:?}");
+            }
+        }
     }
 
     #[test]

@@ -67,7 +67,7 @@ const MAX_GROUP_KEYS: usize = 2;
 /// Below this many groups (or rows) the aggregation is cheap and the rewrite gains little.
 const MIN_GROUPS: f64 = 1_000_000.0;
 /// Minimum estimated distinct groups when any grouping key is variable-width
-/// (`String`/`Binary`). Variable-width scans frequently overflow the 1 GiB Pass-1
+/// (`String`/`Binary`). Variable-width scans frequently overflow the Pass-1
 /// RAM cache and pay a 2nd object-store scan, so only massive unfiltered string
 /// aggregations (e.g. ClickBench Q17/Q34/Q35) amortize the 2nd scan.
 const MIN_VARIABLE_WIDTH_GROUPS: f64 = 10_000_000.0;
@@ -77,12 +77,6 @@ const MIN_FILTER_SELECTIVITY: f64 = 0.1;
 /// Without top-N stats, a key with a known point NDV above this fraction of
 /// input rows is almost unique and expected to have no heavy hitters.
 const MAX_GROUPS_PER_ROW: f64 = 0.9;
-/// Maximum estimated raw fixed-width key bytes (`1 GiB`, matching the Pass-1
-/// in-memory chunk cache cap) when all grouping keys are fixed-width without a
-/// selective filter. Allows Q16 (`UserID`, ~763 MiB) and Q36 (`ClientIP`, ~381 MiB)
-/// to replay Pass 2 from RAM at 1.0x S3 I/O while skipping wider unfiltered
-/// fixed-width scans that would overflow and pay 2x S3 I/O.
-const MAX_FIXED_WIDTH_KEY_BYTES: usize = 1024 * 1024 * 1024;
 /// Filter selectivity at or below which a fixed-width-key scan is considered
 /// selective enough to stay inside the Pass-1 post-filter cache.
 const SELECTIVE_FILTER_THRESHOLD: f64 = 0.5;
@@ -195,14 +189,14 @@ impl HeavyHitterAggregateOptimizer {
 
     /// Whether the rewrite is expected to be faster than aggregating every row.
     ///
-    /// A two-pass bucket scan either replays post-filter chunks from the 1 GiB
-    /// Pass-1 RAM cache (1.0x S3 I/O) or pays a second S3 scan to avoid a huge
-    /// variable-width hash table, so:
+    /// A two-pass bucket scan either replays post-filter chunks from the Pass-1
+    /// RAM cache (`Settings::get_heavy_hitter_cache_bytes`, 1.0x S3 I/O) or pays a
+    /// second S3 scan to avoid a huge variable-width hash table, so:
     /// - the input and estimated group count must be large (`>= MIN_GROUPS`);
     /// - a filter must be cheap to evaluate and keep enough rows (`> 10%`);
     /// - when all grouping keys are fixed-width (no `String`/`Binary` key), only
     ///   enable if either a selective filter (`<= 50%`) is present or estimated
-    ///   raw key bytes fit inside the `1 GiB` Pass-1 RAM cache;
+    ///   raw key bytes fit inside the Pass-1 RAM cache;
     /// - when any grouping key is variable-width (`String`/`Binary`), require no
     ///   filter below the aggregation and high estimated cardinality (`>= 10M`)
     ///   so filtered or medium-cardinality string queries stay on single-pass agg;
@@ -279,16 +273,21 @@ impl HeavyHitterAggregateOptimizer {
 
         if let Some(key_bytes) = fixed_key_bytes {
             // Fixed-width keys aggregate cheaply in a single pass; avoid 2x S3 I/O
-            // unless a selective filter is present or raw keys fit in the 1 GiB cache.
+            // unless a selective filter is present or raw keys fit in the Pass-1 cache.
             let has_selective_filter = !predicates.is_empty()
                 && scanned > 0.0
                 && rows / scanned <= SELECTIVE_FILTER_THRESHOLD;
             let est_key_bytes = rows * key_bytes as f64;
-            if !has_selective_filter && est_key_bytes > MAX_FIXED_WIDTH_KEY_BYTES as f64 {
+            let cache_bytes = self
+                .opt_ctx
+                .get_table_ctx()
+                .get_settings()
+                .get_heavy_hitter_cache_bytes()?;
+            if !has_selective_filter && est_key_bytes > cache_bytes as f64 {
                 return Ok(false);
             }
         } else {
-            // Variable-width keys (String/Binary) often overflow the 1 GiB Pass-1 RAM
+            // Variable-width keys (String/Binary) often overflow the Pass-1 RAM
             // cache and pay a 2nd object-store scan. Require no filter below the
             // aggregation and >= 10M estimated groups so unfiltered high-cardinality
             // string queries (Q17/Q34/Q35) win while filtered medium-cardinality
