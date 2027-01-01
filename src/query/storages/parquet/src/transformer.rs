@@ -477,7 +477,8 @@ fn align_field(
                 *ordered,
             )?))
         }
-        _ if target == &DataType::Int64
+        _ if matches!(matching, FieldMatching::FieldId)
+            && target == &DataType::Int64
             && matches!(array.data_type(), DataType::Timestamp(_, _)) =>
         {
             timestamp_array_to_nanos_i64(array.as_ref())
@@ -1340,5 +1341,66 @@ mod tests {
             .unwrap();
         assert_eq!(out_status.value(0), "ready");
         assert_eq!(out_status.value(1), "ready");
+    }
+
+    #[test]
+    fn test_timestamp_to_int64_preserves_raw_units_in_path_mode_and_scales_nanos_in_field_id_mode()
+    {
+        use arrow_array::TimestampMicrosecondArray;
+        use arrow_array::TimestampMillisecondArray;
+        use arrow_array::TimestampNanosecondArray;
+        use arrow_schema::TimeUnit;
+
+        let s_children = Fields::from(vec![
+            field("ts_us", DataType::Timestamp(TimeUnit::Microsecond, None), 2),
+            field("ts_ms", DataType::Timestamp(TimeUnit::Millisecond, None), 3),
+            field("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, None), 4),
+        ]);
+        let s_arr = StructArray::try_new(
+            s_children.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456])),
+                Arc::new(TimestampMillisecondArray::from(vec![1_700_000_000_123])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_700_000_000_123_456_789,
+                ])),
+            ],
+            None,
+        )
+        .unwrap();
+        let src_schema = Arc::new(Schema::new(vec![field(
+            "s",
+            DataType::Struct(s_children),
+            1,
+        )]));
+        let batch = RecordBatch::try_new(src_schema, vec![Arc::new(s_arr)]).unwrap();
+
+        // Stage Parquet `USE_LOGIC_TYPE = FALSE` uses `FieldMatching::Path` and must return raw
+        // unscaled stored integer timestamps even on nested sub-column projections (`s:ts_*`).
+        let path_plan = transformer(
+            &batch,
+            vec![
+                Field::new("s:ts_us", DataType::Int64, true),
+                Field::new("s:ts_ms", DataType::Int64, true),
+            ],
+            FieldMatching::Path,
+        );
+        let path_out = path_plan.transform_record_batch(&batch).unwrap();
+        assert_eq!(int64(&path_out, 0, 0), 1_700_000_000_123_456);
+        assert_eq!(int64(&path_out, 1, 0), 1_700_000_000_123);
+
+        // Iceberg `FieldMatching::FieldId` lossless compaction reads convert timestamps to 64-bit
+        // epoch nanoseconds without losing sub-microsecond precision.
+        let id_plan = transformer(
+            &batch,
+            vec![
+                field("ts_us", DataType::Int64, 2),
+                field("ts_ns", DataType::Int64, 4),
+            ],
+            FieldMatching::FieldId,
+        );
+        let id_out = id_plan.transform_record_batch(&batch).unwrap();
+        assert_eq!(int64(&id_out, 0, 0), 1_700_000_000_123_456_000);
+        assert_eq!(int64(&id_out, 1, 0), 1_700_000_000_123_456_789);
     }
 }
