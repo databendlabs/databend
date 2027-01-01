@@ -26,6 +26,7 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::Symbol;
+use crate::binder::ColumnBinding;
 use crate::optimizer::ir::ColumnStatSet;
 use crate::optimizer::ir::CountMinSketchSet;
 use crate::optimizer::ir::SelectivityEstimator;
@@ -42,11 +43,15 @@ const DEFAULT_NOTEQ_SELECTIVITY: f64 = 0.90;
 const DEFAULT_IS_NULL_SELECTIVITY: f64 = 0.05;
 const DEFAULT_IS_NOT_NULL_SELECTIVITY: f64 = 0.95;
 const DEFAULT_BOOL_SELECTIVITY: f64 = 0.50;
-/// Estimated decoded byte width for string columns when ranking selective string
-/// equality / small IN predicates alongside fixed-width predicates.
+/// Estimated decoded byte width for string columns without a recorded size when ranking
+/// selective string equality / small IN predicates alongside fixed-width predicates.
 const ESTIMATED_STRING_BYTE_WIDTH: f64 = 16.0;
 /// Maximum number of values in a string `IN` / equality-`OR` list eligible for promotion.
 const MAX_PROMOTABLE_STRING_IN_LEN: usize = 8;
+/// A predicate group estimated to keep at least this ratio of the rows is not promoted: reading
+/// its columns for every row costs more than the few rows it drops save. Without statistics,
+/// `<>` and `IS NOT NULL` are such predicates.
+const MIN_UNPROMOTED_KEPT_RATIO: f64 = DEFAULT_NOTEQ_SELECTIVITY;
 
 /// Order conjunctive single-table prewhere predicates so selective, narrow predicates
 /// execute before wider or complex predicates.
@@ -56,9 +61,10 @@ const MAX_PROMOTABLE_STRING_IN_LEN: usize = 8;
 ///   - plain fixed-width comparisons, lossless fixed-width casts (such as `Date -> Timestamp`),
 ///     fixed-width `IN` lists, single-column fixed-width equality-`OR` lists, and `IS [NOT] NULL`;
 ///   - single-column `String` equality (`col = 'c'`) and small `IN` / equality-`OR` lists
-///     (ranked with [`ESTIMATED_STRING_BYTE_WIDTH`] so narrow selective fixed-width ranges
-///     still rank ahead of string filters, while selective string equalities rank ahead of
-///     wider `IN` lists and compound expressions).
+///     (ranked with the recorded width of the column, or [`ESTIMATED_STRING_BYTE_WIDTH`]).
+/// - The casts that type checking adds count too: comparing a `UInt64` with an `Int64` column
+///   casts the former to `Int64` and fails above `i64::MAX`, so it is not promoted.
+/// - Promoted predicates estimated to drop hardly any row keep their place among the others.
 /// - General/compound disjunctions (such as `OR`-of-`AND`s, range `OR`s, or multi-column `OR`s),
 ///   `LIKE`, arithmetic, division, lossy/string casts, UDFs, and other complex expressions stay
 ///   AFTER every promoted predicate and keep their exact original relative order. Because every
@@ -85,44 +91,42 @@ pub(crate) fn order_prewhere_predicates(
         return flat;
     }
 
+    let num_predicates = flat.len();
     let mut range_groups: HashMap<Symbol, usize> = HashMap::new();
-    let mut promoted_groups: Vec<PredicateGroup> = Vec::new();
-    let mut deferred: Vec<ScalarExpr> = Vec::new();
+    let mut promotable_groups: Vec<PredicateGroup> = Vec::new();
+    // The predicates that are not promoted, with their written positions.
+    let mut deferred: Vec<(usize, ScalarExpr)> = Vec::new();
 
-    for pred in flat {
-        if !is_safe_promotable_predicate(&pred) {
-            deferred.push(pred);
+    for (position, pred) in flat.into_iter().enumerate() {
+        if !is_safe_promotable_predicate(&pred, func_ctx) {
+            deferred.push((position, pred));
             continue;
         }
 
-        if let Some(col) = single_column_range_target(&pred) {
+        let range_column = single_column_range_target(&pred);
+        if let Some(col) = range_column {
             if let Some(&idx) = range_groups.get(&col) {
-                promoted_groups[idx].predicates.push(pred);
+                promotable_groups[idx].positions.push(position);
+                promotable_groups[idx].predicates.push(pred);
                 continue;
             }
-            let idx = promoted_groups.len();
-            range_groups.insert(col, idx);
-            promoted_groups.push(PredicateGroup {
-                range_column: Some(col),
-                predicates: vec![pred],
-            });
-        } else {
-            promoted_groups.push(PredicateGroup {
-                range_column: None,
-                predicates: vec![pred],
-            });
+            range_groups.insert(col, promotable_groups.len());
         }
-    }
-
-    if promoted_groups.is_empty() {
-        return deferred;
+        promotable_groups.push(PredicateGroup {
+            range_column,
+            positions: vec![position],
+            predicates: vec![pred],
+        });
     }
 
     // Rank promoted groups by descending `estimated_drop_ratio / byte_width`,
     // preserving written order on ties.
-    let mut ranked: Vec<(f64, PredicateGroup)> = Vec::with_capacity(promoted_groups.len());
-    for group in promoted_groups {
-        let gain = estimate_group_gain(&group, scan, func_ctx);
+    let mut ranked: Vec<(f64, PredicateGroup)> = Vec::with_capacity(promotable_groups.len());
+    for group in promotable_groups {
+        let Some(gain) = estimate_group_gain(&group, scan, func_ctx) else {
+            deferred.extend(group.positions.into_iter().zip(group.predicates));
+            continue;
+        };
         let pos = ranked
             .iter()
             .position(|(g, _)| *g < gain)
@@ -130,22 +134,20 @@ pub(crate) fn order_prewhere_predicates(
         ranked.insert(pos, (gain, group));
     }
 
-    let mut ordered = Vec::with_capacity(
-        ranked
-            .iter()
-            .map(|(_, g)| g.predicates.len())
-            .sum::<usize>()
-            + deferred.len(),
-    );
+    deferred.sort_by_key(|(position, _)| *position);
+
+    let mut ordered = Vec::with_capacity(num_predicates);
     for (_, group) in ranked {
         ordered.extend(group.predicates);
     }
-    ordered.extend(deferred);
+    ordered.extend(deferred.into_iter().map(|(_, pred)| pred));
     ordered
 }
 
 struct PredicateGroup {
     range_column: Option<Symbol>,
+    /// Written positions of `predicates`.
+    positions: Vec<usize>,
     predicates: Vec<ScalarExpr>,
 }
 
@@ -175,12 +177,16 @@ fn fixed_width_byte_size(dt: &DataType) -> Option<f64> {
     }
 }
 
-fn estimated_column_byte_width(dt: &DataType) -> Option<f64> {
+fn estimated_column_byte_width(col: Symbol, dt: &DataType, scan: &Scan) -> Option<f64> {
     if let Some(w) = fixed_width_byte_size(dt) {
         return Some(w);
     }
     match dt.remove_nullable() {
-        DataType::String => Some(ESTIMATED_STRING_BYTE_WIDTH),
+        DataType::String => Some(
+            scan.statistics
+                .column_bytes_per_row(col)
+                .unwrap_or(ESTIMATED_STRING_BYTE_WIDTH),
+        ),
         _ => None,
     }
 }
@@ -488,7 +494,40 @@ fn is_atomic_fixed_width_predicate(expr: &ScalarExpr) -> bool {
 
 /// Whether `expr` is a pure, infallible predicate eligible for promotion and cost-based
 /// ranking ahead of later predicates without risking runtime errors on additional rows.
-fn is_safe_promotable_predicate(expr: &ScalarExpr) -> bool {
+fn is_safe_promotable_predicate(expr: &ScalarExpr, func_ctx: &FunctionContext) -> bool {
+    has_promotable_shape(expr)
+        && expr
+            .as_expr()
+            .is_ok_and(|expr| has_only_infallible_casts(&expr, func_ctx))
+}
+
+/// Whether no cast in the type checked `expr` can fail. Binding leaves the implicit casts of
+/// columns out of a `ScalarExpr`, so they are only visible here. A part without columns must
+/// fold to a constant, which shows that its casts succeed.
+fn has_only_infallible_casts(expr: &Expr<ColumnBinding>, func_ctx: &FunctionContext) -> bool {
+    if expr.column_refs().is_empty() {
+        let (folded, _) = ConstantFolder::fold(Cow::Borrowed(expr), func_ctx, &BUILTIN_FUNCTIONS);
+        return matches!(folded.as_ref(), Expr::Constant(_));
+    }
+    match expr {
+        Expr::ColumnRef(_) => true,
+        Expr::Cast(cast) => {
+            (cast.is_try
+                || classify_conversion(cast.expr.data_type(), &cast.dest_type)
+                    .is_lossless_injective())
+                && has_only_infallible_casts(&cast.expr, func_ctx)
+        }
+        Expr::FunctionCall(call) => call
+            .args
+            .iter()
+            .all(|arg| has_only_infallible_casts(arg, func_ctx)),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a predicate of the kinds that are promoted, leaving out the casts that type
+/// checking adds.
+fn has_promotable_shape(expr: &ScalarExpr) -> bool {
     let Some(inner) = unwrap_bool_wrapper(expr) else {
         return false;
     };
@@ -498,8 +537,7 @@ fn is_safe_promotable_predicate(expr: &ScalarExpr) -> bool {
         }
         ScalarExpr::FunctionCall(call) => match call.func_name.as_str() {
             "and" | "and_filters" => {
-                !call.arguments.is_empty()
-                    && call.arguments.iter().all(is_safe_promotable_predicate)
+                !call.arguments.is_empty() && call.arguments.iter().all(has_promotable_shape)
             }
             "or" | "or_filters" => match extract_single_column_eq_or(inner) {
                 Some((_, PromotableValueKind::FixedWidth, n)) => n >= 1,
@@ -564,11 +602,22 @@ fn single_column_range_target(expr: &ScalarExpr) -> Option<Symbol> {
     None
 }
 
-fn estimate_group_gain(group: &PredicateGroup, scan: &Scan, func_ctx: &FunctionContext) -> f64 {
+/// The estimated ratio of rows that `group` drops per byte it reads of each row, or `None` when
+/// it drops too few rows to be promoted.
+fn estimate_group_gain(
+    group: &PredicateGroup,
+    scan: &Scan,
+    func_ctx: &FunctionContext,
+) -> Option<f64> {
     let mut cols: BTreeSet<Symbol> = BTreeSet::new();
     let mut col_types: HashMap<Symbol, DataType> = HashMap::new();
     for pred in &group.predicates {
         collect_column_types(pred, &mut cols, &mut col_types);
+    }
+
+    let kept = estimate_group_selectivity(group, &cols, scan, func_ctx).clamp(0.0, 1.0);
+    if kept >= MIN_UNPROMOTED_KEPT_RATIO {
+        return None;
     }
 
     let width: f64 = cols
@@ -577,14 +626,13 @@ fn estimate_group_gain(group: &PredicateGroup, scan: &Scan, func_ctx: &FunctionC
             col_types
                 .get(col)
                 .or_else(|| scan.statistics.column_data_types.get(col))
-                .and_then(estimated_column_byte_width)
+                .and_then(|dt| estimated_column_byte_width(*col, dt, scan))
                 .unwrap_or(8.0)
         })
         .sum::<f64>()
         .max(1.0);
 
-    let kept = estimate_group_selectivity(group, &cols, scan, func_ctx).clamp(0.0, 1.0);
-    (1.0 - kept).max(0.0) / width
+    Some((1.0 - kept) / width)
 }
 
 fn collect_column_types(
@@ -868,15 +916,16 @@ mod tests {
 
     use databend_common_catalog::statistics::BasicColumnStatistics;
     use databend_common_catalog::table::TableStatistics;
+    use databend_common_expression::FromData;
     use databend_common_expression::stat_distribution::NdvEstimate;
     use databend_common_expression::types::DecimalSize;
+    use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
     use databend_common_statistics::Datum;
 
     use super::*;
     use crate::Visibility;
-    use crate::binder::ColumnBinding;
     use crate::plans::BoundColumnRef;
     use crate::plans::CastExpr;
     use crate::plans::ConstantExpr;
@@ -928,6 +977,193 @@ mod tests {
 
     fn empty_scan() -> Scan {
         Scan::default()
+    }
+
+    fn compare(name: &str, left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
+        call(name, vec![left, right], DataType::Boolean)
+    }
+
+    fn string(value: &str) -> ScalarExpr {
+        const_scalar(Scalar::String(value.to_string()))
+    }
+
+    fn number(value: NumberScalar) -> ScalarExpr {
+        const_scalar(Scalar::Number(value))
+    }
+
+    /// A scan of 1,000,000 rows with the min, max, NDV and bytes per row of its columns.
+    fn scan_with_stats(columns: Vec<(usize, Datum, Datum, f64, u64)>) -> Scan {
+        let num_rows = 1_000_000;
+        let column_stats = columns
+            .into_iter()
+            .map(|(index, min, max, ndv, bytes_per_row)| {
+                let basic = BasicColumnStatistics::new(
+                    Some(min),
+                    Some(max),
+                    0,
+                    bytes_per_row * num_rows,
+                    NdvEstimate::exact(ndv),
+                    Some(num_rows),
+                )
+                .unwrap();
+                (
+                    Symbol::new(index),
+                    Some(ScanColumnStatistics {
+                        basic,
+                        histogram_spacing_unit: 1.0,
+                        sum: None,
+                        null_count_lower_bound: false,
+                    }),
+                )
+            })
+            .collect();
+        Scan {
+            statistics: Arc::new(Statistics {
+                table_stats: Some(TableStatistics {
+                    num_rows: Some(num_rows),
+                    ..Default::default()
+                }),
+                column_stats,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn order(predicates: &[&ScalarExpr], scan: &Scan) -> Vec<ScalarExpr> {
+        order_prewhere_predicates(
+            predicates.iter().copied().cloned().collect(),
+            scan,
+            &FunctionContext::default(),
+        )
+    }
+
+    #[test]
+    fn test_predicates_with_fallible_implicit_casts_are_not_promoted() {
+        let u = col(1, "u", DataType::Number(NumberDataType::UInt64));
+        let i = col(2, "i", DataType::Number(NumberDataType::Int64));
+        let small = col(3, "small", DataType::Number(NumberDataType::UInt32));
+        let s = col(4, "s", DataType::String);
+        let d = col(5, "d", DataType::Date);
+        let scan = scan_with_stats(vec![
+            (1, Datum::UInt(0), Datum::UInt(u64::MAX), 1_000_000.0, 8),
+            (2, Datum::Int(0), Datum::Int(1_000), 1_000.0, 8),
+        ]);
+
+        let like = compare("like", s, string("ok%"));
+        let minus_one = || number(NumberScalar::Int64(-1));
+        let five = || number(NumberScalar::UInt64(5));
+        let u_eq = |value| compare("eq", u.clone(), value);
+        let array = const_scalar(Scalar::Array(Int64Type::from_data(vec![-1, 5])));
+        // Each casts `u` to `Int64`.
+        for fallible in [
+            compare("gt", u.clone(), i.clone()),
+            compare("gt", i.clone(), u.clone()),
+            compare("noteq", u.clone(), minus_one()),
+            u_eq(minus_one()),
+            compare("or", u_eq(minus_one()), u_eq(five())),
+            compare("contains", array, u.clone()),
+        ] {
+            assert!(!is_safe_promotable_predicate(
+                &fallible,
+                &FunctionContext::default()
+            ));
+            for scan in [&empty_scan(), &scan] {
+                assert_eq!(order(&[&like, &fallible], scan), vec![
+                    like.clone(),
+                    fallible.clone()
+                ]);
+            }
+        }
+
+        // The guard drops no row by the statistics, and still runs first.
+        let guard = compare(
+            "lte",
+            u.clone(),
+            number(NumberScalar::UInt64(i64::MAX as u64)),
+        );
+        let guarded = compare("gt", u.clone(), i.clone());
+        let small_scan = scan_with_stats(vec![
+            (1, Datum::UInt(0), Datum::UInt(1_000), 1_000.0, 8),
+            (2, Datum::Int(0), Datum::Int(1_000), 1_000.0, 8),
+        ]);
+        assert_eq!(order(&[&guard, &guarded], &small_scan), vec![
+            guard, guarded
+        ]);
+
+        // Implicit casts that cannot fail do not prevent the promotion.
+        for infallible in [
+            compare("gt", small.clone(), i),
+            u_eq(five()),
+            compare("or", u_eq(number(NumberScalar::UInt8(7))), u_eq(five())),
+            compare("lt", d, const_scalar(Scalar::Timestamp(0))),
+        ] {
+            assert_eq!(order(&[&like, &infallible], &empty_scan()), vec![
+                infallible,
+                like.clone()
+            ]);
+        }
+    }
+
+    #[test]
+    fn test_predicates_dropping_hardly_any_row_are_not_promoted() {
+        let k = col(1, "k", DataType::Number(NumberDataType::Int64));
+        let a = col(2, "a", DataType::Number(NumberDataType::Int64));
+        let like = compare("like", col(3, "s", DataType::String), string("abc%"));
+        let k_noteq = compare("noteq", k.clone(), number(NumberScalar::Int64(0)));
+        let k_ge = compare("gte", k.clone(), number(NumberScalar::Int64(1)));
+        let k_le = compare("lte", k, number(NumberScalar::Int64(1_000_000)));
+        let a_eq = compare("eq", a, number(NumberScalar::Int64(7)));
+        let scan = scan_with_stats(vec![
+            (1, Datum::Int(1), Datum::Int(1_000_000), 1_000_000.0, 8),
+            (2, Datum::Int(0), Datum::Int(999), 1_000.0, 8),
+        ]);
+
+        for scan in [&empty_scan(), &scan] {
+            assert_eq!(order(&[&like, &k_noteq], scan), vec![
+                like.clone(),
+                k_noteq.clone()
+            ]);
+        }
+        // Both bounds of the range keep their places, around and after the selective predicate.
+        assert_eq!(order(&[&k_ge, &like, &k_le, &a_eq], &scan), vec![
+            a_eq, k_ge, like, k_le
+        ]);
+    }
+
+    #[test]
+    fn test_string_predicates_are_ranked_by_recorded_width() {
+        let amount = col(
+            1,
+            "amount",
+            DataType::Decimal(DecimalSize::new(38, 0).unwrap()),
+        );
+        let note_eq = compare("eq", col(2, "note", DataType::String), string("x"));
+        let amount_lt = compare("lt", amount, number(NumberScalar::Int64(300)));
+        let scan = |note_bytes| {
+            scan_with_stats(vec![
+                (1, Datum::Int(0), Datum::Int(999), 1_000.0, 16),
+                (
+                    2,
+                    Datum::Bytes(b"a".to_vec()),
+                    Datum::Bytes(b"z".to_vec()),
+                    1_000.0,
+                    note_bytes,
+                ),
+            ])
+        };
+
+        assert_eq!(order(&[&note_eq, &amount_lt], &scan(2048)), vec![
+            amount_lt.clone(),
+            note_eq.clone()
+        ]);
+        // Without a recorded size, or with that of short strings, the string is read first.
+        for note_bytes in [0, 16] {
+            assert_eq!(order(&[&amount_lt, &note_eq], &scan(note_bytes)), vec![
+                note_eq.clone(),
+                amount_lt.clone()
+            ]);
+        }
     }
 
     #[test]
@@ -1224,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tpch_q19_keeps_compound_range_or_last_and_ranks_string_eq_before_in() {
+    fn test_tpch_q19_keeps_compound_range_or_last_and_ranks_string_predicates() {
         let dec64 = DataType::Decimal(DecimalSize::new(15, 2).unwrap());
         let shipmode = col(1, "l_shipmode", DataType::String);
         let shipinstruct = col(2, "l_shipinstruct", DataType::String);
@@ -1315,7 +1551,9 @@ mod tests {
             p_qty_compound_or.clone(),
         ]);
 
-        // With Fuse min/max-only statistics (no ANALYZE histograms/NDV): same optimal order.
+        // With Fuse min/max-only statistics (no ANALYZE histograms/NDV), the recorded widths
+        // count too: the values of `l_shipmode` are inlined in their 16-byte views, those of
+        // `l_shipinstruct` mostly are not, so `l_shipmode` (0.90/16) is read first (0.95/24).
         let mut stats = Statistics {
             table_stats: Some(TableStatistics {
                 num_rows: Some(600_000_000),
@@ -1330,7 +1568,7 @@ mod tests {
                     Some(Datum::Bytes(b"AIR".to_vec())),
                     Some(Datum::Bytes(b"TRUCK".to_vec())),
                     0,
-                    2_400_000_000,
+                    9_600_000_000,
                     NdvEstimate::upper_bound(600_000_000.0),
                     Some(600_000_000),
                 )
@@ -1347,7 +1585,7 @@ mod tests {
                     Some(Datum::Bytes(b"COLLECT COD".to_vec())),
                     Some(Datum::Bytes(b"TAKE BACK RETURN".to_vec())),
                     0,
-                    9_600_000_000,
+                    14_400_000_000,
                     NdvEstimate::upper_bound(600_000_000.0),
                     Some(600_000_000),
                 )
@@ -1389,12 +1627,12 @@ mod tests {
             &FunctionContext::default(),
         );
         assert_eq!(ordered_with_minmax, vec![
-            p_shipinstruct_eq.clone(),
             p_shipmode_or,
+            p_shipinstruct_eq.clone(),
             p_qty_compound_or.clone(),
         ]);
 
-        // `contains(array_distinct(array(...)), l_shipmode)` form of IN also ranks after `=`.
+        // The `contains(array_distinct(array(...)), l_shipmode)` form of IN ranks the same.
         let p_shipmode_contains = call(
             "contains",
             vec![
@@ -1424,8 +1662,8 @@ mod tests {
             &FunctionContext::default(),
         );
         assert_eq!(ordered_contains, vec![
-            p_shipinstruct_eq,
             p_shipmode_contains,
+            p_shipinstruct_eq,
             p_qty_compound_or
         ]);
 

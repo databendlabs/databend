@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::Datelike;
 use chrono_tz::Tz;
-use databend_common_timezone::fast_utc_from_local;
 
 use super::ConstantFolder;
 use super::FoldResult;
@@ -28,8 +26,7 @@ use crate::type_check::check_function;
 use crate::types::DataType;
 use crate::types::date::DATE_MAX;
 use crate::types::date::DATE_MIN;
-use crate::types::date::date_from_days;
-use crate::types::timestamp::check_timestamp;
+use crate::types::timestamp::calc_date_to_timestamp;
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -176,27 +173,10 @@ fn flip_comparison_op(op: &str) -> &'static str {
     }
 }
 
-/// Mirrors `calc_date_to_timestamp` in `databend-common-functions`: local midnight of
-/// `days` in `tz`, resolved via `LocalTimeResolution::Compatible` and range-checked.
-fn date_to_timestamp_in_tz(days: i32, tz: &Tz) -> Option<i64> {
-    let local_date = date_from_days(days);
-    let ts = fast_utc_from_local(
-        tz,
-        local_date.year(),
-        local_date.month() as u8,
-        local_date.day() as u8,
-        0,
-        0,
-        0,
-        0,
-    )?;
-    check_timestamp(ts).ok()
-}
-
-/// Narrow `date_to_timestamp_in_tz(d, tz) <op> ts` over `d in [DATE_MIN, DATE_MAX]`.
+/// Narrow `calc_date_to_timestamp(d, tz) <op> ts` over `d in [DATE_MIN, DATE_MAX]`.
 fn narrow_date_timestamp_comparison(op: &str, ts: i64, tz: &Tz) -> Option<NarrowedDateCmp> {
-    let ts_min = date_to_timestamp_in_tz(DATE_MIN, tz)?;
-    let ts_max = date_to_timestamp_in_tz(DATE_MAX, tz)?;
+    let ts_min = calc_date_to_timestamp(DATE_MIN, tz).ok()?;
+    let ts_max = calc_date_to_timestamp(DATE_MAX, tz).ok()?;
 
     if ts < ts_min {
         // Every valid `Date` maps to a timestamp strictly greater than `ts`.
@@ -240,10 +220,10 @@ fn narrow_date_timestamp_comparison(op: &str, ts: i64, tz: &Tz) -> Option<Narrow
     let mut hi = approx.saturating_add(2).min(DATE_MAX);
 
     // Widen defensively if an extreme historical offset ever exceeds 2 days.
-    while lo > DATE_MIN && date_to_timestamp_in_tz(lo, tz)? > ts {
+    while lo > DATE_MIN && calc_date_to_timestamp(lo, tz).ok()? > ts {
         lo = lo.saturating_sub(2).max(DATE_MIN);
     }
-    while hi < DATE_MAX && date_to_timestamp_in_tz(hi, tz)? < ts {
+    while hi < DATE_MAX && calc_date_to_timestamp(hi, tz).ok()? < ts {
         hi = hi.saturating_add(2).min(DATE_MAX);
     }
 
@@ -253,7 +233,7 @@ fn narrow_date_timestamp_comparison(op: &str, ts: i64, tz: &Tz) -> Option<Narrow
     let mut first_ge: Option<i32> = None;
     let mut last_le: Option<i32> = None;
     for d in lo..=hi {
-        let cur_ts = date_to_timestamp_in_tz(d, tz)?;
+        let cur_ts = calc_date_to_timestamp(d, tz).ok()?;
         if let Some(prev) = prev_ts
             && cur_ts < prev
         {
@@ -346,7 +326,7 @@ mod tests {
     }
 
     fn eval_direct(op: &str, d: i32, ts: i64, tz: &Tz) -> bool {
-        let f_d = date_to_timestamp_in_tz(d, tz).unwrap();
+        let f_d = calc_date_to_timestamp(d, tz).unwrap();
         match op {
             "lt" => f_d < ts,
             "lte" => f_d <= ts,
@@ -361,10 +341,10 @@ mod tests {
     #[test]
     fn test_all_iana_timezones_endpoints_succeed() {
         for tz in TZ_VARIANTS {
-            let min_ts = date_to_timestamp_in_tz(DATE_MIN, &tz);
-            let max_ts = date_to_timestamp_in_tz(DATE_MAX, &tz);
-            assert!(min_ts.is_some(), "DATE_MIN failed for {tz}");
-            assert!(max_ts.is_some(), "DATE_MAX failed for {tz}");
+            let min_ts = calc_date_to_timestamp(DATE_MIN, &tz);
+            let max_ts = calc_date_to_timestamp(DATE_MAX, &tz);
+            assert!(min_ts.is_ok(), "DATE_MIN failed for {tz}");
+            assert!(max_ts.is_ok(), "DATE_MAX failed for {tz}");
             assert!(
                 min_ts.unwrap() < max_ts.unwrap(),
                 "non-ordered bounds for {tz}"
@@ -423,7 +403,7 @@ mod tests {
             // Probe timestamps at every midnight, +-1us, and +12h across the window.
             let mut probe_ts = Vec::new();
             for d in start_d..=end_d {
-                let t = date_to_timestamp_in_tz(d, &tz).unwrap();
+                let t = calc_date_to_timestamp(d, &tz).unwrap();
                 probe_ts.push(t - 1);
                 probe_ts.push(t);
                 probe_ts.push(t + 1);

@@ -360,3 +360,103 @@ impl SelectExprBuildResult {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FunctionDomain;
+    use crate::type_check::check_function;
+    use crate::types::ArgType;
+    use crate::types::BooleanType;
+    use crate::types::Int64Type;
+    use crate::types::NumberScalar;
+
+    fn registry() -> &'static FunctionRegistry {
+        let mut registry = FunctionRegistry::empty();
+        registry.register_1_arg::<BooleanType, BooleanType, _>(
+            "not",
+            |_, _| FunctionDomain::Full,
+            |a, _| !a,
+        );
+        for name in ["and_filters", "or_filters"] {
+            registry.register_2_arg::<BooleanType, BooleanType, BooleanType, _>(
+                name,
+                |_, _, _| FunctionDomain::Full,
+                |a, _, _| a,
+            );
+        }
+        for name in ["noteq", "gt"] {
+            registry.register_2_arg::<Int64Type, Int64Type, BooleanType, _>(
+                name,
+                |_, _, _| FunctionDomain::Full,
+                |_, _, _| true,
+            );
+        }
+        registry.register_2_arg::<Int64Type, Int64Type, Int64Type, _>(
+            "div",
+            |_, _, _| FunctionDomain::Full,
+            |a, _, _| a,
+        );
+        Box::leak(Box::new(registry))
+    }
+
+    fn column(id: usize) -> Expr {
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id,
+            data_type: Int64Type::data_type(),
+            display_name: format!("c{id}"),
+        })
+    }
+
+    fn int64(value: i64) -> Expr {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Number(NumberScalar::Int64(value)),
+            data_type: Int64Type::data_type(),
+        })
+    }
+
+    // `inner(c0 <> 0, 3 / c0 > 1)` under `outer(.., c1 > 1)`, the left-deep shape of a filter of
+    // three conjuncts, and the same with `c0 > 3` instead of the division.
+    fn nested(registry: &'static FunctionRegistry, name: &str, fallible: bool) -> Expr {
+        let call = |name: &str, args| check_function(None, name, &[], args, registry).unwrap();
+        let guard = call("noteq", vec![column(0), int64(0)]);
+        let guarded = if fallible {
+            let quotient = call("div", vec![int64(3), column(0)]);
+            call("gt", vec![quotient, int64(1)])
+        } else {
+            call("gt", vec![column(0), int64(3)])
+        };
+        let inner = call(name, vec![guard, guarded]);
+        call(name, vec![inner, call("gt", vec![column(1), int64(1)])])
+    }
+
+    #[test]
+    fn test_flattened_and_keeps_the_order_of_a_fallible_conjunct() {
+        let registry = registry();
+        for fallible in [true, false] {
+            let result =
+                SelectExprBuilder::new(registry).build(&nested(registry, "and_filters", fallible));
+            assert_eq!(result.can_reorder, !fallible);
+            let SelectExpr::And((exprs, _)) = result.select_expr else {
+                panic!("expected a flattened AND");
+            };
+            assert_eq!(exprs.len(), 3);
+        }
+    }
+
+    #[test]
+    fn test_flattened_or_keeps_the_order_of_a_fallible_disjunct() {
+        let registry = registry();
+        for fallible in [true, false] {
+            let result =
+                SelectExprBuilder::new(registry).build(&nested(registry, "or_filters", fallible));
+            assert_eq!(result.can_reorder, !fallible);
+            let SelectExpr::Or((exprs, _)) = result.select_expr else {
+                panic!("expected a flattened OR");
+            };
+            assert_eq!(exprs.len(), 3);
+        }
+    }
+}

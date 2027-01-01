@@ -49,10 +49,14 @@ use roaring::RoaringTreemap;
 use super::condition_cache;
 use super::condition_cache::CachedCondition;
 use super::length_only;
+use super::prewhere_stages::EarlyBatchesResult;
+use super::prewhere_stages::EarlyStagesOutput;
 use super::prewhere_stages::PrewhereStage;
 use super::prewhere_stages::StageRangeCheck;
 use super::prewhere_stages::build_prewhere_stages;
+use super::prewhere_stages::filter_early_stages;
 use super::prewhere_stages::plan_prewhere_stages;
+use super::prewhere_stages::run_early_stages_batched;
 use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::BlockReader;
 use crate::io::DataItem;
@@ -61,13 +65,13 @@ use crate::io::ParquetBatches;
 use crate::io::RowSelection;
 use crate::pruning::ExprBloomFilter;
 
-type BatchChunks = HashMap<ColumnId, Buffer>;
+pub(super) type BatchChunks = HashMap<ColumnId, Buffer>;
 
 /// Rows per block of [`ReadState::start_batches`], whatever `max_block_size` is: the batches in
 /// flight on all threads should fit the CPU caches, or the threads wait for memory. A Parquet
 /// data page holds about 1 MiB, so smaller batches would share their pages anyway, while each
 /// batch costs a reader call and one more block downstream.
-const BATCH_ROWS: usize = 8192;
+pub(super) const BATCH_ROWS: usize = 8192;
 
 #[derive(Clone)]
 pub enum RuntimeFilterPredicateRef {
@@ -1065,7 +1069,6 @@ impl ReadState {
                     self.pre_range_check.as_ref(),
                     self.pre_has_output_or_rf_columns,
                     self.prewhere_selectivity_threshold,
-                    BATCH_ROWS,
                     part,
                     early_chunks,
                     pre_chunks,
@@ -1128,7 +1131,6 @@ impl ReadState {
                     self.pre_range_check.as_ref(),
                     self.pre_has_output_or_rf_columns,
                     self.prewhere_selectivity_threshold,
-                    BATCH_ROWS,
                     part,
                     early_chunks,
                     pre_chunks,
@@ -1331,49 +1333,6 @@ struct StageOverrides {
     shared: Option<HashSet<ColumnId>>,
 }
 
-struct EarlyStagesOutput {
-    selection: Option<Bitmap>,
-    retained: Option<DataBlock>,
-    bytes: usize,
-}
-
-enum EarlyBatchesResult {
-    Empty {
-        bytes: usize,
-    },
-    Ready {
-        selection: Option<Bitmap>,
-        retained: Option<BlockQueue>,
-        bytes: usize,
-    },
-}
-
-fn project_retained_block(
-    prev: Option<DataBlock>,
-    indices: &BTreeSet<FieldIndex>,
-) -> Option<DataBlock> {
-    if indices.is_empty() {
-        return None;
-    }
-    prev.map(|block| {
-        if indices.len() == block.num_columns() {
-            block
-        } else {
-            block.project(indices)
-        }
-    })
-}
-
-fn project_retained_queue(
-    prev: Option<BlockQueue>,
-    indices: &BTreeSet<FieldIndex>,
-) -> Option<BlockQueue> {
-    if indices.is_empty() {
-        return None;
-    }
-    prev.map(|queue| queue.project_indices(indices))
-}
-
 fn project_skipped_pre_block(
     retained: Option<DataBlock>,
     num_rows: usize,
@@ -1389,467 +1348,6 @@ fn project_skipped_pre_block(
     let retained = retained.expect("retained early columns must exist for skipped pre output");
     let shifted: Vec<usize> = indices.iter().map(|&i| i - pre_reader_cols).collect();
     project_block(retained, Some(&shifted))
-}
-
-/// Evaluates a single unfiltered stage in `decode_batch_rows` batches (used when no prior
-/// selection or retained columns exist yet, keeping peak decode footprint within L2/L3 cache).
-fn run_unfiltered_stage_batches(
-    stage: &mut PrewhereStage,
-    part: &FuseBlockPartInfo,
-    chunks: BatchChunks,
-    decode_batch_rows: usize,
-    coalesce_rows: Option<usize>,
-) -> Result<(Bitmap, Option<BlockQueue>, usize)> {
-    let chunk_bytes = ChunkBytes::of_buffers(part, &chunks);
-    let mut batches = stage.reader.parquet_batches(
-        part,
-        chunks,
-        None,
-        decode_batch_rows,
-        &mut stage.field_levels,
-    )?;
-    let mut bytes = 0;
-    let mut bits = MutableBitmap::with_capacity(part.nums_rows);
-    let mut retained =
-        (!stage.retained_eval_indices.is_empty()).then(|| BlockCoalescer::new(coalesce_rows));
-    while let Some(batch) = batches.next_block() {
-        let batch = batch?;
-        bytes += block_logical_bytes(&batch);
-        let bitmap: Bitmap = stage.filter.select_to_bitmap(&batch)?.into();
-        if let Some(coalescer) = retained.as_mut()
-            && let Some(kept) =
-                filter_surviving(batch.project(&stage.retained_eval_indices), Some(&bitmap))?
-        {
-            coalescer.push(kept)?;
-        }
-        bits.extend_from_bitmap(&bitmap);
-    }
-    Ok((
-        bits.into(),
-        retained.map(BlockCoalescer::finish).transpose()?,
-        chunk_bytes.decoded(bytes),
-    ))
-}
-
-/// Executes all early stages sequentially in `deserialize_and_filter`, stopping as soon as
-/// any stage leaves zero surviving rows and skipping decode/filter for stages whose min/max
-/// statistics prove them all-true (when none of their new columns are retained).
-#[allow(clippy::too_many_arguments)]
-fn filter_early_stages(
-    stages: &mut [PrewhereStage],
-    stage_chunks: Vec<HashMap<ColumnId, DataItem>>,
-    part: &FuseBlockPartInfo,
-    cached_rows: Option<&Bitmap>,
-    exact: bool,
-    selectivity_threshold: u64,
-    record_leading: Option<u128>,
-    unpruned: bool,
-) -> Result<EarlyStagesOutput> {
-    let mut selection = and_selection(cached_rows.cloned(), selected_rows(part));
-    let mut prev_retained: Option<DataBlock> = None;
-    let mut total_bytes = 0usize;
-
-    let mut iter = stages.iter_mut().zip(stage_chunks).enumerate();
-    while let Some((stage_idx, (stage, mut chunks))) = iter.next() {
-        let range = if exact {
-            RangeResult::KeepAll
-        } else {
-            stage.evaluate_range(part)
-        };
-
-        if range == RangeResult::Drop {
-            total_bytes += ChunkBytes::of_chunks(part, &chunks).undecoded();
-            for (_, (_, rem_chunks)) in iter {
-                total_bytes += ChunkBytes::of_chunks(part, &rem_chunks).undecoded();
-            }
-            let empty_sel = Bitmap::new_zeroed(part.nums_rows);
-            if stage_idx == 0
-                && unpruned
-                && let Some(key) = record_leading
-            {
-                condition_cache::insert(key, part, &empty_sel);
-            }
-            return Ok(EarlyStagesOutput {
-                selection: Some(empty_sel),
-                retained: None,
-                bytes: total_bytes,
-            });
-        }
-
-        if range == RangeResult::KeepAll {
-            if stage_idx == 0
-                && unpruned
-                && let Some(key) = record_leading
-            {
-                let all_true: Bitmap = MutableBitmap::from_len_set(part.nums_rows).into();
-                condition_cache::insert(key, part, &all_true);
-            }
-            if stage.retained_new_indices.is_empty() {
-                total_bytes += ChunkBytes::of_chunks(part, &chunks).undecoded();
-                prev_retained = project_retained_block(prev_retained, &stage.retained_prev_indices);
-                continue;
-            }
-            let decoded = deserialize_selected(
-                &stage.reader,
-                part,
-                chunks,
-                selection.as_ref(),
-                selectivity_threshold,
-                &mut total_bytes,
-                &mut stage.field_levels,
-            )?;
-            let mut next_ret = decoded.project(&stage.retained_new_indices);
-            if let Some(prev) = project_retained_block(prev_retained, &stage.retained_prev_indices)
-            {
-                next_ret.merge_block(prev);
-            }
-            prev_retained = Some(next_ret);
-            continue;
-        }
-
-        // Normal decode + filter evaluation for this stage.
-        if selection.is_none()
-            && prev_retained.is_none()
-            && part.nums_rows > BATCH_ROWS
-            && stage.reader.can_parquet_batches()
-            && !chunks.is_empty()
-        {
-            match into_raw_chunks(chunks) {
-                Ok(raw) => {
-                    let (stage_sel, retained_q, bytes) =
-                        run_unfiltered_stage_batches(stage, part, raw, BATCH_ROWS, None)?;
-                    total_bytes += bytes;
-                    if stage_idx == 0
-                        && unpruned
-                        && let Some(key) = record_leading
-                    {
-                        condition_cache::insert(key, part, &stage_sel);
-                    }
-                    if stage_sel.null_count() == stage_sel.len() {
-                        for (_, (_, rem_chunks)) in iter {
-                            total_bytes += ChunkBytes::of_chunks(part, &rem_chunks).undecoded();
-                        }
-                        return Ok(EarlyStagesOutput {
-                            selection: Some(stage_sel),
-                            retained: None,
-                            bytes: total_bytes,
-                        });
-                    }
-                    selection = Some(stage_sel);
-                    prev_retained = retained_q
-                        .map(BlockQueue::into_concat_block)
-                        .transpose()?
-                        .flatten();
-                    continue;
-                }
-                Err(whole) => chunks = whole,
-            }
-        }
-
-        let mut decoded = deserialize_selected(
-            &stage.reader,
-            part,
-            chunks,
-            selection.as_ref(),
-            selectivity_threshold,
-            &mut total_bytes,
-            &mut stage.field_levels,
-        )?;
-        if let Some(prev) = prev_retained.take() {
-            decoded.merge_block(prev);
-        }
-        let local_bitmap: Bitmap = stage.filter.select_to_bitmap(&decoded)?.into();
-        let new_sel = match selection.take() {
-            Some(prev_sel) => {
-                if local_bitmap.null_count() == 0 {
-                    prev_sel
-                } else {
-                    expand(&prev_sel, &local_bitmap)
-                }
-            }
-            None => local_bitmap.clone(),
-        };
-        if stage_idx == 0
-            && unpruned
-            && let Some(key) = record_leading
-        {
-            condition_cache::insert(key, part, &new_sel);
-        }
-        if new_sel.null_count() == new_sel.len() {
-            for (_, (_, rem_chunks)) in iter {
-                total_bytes += ChunkBytes::of_chunks(part, &rem_chunks).undecoded();
-            }
-            return Ok(EarlyStagesOutput {
-                selection: Some(new_sel),
-                retained: None,
-                bytes: total_bytes,
-            });
-        }
-        prev_retained = if stage.retained_eval_indices.is_empty() {
-            None
-        } else {
-            filter_surviving(
-                decoded.project(&stage.retained_eval_indices),
-                Some(&local_bitmap),
-            )?
-        };
-        selection = Some(new_sel);
-    }
-
-    Ok(EarlyStagesOutput {
-        selection,
-        retained: prev_retained,
-        bytes: total_bytes,
-    })
-}
-
-/// Executes all early stages sequentially in `BATCH_ROWS` batches for `start_batches`.
-fn run_early_stages_batched(
-    stages: &mut [PrewhereStage],
-    stage_chunks: Vec<BatchChunks>,
-    part: &FuseBlockPartInfo,
-    index_selection: Option<Bitmap>,
-    selectivity_threshold: u64,
-    batch_rows: usize,
-) -> Result<EarlyBatchesResult> {
-    let mut selection = index_selection;
-    let mut prev_retained: Option<BlockQueue> = None;
-    let mut total_bytes = 0usize;
-
-    let mut iter = stages.iter_mut().zip(stage_chunks);
-    while let Some((stage, chunks)) = iter.next() {
-        let range = stage.evaluate_range(part);
-        let chunk_bytes = ChunkBytes::of_buffers(part, &chunks);
-
-        if range == RangeResult::Drop {
-            total_bytes += chunk_bytes.undecoded();
-            for (_, rem_chunks) in iter {
-                total_bytes += ChunkBytes::of_buffers(part, &rem_chunks).undecoded();
-            }
-            return Ok(EarlyBatchesResult::Empty { bytes: total_bytes });
-        }
-
-        if range == RangeResult::KeepAll {
-            if stage.retained_new_indices.is_empty() {
-                total_bytes += chunk_bytes.undecoded();
-                prev_retained = project_retained_queue(prev_retained, &stage.retained_prev_indices);
-                continue;
-            }
-            let row_selection = selection
-                .as_ref()
-                .filter(|b| should_push_down_row_selection(b, selectivity_threshold))
-                .map(RowSelection::from);
-            let pushed_down = row_selection.is_some();
-            let mut batches = stage.reader.parquet_batches(
-                part,
-                chunks,
-                row_selection.as_ref(),
-                batch_rows,
-                &mut stage.field_levels,
-            )?;
-            let mut prev_q = project_retained_queue(prev_retained, &stage.retained_prev_indices);
-            let mut next_retained = BlockCoalescer::new(Some(batch_rows));
-            let mut row_offset = 0usize;
-            let mut decoded_bytes = 0usize;
-            let mut decoded_rows = 0usize;
-            while let Some(batch) = batches.next_block() {
-                let batch = batch?;
-                let batch_len = batch.num_rows();
-                decoded_bytes += block_logical_bytes(&batch);
-                decoded_rows += batch_len;
-                let surviving = if pushed_down {
-                    (batch_len > 0).then(|| batch.maybe_gc())
-                } else {
-                    let batch_start = row_offset;
-                    row_offset += batch_len;
-                    match selection.as_ref() {
-                        Some(sel) => {
-                            let slice = sel.clone().sliced(batch_start, batch_len);
-                            filter_surviving(batch, Some(&slice))?
-                        }
-                        None => (batch_len > 0).then_some(batch),
-                    }
-                };
-                if let Some(surviving) = surviving {
-                    let projected = surviving.project(&stage.retained_new_indices);
-                    if let Some(queue) = prev_q.as_mut() {
-                        let rows = projected.num_rows();
-                        let mut start = 0;
-                        while start < rows {
-                            let prev_piece = queue.pop_front(rows - start);
-                            let len = prev_piece.num_rows();
-                            let mut piece = if start == 0 && len == rows {
-                                projected.clone()
-                            } else {
-                                projected.slice(start..start + len)
-                            };
-                            piece.merge_block(prev_piece);
-                            next_retained.push(piece)?;
-                            start += len;
-                        }
-                    } else {
-                        next_retained.push(projected)?;
-                    }
-                }
-            }
-            if let Some(q) = &prev_q {
-                assert!(
-                    q.is_empty(),
-                    "retained columns must be fully consumed by all-true prewhere stage"
-                );
-            }
-            total_bytes += if pushed_down {
-                estimate_block_bytes(decoded_bytes, decoded_rows, part.nums_rows, chunk_bytes)
-            } else {
-                chunk_bytes.decoded(decoded_bytes)
-            };
-            prev_retained = Some(next_retained.finish()?);
-            continue;
-        }
-
-        // Normal batched decode + filter for this stage.
-        let decode_batch_rows = if stage.retained_eval_indices.is_empty() && prev_retained.is_none()
-        {
-            BATCH_ROWS
-        } else {
-            batch_rows
-        };
-        if selection.is_none() && prev_retained.is_none() {
-            let (stage_sel, retained, bytes) = run_unfiltered_stage_batches(
-                stage,
-                part,
-                chunks,
-                decode_batch_rows,
-                Some(batch_rows),
-            )?;
-            total_bytes += bytes;
-            if stage_sel.null_count() == stage_sel.len() {
-                for (_, rem_chunks) in iter {
-                    total_bytes += ChunkBytes::of_buffers(part, &rem_chunks).undecoded();
-                }
-                return Ok(EarlyBatchesResult::Empty { bytes: total_bytes });
-            }
-            selection = Some(stage_sel);
-            prev_retained = retained;
-            continue;
-        }
-
-        let row_selection = selection
-            .as_ref()
-            .filter(|b| should_push_down_row_selection(b, selectivity_threshold))
-            .map(RowSelection::from);
-        let pushed_down = row_selection.is_some();
-        let mut batches = stage.reader.parquet_batches(
-            part,
-            chunks,
-            row_selection.as_ref(),
-            decode_batch_rows,
-            &mut stage.field_levels,
-        )?;
-        let expected_rows = selection
-            .as_ref()
-            .map_or(part.nums_rows, |s| s.len() - s.null_count());
-        let mut stage_bits = MutableBitmap::with_capacity(expected_rows);
-        let mut next_retained = (!stage.retained_eval_indices.is_empty())
-            .then(|| BlockCoalescer::new(Some(batch_rows)));
-        let mut row_offset = 0usize;
-        let mut decoded_bytes = 0usize;
-        let mut decoded_rows = 0usize;
-
-        while let Some(batch) = batches.next_block() {
-            let batch = batch?;
-            let batch_len = batch.num_rows();
-            decoded_bytes += block_logical_bytes(&batch);
-            decoded_rows += batch_len;
-            let surviving = if pushed_down {
-                (batch_len > 0).then(|| batch.maybe_gc())
-            } else {
-                let batch_start = row_offset;
-                row_offset += batch_len;
-                match selection.as_ref() {
-                    Some(sel) => {
-                        let slice = sel.clone().sliced(batch_start, batch_len);
-                        filter_surviving(batch, Some(&slice))?
-                    }
-                    None => (batch_len > 0).then_some(batch),
-                }
-            };
-            if let Some(stage_batch) = surviving {
-                if let Some(queue) = prev_retained.as_mut() {
-                    let rows = stage_batch.num_rows();
-                    let mut start = 0;
-                    while start < rows {
-                        let prev_piece = queue.pop_front(rows - start);
-                        let len = prev_piece.num_rows();
-                        let mut piece = if start == 0 && len == rows {
-                            stage_batch.clone()
-                        } else {
-                            stage_batch.slice(start..start + len)
-                        };
-                        piece.merge_block(prev_piece);
-                        let piece_sel: Bitmap = stage.filter.select_to_bitmap(&piece)?.into();
-                        stage_bits.extend_from_bitmap(&piece_sel);
-                        if let Some(coalescer) = next_retained.as_mut()
-                            && let Some(kept) = filter_surviving(
-                                piece.project(&stage.retained_eval_indices),
-                                Some(&piece_sel),
-                            )?
-                        {
-                            coalescer.push(kept)?;
-                        }
-                        start += len;
-                    }
-                } else {
-                    let piece_sel: Bitmap = stage.filter.select_to_bitmap(&stage_batch)?.into();
-                    stage_bits.extend_from_bitmap(&piece_sel);
-                    if let Some(coalescer) = next_retained.as_mut()
-                        && let Some(kept) = filter_surviving(
-                            stage_batch.project(&stage.retained_eval_indices),
-                            Some(&piece_sel),
-                        )?
-                    {
-                        coalescer.push(kept)?;
-                    }
-                }
-            }
-        }
-        if let Some(q) = &prev_retained {
-            assert!(
-                q.is_empty(),
-                "retained columns must be fully consumed by next prewhere stage"
-            );
-        }
-        total_bytes += if pushed_down {
-            estimate_block_bytes(decoded_bytes, decoded_rows, part.nums_rows, chunk_bytes)
-        } else {
-            chunk_bytes.decoded(decoded_bytes)
-        };
-        let stage_bitmap: Bitmap = stage_bits.into();
-        let new_sel = match selection.take() {
-            Some(prev_sel) => {
-                if stage_bitmap.null_count() == 0 {
-                    prev_sel
-                } else {
-                    expand(&prev_sel, &stage_bitmap)
-                }
-            }
-            None => stage_bitmap,
-        };
-        if new_sel.null_count() == new_sel.len() {
-            for (_, rem_chunks) in iter {
-                total_bytes += ChunkBytes::of_buffers(part, &rem_chunks).undecoded();
-            }
-            return Ok(EarlyBatchesResult::Empty { bytes: total_bytes });
-        }
-        selection = Some(new_sel);
-        prev_retained = next_retained.map(BlockCoalescer::finish).transpose()?;
-    }
-
-    Ok(EarlyBatchesResult::Ready {
-        selection,
-        retained: prev_retained,
-        bytes: total_bytes,
-    })
 }
 
 fn runtime_filter_column_is_projectable(
@@ -1873,14 +1371,14 @@ fn runtime_filter_column_is_read(reader: &BlockReader, name: &str) -> bool {
 
 /// The rows of the block that index pruning selected for output (see
 /// `BlockMetaIndex::selected_rows`). `None` when every row is output.
-fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
+pub(super) fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
     part.block_meta_index()?.selected_rows(part.nums_rows)
 }
 
 /// Decodes `chunks` for the rows `selection` sets and adds the bytes of the whole block to
 /// `bytes`. A selective enough selection is pushed down to the decoder; otherwise the block is
 /// decoded and then filtered.
-fn deserialize_selected(
+pub(super) fn deserialize_selected(
     reader: &BlockReader,
     part: &FuseBlockPartInfo,
     chunks: HashMap<ColumnId, DataItem>,
@@ -1918,7 +1416,7 @@ fn deserialize_selected(
 }
 
 /// The rows both selections set, where `None` sets every row.
-fn and_selection(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap> {
+pub(super) fn and_selection(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap> {
     match (lhs, rhs) {
         (Some(lhs), Some(rhs)) => Some(&lhs & &rhs),
         (selection, None) | (None, selection) => selection,
@@ -1957,7 +1455,7 @@ fn shared_column_ids<'a>(stages: impl Iterator<Item = &'a HashSet<ColumnId>>) ->
 
 /// The raw chunks of `chunks` to decode in batches, or `chunks` back when one of them is a
 /// deserialized column of the column array cache.
-fn into_raw_chunks(
+pub(super) fn into_raw_chunks(
     chunks: HashMap<ColumnId, DataItem>,
 ) -> std::result::Result<BatchChunks, HashMap<ColumnId, DataItem>> {
     if chunks.values().any(DataItem::is_column_array) {
@@ -1986,7 +1484,7 @@ fn raw_bytes_of_item(item: &DataItem) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChunkBytes {
+pub(super) struct ChunkBytes {
     stats: Option<usize>,
     raw: usize,
 }
@@ -2005,19 +1503,22 @@ impl ChunkBytes {
         ChunkBytes { stats, raw }
     }
 
-    fn of_chunks(part: &FuseBlockPartInfo, chunks: &HashMap<ColumnId, DataItem>) -> Self {
+    pub(super) fn of_chunks(
+        part: &FuseBlockPartInfo,
+        chunks: &HashMap<ColumnId, DataItem>,
+    ) -> Self {
         Self::new(part, chunks.keys(), raw_bytes_of_chunks(chunks))
     }
 
-    fn of_buffers(part: &FuseBlockPartInfo, chunks: &BatchChunks) -> Self {
+    pub(super) fn of_buffers(part: &FuseBlockPartInfo, chunks: &BatchChunks) -> Self {
         Self::new(part, chunks.keys(), raw_bytes_of_buffers(chunks))
     }
 
-    fn undecoded(&self) -> usize {
+    pub(super) fn undecoded(&self) -> usize {
         self.stats.unwrap_or(self.raw)
     }
 
-    fn decoded(&self, decoded_bytes: usize) -> usize {
+    pub(super) fn decoded(&self, decoded_bytes: usize) -> usize {
         self.stats.unwrap_or(decoded_bytes)
     }
 
@@ -2034,7 +1535,7 @@ impl ChunkBytes {
 /// Falls back to `raw_bytes` (the size of the column chunks that were read)
 /// when nothing was decoded, so blocks whose rows are all filtered out still
 /// account for the data that was read for them.
-fn estimate_block_bytes(
+pub(super) fn estimate_block_bytes(
     decoded_bytes: usize,
     decoded_rows: usize,
     total_rows: usize,
@@ -2052,7 +1553,7 @@ fn estimate_block_bytes(
     ((decoded_bytes as u128 * total_rows as u128) / decoded_rows as u128) as usize
 }
 
-fn block_logical_bytes(block: &DataBlock) -> usize {
+pub(super) fn block_logical_bytes(block: &DataBlock) -> usize {
     // Adjacent batches can reference the same page; count logical decoded bytes.
     block
         .columns()
@@ -2120,7 +1621,6 @@ fn start_pre_stage(
     pre_range_check: Option<&StageRangeCheck>,
     pre_has_output_or_rf_columns: bool,
     selectivity_threshold: u64,
-    batch_rows: usize,
     part: &FuseBlockPartInfo,
     early_chunks: Vec<BatchChunks>,
     pre_chunks: BatchChunks,
@@ -2138,7 +1638,6 @@ fn start_pre_stage(
             part,
             index_selection,
             selectivity_threshold,
-            batch_rows,
         )? {
             EarlyBatchesResult::Empty { bytes } => {
                 return Ok(PreStageStart::Empty {
@@ -2171,7 +1670,7 @@ fn start_pre_stage(
             part,
             pre_chunks,
             row_selection.as_ref(),
-            batch_rows,
+            BATCH_ROWS,
             field_levels,
         )?;
         return Ok(PreStageStart::Ready {
@@ -2202,7 +1701,7 @@ fn start_pre_stage(
             bytes: chunk_bytes.undecoded(),
         });
     }
-    let batches = pre_reader.parquet_batches(part, pre_chunks, None, batch_rows, field_levels)?;
+    let batches = pre_reader.parquet_batches(part, pre_chunks, None, BATCH_ROWS, field_levels)?;
     Ok(PreStageStart::Ready {
         stage: PreStage {
             batches,
@@ -2262,7 +1761,7 @@ impl PreStage {
         self.decoded_bytes += block_logical_bytes(&batch);
         self.decoded_rows += batch_len;
 
-        let (surviving, idx_slice) = if self.pushed_down {
+        let (surviving, mut idx_slice) = if self.pushed_down {
             debug_assert!(self.index_selection.is_none());
             ((batch_len > 0).then(|| batch.maybe_gc()), None)
         } else {
@@ -2282,25 +1781,11 @@ impl PreStage {
         };
 
         if let Some(late_batch) = surviving {
-            if let Some(queue) = self.retained_early.as_mut() {
-                debug_assert!(idx_slice.is_none());
-                let rows = late_batch.num_rows();
-                let mut start = 0;
-                while start < rows {
-                    let early = queue.pop_front(rows - start);
-                    let len = early.num_rows();
-                    let mut piece = if start == 0 && len == rows {
-                        late_batch.clone()
-                    } else {
-                        late_batch.slice(start..start + len)
-                    };
-                    piece.merge_block(early);
-                    on_piece(piece, None)?;
-                    start += len;
-                }
-            } else {
-                on_piece(late_batch, idx_slice)?;
-            }
+            // Retained early columns come with an early selection, which includes the index one.
+            debug_assert!(self.retained_early.is_none() || idx_slice.is_none());
+            merge_retained(self.retained_early.as_mut(), late_batch, |piece| {
+                on_piece(piece, idx_slice.take())
+            })?;
         }
         Ok(true)
     }
@@ -2595,7 +2080,7 @@ enum RemainAssembler {
 impl RemainAssembler {
     /// Emits the output blocks of one remain batch, in row order.
     ///
-    /// With pushed-down `RowSelection`, remain batches hold `batch_rows` selected rows and
+    /// With pushed-down `RowSelection`, remain batches hold [`BATCH_ROWS`] selected rows and
     /// do not line up with the kept prewhere blocks, which hold the rows surviving each
     /// prewhere batch. The remain batch is then sliced at the kept block boundaries instead
     /// of concatenating kept blocks, so neither side is copied: a batch yields at most one
@@ -2766,7 +2251,10 @@ fn project_and_filter(
     filter_surviving(projected, selection)
 }
 
-fn filter_surviving(block: DataBlock, selection: Option<&Bitmap>) -> Result<Option<DataBlock>> {
+pub(super) fn filter_surviving(
+    block: DataBlock,
+    selection: Option<&Bitmap>,
+) -> Result<Option<DataBlock>> {
     if block.num_rows() == 0 {
         return Ok(None);
     }
@@ -2907,7 +2395,7 @@ fn find_bit(bitmap: &Bitmap, from: usize, value: bool) -> usize {
 /// FIFO queue of filtered prewhere batches, consumed in row order by the remain batches
 /// without copying.
 #[derive(Default)]
-struct BlockQueue {
+pub(super) struct BlockQueue {
     blocks: VecDeque<DataBlock>,
     offset: usize,
 }
@@ -2917,7 +2405,7 @@ impl BlockQueue {
         self.blocks.push_back(block);
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
 
@@ -2942,7 +2430,7 @@ impl BlockQueue {
         piece
     }
 
-    fn into_concat_block(mut self) -> Result<Option<DataBlock>> {
+    pub(super) fn into_concat_block(mut self) -> Result<Option<DataBlock>> {
         debug_assert_eq!(self.offset, 0);
         if self.blocks.len() > 1 {
             let blocks: Vec<DataBlock> = self.blocks.into_iter().collect();
@@ -2952,7 +2440,7 @@ impl BlockQueue {
         }
     }
 
-    fn project_indices(self, indices: &BTreeSet<FieldIndex>) -> Self {
+    pub(super) fn project_indices(self, indices: &BTreeSet<FieldIndex>) -> Self {
         debug_assert_eq!(self.offset, 0);
         let blocks = self
             .blocks
@@ -2979,9 +2467,37 @@ impl BlockQueue {
     }
 }
 
+/// Appends the columns of the next rows of `retained` to those of `block`, which holds the same
+/// rows, and passes each merged piece to `on_piece` in row order: `block` is sliced at the block
+/// boundaries of the queue, so neither side is copied. Without `retained`, passes `block` whole.
+pub(super) fn merge_retained(
+    retained: Option<&mut BlockQueue>,
+    block: DataBlock,
+    mut on_piece: impl FnMut(DataBlock) -> Result<()>,
+) -> Result<()> {
+    let Some(queue) = retained else {
+        return on_piece(block);
+    };
+    let rows = block.num_rows();
+    let mut start = 0;
+    while start < rows {
+        let retained = queue.pop_front(rows - start);
+        let len = retained.num_rows();
+        let mut piece = if len == rows {
+            block.clone()
+        } else {
+            block.slice(start..start + len)
+        };
+        piece.merge_block(retained);
+        on_piece(piece)?;
+        start += len;
+    }
+    Ok(())
+}
+
 /// Accumulates filtered blocks into a [`BlockQueue`], optionally coalescing consecutive
 /// blocks whose combined row count stays within `max_rows`.
-struct BlockCoalescer {
+pub(super) struct BlockCoalescer {
     queue: BlockQueue,
     pending: Vec<DataBlock>,
     pending_rows: usize,
@@ -2989,7 +2505,7 @@ struct BlockCoalescer {
 }
 
 impl BlockCoalescer {
-    fn new(max_rows: Option<usize>) -> Self {
+    pub(super) fn new(max_rows: Option<usize>) -> Self {
         Self {
             queue: BlockQueue::default(),
             pending: Vec::new(),
@@ -2998,7 +2514,7 @@ impl BlockCoalescer {
         }
     }
 
-    fn push(&mut self, block: DataBlock) -> Result<()> {
+    pub(super) fn push(&mut self, block: DataBlock) -> Result<()> {
         let Some(max_rows) = self.max_rows else {
             self.queue.push(block);
             return Ok(());
@@ -3027,13 +2543,13 @@ impl BlockCoalescer {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<BlockQueue> {
+    pub(super) fn finish(mut self) -> Result<BlockQueue> {
         self.flush()?;
         Ok(self.queue)
     }
 }
 
-fn should_push_down_row_selection(bitmap: &Bitmap, threshold: u64) -> bool {
+pub(super) fn should_push_down_row_selection(bitmap: &Bitmap, threshold: u64) -> bool {
     let total_rows = bitmap.len();
     if threshold == 0 || total_rows == 0 {
         return false;

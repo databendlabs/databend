@@ -37,6 +37,7 @@ use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::date::date_from_days;
 use databend_common_expression::types::interval::interval_to_string;
 use databend_common_expression::types::interval::string_to_interval;
+use databend_common_expression::types::timestamp::calc_date_to_timestamp;
 use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_expression::types::timestamp::clamp_timestamp;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
@@ -49,7 +50,6 @@ use databend_common_timezone::local_datetime_at;
 use databend_common_timezone::resolve_local_datetime;
 
 use crate::date_arithmetic::timestamp_tz_components_via_lut;
-use crate::date_conversion::calc_date_to_timestamp;
 
 pub fn register(registry: &mut FunctionRegistry) {
     // age(ts) uses the query's current date. Keep the same conservative guarantee for age(t1, t2).

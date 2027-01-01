@@ -1,0 +1,389 @@
+statement ok
+CREATE OR REPLACE DATABASE db_09_0079
+
+statement ok
+USE db_09_0079
+
+# The order of prewhere predicates is a matter of cost only: a predicate that can fail never runs
+# on the rows that an earlier one drops. Comparing `u` with `i` casts it to Int64, which fails
+# above the maximum of Int64.
+statement ok
+CREATE OR REPLACE TABLE guard (u BIGINT UNSIGNED NOT NULL, i BIGINT NOT NULL, s STRING NOT NULL)
+
+statement ok
+INSERT INTO guard VALUES (18446744073709551615, 0, 'skip'), (5, 3, 'ok1'), (2, 7, 'ok2')
+
+query I
+SELECT count(*) FROM guard WHERE s LIKE 'ok%' AND u > i
+----
+1
+
+query I
+SELECT count(*) FROM guard WHERE u <= 9223372036854775807 AND u > i
+----
+1
+
+query I
+SELECT count(*) FROM guard WHERE s LIKE 'ok%' AND u <> -1
+----
+2
+
+query I
+SELECT count(*) FROM guard WHERE s LIKE 'ok%' AND (u = -1 OR u = 5)
+----
+1
+
+query II
+SELECT u, i FROM guard WHERE s LIKE 'ok%' AND i < u
+----
+5 3
+
+statement ok
+ANALYZE TABLE guard
+
+query I
+SELECT count(*) FROM guard WHERE s LIKE 'ok%' AND u > i
+----
+1
+
+query I
+SELECT count(*) FROM guard WHERE u <= 9223372036854775807 AND u > i
+----
+1
+
+# 20000 rows in one block, more than a batch of the reader.
+statement ok
+CREATE OR REPLACE TABLE t (
+    id INT,
+    d DATE,
+    b INT NULL,
+    c INT NULL,
+    s STRING,
+    payload INT
+)
+
+statement ok
+INSERT INTO t
+SELECT
+    number::INT,
+    add_days('1994-01-01'::DATE, (number % 400)::INT),
+    CASE WHEN number % 17 = 0 THEN NULL WHEN number % 11 = 0 THEN 0 ELSE (number % 100)::INT END,
+    CASE WHEN number % 13 = 0 THEN NULL ELSE (number % 50)::INT END,
+    CASE WHEN number % 4 = 0 THEN '123' WHEN number % 4 = 1 THEN 'SHIP' ELSE 'not_a_number' END,
+    (number * 3)::INT
+FROM numbers(20000)
+
+# In order: a guarded modulo and a string predicate before nullable integers and a date range;
+# a cast that only the rows of its guard pass;
+# the first predicate is true for every row;
+# no row is left after the first predicate.
+statement ok
+SET enable_condition_cache = 0
+
+statement ok
+SET prewhere_selectivity_threshold = 0
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s IN ('123', 'SHIP')
+  AND CASE WHEN b <> 0 THEN 100 % b > 2 ELSE false END
+  AND c < 25
+  AND d >= '1994-01-01'::DATE
+  AND d < '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+2796 83917320
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s = '123' AND s::INT > 5 AND c = 10
+----
+184 5525520
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '1990-01-01'::DATE AND b > 50 AND c < 20 AND s = 'SHIP'
+----
+788 23698380
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '2099-01-01'::DATE AND b > 10 AND s = 'MAIL'
+----
+0 NULL
+
+statement ok
+UNSET prewhere_selectivity_threshold
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s IN ('123', 'SHIP')
+  AND CASE WHEN b <> 0 THEN 100 % b > 2 ELSE false END
+  AND c < 25
+  AND d >= '1994-01-01'::DATE
+  AND d < '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+2796 83917320
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s = '123' AND s::INT > 5 AND c = 10
+----
+184 5525520
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '1990-01-01'::DATE AND b > 50 AND c < 20 AND s = 'SHIP'
+----
+788 23698380
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '2099-01-01'::DATE AND b > 10 AND s = 'MAIL'
+----
+0 NULL
+
+statement ok
+SET enable_condition_cache = 1
+
+# The condition cache is filled, then used.
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s IN ('123', 'SHIP')
+  AND CASE WHEN b <> 0 THEN 100 % b > 2 ELSE false END
+  AND c < 25
+  AND d >= '1994-01-01'::DATE
+  AND d < '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+2796 83917320
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s = '123' AND s::INT > 5 AND c = 10
+----
+184 5525520
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '1990-01-01'::DATE AND b > 50 AND c < 20 AND s = 'SHIP'
+----
+788 23698380
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '2099-01-01'::DATE AND b > 10 AND s = 'MAIL'
+----
+0 NULL
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s IN ('123', 'SHIP')
+  AND CASE WHEN b <> 0 THEN 100 % b > 2 ELSE false END
+  AND c < 25
+  AND d >= '1994-01-01'::DATE
+  AND d < '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+2796 83917320
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE s = '123' AND s::INT > 5 AND c = 10
+----
+184 5525520
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '1990-01-01'::DATE AND b > 50 AND c < 20 AND s = 'SHIP'
+----
+788 23698380
+
+query II
+SELECT count(*), sum(payload) FROM t
+WHERE d >= '2099-01-01'::DATE AND b > 10 AND s = 'MAIL'
+----
+0 NULL
+
+statement ok
+UNSET enable_condition_cache
+
+# A date compared with a timestamp is its midnight in the session time zone. Blocks of 5 rows meet
+# at the bound, 1995-01-01, so that pruning and filtering must agree on it.
+statement ok
+CREATE OR REPLACE TABLE days (d DATE, v INT) ROW_PER_BLOCK = 5
+
+statement ok
+INSERT INTO days SELECT add_days('1994-12-27'::DATE, number::INT), number::INT FROM numbers(10)
+
+# 788918400 is 1995-01-01 00:00:00 UTC: later than the midnight of that day in Shanghai, and
+# earlier than it in New York.
+statement ok
+SET timezone = 'UTC'
+
+query IT
+SELECT count(*), max(d) FROM days WHERE d < '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+5 1994-12-31
+
+query IT
+SELECT count(*), max(d) FROM days WHERE d <= '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+6 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= '1995-01-01 00:00:00'::TIMESTAMP
+----
+5 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d > '1995-01-01 00:00:00'::TIMESTAMP
+----
+4 1995-01-02
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= '1995-01-01 00:00:01'::TIMESTAMP
+----
+4 1995-01-02
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d = '1995-01-01 00:00:00'::TIMESTAMP
+----
+1 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= to_timestamp(788918400)
+----
+5 1995-01-01
+
+query I
+SELECT count(*) FROM days WHERE d = '1995-01-01 12:00:00'::TIMESTAMP
+----
+0
+
+query I
+SELECT count(*) FROM days WHERE d <> '1995-01-01 12:00:00'::TIMESTAMP
+----
+10
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query IT
+SELECT count(*), max(d) FROM days WHERE d < '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+5 1994-12-31
+
+query IT
+SELECT count(*), max(d) FROM days WHERE d <= '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+6 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= '1995-01-01 00:00:00'::TIMESTAMP
+----
+5 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d > '1995-01-01 00:00:00'::TIMESTAMP
+----
+4 1995-01-02
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= '1995-01-01 00:00:01'::TIMESTAMP
+----
+4 1995-01-02
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d = '1995-01-01 00:00:00'::TIMESTAMP
+----
+1 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= to_timestamp(788918400)
+----
+4 1995-01-02
+
+query I
+SELECT count(*) FROM days WHERE d = '1995-01-01 12:00:00'::TIMESTAMP
+----
+0
+
+query I
+SELECT count(*) FROM days WHERE d <> '1995-01-01 12:00:00'::TIMESTAMP
+----
+10
+
+statement ok
+SET timezone = 'America/New_York'
+
+query IT
+SELECT count(*), max(d) FROM days WHERE d < '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+5 1994-12-31
+
+query IT
+SELECT count(*), max(d) FROM days WHERE d <= '1994-01-01'::DATE + INTERVAL '1' YEAR
+----
+6 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= '1995-01-01 00:00:00'::TIMESTAMP
+----
+5 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d > '1995-01-01 00:00:00'::TIMESTAMP
+----
+4 1995-01-02
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= '1995-01-01 00:00:01'::TIMESTAMP
+----
+4 1995-01-02
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d = '1995-01-01 00:00:00'::TIMESTAMP
+----
+1 1995-01-01
+
+query IT
+SELECT count(*), min(d) FROM days WHERE d >= to_timestamp(788918400)
+----
+5 1995-01-01
+
+query I
+SELECT count(*) FROM days WHERE d = '1995-01-01 12:00:00'::TIMESTAMP
+----
+0
+
+query I
+SELECT count(*) FROM days WHERE d <> '1995-01-01 12:00:00'::TIMESTAMP
+----
+10
+
+statement ok
+UNSET timezone
+
+# Shanghai had no midnight on 1947-04-15: that day starts at 01:00:00.
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+INSERT INTO days SELECT add_days('1947-04-13'::DATE, number::INT), number::INT FROM numbers(5)
+
+query T
+SELECT d FROM days WHERE d < '1950-01-01'::DATE AND d >= '1947-04-15 01:00:00'::TIMESTAMP ORDER BY d
+----
+1947-04-15
+1947-04-16
+1947-04-17
+
+query T
+SELECT d FROM days WHERE d < '1947-04-15 01:00:00'::TIMESTAMP ORDER BY d
+----
+1947-04-13
+1947-04-14
+
+statement ok
+UNSET timezone
+
+statement ok
+DROP DATABASE db_09_0079

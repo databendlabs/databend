@@ -69,6 +69,7 @@ use databend_common_expression::types::string::StringDomain;
 use databend_common_expression::types::timestamp::MICROS_PER_SEC;
 use databend_common_expression::types::timestamp::TIMESTAMP_MAX;
 use databend_common_expression::types::timestamp::TIMESTAMP_MIN;
+use databend_common_expression::types::timestamp::calc_date_to_timestamp;
 use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_expression::types::timestamp::check_timezone_offset;
 use databend_common_expression::types::timestamp::clamp_timestamp;
@@ -89,7 +90,6 @@ use dtparse::parse;
 use num_traits::AsPrimitive;
 
 use crate::date_arithmetic::timestamp_tz_components_via_lut;
-use crate::date_conversion::calc_date_to_timestamp;
 use crate::date_format::pg_format_to_strftime;
 use crate::fixed_offset::FixedOffset;
 use crate::fixed_offset::local_dates;

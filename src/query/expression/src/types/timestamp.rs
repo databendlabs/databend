@@ -17,6 +17,7 @@ use std::fmt::Display;
 use std::io::Cursor;
 
 use chrono::DateTime;
+use chrono::Datelike;
 use chrono::Utc;
 use chrono_tz::Tz;
 use databend_common_column::buffer::Buffer;
@@ -25,12 +26,14 @@ use databend_common_io::cursor_ext::BufferReadDateTimeExt;
 use databend_common_io::cursor_ext::DateTimeResType;
 use databend_common_io::cursor_ext::ReadBytesExt;
 pub use databend_common_io::datetime::check_timezone_offset;
+use databend_common_timezone::fast_utc_from_local;
 use num_traits::AsPrimitive;
 
 use super::ArgType;
 use super::DataType;
 use super::SimpleType;
 use super::SimpleValueType;
+use super::date::date_from_days;
 use super::number::SimpleDomain;
 use crate::ColumnBuilder;
 use crate::ScalarRef;
@@ -83,6 +86,23 @@ pub fn check_timestamp(micros: i64) -> Result<i64, String> {
     } else {
         Err("Invalid date: timestamp is out of range [0000-12-31, 9999-12-31] UTC".to_string())
     }
+}
+
+/// Midnight of a calendar date, as microseconds since the epoch.
+///
+/// Midnight does not exist on every date: `Asia/Shanghai` skipped
+/// 1947-04-15 00:00:00 when DST began. Those cases follow the shared timezone
+/// policy and move forward to the first instant that does exist.
+pub fn calc_date_to_timestamp(val: i32, tz: &Tz) -> Result<i64, String> {
+    let local_date = date_from_days(val);
+    let year = local_date.year();
+    let month = local_date.month() as u8;
+    let day = local_date.day() as u8;
+
+    let timestamp = fast_utc_from_local(tz, year, month, day, 0, 0, 0, 0).ok_or_else(|| {
+        format!("Failed to convert date {local_date} to a timestamp in timezone {tz}")
+    })?;
+    check_timestamp(timestamp)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
