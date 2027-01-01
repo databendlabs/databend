@@ -40,13 +40,10 @@ use databend_common_storages_parquet::extract_row_id_file_paths;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use super::row_id_pipeline::RowIdMutationPrefix;
-use super::row_id_pipeline::build_source_row_fetch_all;
-use super::row_id_pipeline::build_source_row_fetch_split;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::MutationManipulate;
 use crate::physical_plans::MutationOrganize;
-use crate::physical_plans::MutationSplit;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::format::IcebergMutationFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -227,7 +224,7 @@ impl PhysicalPlanBuilder {
         active_source_lazy_tables: &[SourceLazyTable],
     ) -> Result<PhysicalPlan> {
         let RowIdMutationPrefix {
-            mut plan,
+            plan,
             input_schema,
             row_id_offset,
             post_split_matched_guard,
@@ -246,51 +243,21 @@ impl PhysicalPlanBuilder {
         let direct_update_without_predicate =
             single_matched_pre_filtered && mutation.matched_evaluators[0].update.is_some();
 
-        if matches!(mutation.strategy, MutationStrategy::MixedMatched) {
-            plan = PhysicalPlan::new(MutationSplit {
-                input: plan,
-                split_index: row_id_offset,
-                has_row_fetch: false,
-                matched_guard: post_split_matched_guard,
-                meta: PhysicalPlanMeta::new("MutationSplit"),
-            });
-        }
-
-        let mut matched_schema = input_schema.clone();
-        let mut unmatched_schema = input_schema;
-        match mutation.strategy {
-            MutationStrategy::NotMatchedOnly => {
-                (plan, unmatched_schema) = build_source_row_fetch_all(
-                    plan,
-                    &mutation.metadata,
-                    unmatched_schema,
-                    active_source_lazy_tables,
-                    &unmatched_needed_cols,
-                )?;
-            }
-            MutationStrategy::MatchedOnly => {
-                (plan, matched_schema) = build_source_row_fetch_all(
-                    plan,
-                    &mutation.metadata,
-                    matched_schema,
-                    active_source_lazy_tables,
-                    &matched_needed_cols,
-                )?;
-            }
-            MutationStrategy::MixedMatched => {
-                (plan, matched_schema, unmatched_schema, _) = build_source_row_fetch_split(
-                    plan,
-                    &mutation.metadata,
-                    matched_schema,
-                    unmatched_schema,
-                    row_id_offset,
-                    active_source_lazy_tables,
-                    &matched_needed_cols,
-                    &unmatched_needed_cols,
-                )?;
-            }
-            MutationStrategy::Direct => {}
-        }
+        let base_schema = iceberg_table.schema_with_stream();
+        let (mut plan, matched_schema, unmatched_schema) = self
+            .build_split_and_mutation_row_fetches(
+                plan,
+                mutation,
+                base_schema.as_ref(),
+                input_schema,
+                row_id_offset,
+                post_split_matched_guard,
+                single_matched_pre_filtered,
+                direct_update_without_predicate,
+                &matched_needed_cols,
+                &unmatched_needed_cols,
+                active_source_lazy_tables,
+            )?;
 
         let has_matched_update = !matches!(mutation.strategy, MutationStrategy::NotMatchedOnly)
             && mutation
@@ -300,7 +267,6 @@ impl PhysicalPlanBuilder {
         let preserve_iceberg_row_id =
             has_matched_update && iceberg_table.preserves_iceberg_row_id_on_update();
 
-        let base_schema = iceberg_table.schema_with_stream();
         let write_schema = if preserve_iceberg_row_id {
             Arc::new(append_iceberg_row_id_write_field(base_schema.as_ref()))
         } else {

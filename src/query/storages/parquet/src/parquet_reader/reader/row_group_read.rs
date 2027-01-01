@@ -30,6 +30,8 @@ use crate::parquet_reader::read_policy::narrow_selection;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::row_lineage::FileRowLineageDescriptor;
 use crate::row_lineage::RowGroupLineageCursor;
+use crate::runtime_filter::ParquetRuntimeFilter;
+use crate::runtime_filter::RuntimeFilterEval;
 
 /// A row group being read, in turns of fetching the columns of a stage and decoding them.
 /// [`Self::fetch`] only does IO, and [`Self::advance`] only uses CPU.
@@ -38,6 +40,7 @@ pub(crate) struct RowGroupRead {
     pub(super) policy: PolicyType,
     pub(super) row_group: InMemoryRowGroup,
     pub(super) selection: Option<RowSelection>,
+    pub(super) runtime_filter: Option<Arc<ParquetRuntimeFilter>>,
     pub(super) stage: ReadStage,
     pub(super) row_lineage: Option<Arc<FileRowLineageDescriptor>>,
 }
@@ -45,6 +48,8 @@ pub(crate) struct RowGroupRead {
 pub(super) enum ReadStage {
     /// Drop the rows of equality delete files.
     Delete(Arc<ParquetPredicate>),
+    /// Drop the rows filtered out by join runtime filters (`ExactKeyFilter` / `RuntimeBloomFilter`).
+    RuntimeFilter(Arc<ParquetRuntimeFilter>),
     /// Drop the rows filtered out by the read policy.
     Filter,
     /// Read the rows left, with their columns decoded by the previous stage.
@@ -74,11 +79,11 @@ impl RowGroupRead {
         let builder = &self.reader.policy_builders[self.policy as usize];
         let projection = match &self.stage {
             ReadStage::Delete(predicate) => Some(predicate.projection()),
+            ReadStage::RuntimeFilter(rf) => Some(rf.projection()),
             ReadStage::Filter => {
-                if self
-                    .reader
-                    .should_coalesce_filter_and_output_fetch(self.row_group.has_page_locations())
-                {
+                if self.reader.should_coalesce_filter_and_output_fetch(
+                    self.row_group.has_page_locations() || self.selection.is_some(),
+                ) {
                     Some(&self.reader.all_read_projection)
                 } else {
                     builder.filter_projection()
@@ -120,8 +125,19 @@ impl RowGroupRead {
                     return Ok(ReadTurn::Skip);
                 };
                 narrow_selection(&mut self.selection, filter);
-                Self::policy_stage(builder.as_ref())
+                match self.runtime_filter.take().filter(|rf| !rf.all_disabled()) {
+                    Some(rf) => ReadStage::RuntimeFilter(rf),
+                    None => Self::policy_stage(builder.as_ref()),
+                }
             }
+            ReadStage::RuntimeFilter(rf) => match rf.evaluate(&self.row_group, &self.selection)? {
+                RuntimeFilterEval::SkipAll => return Ok(ReadTurn::Skip),
+                RuntimeFilterEval::KeepAll => Self::policy_stage(builder.as_ref()),
+                RuntimeFilterEval::Filtered(filter) => {
+                    narrow_selection(&mut self.selection, filter);
+                    Self::policy_stage(builder.as_ref())
+                }
+            },
             ReadStage::Filter => {
                 match builder.filter(&self.row_group, &mut self.selection, sorter)? {
                     Some(prefetched) => {

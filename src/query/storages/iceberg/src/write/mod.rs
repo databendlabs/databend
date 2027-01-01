@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod analyze;
 pub(crate) mod commit;
+pub(crate) mod compact;
 pub(crate) mod deletion_vector_writer;
 pub(crate) mod parquet_file_writer;
 pub(crate) mod partition_batch;
@@ -22,6 +24,9 @@ pub(crate) mod route;
 pub(crate) mod row_delta_sink;
 pub(crate) mod snapshot_commit;
 
+pub use analyze::IcebergAnalyzeColumnSpec;
+pub use compact::IcebergCompactionCommitSink;
+pub use compact::IcebergCompactionPlan;
 pub use route::TransformIcebergWriteRoute;
 pub use row_delta_sink::IcebergRowDeleteMeta;
 pub use row_delta_sink::IcebergRowDeltaSink;

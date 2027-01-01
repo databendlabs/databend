@@ -71,3 +71,30 @@ Error: QueryFailed: [1301]Iceberg `format-version` cannot be unset
 5	true	five	v3_up	NULL
 3	1	3
 1
+=== 6. Shredded Variant Subcolumn Pushdown, Parquet SBBF Bloom Pruning, and Multi-File RowFetch ===
+2
+2
+2
+25	45.25	SKU25	1003
+60	120.00	SKU60	hetero_seller
+60	Laptop C
+40	Test Phone
+2
+10	19.50	SKU10	Phone A
+25	55.75	SKU25	Tablet B
+40	89.00	SKU40	Test Phone
+60	135.00	SKU60	Laptop C
+25	55.75	SKU25	Tablet B
+40	89.00	SKU40	Test Phone
+60	135.00	SKU60	Laptop C
+=== 7. Iceberg ANALYZE TABLE Puffin Statistics, Sort-Order Clustering, and OPTIMIZE TABLE Compaction ===
+3	1	2
+1	0	0
+replace	1	0
+10	19.50	SKU10	Phone A
+25	55.75	SKU25	Tablet B
+40	89.00	SKU40	Test Phone
+60	135.00	SKU60	Laptop C
+v3_compaction_lineage_preserved:true
+v3_compaction_idempotent_noop:true
+4	299.25

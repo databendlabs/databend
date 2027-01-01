@@ -34,6 +34,7 @@ use iceberg::spec::Schema as IcebergSchema;
 use iceberg::spec::Transform;
 use iceberg::spec::UnboundPartitionField;
 
+use super::sort_order::extract_sort_order_property;
 use super::v3::databend_schema_to_iceberg_schema;
 use super::v3::iceberg_schema_to_databend_fields;
 
@@ -67,14 +68,17 @@ pub(crate) fn convert_table_schema(
 
 pub(crate) fn build_table_creation_option(
     req: &CreateTableReq,
-    properties: HashMap<String, String>,
+    mut properties: HashMap<String, String>,
     schema: IcebergSchema,
     format_version: FormatVersion,
 ) -> Result<TableCreation> {
+    let sort_order =
+        extract_sort_order_property(&mut properties, &schema)?.filter(|o| !o.is_unsorted());
     let builder = TableCreation::builder()
         .name(req.table_name().to_string())
         .format_version(format_version)
         .properties(properties)
+        .sort_order_opt(sort_order)
         .schema(schema.clone());
 
     if let Some(ref partition) = req.table_partition {

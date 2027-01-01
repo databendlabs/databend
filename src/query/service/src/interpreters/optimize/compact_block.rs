@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_base::base::ProgressValues;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_catalog::table::Table;
@@ -25,7 +26,9 @@ use databend_common_sql::MetadataRef;
 use databend_common_sql::bind_table;
 use databend_common_sql::plans::OptimizeCompactBlockPlan;
 use databend_common_sql::plans::PinnedTableTarget;
+use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::CompactBlocksPlan;
+use databend_common_storages_iceberg::IcebergTable;
 use futures::future::BoxFuture;
 
 use super::compaction::CompactionDriver;
@@ -39,6 +42,7 @@ use crate::interpreters::common::table_maintenance::load_maintenance_table;
 use crate::physical_plans::CompactSource;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::build_compact_block_plan;
+use crate::physical_plans::build_iceberg_compact_plan;
 use crate::pipelines::PipelineBuildResult;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
@@ -70,7 +74,8 @@ impl OptimizeCompactBlockInterpreter {
     }
 
     fn coordinator(&self, table: &dyn Table) -> Result<SegmentClaimCoordinator> {
-        let allow_claims = self.lock_opt != LockTableOption::NoLock;
+        let allow_claims =
+            self.lock_opt != LockTableOption::NoLock && FuseTable::try_from_table(table).is_ok();
         Ok(
             SegmentClaimCoordinator::new(&self.ctx, allow_claims, table.is_temp())?
                 .with_segment_cap(COMPACT_ROUND_SEGMENT_CAP),
@@ -97,12 +102,26 @@ impl OptimizeCompactBlockInterpreter {
             self.plan.pinned_target.get(),
         )
         .await?;
+        let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
+        if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
+            let iceberg_limit = CompactionLimits {
+                segment_limit: self.plan.limit.segment_limit,
+                block_limit: self.plan.limit.block_limit,
+            };
+            let Some((physical_plan, _)) =
+                build_iceberg_compact_plan(&table_ctx, &table, iceberg_table, iceberg_limit)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            let (_, metadata) = bind_table(table)?;
+            return Ok(Some((physical_plan, metadata)));
+        }
         let claims = self.coordinator(table.as_ref())?;
         let limit = CompactionLimits {
             segment_limit: claims.round_segment_limit(self.plan.limit.segment_limit),
             block_limit: Some(self.initial_block_limit()?),
         };
-        let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
         let Some((physical_plan, _)) =
             build_compact_block_plan(&table_ctx, &table, limit, claims, &HashSet::new())
                 .await?
@@ -178,11 +197,31 @@ impl CompactionDriver for CompactBlockDriver<'_> {
         claims: SegmentClaimCoordinator,
         claimed_segments: &HashSet<String>,
     ) -> Result<RoundPlanResult<Self::RoundPlan>> {
+        let table_ctx: Arc<dyn TableContext> = self.interpreter.ctx.clone();
+        if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
+            let iceberg_limit = CompactionLimits {
+                segment_limit: self.remaining_segments,
+                block_limit: self.interpreter.plan.limit.block_limit,
+            };
+            let Some((physical_plan, compact_plan)) =
+                build_iceberg_compact_plan(&table_ctx, table, iceberg_table, iceberg_limit).await?
+            else {
+                return Ok(RoundPlanResult::Finished(false));
+            };
+            let ctx = &self.interpreter.ctx;
+            let build_res =
+                build_query_pipeline_without_render_result_set(ctx, &physical_plan).await?;
+            let _work = ctx.track_work(compact_plan.input_data_files, ProgressValues {
+                rows: compact_plan.input_rows,
+                bytes: compact_plan.input_bytes,
+            });
+            execute_pipeline(ctx, build_res).await?;
+            return Ok(RoundPlanResult::Finished(true));
+        }
         let limit = CompactionLimits {
             segment_limit: claims.round_segment_limit(self.remaining_segments),
             block_limit: Some(self.remaining_blocks),
         };
-        let table_ctx: Arc<dyn TableContext> = self.interpreter.ctx.clone();
         Ok(RoundPlanResult::Planned(
             build_compact_block_plan(&table_ctx, table, limit, claims, claimed_segments).await?,
         ))

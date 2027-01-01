@@ -32,6 +32,9 @@ use super::commit_client::IcebergCommitBackend;
 use crate::IcebergTable;
 use crate::meta::cache::evict_table_cache;
 use crate::meta::cache::invalidate_table_statistics;
+use crate::meta::sort_order::SORT_ORDER_PROP;
+use crate::meta::sort_order::extract_sort_order_property;
+use crate::meta::sort_order::is_sort_order_key;
 use crate::meta::v3::FORMAT_VERSION_PROP;
 use crate::meta::v3::format_version_number;
 use crate::meta::v3::parse_format_version;
@@ -75,6 +78,9 @@ pub(crate) fn plan_set_table_properties(
         set_props.insert(key.to_string(), raw_val.clone());
     }
 
+    let target_sort_order =
+        extract_sort_order_property(&mut set_props, metadata.current_schema().as_ref())?;
+
     if !set_props.is_empty() {
         let mut merged = metadata.properties().clone();
         merged.extend(set_props.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -101,6 +107,14 @@ pub(crate) fn plan_set_table_properties(
     if let Some(format_version) = target_format_version {
         updates.push(TableUpdate::UpgradeFormatVersion { format_version });
     }
+    if let Some(sort_order) = target_sort_order {
+        if sort_order.is_unsorted() {
+            updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: 0 });
+        } else {
+            updates.push(TableUpdate::AddSortOrder { sort_order });
+            updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: -1 });
+        }
+    }
     if !set_props.is_empty() {
         updates.push(TableUpdate::SetProperties { updates: set_props });
     }
@@ -120,6 +134,11 @@ pub(crate) fn plan_unset_table_properties(keys: &[String]) -> Result<Vec<TableUp
         if is_format_version_key(key) {
             return Err(ErrorCode::TableOptionInvalid(format!(
                 "Iceberg `{FORMAT_VERSION_PROP}` cannot be unset"
+            )));
+        }
+        if is_sort_order_key(key) {
+            return Err(ErrorCode::TableOptionInvalid(format!(
+                "Use `SET OPTIONS ('{SORT_ORDER_PROP}' = 'unsorted')` to clear Iceberg sort order"
             )));
         }
         if !removals.iter().any(|existing: &String| existing == key) {

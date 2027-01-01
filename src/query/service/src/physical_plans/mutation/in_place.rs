@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_catalog::row_fetch::BlockIdPartitionExchange;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContextLicense;
 use databend_common_exception::ErrorCode;
@@ -54,7 +55,6 @@ use databend_common_sql::plans::InPlaceUpdate;
 use databend_common_sql::plans::Mutation;
 use databend_common_sql::plans::SourceLazyTable;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
 use databend_common_storages_fuse::operations::InPlaceUpdateSpec;
 use databend_common_storages_fuse::operations::MergeIntoNotMatchedProcessor;
 use databend_common_storages_fuse::operations::MutationSplitProcessor;

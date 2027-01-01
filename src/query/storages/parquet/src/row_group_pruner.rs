@@ -14,12 +14,18 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::TopK;
+use databend_common_catalog::plan::VirtualColumnField;
+use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -32,6 +38,7 @@ use databend_storages_common_pruner::RangePruner;
 use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_pruner::RuntimeFilterPruneContext;
 use databend_storages_common_pruner::RuntimeStatsPruner;
+use databend_storages_common_pruner::wait_runtime_filters;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use parquet::basic::LogicalType;
@@ -41,15 +48,31 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
 
+use crate::bloom_pruner::ParquetBloomPruner;
+use crate::bloom_pruner::PlannedBloomFetch;
 use crate::parquet_part::ParquetFileStats;
 use crate::read_schema::ParquetReadSchema;
 use crate::read_schema::ParquetSchemaResolver;
 use crate::statistics::convert_column_statistics;
 
+struct RuntimeBloomContext {
+    ctx: Arc<dyn TableContext>,
+    scan_id: usize,
+    func_ctx: FunctionContext,
+    schema: Arc<TableSchema>,
+    virtual_fields: Vec<VirtualColumnField>,
+    all_ready: Vec<Arc<RuntimeFilterReady>>,
+    wait_done: AtomicBool,
+    resolved: OnceLock<Option<ParquetBloomPruner>>,
+}
+
 /// Prunes the row groups of files whose columns are matched by file field IDs, with the pushed
-/// down filter and the runtime filters of joins.
+/// down filter, Parquet Split-Block Bloom Filters (SBBF), and the runtime filters of joins.
 pub struct RowGroupPruner {
     filter: Option<Arc<dyn RangePruner + Send + Sync>>,
+    static_bloom_pruner: Option<ParquetBloomPruner>,
+    runtime_bloom: Option<RuntimeBloomContext>,
+    read_schema: Arc<ParquetReadSchema>,
     runtime_filters: Option<RuntimeFilterPruneContext>,
     columns: Vec<PruneColumn>,
 }
@@ -66,7 +89,7 @@ impl RowGroupPruner {
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         table_schema: &TableSchema,
-        read_schema: &ParquetReadSchema,
+        read_schema: &Arc<ParquetReadSchema>,
         push_downs: Option<&PushDownInfo>,
     ) -> Result<Option<Self>> {
         // Give the columns ids of their own. The ids of an external table are file field IDs,
@@ -79,7 +102,13 @@ impl RowGroupPruner {
                 .collect(),
         ));
         let mut column_ids = BTreeSet::new();
+        let func_ctx = ctx.get_function_context()?;
+        let virtual_fields: Vec<VirtualColumnField> = push_downs
+            .and_then(|p| p.virtual_column.as_ref())
+            .map(|vc| vc.virtual_column_fields.clone())
+            .unwrap_or_default();
 
+        let mut static_bloom_pruner = None;
         let filter = push_downs
             .and_then(|push_downs| push_downs.effective_filters(&BUILTIN_FUNCTIONS))
             .map(|filters| {
@@ -87,10 +116,19 @@ impl RowGroupPruner {
                 for name in expr.column_refs().keys() {
                     column_ids.extend(schema.leaf_columns_of(name));
                 }
-                RangePrunerCreator::try_create(ctx.get_function_context()?, &schema, Some(&expr))
+                static_bloom_pruner = ParquetBloomPruner::try_create(
+                    func_ctx.clone(),
+                    &schema,
+                    read_schema.as_ref(),
+                    &virtual_fields,
+                    &expr,
+                );
+                RangePrunerCreator::try_create(func_ctx.clone(), &schema, Some(&expr))
             })
             .transpose()?;
-        let runtime_filters = RuntimeFilterPruneContext::try_create(ctx, scan_id, schema.clone())?;
+        let all_runtime_filter_ready = ctx.get_runtime_filter_ready(scan_id);
+        let runtime_filters =
+            RuntimeFilterPruneContext::try_create(ctx.clone(), scan_id, schema.clone())?;
         if let Some(runtime_filters) = &runtime_filters {
             column_ids.extend(runtime_filters.statistics_column_ids());
         }
@@ -111,23 +149,110 @@ impl RowGroupPruner {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if columns.is_empty() {
+        if columns.is_empty()
+            && static_bloom_pruner.is_none()
+            && all_runtime_filter_ready.is_empty()
+        {
             return Ok(None);
         }
 
+        let runtime_bloom = (!all_runtime_filter_ready.is_empty()).then(|| RuntimeBloomContext {
+            ctx,
+            scan_id,
+            func_ctx,
+            schema,
+            virtual_fields,
+            all_ready: all_runtime_filter_ready,
+            wait_done: AtomicBool::new(false),
+            resolved: OnceLock::new(),
+        });
+
         Ok(Some(Self {
             filter,
+            static_bloom_pruner,
+            runtime_bloom,
+            read_schema: read_schema.clone(),
             runtime_filters,
             columns,
         }))
     }
 
+    #[inline]
+    pub(crate) fn scan_id(&self) -> usize {
+        self.runtime_bloom.as_ref().map_or(0, |rb| rb.scan_id)
+    }
+
+    #[inline]
+    pub(crate) fn has_runtime_filters(&self) -> bool {
+        self.runtime_bloom.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn all_runtime_filters_ready(&self) -> bool {
+        self.runtime_bloom.as_ref().is_none_or(|rb| {
+            rb.all_ready
+                .iter()
+                .all(|ready| ready.runtime_filter_watcher.subscribe().borrow().is_some())
+        })
+    }
+
     /// Wait for the runtime filters of the scan, if there are any to prune with.
     pub(crate) async fn runtime_stats_pruner(&self) -> Result<Option<Arc<RuntimeStatsPruner>>> {
+        if let Some(rb) = &self.runtime_bloom
+            && !rb.wait_done.load(Ordering::Acquire)
+            && !self.all_runtime_filters_ready()
+        {
+            wait_runtime_filters(
+                rb.scan_id,
+                || false,
+                rb.ctx.get_abort_notify(),
+                &rb.all_ready,
+            )
+            .await?;
+            rb.wait_done.store(true, Ordering::Release);
+        }
         match &self.runtime_filters {
             Some(runtime_filters) => runtime_filters.runtime_stats_pruner().await,
             None => Ok(None),
         }
+    }
+
+    fn resolve_effective_bloom_pruner(&self) -> Option<ParquetBloomPruner> {
+        let runtime_bloom = self.runtime_bloom.as_ref().and_then(|rb| {
+            let runtime_entries = rb.ctx.get_runtime_filters(rb.scan_id);
+            let inlists: Vec<_> = runtime_entries
+                .iter()
+                .filter(|e| e.enabled)
+                .filter_map(|e| e.inlist.as_ref())
+                .collect();
+            (!inlists.is_empty())
+                .then(|| {
+                    ParquetBloomPruner::try_create_all(
+                        rb.func_ctx.clone(),
+                        &rb.schema,
+                        self.read_schema.as_ref(),
+                        &rb.virtual_fields,
+                        inlists,
+                    )
+                })
+                .flatten()
+        });
+        ParquetBloomPruner::combine(self.static_bloom_pruner.clone(), runtime_bloom)
+    }
+
+    fn with_bloom_pruner<R>(&self, f: impl FnOnce(&ParquetBloomPruner) -> R) -> Option<R> {
+        let Some(rb) = &self.runtime_bloom else {
+            return self.static_bloom_pruner.as_ref().map(f);
+        };
+        if let Some(cached) = rb.resolved.get() {
+            return cached.as_ref().map(f);
+        }
+        if self.all_runtime_filters_ready() {
+            let built = self.resolve_effective_bloom_pruner();
+            let _ = rb.resolved.set(built);
+            return rb.resolved.get().and_then(|opt| opt.as_ref()).map(f);
+        }
+        self.resolve_effective_bloom_pruner().as_ref().map(f)
     }
 
     /// Evaluates pushed-down range filters and join runtime filters against manifest-level
@@ -206,6 +331,37 @@ impl RowGroupPruner {
                     .is_some_and(|pruner| pruner.should_prune(Some(&stats), num_rows as usize))
             })
             .collect()
+    }
+
+    pub(crate) fn plan_bloom_fetch(
+        &self,
+        file_schema: &SchemaDescriptor,
+        row_groups: &[RowGroupMetaData],
+        surviving: &[bool],
+        file_size: Option<u64>,
+    ) -> Option<PlannedBloomFetch> {
+        let plan = self.with_bloom_pruner(|bloom| {
+            bloom.plan_fetch(
+                self.read_schema.as_ref(),
+                file_schema,
+                row_groups,
+                surviving,
+                file_size,
+            )
+        })?;
+        (!plan.is_empty()).then_some(plan)
+    }
+
+    pub(crate) fn evaluate_bloom_fetched(
+        &self,
+        row_groups: &[RowGroupMetaData],
+        plan: &PlannedBloomFetch,
+        fetched_slices: &[bytes::Bytes],
+        surviving: &mut [bool],
+    ) {
+        self.with_bloom_pruner(|bloom| {
+            bloom.evaluate_fetched(row_groups, plan, fetched_slices, surviving);
+        });
     }
 }
 
@@ -464,6 +620,9 @@ mod tests {
                 .unwrap();
         let pruner = RowGroupPruner {
             filter: Some(filter),
+            static_bloom_pruner: None,
+            runtime_bloom: None,
+            read_schema: Arc::new(ParquetReadSchema::new(arrow_schema::Schema::empty())),
             runtime_filters: None,
             columns: vec![PruneColumn {
                 column_id: col_id,

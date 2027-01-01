@@ -33,7 +33,6 @@ use databend_common_storages_parquet::DeleteType;
 use databend_common_storages_parquet::ParquetFilePart;
 use databend_common_storages_parquet::ParquetFileStats;
 use databend_common_storages_parquet::ParquetPart;
-use databend_common_storages_parquet::assign_row_id_file_indices;
 use databend_storages_common_stage::SingleFilePartition;
 use futures::TryStreamExt;
 use iceberg::spec::DataContentType;
@@ -50,9 +49,12 @@ use iceberg::spec::Type;
 use super::delete_index::SnapshotDeleteIndex;
 use super::file_stats::IcebergDataFileMeta;
 use super::predicate::PredicateBuilder;
+use crate::io::IcebergFileIO;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::peek_snapshot_manifest_index;
 use crate::meta::manifest_index::SnapshotManifestIndex;
+use crate::meta::manifest_io::load_manifest_cached;
+use crate::meta::manifest_io::load_manifest_list_with_io;
 use crate::meta::v3::resolve_manifest_entries_lineage;
 
 #[fastrace::trace]
@@ -170,7 +172,18 @@ pub(crate) async fn plan_read_partitions(
         let mut read_rows = 0usize;
         let mut read_bytes = 0usize;
         let total_files = tasks.len();
-        let manifest_index = peek_snapshot_manifest_index(&table, snapshot_id);
+        let manifest_index = match peek_snapshot_manifest_index(&table, snapshot_id) {
+            Some(idx) => Some(idx),
+            None => {
+                let _ = load_snapshot_statistics(&table, snapshot_id).await;
+                peek_snapshot_manifest_index(&table, snapshot_id)
+            }
+        };
+        let fallback_sorted_files = if total_files > 0 && manifest_index.is_none() {
+            Some(load_snapshot_sorted_parquet_files(&table, snapshot_id).await?)
+        } else {
+            None
+        };
         let fallback_v3_ctx =
             if total_files > 0 && table.metadata().format_version() >= FormatVersion::V3 {
                 Some(load_fallback_v3_file_context(&table, snapshot_id).await?)
@@ -185,13 +198,27 @@ pub(crate) async fn plan_read_partitions(
         )
         .await?;
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(total_files);
-        for (task, non_null_fill_ids) in tasks.into_iter().zip(per_task_identity_ids) {
+        for (task_idx, (task, non_null_fill_ids)) in
+            tasks.into_iter().zip(per_task_identity_ids).enumerate()
+        {
             read_rows += task.record_count.unwrap_or_default() as usize;
             read_bytes += task.length as usize;
             let file_stats = manifest_index
                 .as_ref()
                 .and_then(|idx| idx.get_meta(&task.data_file_path))
                 .and_then(IcebergDataFileMeta::to_parquet_file_stats);
+            let canonical_file_id = manifest_index
+                .as_ref()
+                .and_then(|idx| idx.file_id_by_path(&task.data_file_path))
+                .or_else(|| {
+                    fallback_sorted_files.as_ref().and_then(|files| {
+                        files
+                            .binary_search_by(|(p, _, _)| p.as_str().cmp(&task.data_file_path))
+                            .ok()
+                            .and_then(|i| u32::try_from(i).ok())
+                    })
+                })
+                .or_else(|| u32::try_from(task_idx).ok());
             let (resolved_v3_deletes, first_row_id, data_sequence_number) = match &fallback_v3_ctx {
                 Some((file_map, del_idx)) => {
                     if let Some(ctx) = file_map.get(&task.data_file_path) {
@@ -214,13 +241,13 @@ pub(crate) async fn plan_read_partitions(
                 non_null_fill_ids,
                 file_stats,
                 resolved_v3_deletes,
+                canonical_file_id,
                 first_row_id,
                 data_sequence_number,
                 &mut parts,
             );
         }
 
-        assign_row_id_file_indices(&mut parts)?;
         let total_parts = parts.len().max(total_files);
         Ok((
             PartStatistics::new_exact(read_rows, read_bytes, parts.len(), total_parts),
@@ -352,23 +379,15 @@ async fn resolve_tasks_identity_source_ids(
         };
         let mut file_spec_ids: HashMap<String, i32> = HashMap::new();
         if let Some(snapshot) = snapshot {
-            let manifest_list = snapshot
-                .load_manifest_list(table.file_io(), metadata)
-                .await
-                .map_err(|err| {
-                    ErrorCode::Internal(format!("iceberg load manifest list: {err:?}"))
-                })?;
+            let ice_file_io =
+                IcebergFileIO::new(table.file_io().clone(), table.metadata().location());
+            let manifest_list = load_manifest_list_with_io(table, snapshot, &ice_file_io).await?;
             for manifest_file in manifest_list.entries() {
                 if manifest_file.content != ManifestContentType::Data {
                     continue;
                 }
                 let manifest =
-                    manifest_file
-                        .load_manifest(table.file_io())
-                        .await
-                        .map_err(|err| {
-                            ErrorCode::Internal(format!("iceberg load manifest: {err:?}"))
-                        })?;
+                    load_manifest_cached(&ice_file_io, table.file_io(), manifest_file).await?;
                 for entry in manifest.entries() {
                     if entry.is_alive() {
                         file_spec_ids.insert(
@@ -417,17 +436,12 @@ async fn load_fallback_v3_file_context(
     let Some(snapshot) = snapshot else {
         return Ok((HashMap::new(), SnapshotDeleteIndex::default()));
     };
-    let manifest_list = snapshot
-        .load_manifest_list(table.file_io(), metadata)
-        .await
-        .map_err(|err| ErrorCode::Internal(format!("iceberg load manifest list: {err:?}")))?;
+    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), table.metadata().location());
+    let manifest_list = load_manifest_list_with_io(table, snapshot, &ice_file_io).await?;
     let mut file_map = HashMap::new();
     let mut delete_index = SnapshotDeleteIndex::default();
     for mf in manifest_list.entries() {
-        let manifest = mf
-            .load_manifest(table.file_io())
-            .await
-            .map_err(|err| ErrorCode::Internal(format!("iceberg load manifest: {err:?}")))?;
+        let manifest = load_manifest_cached(&ice_file_io, table.file_io(), mf).await?;
         let lineage = resolve_manifest_entries_lineage(mf, manifest.entries());
         for (entry, resolved) in manifest.entries().iter().zip(lineage) {
             let Some((first_row_id, data_seq)) = resolved else {
@@ -455,6 +469,53 @@ async fn load_fallback_v3_file_context(
     Ok((file_map, delete_index))
 }
 
+pub(crate) async fn load_snapshot_sorted_parquet_files(
+    table: &iceberg::table::Table,
+    snapshot_id: Option<i64>,
+) -> Result<Vec<(String, u64, Vec<i32>)>> {
+    let metadata = table.metadata();
+    let snapshot = match snapshot_id {
+        Some(id) => metadata.snapshot_by_id(id),
+        None => metadata.current_snapshot(),
+    };
+    let Some(snapshot) = snapshot else {
+        return Ok(Vec::new());
+    };
+    let spec_ids_map: HashMap<i32, Vec<i32>> = metadata
+        .partition_specs_iter()
+        .map(|spec| (spec.spec_id(), spec_identity_source_ids(spec)))
+        .collect();
+    let default_identity_ids = spec_identity_source_ids(metadata.default_partition_spec());
+    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), table.metadata().location());
+    let manifest_list = load_manifest_list_with_io(table, snapshot, &ice_file_io).await?;
+    let mut files = Vec::new();
+    for mf in manifest_list.entries() {
+        if mf.content != ManifestContentType::Data {
+            continue;
+        }
+        let manifest = load_manifest_cached(&ice_file_io, table.file_io(), mf).await?;
+        let non_null_ids = spec_ids_map
+            .get(&mf.partition_spec_id)
+            .cloned()
+            .unwrap_or_else(|| default_identity_ids.clone());
+        for entry in manifest.entries() {
+            if entry.is_alive()
+                && entry.content_type() == DataContentType::Data
+                && entry.data_file().file_format() == DataFileFormat::Parquet
+            {
+                files.push((
+                    entry.file_path().to_string(),
+                    entry.data_file().file_size_in_bytes(),
+                    non_null_ids.clone(),
+                ));
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+    Ok(files)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_parquet_file_parts(
     path: &str,
@@ -463,6 +524,7 @@ pub(crate) fn append_parquet_file_parts(
     non_null_fill_ids: Vec<i32>,
     file_stats: Option<ParquetFileStats>,
     deletes: Vec<DeleteTask>,
+    row_id_file_index: Option<u32>,
     first_row_id: Option<i64>,
     data_sequence_number: Option<i64>,
     out: &mut Vec<PartInfoPtr>,
@@ -485,7 +547,7 @@ pub(crate) fn append_parquet_file_parts(
             meta: Default::default(),
             non_null_fill_ids: non_null_fill_ids.clone(),
             file_stats: file_stats.clone(),
-            row_id_file_index: None,
+            row_id_file_index,
             first_row_id,
             data_sequence_number,
         };
@@ -517,6 +579,7 @@ pub(crate) fn convert_file_scan_task(
         None,
         None,
         None,
+        None,
         out,
     );
 }
@@ -528,6 +591,7 @@ fn convert_file_scan_task_with_v3(
     non_null_fill_ids: Vec<i32>,
     file_stats: Option<ParquetFileStats>,
     resolved_v3_deletes: Option<Vec<DeleteTask>>,
+    row_id_file_index: Option<u32>,
     first_row_id: Option<i64>,
     data_sequence_number: Option<i64>,
     out: &mut Vec<PartInfoPtr>,
@@ -574,6 +638,7 @@ fn convert_file_scan_task_with_v3(
                 non_null_fill_ids,
                 file_stats,
                 deletes,
+                row_id_file_index,
                 first_row_id,
                 data_sequence_number,
                 out,
@@ -798,6 +863,7 @@ mod tests {
             vec![],
             None,
             Some(authoritative.clone()),
+            None,
             Some(100),
             Some(3),
             &mut parts,

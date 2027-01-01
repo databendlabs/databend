@@ -23,10 +23,19 @@
 
 use std::sync::Arc;
 
+use databend_common_base::base::GlobalInstance;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_storages_common_cache::CacheFill;
+use databend_storages_common_cache::CacheKind;
+use databend_storages_common_cache::CacheManager;
+use databend_storages_common_cache::DiskCachedStorage;
+use databend_storages_common_cache::kinds::column;
+use databend_storages_common_io::ReadSettings as IoReadSettings;
 use opendal::Operator;
 use roaring::RoaringTreemap;
+
+use crate::parquet_reader::chunk_cache::ParquetChunkCache;
 
 /// 4-byte magic header (`D1 D3 39 64`) of an Apache Iceberg `deletion-vector-v1` Puffin blob.
 pub const DELETION_VECTOR_V1_MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
@@ -131,16 +140,42 @@ pub(crate) async fn read_deletion_vector_blob(
                 "Iceberg deletion vector {path} byte range overflow ({content_offset} + {content_size_in_bytes})"
             ))
         })?;
-    let buf = op
-        .read_with(path)
-        .range(content_offset..end_offset)
-        .await
-        .map_err(|e| {
-            ErrorCode::StorageOther(format!(
-                "Failed to read Iceberg deletion vector {path} [{content_offset}..{end_offset}): {e}"
+    let bytes = if GlobalInstance::try_get::<Arc<CacheManager>>().is_some()
+        && ParquetChunkCache::is_cacheable_operator(&op)
+    {
+        let storage = DiskCachedStorage::new(op);
+        let units = [(0u32, content_offset..end_offset)];
+        let read = storage
+            .read_units(
+                CacheKind::of::<column::Data>(),
+                path,
+                &units,
+                CacheFill::ReadWrite,
+                &IoReadSettings::default(),
+            )
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!(
+                    "Failed to read Iceberg deletion vector {path} [{content_offset}..{end_offset}): {e}"
+                ))
+            })?;
+        read.unit(0).ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "Iceberg deletion vector {path} [{content_offset}..{end_offset}) unit missing"
             ))
-        })?;
-    let bytes = buf.to_bytes();
+        })?
+    } else {
+        let buf = op
+            .read_with(path)
+            .range(content_offset..end_offset)
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!(
+                    "Failed to read Iceberg deletion vector {path} [{content_offset}..{end_offset}): {e}"
+                ))
+            })?;
+        buf.to_bytes()
+    };
     let bitmap = decode_deletion_vector_v1_blob(&bytes)?;
     Ok(Arc::new(bitmap))
 }

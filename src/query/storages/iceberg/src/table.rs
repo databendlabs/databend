@@ -24,7 +24,10 @@ use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::row_fetch::RowFetchSemaphores;
+use databend_common_catalog::row_fetch::RowFetcher;
 use databend_common_catalog::table::ColumnStatisticsProvider;
 use databend_common_catalog::table::DistributionLevel;
 use databend_common_catalog::table::NavigationPoint;
@@ -284,6 +287,41 @@ impl Table for IcebergTable {
 
     fn support_prewhere(&self) -> bool {
         !crate::read::pipeline::is_orc_table(&self.table)
+    }
+
+    fn supported_lazy_materialize(&self) -> bool {
+        !crate::read::pipeline::is_orc_table(&self.table)
+    }
+
+    fn create_row_fetcher(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        row_id_col_offset: usize,
+        source: &DataSourcePlan,
+        projection: Projection,
+        need_wrap_nullable: bool,
+        _cache_policy: CachePolicy,
+        semaphores: RowFetchSemaphores,
+    ) -> Result<RowFetcher> {
+        crate::read::row_fetch::create_iceberg_row_fetcher(
+            self,
+            ctx,
+            row_id_col_offset,
+            source,
+            projection,
+            need_wrap_nullable,
+            semaphores,
+        )
+    }
+
+    fn support_virtual_column(&self) -> bool {
+        !crate::read::pipeline::is_orc_table(&self.table)
+            && self.schema().fields().iter().any(|f| {
+                matches!(
+                    f.data_type().remove_nullable(),
+                    databend_common_expression::TableDataType::Variant
+                )
+            })
     }
 
     fn get_table_info(&self) -> &TableInfo {

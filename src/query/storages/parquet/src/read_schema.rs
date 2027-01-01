@@ -171,30 +171,11 @@ impl ParquetReadSchema {
         let output = projection.project_schema(table);
         let mut leaves = Vec::new();
         for field in output.fields() {
-            let (logical_field, logical_nullable) = self.field_with_nullability(field.name())?;
-            let id = parquet_field_id(logical_field)?.ok_or_else(|| {
-                ErrorCode::TableSchemaMismatch(format!(
-                    "Missing file field ID for {}",
-                    field.name()
-                ))
-            })?;
-            let Some(node) = find_field(file.root_schema(), id) else {
-                if (self.default_values.contains_key(&id)
-                    && !field_contains_id(logical_field, &self.non_null_fill_ids)?)
-                    || (field.is_nullable()
-                        && logical_nullable
-                        && !field_contains_id(logical_field, &self.non_null_fill_ids)?)
-                {
-                    // Column or inner field added after this Parquet file was written:
-                    // materialized via `initial-default` or NULL-filled.
-                    continue;
-                }
-                return Err(ErrorCode::TableSchemaMismatch(format!(
-                    "Field {} (file ID {id}) does not exist in the Parquet file",
-                    field.name()
-                )));
+            let Some(node) =
+                self.find_file_node_with_nullability(field.name(), field.is_nullable(), file)?
+            else {
+                continue;
             };
-            ensure_guarded_descendants_present(logical_field, node, &self.non_null_fill_ids)?;
             let mut field_leaf_ptrs = Vec::new();
             collect_leaf_ptrs(node, &mut field_leaf_ptrs);
             leaves.extend((0..file.num_columns()).filter(|&idx| {
@@ -205,6 +186,49 @@ impl ParquetReadSchema {
         leaves.sort_unstable();
         leaves.dedup();
         Ok((ProjectionMask::leaves(file, leaves.clone()), leaves))
+    }
+
+    pub(crate) fn find_file_node_for_field_name<'a>(
+        &self,
+        field_name: &str,
+        file: &'a SchemaDescriptor,
+    ) -> Result<Option<&'a Type>> {
+        if !file.root_schema().get_fields().is_empty() && !has_any_field_id(file.root_schema()) {
+            return Err(ErrorCode::TableSchemaMismatch(
+                "Parquet file has no Iceberg field IDs",
+            ));
+        }
+        let (_, logical_nullable) = self.field_with_nullability(field_name)?;
+        self.find_file_node_with_nullability(field_name, logical_nullable, file)
+    }
+
+    fn find_file_node_with_nullability<'a>(
+        &self,
+        field_name: &str,
+        target_nullable: bool,
+        file: &'a SchemaDescriptor,
+    ) -> Result<Option<&'a Type>> {
+        let (logical_field, logical_nullable) = self.field_with_nullability(field_name)?;
+        let id = parquet_field_id(logical_field)?.ok_or_else(|| {
+            ErrorCode::TableSchemaMismatch(format!("Missing file field ID for {field_name}"))
+        })?;
+        let Some(node) = find_field(file.root_schema(), id) else {
+            if (self.default_values.contains_key(&id)
+                && !field_contains_id(logical_field, &self.non_null_fill_ids)?)
+                || (target_nullable
+                    && logical_nullable
+                    && !field_contains_id(logical_field, &self.non_null_fill_ids)?)
+            {
+                // Column or inner field added after this Parquet file was written:
+                // materialized via `initial-default` or NULL-filled.
+                return Ok(None);
+            }
+            return Err(ErrorCode::TableSchemaMismatch(format!(
+                "Field {field_name} (file ID {id}) does not exist in the Parquet file"
+            )));
+        };
+        ensure_guarded_descendants_present(logical_field, node, &self.non_null_fill_ids)?;
+        Ok(Some(node))
     }
 }
 

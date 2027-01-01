@@ -32,6 +32,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
 use bytes::Bytes;
+use databend_common_storages_parquet::FileVariantShredPlan;
 use futures::future::BoxFuture;
 use iceberg::Error as IcebergError;
 use iceberg::ErrorKind as IcebergErrorKind;
@@ -63,8 +64,16 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_lineage;
+use crate::meta::v3::IcebergLineageWriteMode;
+use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_mode;
 use crate::read::predicate::decimal_datum;
+
+/// Bound uncompressed Arrow/Parquet page-encoder + Bloom-bitset memory per open Parquet writer
+/// by flushing a compressed Row Group once `in_progress_size()` reaches this cap (`128 MiB` max).
+/// Flushing updates `AsyncArrowWriter::bytes_written()` with actual compressed Parquet bytes so
+/// `RollingFileWriter` rolls on true compressed file size rather than inflated uncompressed buffers.
+const MAX_UNCOMPRESSED_ROW_GROUP_BYTES: usize = 128 << 20;
+const MIN_UNCOMPRESSED_ROW_GROUP_BYTES: usize = 64 * 1024;
 
 /// Builder for [`IcebergParquetWriter`], implementing `iceberg::writer::file_writer::FileWriterBuilder`.
 #[derive(Clone, Debug)]
@@ -72,6 +81,8 @@ pub(crate) struct IcebergParquetWriterBuilder {
     props: WriterProperties,
     schema: IcebergSchemaRef,
     arrow_schema: ArrowSchemaRef,
+    sort_order_id: Option<i32>,
+    row_group_flush_bytes: usize,
 }
 
 impl IcebergParquetWriterBuilder {
@@ -80,22 +91,36 @@ impl IcebergParquetWriterBuilder {
         props: WriterProperties,
         schema: IcebergSchemaRef,
     ) -> databend_common_exception::Result<Self> {
-        Self::try_new_with_lineage(props, schema, false)
+        Self::try_new_with_mode(
+            props,
+            schema,
+            IcebergLineageWriteMode::None,
+            None,
+            MAX_UNCOMPRESSED_ROW_GROUP_BYTES,
+        )
     }
 
-    pub fn try_new_with_lineage(
+    pub fn try_new_with_mode(
         props: WriterProperties,
         schema: IcebergSchemaRef,
-        preserve_row_id: bool,
+        lineage_mode: IcebergLineageWriteMode,
+        sort_order_id: Option<i32>,
+        target_file_size_bytes: usize,
     ) -> databend_common_exception::Result<Self> {
-        let arrow_schema = Arc::new(iceberg_schema_to_parquet_arrow_schema_with_lineage(
+        let arrow_schema = Arc::new(iceberg_schema_to_parquet_arrow_schema_with_mode(
             schema.as_ref(),
-            preserve_row_id,
+            lineage_mode,
         )?);
+        let row_group_flush_bytes = target_file_size_bytes.saturating_mul(2).clamp(
+            MIN_UNCOMPRESSED_ROW_GROUP_BYTES,
+            MAX_UNCOMPRESSED_ROW_GROUP_BYTES,
+        );
         Ok(Self {
             props,
             schema,
             arrow_schema,
+            sort_order_id,
+            row_group_flush_bytes,
         })
     }
 }
@@ -107,6 +132,9 @@ impl FileWriterBuilder for IcebergParquetWriterBuilder {
         Ok(IcebergParquetWriter {
             schema: self.schema.clone(),
             arrow_schema: self.arrow_schema.clone(),
+            sort_order_id: self.sort_order_id,
+            row_group_flush_bytes: self.row_group_flush_bytes,
+            shred_plan: None,
             output_file,
             inner_writer: None,
             writer_properties: self.props.clone(),
@@ -119,6 +147,9 @@ impl FileWriterBuilder for IcebergParquetWriterBuilder {
 pub(crate) struct IcebergParquetWriter {
     schema: IcebergSchemaRef,
     arrow_schema: ArrowSchemaRef,
+    sort_order_id: Option<i32>,
+    row_group_flush_bytes: usize,
+    shred_plan: Option<FileVariantShredPlan>,
     output_file: OutputFile,
     inner_writer: Option<AsyncArrowWriter<IcebergAsyncFileWriter>>,
     writer_properties: WriterProperties,
@@ -164,14 +195,35 @@ impl FileWriter for IcebergParquetWriter {
         self.current_row_num += batch.num_rows();
         accumulate_batch_nan_counts(batch, &mut self.nan_value_counts);
 
-        let writer = if let Some(writer) = &mut self.inner_writer {
-            writer
+        let (writer, batch_to_write) = if let Some(writer) = &mut self.inner_writer {
+            let shredded = self
+                .shred_plan
+                .as_ref()
+                .expect("shred_plan initialized alongside inner_writer")
+                .apply(batch)
+                .map_err(|err| {
+                    IcebergError::new(
+                        IcebergErrorKind::Unexpected,
+                        format!("Failed to shred Variant batch for Iceberg Parquet writer: {err}"),
+                    )
+                })?;
+            (writer, shredded)
         } else {
+            let (plan, shredded) =
+                FileVariantShredPlan::discover_and_shred_first_batch(&self.arrow_schema, batch)
+                    .map_err(|err| {
+                        IcebergError::new(
+                            IcebergErrorKind::Unexpected,
+                            format!(
+                                "Failed to discover Variant shredding schema for Iceberg Parquet writer: {err}"
+                            ),
+                        )
+                    })?;
             let inner = self.output_file.writer().await?;
             let async_writer = IcebergAsyncFileWriter(Some(inner));
             let writer = AsyncArrowWriter::try_new(
                 async_writer,
-                self.arrow_schema.clone(),
+                plan.file_arrow_schema().clone(),
                 Some(self.writer_properties.clone()),
             )
             .map_err(|err| {
@@ -181,17 +233,30 @@ impl FileWriter for IcebergParquetWriter {
                 )
                 .with_source(err)
             })?;
+            self.shred_plan = Some(plan);
             self.inner_writer = Some(writer);
-            self.inner_writer.as_mut().expect("initialized above")
+            (
+                self.inner_writer.as_mut().expect("initialized above"),
+                shredded,
+            )
         };
 
-        writer.write(batch).await.map_err(|err| {
+        writer.write(&batch_to_write).await.map_err(|err| {
             IcebergError::new(
                 IcebergErrorKind::Unexpected,
                 "Failed to write RecordBatch to Iceberg Parquet writer",
             )
             .with_source(err)
         })?;
+        if writer.in_progress_size() >= self.row_group_flush_bytes {
+            writer.flush().await.map_err(|err| {
+                IcebergError::new(
+                    IcebergErrorKind::Unexpected,
+                    "Failed to flush Iceberg Parquet row group",
+                )
+                .with_source(err)
+            })?;
+        }
         Ok(())
     }
 
@@ -221,13 +286,16 @@ impl FileWriter for IcebergParquetWriter {
             return Ok(Vec::new());
         }
 
-        let builder = build_data_file_from_parquet_metadata(
+        let mut builder = build_data_file_from_parquet_metadata(
             self.schema,
             Arc::new(metadata),
             final_written_size,
             self.output_file.location().to_string(),
             self.nan_value_counts,
         )?;
+        if let Some(order_id) = self.sort_order_id {
+            builder.sort_order_id(order_id);
+        }
         Ok(vec![builder])
     }
 }
@@ -242,9 +310,7 @@ impl CurrentFileStatus for IcebergParquetWriter {
     }
 
     fn current_written_size(&self) -> usize {
-        self.inner_writer
-            .as_ref()
-            .map_or(0, |w| w.bytes_written() + w.in_progress_size())
+        self.inner_writer.as_ref().map_or(0, |w| w.bytes_written())
     }
 }
 

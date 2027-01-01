@@ -41,12 +41,14 @@ use arrow_schema::Fields;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::VariantType;
 use parquet_variant_compute::unshred_variant;
-use parquet_variant_json::JsonToVariant;
-use parquet_variant_json::VariantToJson;
+
+use crate::variant_binary::JsonbToVariantEncoder;
+use crate::variant_binary::write_variant_to_jsonb_vec;
 
 const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 const DATABEND_VARIANT_EXTENSION_NAME: &str = "Variant";
@@ -98,27 +100,20 @@ pub fn parquet_variant_array_to_jsonb(array: &dyn Array) -> Result<ArrayRef> {
 
     let num_rows = unshredded.len();
     let mut builder = LargeBinaryBuilder::with_capacity(num_rows, num_rows.saturating_mul(64));
-    let mut json_scratch = Vec::with_capacity(256);
+    let mut jsonb_scratch = Vec::with_capacity(256);
 
     for row in 0..num_rows {
         if unshredded.is_null(row) {
             builder.append_null();
         } else {
-            json_scratch.clear();
-            unshredded
-                .value(row)
-                .to_json(&mut json_scratch)
-                .map_err(|e| {
-                    ErrorCode::ParquetFileInvalid(format!(
-                        "Failed to decode Parquet Variant value at row {row}: {e}"
-                    ))
-                })?;
-            let owned_jsonb = jsonb::parse_owned_jsonb(&json_scratch).map_err(|e| {
+            let val = unshredded.try_value(row).map_err(|e| {
                 ErrorCode::ParquetFileInvalid(format!(
-                    "Failed to encode Parquet Variant into JSONB at row {row}: {e}"
+                    "Failed to decode Parquet Variant value at row {row}: {e}"
                 ))
             })?;
-            builder.append_value(owned_jsonb.as_raw().as_ref());
+            jsonb_scratch.clear();
+            write_variant_to_jsonb_vec(&val, &mut jsonb_scratch)?;
+            builder.append_value(&jsonb_scratch);
         }
     }
 
@@ -150,6 +145,7 @@ pub fn jsonb_array_to_parquet_variant_with_mask(
         )));
     }
     let mut builder = VariantArrayBuilder::new(num_rows);
+    let mut encoder = JsonbToVariantEncoder::new();
 
     for row in 0..num_rows {
         if array.is_null(row) {
@@ -162,24 +158,12 @@ pub fn jsonb_array_to_parquet_variant_with_mask(
             } else {
                 // Keep non-nullable child fields null-free for `StructArray::try_new` while
                 // avoiding decoding placeholder bytes under a NULL parent row.
-                builder.append_json("null").map_err(|e| {
-                    ErrorCode::Internal(format!("Failed to encode masked Variant placeholder: {e}"))
-                })?;
+                builder.append_variant(Variant::Null);
             }
             continue;
         }
         let raw_bytes = extract_binary_row(array, row)?;
-        let jsonb_val = jsonb::from_slice(raw_bytes).map_err(|e| {
-            ErrorCode::BadDataValueType(format!(
-                "Invalid JSONB payload when encoding Parquet Variant at row {row}: {e}"
-            ))
-        })?;
-        let json_str = jsonb_val.to_string();
-        builder.append_json(&json_str).map_err(|e| {
-            ErrorCode::BadDataValueType(format!(
-                "Failed to encode JSON into Parquet Variant binary format at row {row}: {e}"
-            ))
-        })?;
+        encoder.append_raw_jsonb(raw_bytes, row, &mut builder)?;
     }
 
     let built_struct: StructArray = builder.build().into();

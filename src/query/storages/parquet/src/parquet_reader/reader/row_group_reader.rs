@@ -44,6 +44,7 @@ use crate::partition::ParquetRowGroupPart;
 use crate::read_schema::ParquetSchemaResolver;
 use crate::read_settings::ReadSettings;
 use crate::row_lineage::FileRowLineageDescriptor;
+use crate::runtime_filter::ParquetRuntimeFilter;
 
 /// The reader to read a row group.
 pub struct RowGroupReader {
@@ -112,6 +113,10 @@ impl RowGroupReader {
         self.schema_resolver.as_ref()
     }
 
+    pub(crate) fn arrow_schema(&self) -> Option<&arrow_schema::Schema> {
+        self.arrow_schema.as_ref()
+    }
+
     pub fn schema_desc(&self) -> &SchemaDescPtr {
         &self.schema_desc
     }
@@ -133,12 +138,14 @@ impl RowGroupReader {
     }
 
     /// Start to read a row group. Returns [None] if the TopK rows so far rule it out.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_read(
         self: &Arc<Self>,
         read_settings: &ReadSettings,
         part: ParquetRowGroupPart,
         topk_sorter: &Option<TopKSorter>,
         deletes: Option<DeleteFilter>,
+        mut runtime_filter: Option<Arc<ParquetRuntimeFilter>>,
         inline_bytes: Option<Bytes>,
         row_lineage: Option<Arc<FileRowLineageDescriptor>>,
     ) -> Result<Option<RowGroupRead>> {
@@ -184,7 +191,10 @@ impl RowGroupReader {
         };
         let stage = match delete_predicate {
             Some(predicate) => ReadStage::Delete(predicate),
-            None => RowGroupRead::policy_stage(self.policy_builders[policy as usize].as_ref()),
+            None => match runtime_filter.take().filter(|rf| !rf.all_disabled()) {
+                Some(rf) => ReadStage::RuntimeFilter(rf),
+                None => RowGroupRead::policy_stage(self.policy_builders[policy as usize].as_ref()),
+            },
         };
 
         Ok(Some(RowGroupRead {
@@ -192,6 +202,7 @@ impl RowGroupReader {
             policy,
             row_group,
             selection,
+            runtime_filter,
             stage,
             row_lineage,
         }))

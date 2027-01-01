@@ -432,6 +432,17 @@ impl Table for FakeTable {
         self.table_info.engine().eq_ignore_ascii_case("FUSE")
     }
 
+    fn support_virtual_column(&self) -> bool {
+        if self.table_info.engine().eq_ignore_ascii_case("ICEBERG") {
+            return self
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| matches!(f.data_type().remove_nullable(), TableDataType::Variant));
+        }
+        self.table_info.get_option("enable_virtual_column", false)
+    }
+
     fn cluster_key_meta(&self) -> Option<(u32, String)> {
         self.table_info.meta.cluster_key_meta()
     }
@@ -464,6 +475,7 @@ impl Table for FakeTable {
 
     fn supported_lazy_materialize(&self) -> bool {
         self.table_info.engine().eq_ignore_ascii_case("FUSE")
+            || self.table_info.engine().eq_ignore_ascii_case("ICEBERG")
     }
 
     fn has_exact_total_row_count(&self) -> bool {

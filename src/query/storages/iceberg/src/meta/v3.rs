@@ -55,6 +55,7 @@ use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::ICEBERG_ROW_ID_COL_NAME;
+use databend_common_expression::LAST_UPDATED_SEQ_NUM_COL_NAME;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -70,6 +71,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::i256;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_storages_parquet::ICEBERG_PHYSICAL_LAST_UPDATED_SEQ_FIELD_ID;
 use databend_common_storages_parquet::ICEBERG_PHYSICAL_ROW_ID_FIELD_ID;
 use databend_common_storages_parquet::parquet_variant_struct_field;
 use iceberg::spec::FormatVersion;
@@ -517,6 +519,20 @@ fn databend_type_to_iceberg(ty: &TableDataType, next_field_id: &mut i32) -> Resu
     }
 }
 
+/// Controls which physical Iceberg v3 row-lineage override columns are written into Parquet files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcebergLineageWriteMode {
+    /// Standard `INSERT` / `CTAS` (no physical override columns; inherits `first_row_id` &
+    /// `data_sequence_number` from manifest metadata).
+    None,
+    /// `UPDATE` / `MERGE` delta writes: preserves `_row_id` (`2147483540`), while updated rows get
+    /// the new commit's `data_sequence_number` as `_last_updated_sequence_number`.
+    RowIdOnly,
+    /// `OPTIMIZE TABLE ... COMPACT` (`Operation::Replace`): preserves BOTH `_row_id` (`2147483540`)
+    /// AND `_last_updated_sequence_number` (`2147483539`) of every surviving row.
+    FullLineage,
+}
+
 /// Appends a trailing nullable `Int64` `_iceberg_row_id` slot to `schema` for Iceberg v3
 /// `UPDATE` / `MERGE` writes so updated rows carry their existing row IDs into physical Parquet
 /// field `2147483540` while newly inserted (`WHEN NOT MATCHED`) rows default to `NULL`.
@@ -534,18 +550,35 @@ pub fn append_iceberg_row_id_write_field(schema: &TableSchema) -> TableSchema {
     }
 }
 
+/// Appends trailing nullable `Int64` `_iceberg_row_id` and `_last_updated_sequence_number` slots
+/// to `schema` for Iceberg v3 compaction writes.
+pub fn append_iceberg_full_lineage_write_fields(schema: &TableSchema) -> TableSchema {
+    let with_row_id = append_iceberg_row_id_write_field(schema);
+    let mut fields = with_row_id.fields;
+    fields.push(TableField::new_from_column_id(
+        LAST_UPDATED_SEQ_NUM_COL_NAME,
+        TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int64))),
+        with_row_id.next_column_id,
+    ));
+    TableSchema {
+        fields,
+        metadata: with_row_id.metadata,
+        next_column_id: with_row_id.next_column_id.saturating_add(1),
+    }
+}
+
 /// Converts an Iceberg `Schema` into the physical Parquet Arrow `Schema` used by Databend's
 /// Parquet reader and writer, mapping `PrimitiveType::Variant` to `parquet_variant_struct_field`
 /// (`Struct(metadata: Binary non-null, value: Binary non-null)` + `VariantType` extension).
 pub fn iceberg_schema_to_parquet_arrow_schema(schema: &IcebergSchema) -> Result<ArrowSchema> {
-    iceberg_schema_to_parquet_arrow_schema_with_lineage(schema, false)
+    iceberg_schema_to_parquet_arrow_schema_with_mode(schema, IcebergLineageWriteMode::None)
 }
 
-/// Same as [`iceberg_schema_to_parquet_arrow_schema`], optionally appending the physical Iceberg
-/// v3 `_row_id` override column (`PARQUET:field_id = "2147483540"`) for `UPDATE` / `MERGE` writes.
-pub fn iceberg_schema_to_parquet_arrow_schema_with_lineage(
+/// Converts an Iceberg `Schema` into the physical Parquet Arrow `Schema` with the requested
+/// [`IcebergLineageWriteMode`] override columns appended.
+pub fn iceberg_schema_to_parquet_arrow_schema_with_mode(
     schema: &IcebergSchema,
-    preserve_row_id: bool,
+    mode: IcebergLineageWriteMode,
 ) -> Result<ArrowSchema> {
     let mut fields = schema
         .as_struct()
@@ -553,7 +586,10 @@ pub fn iceberg_schema_to_parquet_arrow_schema_with_lineage(
         .iter()
         .map(|f| iceberg_field_to_parquet_arrow_field(f))
         .collect::<Result<Vec<_>>>()?;
-    if preserve_row_id {
+    if matches!(
+        mode,
+        IcebergLineageWriteMode::RowIdOnly | IcebergLineageWriteMode::FullLineage
+    ) {
         fields.push(
             ArrowField::new("_row_id", ArrowDataType::Int64, true).with_metadata(HashMap::from([
                 (
@@ -561,6 +597,15 @@ pub fn iceberg_schema_to_parquet_arrow_schema_with_lineage(
                     ICEBERG_PHYSICAL_ROW_ID_FIELD_ID.to_string(),
                 ),
             ])),
+        );
+    }
+    if matches!(mode, IcebergLineageWriteMode::FullLineage) {
+        fields.push(
+            ArrowField::new("_last_updated_sequence_number", ArrowDataType::Int64, true)
+                .with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    ICEBERG_PHYSICAL_LAST_UPDATED_SEQ_FIELD_ID.to_string(),
+                )])),
         );
     }
     Ok(ArrowSchema::new(fields))
@@ -1538,8 +1583,11 @@ mod tests {
             Scalar::Binary(uuid_val.as_bytes().to_vec())
         );
 
-        let arrow_with_lineage =
-            iceberg_schema_to_parquet_arrow_schema_with_lineage(&ice_schema, true).unwrap();
+        let arrow_with_lineage = iceberg_schema_to_parquet_arrow_schema_with_mode(
+            &ice_schema,
+            IcebergLineageWriteMode::RowIdOnly,
+        )
+        .unwrap();
         let last = arrow_with_lineage.fields().last().unwrap();
         assert_eq!(last.name(), "_row_id");
         assert_eq!(

@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Result;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -30,9 +32,26 @@ use databend_common_storage::external_catalog_policy::CloudService;
 use databend_common_storage::external_catalog_policy::is_official_endpoint;
 use databend_common_storage::init_operator_via_iter;
 use log::warn;
+use lru::LruCache;
 use opendal::Operator;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
+
+const GLOBAL_OPERATOR_POOL_CAPACITY: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GlobalOperatorKey {
+    scheme: &'static str,
+    allow_insecure: bool,
+    sorted_config: Vec<(String, String)>,
+}
+
+static GLOBAL_ICEBERG_OPERATORS: LazyLock<Mutex<LruCache<GlobalOperatorKey, Operator>>> =
+    LazyLock::new(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(GLOBAL_OPERATOR_POOL_CAPACITY).expect("non-zero capacity"),
+        ))
+    });
 
 /// Monotonic refresh and hard-expiration deadlines for vended Iceberg storage credentials.
 #[derive(Clone, Copy, Debug)]
@@ -486,7 +505,29 @@ impl IcebergFileIO {
         } else {
             EndpointPolicyScope::External
         };
-        let op = init_operator_via_iter(opendal_scheme, opendal_config, scope)?;
+        let op = if opendal_scheme == opendal::Scheme::Memory {
+            init_operator_via_iter(opendal_scheme, opendal_config, scope)?
+        } else {
+            let mut sorted_config: Vec<(String, String)> = opendal_config
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            sorted_config.sort_unstable();
+            let pool_key = GlobalOperatorKey {
+                scheme: opendal_scheme.into_static(),
+                allow_insecure: self.allow_insecure,
+                sorted_config,
+            };
+            let cached = GLOBAL_ICEBERG_OPERATORS.lock().get(&pool_key).cloned();
+            match cached {
+                Some(existing) => existing,
+                None => {
+                    let created = init_operator_via_iter(opendal_scheme, opendal_config, scope)?;
+                    let mut pool = GLOBAL_ICEBERG_OPERATORS.lock();
+                    pool.get_or_insert(pool_key, || created).clone()
+                }
+            }
+        };
         guard.operators.insert(cache_key.to_string(), op.clone());
 
         Ok((op, relative_path_pos))

@@ -54,6 +54,7 @@ use crate::ParquetFileMeta;
 use crate::ParquetFilePart;
 use crate::ParquetPart;
 use crate::ParquetReaderBuilder;
+use crate::bloom_pruner::PlannedBloomFetch;
 use crate::file_order::FileOrder;
 use crate::meta::check_parquet_schema;
 use crate::meta::read_metadata_and_inline_bytes_cached;
@@ -63,6 +64,7 @@ use crate::parquet_reader::ParquetWholeFileReader;
 use crate::parquet_reader::RowGroupReader;
 use crate::parquet_reader::cached_range_full_read;
 use crate::parquet_reader::reader::DeleteFilter;
+use crate::parquet_reader::row_group::get_ranges;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_schema::same_read_schema;
 use crate::read_settings::ReadSettings;
@@ -77,6 +79,7 @@ use crate::row_lineage::FileRowLineageDescriptor;
 use crate::row_lineage::LineageBatchValues;
 use crate::row_lineage::RowGroupLineageCursor;
 use crate::row_lineage::RowLineageRequest;
+use crate::runtime_filter::ParquetRuntimeFilter;
 
 enum State {
     Init,
@@ -95,9 +98,25 @@ enum State {
         runtime_pruner: Option<Arc<RuntimeStatsPruner>>,
         guard: OpenGuard,
     },
-    /// Prune the row groups of an opened file and hand the rest out to all sources.
+    /// Prune the row groups of an opened file and either schedule async SBBF Bloom fetches or
+    /// hand surviving tasks straight out to all sources.
     PruneFile {
         file: OpenedFile,
+        guard: OpenGuard,
+    },
+    /// Fetch Parquet Split-Block Bloom Filter slices for surviving row groups on `Event::Async`.
+    FetchBloom {
+        file: OpenedFile,
+        keeps: Vec<bool>,
+        bloom_plan: PlannedBloomFetch,
+        guard: OpenGuard,
+    },
+    /// Evaluate fetched SBBF slices on `QueryWorkerPool` (`Event::Sync`) and enqueue tasks.
+    EvalBloom {
+        file: OpenedFile,
+        keeps: Vec<bool>,
+        bloom_plan: PlannedBloomFetch,
+        fetched_slices: Vec<Bytes>,
         guard: OpenGuard,
     },
     /// Filter the rows of a fetched row group, or start to output them.
@@ -123,6 +142,7 @@ struct SmallFileBuffer {
 
 struct OpenedFile {
     location: String,
+    compressed_size: u64,
     file_meta: ParquetFileMeta,
     bucket_option: Option<(usize, usize)>,
     row_id_file_index: Option<u32>,
@@ -134,6 +154,7 @@ struct OpenedFile {
     reader: Arc<RowGroupReader>,
     deletes: Option<DeleteFilter>,
     runtime_pruner: Option<Arc<RuntimeStatsPruner>>,
+    runtime_filter: Option<Arc<ParquetRuntimeFilter>>,
 }
 
 struct SmallFileReader {
@@ -261,6 +282,7 @@ pub struct ParquetSource {
     // Bounded per-source cache: reuse policies for consecutive files with the
     // same resolved physical schema and per-file non-NULL-fill guard IDs.
     last_file_reader: Option<(Vec<i32>, Arc<RowGroupReader>)>,
+    last_runtime_filter: Option<(SchemaDescPtr, Option<Arc<ParquetRuntimeFilter>>)>,
     whole_file_reader: Option<Arc<ParquetWholeFileReader>>,
 
     state: State,
@@ -368,6 +390,7 @@ impl ParquetSource {
             ctx,
             row_group_reader,
             last_file_reader: None,
+            last_runtime_filter: None,
             whole_file_reader: full_reader,
             generated_data: None,
             is_finished: false,
@@ -420,9 +443,12 @@ impl Processor for ParquetSource {
 
         match self.generated_data.take() {
             None => match &self.state {
-                State::Init | State::OpenCheckedFile { .. } => Ok(Event::Async),
+                State::Init | State::OpenCheckedFile { .. } | State::FetchBloom { .. } => {
+                    Ok(Event::Async)
+                }
                 State::CheckFile { .. }
                 | State::PruneFile { .. }
+                | State::EvalBloom { .. }
                 | State::AdvanceRowGroup
                 | State::ReadRowGroup(_)
                 | State::FinishFile
@@ -467,7 +493,26 @@ impl Processor for ParquetSource {
                     };
                 }
             }
-            State::PruneFile { file, guard } => guard.push(self.prune_file(file)),
+            State::PruneFile { file, guard } => {
+                self.plan_or_finish_prune_file(file, guard);
+            }
+            State::EvalBloom {
+                file,
+                mut keeps,
+                bloom_plan,
+                fetched_slices,
+                guard,
+            } => {
+                if let Some(pruner) = &self.row_group_pruner {
+                    pruner.evaluate_bloom_fetched(
+                        file.parquet_meta.row_groups(),
+                        &bloom_plan,
+                        &fetched_slices,
+                        &mut keeps,
+                    );
+                }
+                guard.push(self.build_surviving_row_group_tasks(file, &keeps));
+            }
             State::AdvanceRowGroup => {
                 if let Some(row_group) = self.prefetcher.advance()? {
                     self.state = State::ReadRowGroup(row_group);
@@ -572,18 +617,40 @@ impl Processor for ParquetSource {
 
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
-        if let State::OpenCheckedFile {
-            part,
-            deletes,
-            runtime_pruner,
-            guard,
-        } = std::mem::replace(&mut self.state, State::Init)
-        {
-            let file = self
-                .open_file(&part, deletes.as_deref(), Some(runtime_pruner))
-                .await?;
-            self.state = State::PruneFile { file, guard };
-            return Ok(());
+        match std::mem::replace(&mut self.state, State::Init) {
+            State::OpenCheckedFile {
+                part,
+                deletes,
+                runtime_pruner,
+                guard,
+            } => {
+                let file = self
+                    .open_file(&part, deletes.as_deref(), Some(runtime_pruner))
+                    .await?;
+                self.state = State::PruneFile { file, guard };
+                return Ok(());
+            }
+            State::FetchBloom {
+                file,
+                keeps,
+                bloom_plan,
+                guard,
+            } => {
+                let (op, rel_path) = file.reader.operator(file.location.as_str())?;
+                let read_settings = ReadSettings::from_settings(&self.ctx.get_settings())?
+                    .with_enable_cache(self.source_type != ParquetSourceType::StageTable);
+                let (fetched_slices, _) =
+                    get_ranges(&bloom_plan.ranges, &read_settings, rel_path, &op).await?;
+                self.state = State::EvalBloom {
+                    file,
+                    keeps,
+                    bloom_plan,
+                    fetched_slices,
+                    guard,
+                };
+                return Ok(());
+            }
+            other => self.state = other,
         }
 
         while !self.output.is_finished() {
@@ -610,6 +677,7 @@ impl Processor for ParquetSource {
                     reader: self.row_group_reader.clone(),
                     part: part.clone(),
                     deletes: None,
+                    runtime_filter: None,
                     file_meta: ParquetFileMeta::default(),
                     inline_bytes: None,
                     row_id_file_index: None,
@@ -659,7 +727,7 @@ impl Processor for ParquetSource {
                         self.file_order_reading = true;
                     }
                     if let Some(pruner) = &self.row_group_pruner
-                        && part.file_stats.is_some()
+                        && (part.file_stats.is_some() || pruner.has_runtime_filters())
                     {
                         let runtime_pruner = pruner.runtime_stats_pruner().await?;
                         self.state = State::CheckFile {
@@ -676,7 +744,7 @@ impl Processor for ParquetSource {
                 }
                 ParquetPart::FileWithDeletes { inner, deletes } => {
                     if let Some(pruner) = &self.row_group_pruner
-                        && inner.file_stats.is_some()
+                        && (inner.file_stats.is_some() || pruner.has_runtime_filters())
                     {
                         let runtime_pruner = pruner.runtime_stats_pruner().await?;
                         self.state = State::CheckFile {
@@ -809,6 +877,33 @@ impl ParquetSource {
                 None => None,
             },
         };
+        let runtime_filter = match &self.row_group_pruner {
+            Some(pruner) if pruner.has_runtime_filters() => {
+                if let Some((_, cached)) = self
+                    .last_runtime_filter
+                    .as_ref()
+                    .filter(|(desc, _)| same_read_schema(desc, &schema_desc))
+                {
+                    cached.clone()
+                } else {
+                    let read_schema = reader.schema_resolver().map(|r| r.read_schema());
+                    let built = ParquetRuntimeFilter::try_build(
+                        &self.ctx,
+                        pruner.scan_id(),
+                        &self.table_schema,
+                        self.push_downs.as_ref(),
+                        &schema_desc,
+                        reader.arrow_schema(),
+                        read_schema.as_deref(),
+                    )?;
+                    if pruner.all_runtime_filters_ready() {
+                        self.last_runtime_filter = Some((schema_desc.clone(), built.clone()));
+                    }
+                    built
+                }
+            }
+            _ => None,
+        };
 
         let row_lineage = FileRowLineageDescriptor::try_create(
             self.lineage_request,
@@ -820,6 +915,7 @@ impl ParquetSource {
 
         Ok(OpenedFile {
             location: part.file.clone(),
+            compressed_size: part.compressed_size,
             file_meta: part.meta.clone(),
             bucket_option: part.bucket_option,
             row_id_file_index: self.has_row_id.then_some(part.row_id_file_index).flatten(),
@@ -830,14 +926,73 @@ impl ParquetSource {
             reader,
             deletes,
             runtime_pruner,
+            runtime_filter,
         })
     }
 
-    fn prune_file(&self, file: OpenedFile) -> Vec<RowGroupTask> {
+    fn plan_or_finish_prune_file(&mut self, file: OpenedFile, guard: OpenGuard) {
+        let row_groups = file.parquet_meta.row_groups();
+        let mut keeps = match &self.row_group_pruner {
+            Some(pruner) => pruner.prune(
+                &file.schema_desc,
+                row_groups,
+                file.runtime_pruner.as_deref(),
+            ),
+            None => vec![true; row_groups.len()],
+        };
+        if let Some((bucket, bucket_num)) = file.bucket_option {
+            for (idx, keep) in keeps.iter_mut().enumerate() {
+                if idx % bucket_num != bucket {
+                    *keep = false;
+                }
+            }
+        }
+
+        if keeps.iter().any(|&k| k)
+            && let Some(pruner) = &self.row_group_pruner
+            && let Some(bloom_plan) = pruner.plan_bloom_fetch(
+                &file.schema_desc,
+                row_groups,
+                &keeps,
+                (file.compressed_size > 0).then_some(file.compressed_size),
+            )
+        {
+            if let Some(inline) = &file.inline_bytes
+                && bloom_plan
+                    .ranges
+                    .iter()
+                    .all(|r| r.end <= inline.len() as u64)
+            {
+                let slices: Vec<Bytes> = bloom_plan
+                    .ranges
+                    .iter()
+                    .map(|r| inline.slice(r.start as usize..r.end as usize))
+                    .collect();
+                pruner.evaluate_bloom_fetched(row_groups, &bloom_plan, &slices, &mut keeps);
+            } else {
+                self.state = State::FetchBloom {
+                    file,
+                    keeps,
+                    bloom_plan,
+                    guard,
+                };
+                return;
+            }
+        }
+
+        guard.push(self.build_surviving_row_group_tasks(file, &keeps));
+    }
+
+    fn build_surviving_row_group_tasks(
+        &self,
+        file: OpenedFile,
+        keeps: &[bool],
+    ) -> Vec<RowGroupTask> {
         let OpenedFile {
             location,
+            compressed_size: _,
             file_meta,
-            bucket_option,
+            bucket_option: _,
             row_id_file_index,
             row_lineage,
             parquet_meta,
@@ -845,13 +1000,10 @@ impl ParquetSource {
             schema_desc,
             reader,
             mut deletes,
-            runtime_pruner,
+            runtime_pruner: _,
+            runtime_filter,
         } = file;
         let row_groups = parquet_meta.row_groups();
-        let keeps = self
-            .row_group_pruner
-            .as_ref()
-            .map(|pruner| pruner.prune(&schema_desc, row_groups, runtime_pruner.as_deref()));
 
         let mut start_row = 0;
         let mut tasks = Vec::with_capacity(row_groups.len());
@@ -861,15 +1013,22 @@ impl ParquetSource {
             let deletes = deletes
                 .as_mut()
                 .map(|deletes| deletes.split_off(rg.num_rows() as usize));
-            if bucket_option.is_some_and(|(bucket, bucket_num)| idx % bucket_num != bucket)
-                || keeps.as_ref().is_some_and(|keeps| !keeps[idx])
-            {
+            if !keeps.get(idx).copied().unwrap_or(false) {
                 continue;
             }
 
             let sort_min_max = self.topk.as_ref().as_ref().and_then(|topk| {
                 row_group_sort_min_max(&schema_desc, rg, topk, reader.schema_resolver())
             });
+            let page_locations = parquet_meta
+                .offset_index()
+                .and_then(|oi| oi.get(idx))
+                .filter(|cols| cols.len() == rg.num_columns())
+                .map(|cols| {
+                    cols.iter()
+                        .map(|meta| meta.page_locations().iter().map(Into::into).collect())
+                        .collect()
+                });
 
             tasks.push(RowGroupTask {
                 reader: reader.clone(),
@@ -882,10 +1041,11 @@ impl ParquetSource {
                     compressed_size: rg.compressed_size() as u64,
                     sort_min_max,
                     omit_filter: false,
-                    page_locations: None,
+                    page_locations,
                     selectors: None,
                 },
                 deletes,
+                runtime_filter: runtime_filter.clone(),
                 file_meta: file_meta.clone(),
                 inline_bytes: inline_bytes.clone(),
                 row_id_file_index,

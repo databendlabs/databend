@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use arrow_array::Array;
 use arrow_array::Int64Array;
@@ -76,6 +77,7 @@ use crate::DeleteType;
 use crate::ParquetFileReader;
 use crate::meta::read_metadata_async_cached;
 use crate::parquet_part::DeleteTask;
+use crate::parquet_reader::chunk_cache::ParquetChunkCache;
 use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::predicate::build_predicate;
 use crate::read_schema::ParquetReadSchema;
@@ -219,6 +221,12 @@ impl Default for DeleteCache {
 }
 
 impl DeleteCache {
+    pub(crate) fn global() -> &'static Arc<Self> {
+        static GLOBAL_DELETE_CACHE: LazyLock<Arc<DeleteCache>> =
+            LazyLock::new(|| Arc::new(DeleteCache::default()));
+        &GLOBAL_DELETE_CACHE
+    }
+
     fn with_limits(
         max_footers: usize,
         max_entries: usize,
@@ -359,11 +367,17 @@ impl RowGroupReader {
                 let data_file_path = data_file_path.as_str();
                 async move {
                     let (op, path) = reader.op_registry.get_operator_path(&delete.path)?;
+                    let scoped_key = if ParquetChunkCache::is_cacheable_operator(&op) {
+                        format!("{}:{path}", ParquetChunkCache::storage_id(&op))
+                    } else {
+                        let addr = Arc::as_ptr(&op.clone().into_inner()) as *const () as usize;
+                        format!("mem@{addr:x}:{path}")
+                    };
                     match delete.ty {
                         DeleteType::Position => {
                             let positions = load_position_deletes_cached(
                                 &reader.delete_cache,
-                                &delete.path,
+                                &scoped_key,
                                 op,
                                 path,
                                 data_file_path,
@@ -375,7 +389,7 @@ impl RowGroupReader {
                         DeleteType::Equality => {
                             let eq = load_equality_deletes_cached(
                                 &reader.delete_cache,
-                                &delete.path,
+                                &scoped_key,
                                 &reader.table_schema,
                                 &delete.equality_ids,
                                 op,
@@ -391,7 +405,7 @@ impl RowGroupReader {
                         } => {
                             let dv = load_deletion_vector_cached(
                                 &reader.delete_cache,
-                                &delete.path,
+                                &scoped_key,
                                 op,
                                 path,
                                 content_offset,

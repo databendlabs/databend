@@ -20,9 +20,12 @@ use arrow_array::RecordBatch;
 use arrow_schema::Field;
 use arrow_schema::Schema;
 use databend_common_ast::ast::quote::QuotedIdent;
+use databend_common_catalog::plan::VirtualColumnField;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::Bitmap;
 use parquet::arrow::ARROW_SCHEMA_META_KEY;
@@ -35,6 +38,7 @@ use parquet::schema::types::SchemaDescriptor;
 use crate::read_schema::ParquetReadSchema;
 use crate::transformer::FieldMatching;
 use crate::transformer::RecordBatchTransformer;
+use crate::variant_shredding::VariantVirtualExtractor;
 
 pub type DataBlockIterator = Box<dyn Iterator<Item = Result<DataBlock>> + Send>;
 
@@ -43,14 +47,28 @@ pub type DataBlockIterator = Box<dyn Iterator<Item = Result<DataBlock>> + Send>;
 /// present says nothing about whether the projection contains nested fields.
 #[derive(Clone, Debug)]
 pub struct BatchReadPlan {
-    data_schema: DataSchema,
-    transformer: RecordBatchTransformer,
+    base_data_schema: DataSchema,
+    transformer: Option<RecordBatchTransformer>,
+    virtual_extractors: Vec<VariantVirtualExtractor>,
+    func_ctx: FunctionContext,
 }
 
 impl BatchReadPlan {
     pub fn convert(&self, batch: &RecordBatch) -> Result<DataBlock> {
-        let batch = self.transformer.transform_record_batch(batch)?;
-        DataBlock::from_foreign_record_batch(&self.data_schema, &batch)
+        let mut block = match &self.transformer {
+            Some(transformer) => {
+                let transformed = transformer.transform_record_batch(batch)?;
+                DataBlock::from_foreign_record_batch(&self.base_data_schema, &transformed)?
+            }
+            None => DataBlock::new(
+                Vec::with_capacity(self.virtual_extractors.len()),
+                batch.num_rows(),
+            ),
+        };
+        for extractor in &self.virtual_extractors {
+            block.add_entry(extractor.extract(batch, self.func_ctx.clone())?);
+        }
+        Ok(block)
     }
 }
 
@@ -77,11 +95,34 @@ pub fn compute_output_read_plan(
     read_schema: Option<&ParquetReadSchema>,
     arrow_schema: Option<&Schema>,
 ) -> Result<Option<BatchReadPlan>> {
+    compute_output_read_plan_with_virtual_columns(
+        schema_desc,
+        projection,
+        expected_schema,
+        &[],
+        FunctionContext::default(),
+        inner_projection,
+        read_schema,
+        arrow_schema,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_output_read_plan_with_virtual_columns(
+    schema_desc: &SchemaDescriptor,
+    projection: &ProjectionMask,
+    expected_base_schema: &TableSchema,
+    virtual_fields: &[VirtualColumnField],
+    func_ctx: FunctionContext,
+    inner_projection: bool,
+    read_schema: Option<&ParquetReadSchema>,
+    arrow_schema: Option<&Schema>,
+) -> Result<Option<BatchReadPlan>> {
     // Ordinary top-level reads already convert directly to the runtime types.
     // Preserve that fast path, including Arrow representations such as binary
-    // views and fixed-size lists. Only nested extraction or explicit identities
-    // need a compiled alignment plan.
-    if read_schema.is_none() && !inner_projection {
+    // views and fixed-size lists. Only nested extraction, explicit identities,
+    // or storage-level virtual column pushdowns need a compiled alignment plan.
+    if read_schema.is_none() && !inner_projection && virtual_fields.is_empty() {
         return Ok(None);
     }
     // Use the same Arrow hints as the decoder, while keeping the file's
@@ -97,29 +138,49 @@ pub fn compute_output_read_plan(
         projection.clone(),
         metadata.as_ref(),
     )?);
-    // Use TableSchema, not DataSchema: named tuple children must survive.
-    let fields = expected_schema
-        .fields()
-        .iter()
-        .map(|field| match read_schema {
-            Some(schema) => schema.field_for_read(field),
-            None => Ok(Field::from(field)),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let target = Arc::new(Schema::new(fields));
-    let matching = if read_schema.is_some() {
-        FieldMatching::FieldId
+
+    let mut virtual_extractors = Vec::with_capacity(virtual_fields.len());
+    if !virtual_fields.is_empty() {
+        let rs = read_schema.ok_or_else(|| {
+            ErrorCode::Internal("Parquet virtual-column pushdown requires ParquetReadSchema")
+        })?;
+        for vc in virtual_fields {
+            virtual_extractors.push(VariantVirtualExtractor::compile(vc, source.as_ref(), rs)?);
+        }
+    }
+
+    let transformer = if expected_base_schema.fields().is_empty() && !virtual_extractors.is_empty()
+    {
+        None
     } else {
-        FieldMatching::Path
-    };
-    Ok(Some(BatchReadPlan {
-        data_schema: DataSchema::from(expected_schema),
-        transformer: RecordBatchTransformer::try_create_with_defaults(
+        // Use TableSchema, not DataSchema: named tuple children must survive.
+        let fields = expected_base_schema
+            .fields()
+            .iter()
+            .map(|field| match read_schema {
+                Some(schema) => schema.field_for_read(field),
+                None => Ok(Field::from(field)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let target = Arc::new(Schema::new(fields));
+        let matching = if read_schema.is_some() {
+            FieldMatching::FieldId
+        } else {
+            FieldMatching::Path
+        };
+        Some(RecordBatchTransformer::try_create_with_defaults(
             source,
             target,
             matching,
             read_schema.map(ParquetReadSchema::default_values),
-        )?,
+        )?)
+    };
+
+    Ok(Some(BatchReadPlan {
+        base_data_schema: DataSchema::from(expected_base_schema),
+        transformer,
+        virtual_extractors,
+        func_ctx,
     }))
 }
 

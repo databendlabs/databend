@@ -1291,7 +1291,7 @@ impl QueryContext {
         &self,
         max_io_requests: usize,
         max_threads: usize,
-    ) -> databend_common_storages_fuse::operations::RowFetchSemaphores {
+    ) -> databend_common_catalog::row_fetch::RowFetchSemaphores {
         self.shared
             .get_row_fetch_semaphores(max_io_requests, max_threads)
     }

@@ -16,6 +16,7 @@
 //! (range filters and join runtime filters) and `O(1)` partition-spec lookup.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
@@ -32,6 +33,7 @@ use iceberg::spec::PartitionSpec;
 use iceberg::spec::Schema;
 use iceberg::spec::Transform;
 use iceberg::spec::Type;
+use iceberg::transform::create_transform_function;
 
 use crate::meta::statistics::parse_datum_bound;
 use crate::meta::statistics::parse_primitive_literal_bound;
@@ -78,8 +80,16 @@ impl IcebergDataFileMeta {
 
 /// Top-level prunable primitive columns keyed by Iceberg field ID and expected logical `DataType`.
 /// Floats are excluded because SQL orders `NaN` above all numbers while Iceberg/Parquet bounds omit `NaN`.
+#[cfg(test)]
 pub(crate) fn collect_prunable_field_types(table_schema: &TableSchema) -> HashMap<i32, DataType> {
-    let mut tuple_leaf_ids = std::collections::HashSet::new();
+    collect_prunable_field_types_excluding(table_schema, &HashSet::new())
+}
+
+pub(crate) fn collect_prunable_field_types_excluding(
+    table_schema: &TableSchema,
+    excluded_field_ids: &HashSet<i32>,
+) -> HashMap<i32, DataType> {
+    let mut tuple_leaf_ids = HashSet::new();
     for field in table_schema.fields() {
         if matches!(
             field.data_type().remove_nullable(),
@@ -96,7 +106,8 @@ pub(crate) fn collect_prunable_field_types(table_schema: &TableSchema) -> HashMa
 
     let mut out = HashMap::new();
     for field in table_schema.fields() {
-        if tuple_leaf_ids.contains(&field.column_id) {
+        let field_id = field.column_id as i32;
+        if tuple_leaf_ids.contains(&field.column_id) || excluded_field_ids.contains(&field_id) {
             continue;
         }
         let non_null_ty = field.data_type().remove_nullable();
@@ -277,9 +288,17 @@ pub(crate) fn extract_data_file_meta(
             if matches!(part_field.transform, Transform::Void) {
                 continue;
             }
-            if matches!(part_field.transform, Transform::Bucket(_))
-                || (record_count > 0 && !columns.iter().any(|c| c.field_id == part_field.source_id))
-            {
+            let has_supported_transform = create_transform_function(&part_field.transform).is_ok();
+            let source_is_supported = snapshot_schema
+                .field_by_id(part_field.source_id)
+                .is_some_and(|f| {
+                    f.initial_default.is_none()
+                        && matches!(
+                            f.field_type.as_ref(),
+                            Type::Primitive(p) if !matches!(p, iceberg::spec::PrimitiveType::Variant)
+                        )
+                });
+            if !has_supported_transform || !source_is_supported {
                 filter_direct_plan_safe = false;
                 break;
             }
@@ -411,6 +430,8 @@ mod tests {
         assert_eq!(meta_ok.columns[0].min, Scalar::Date(19_500));
         assert_eq!(meta_ok.columns[0].max, Scalar::Date(19_500));
 
+        // An all-NULL identity partition without min/max bounds remains filter-direct-safe because
+        // `IcebergPartitionPruner` evaluates `entry.partition` (`None`) directly in memory.
         let df_null_part = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path("s3://bucket/wh/dt=__HIVE_DEFAULT_PARTITION__/f2.parquet".to_string())
@@ -421,8 +442,9 @@ mod tests {
             .partition(Struct::from_iter([None]))
             .build()
             .unwrap();
-        let (_, safe_null) =
+        let (meta_null, safe_null) =
             extract_data_file_meta(&df_null_part, 1, Some(&id_spec), &ice_schema, &prunable);
-        assert!(!safe_null);
+        assert!(safe_null);
+        assert!(meta_null.columns.is_empty());
     }
 }

@@ -32,4 +32,7 @@ pub use reader::encode_deletion_vector_v1_blob;
 pub use row_group::InMemoryRowGroup;
 pub use row_group::RowGroupCore;
 pub use row_group::cached_range_full_read;
+pub use utils::BatchReadPlan;
 pub use utils::DataBlockIterator;
+pub use utils::compute_output_read_plan;
+pub use utils::transform_record_batch;

@@ -60,9 +60,17 @@ impl Binder {
         let mut loaded_table: Option<Arc<dyn Table>> = None;
         let actions = if stmt.actions.is_empty() {
             let tbl = self.ctx.get_table(&catalog, &database, &table).await?;
+            let is_iceberg = tbl.engine().eq_ignore_ascii_case("ICEBERG");
             let is_clustered = tbl.cluster_key_meta().is_some();
             loaded_table = Some(tbl);
-            default_actions(is_clustered)
+            if is_iceberg {
+                vec![OptimizeTableAction::Compact {
+                    target: CompactTarget::Block,
+                    limit: None,
+                }]
+            } else {
+                default_actions(is_clustered)
+            }
         } else {
             order_actions(&stmt.actions)?
         };

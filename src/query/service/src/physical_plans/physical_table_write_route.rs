@@ -44,6 +44,8 @@ pub struct TableWriteRoute {
     pub input: PhysicalPlan,
     pub table_info: TableInfo,
     pub route_column_offset: usize,
+    #[serde(default)]
+    pub for_compaction: bool,
 }
 
 impl TableWriteRoute {
@@ -54,6 +56,18 @@ impl TableWriteRoute {
             input,
             table_info,
             route_column_offset,
+            for_compaction: false,
+        })
+    }
+
+    pub fn try_create_for_compaction(input: PhysicalPlan, table_info: TableInfo) -> Result<Self> {
+        let route_column_offset = input.output_schema()?.num_fields();
+        Ok(Self {
+            meta: PhysicalPlanMeta::new("TableWriteRoute"),
+            input,
+            table_info,
+            route_column_offset,
+            for_compaction: true,
         })
     }
 }
@@ -99,6 +113,7 @@ impl IPhysicalPlan for TableWriteRoute {
             input,
             table_info: self.table_info.clone(),
             route_column_offset: self.route_column_offset,
+            for_compaction: self.for_compaction,
         })
     }
 
@@ -119,9 +134,14 @@ impl IPhysicalPlan for TableWriteRoute {
         } else if engine.eq_ignore_ascii_case(ICEBERG_ENGINE) {
             let iceberg_table = IcebergTable::try_from_table(table.as_ref())?;
             let inner = iceberg_table.iceberg_table().clone();
-            builder
-                .main_pipeline
-                .try_add_transformer(move || TransformIcebergWriteRoute::try_create(&inner))?;
+            let for_compaction = self.for_compaction;
+            builder.main_pipeline.try_add_transformer(move || {
+                if for_compaction {
+                    TransformIcebergWriteRoute::try_create_for_compaction(&inner)
+                } else {
+                    TransformIcebergWriteRoute::try_create(&inner)
+                }
+            })?;
         } else {
             return Err(ErrorCode::UnsupportedEngineParams(format!(
                 "TableWriteRoute is not supported for engine {engine}"

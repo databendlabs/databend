@@ -17,4 +17,5 @@ pub(crate) mod file_stats;
 pub(crate) mod pipeline;
 pub(crate) mod plan;
 pub(crate) mod predicate;
+pub(crate) mod row_fetch;
 pub(crate) mod schema_resolver;

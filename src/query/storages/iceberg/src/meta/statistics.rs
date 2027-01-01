@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use databend_common_base::base::OrderedFloat;
 use databend_common_base::runtime::GlobalQueryRuntime;
@@ -40,20 +41,22 @@ use iceberg::spec::Datum;
 use iceberg::spec::ManifestContentType;
 use iceberg::spec::PrimitiveLiteral;
 use iceberg::spec::PrimitiveType;
-use iceberg::spec::Struct;
 use log::warn;
 use uuid::Uuid;
 
 use super::manifest_index::SnapshotManifestEntry;
 use super::manifest_index::SnapshotManifestIndex;
+use super::manifest_io::load_manifest_cached;
+use super::manifest_io::load_manifest_list_with_io;
 use super::ndv::derive_column_ndv;
 use super::ndv::extract_puffin_ndvs;
 use super::schema::get_table_schema;
 use super::v3::resolve_manifest_entries_lineage;
+use crate::io::IcebergFileIO;
 use crate::read::delete_index::SnapshotDeleteIndex;
 use crate::read::file_stats::MAX_INDEXED_BYTES_PER_SNAPSHOT;
 use crate::read::file_stats::MAX_INDEXED_FILES_PER_SNAPSHOT;
-use crate::read::file_stats::collect_prunable_field_types;
+use crate::read::file_stats::collect_prunable_field_types_excluding;
 use crate::read::file_stats::extract_data_file_meta;
 
 #[derive(Debug, Clone, Default)]
@@ -190,17 +193,28 @@ impl IcebergStatistics {
 
             let mut statistics = IcebergStatistics::default();
             let table_schema = get_table_schema(&table)?;
-            let prunable_fields = collect_prunable_field_types(&table_schema);
-            let mut staged_entries: Option<Vec<(SnapshotManifestEntry, Struct)>> = Some(Vec::new());
+            let mut initial_default_ids = std::collections::HashSet::new();
+            for schema in table.metadata().schemas_iter() {
+                for f in schema.as_struct().fields() {
+                    if f.initial_default.is_some() {
+                        initial_default_ids.insert(f.id);
+                    }
+                }
+            }
+            let prunable_fields =
+                collect_prunable_field_types_excluding(&table_schema, &initial_default_ids);
+            let mut staged_entries: Option<Vec<SnapshotManifestEntry>> = Some(Vec::new());
             let mut delete_index = SnapshotDeleteIndex::default();
             let mut file_index_bytes: usize = 0;
             let mut all_parquet_files = true;
             let mut all_files_filter_direct_safe = true;
 
-            let manifest_list = snapshot
-                .load_manifest_list(table.file_io(), table.metadata())
-                .await
-                .map_err(|err| ErrorCode::Internal(format!("load manifest list error: {err:?}")))?;
+            let ice_file_io = Arc::new(IcebergFileIO::new(
+                table.file_io().clone(),
+                table.metadata().location(),
+            ));
+            let manifest_list =
+                load_manifest_list_with_io(&table, &snapshot, ice_file_io.as_ref()).await?;
 
             let snapshot_schema = snapshot.schema(table.metadata()).map_err(|err| {
                 ErrorCode::TableSchemaMismatch(format!("Iceberg snapshot schema: {err}"))
@@ -213,12 +227,12 @@ impl IcebergStatistics {
 
             let mut manifest_stream = stream::iter(manifest_entries)
                 .map(|manifest_file| {
+                    let ice_file_io = ice_file_io.clone();
                     let file_io = file_io.clone();
                     async move {
                         let manifest =
-                            manifest_file.load_manifest(&file_io).await.map_err(|err| {
-                                ErrorCode::Internal(format!("load manifest file error: {err:?}"))
-                            })?;
+                            load_manifest_cached(ice_file_io.as_ref(), &file_io, &manifest_file)
+                                .await?;
                         Ok::<_, ErrorCode>((manifest_file, manifest))
                     }
                 })
@@ -272,6 +286,7 @@ impl IcebergStatistics {
                             let manifest_entry = SnapshotManifestEntry {
                                 path: entry.file_path().to_string(),
                                 file_size_in_bytes: data_file.file_size_in_bytes(),
+                                partition: data_file.partition().clone(),
                                 meta,
                                 deletes: Vec::new(),
                                 first_row_id,
@@ -282,7 +297,7 @@ impl IcebergStatistics {
                                 <= MAX_INDEXED_BYTES_PER_SNAPSHOT
                             {
                                 file_index_bytes += added_bytes;
-                                entries.push((manifest_entry, data_file.partition().clone()));
+                                entries.push(manifest_entry);
                             } else {
                                 staged_entries = None;
                             }
@@ -349,15 +364,6 @@ impl IcebergStatistics {
                 }
             }
 
-            let mut initial_default_ids = std::collections::HashSet::new();
-            for schema in table.metadata().schemas_iter() {
-                for f in schema.as_struct().fields() {
-                    if f.initial_default.is_some() {
-                        initial_default_ids.insert(f.id);
-                    }
-                }
-            }
-
             let mut computed_statistics = HashMap::new();
             for field in table_schema.fields() {
                 // Iceberg manifests only record column statistics for primitive fields, and
@@ -406,15 +412,14 @@ impl IcebergStatistics {
                 }
             }
 
-            let index_entries = staged_entries.and_then(|staged| {
-                let mut out = Vec::with_capacity(staged.len());
-                for (mut entry, partition) in staged {
-                    if !delete_index.is_empty() {
+            let index_entries = staged_entries.and_then(|mut staged| {
+                if !delete_index.is_empty() {
+                    for entry in &mut staged {
                         let base_bytes = entry.approx_mem_bytes();
                         entry.deletes = delete_index.resolve_for_data_file(
                             &entry.path,
                             entry.meta.partition_spec_id,
-                            &partition,
+                            &entry.partition,
                             entry.data_sequence_number.unwrap_or(0),
                         );
                         let delta_bytes = entry.approx_mem_bytes().saturating_sub(base_bytes);
@@ -423,9 +428,8 @@ impl IcebergStatistics {
                             return None;
                         }
                     }
-                    out.push(entry);
                 }
-                Some(out)
+                Some(staged)
             });
 
             let can_direct_plan_unfiltered = all_parquet_files;

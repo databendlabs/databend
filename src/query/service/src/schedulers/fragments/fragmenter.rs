@@ -33,6 +33,7 @@ use crate::physical_plans::ExchangeSink;
 use crate::physical_plans::ExchangeSource;
 use crate::physical_plans::FusePrune;
 use crate::physical_plans::IPhysicalPlan;
+use crate::physical_plans::IcebergCompactSource;
 use crate::physical_plans::MaterializedCTE;
 use crate::physical_plans::MutationSource;
 use crate::physical_plans::PhysicalPlan;
@@ -410,7 +411,10 @@ impl PhysicalPlanVisitor for FragmentTypeVisitor {
             self.fragment_type = FragmentType::Source;
         }
 
-        if CompactSource::check_physical_plan(v) || RefreshSource::check_physical_plan(v) {
+        if CompactSource::check_physical_plan(v)
+            || RefreshSource::check_physical_plan(v)
+            || IcebergCompactSource::check_physical_plan(v)
+        {
             self.fragment_type = FragmentType::Compact;
         }
 

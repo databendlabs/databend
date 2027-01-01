@@ -43,13 +43,16 @@ use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_storages_parquet::DeleteTask;
-use databend_common_storages_parquet::assign_row_id_file_indices;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+use iceberg::spec::Literal;
+use iceberg::spec::PrimitiveLiteral;
+use iceberg::spec::Struct;
 use iceberg::spec::TableMetadata;
 
+use super::partition_pruner::IcebergPartitionPruner;
 use crate::read::file_stats::IcebergDataFileMeta;
 use crate::read::plan::append_parquet_file_parts;
 use crate::read::plan::spec_identity_source_ids;
@@ -58,10 +61,26 @@ use crate::read::plan::spec_identity_source_ids;
 pub(crate) struct SnapshotManifestEntry {
     pub path: String,
     pub file_size_in_bytes: u64,
+    pub partition: Struct,
     pub meta: IcebergDataFileMeta,
     pub deletes: Vec<DeleteTask>,
     pub first_row_id: Option<i64>,
     pub data_sequence_number: Option<i64>,
+}
+
+fn approx_partition_struct_bytes(partition: &Struct) -> usize {
+    partition
+        .fields()
+        .iter()
+        .map(|slot| {
+            let extra = match slot {
+                Some(Literal::Primitive(PrimitiveLiteral::String(s))) => s.capacity(),
+                Some(Literal::Primitive(PrimitiveLiteral::Binary(b))) => b.capacity(),
+                _ => 0,
+            };
+            std::mem::size_of::<Option<Literal>>() + extra
+        })
+        .sum()
 }
 
 impl SnapshotManifestEntry {
@@ -76,6 +95,7 @@ impl SnapshotManifestEntry {
             })
             .sum();
         self.meta.approx_mem_bytes(self.path.len())
+            + approx_partition_struct_bytes(&self.partition)
             + std::mem::size_of::<u64>()
             + std::mem::size_of::<Option<i64>>() * 2
             + deletes_bytes
@@ -111,6 +131,17 @@ impl SnapshotManifestIndex {
         }
     }
 
+    pub fn entries(&self) -> &[SnapshotManifestEntry] {
+        &self.entries
+    }
+
+    pub fn file_id_by_path(&self, path: &str) -> Option<u32> {
+        self.entries
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .ok()
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+
     pub fn get_meta(&self, path: &str) -> Option<&IcebergDataFileMeta> {
         self.entries
             .binary_search_by(|entry| entry.path.as_str().cmp(path))
@@ -126,9 +157,11 @@ impl SnapshotManifestIndex {
         push_downs: Option<&PushDownInfo>,
         rowgroup_hint_bytes: u64,
     ) -> Result<(PartStatistics, Partitions)> {
-        let range_pruner = if let Some(filter) =
-            push_downs.and_then(|p| p.effective_filters(&BUILTIN_FUNCTIONS))
-        {
+        let effective_filter = push_downs.and_then(|p| p.effective_filters(&BUILTIN_FUNCTIONS));
+        let partition_pruner = effective_filter.as_ref().and_then(|filter| {
+            IcebergPartitionPruner::try_create(metadata, table_schema, &filter.filter)
+        });
+        let range_pruner = if let Some(filter) = effective_filter {
             // Strip column `default_expr` (`write-default`) while preserving exact 1-based Iceberg
             // `column_id`s verbatim (never pass `next_column_id = 0` to `new_from_column_ids`,
             // which reassigns 0-based column IDs).
@@ -183,7 +216,12 @@ impl SnapshotManifestIndex {
         let mut read_bytes = 0usize;
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(self.entries.len());
 
-        for entry in &self.entries {
+        for (entry_idx, entry) in self.entries.iter().enumerate() {
+            if let Some(part_pruner) = &partition_pruner
+                && !part_pruner.should_keep(entry.meta.partition_spec_id, &entry.partition)
+            {
+                continue;
+            }
             if let Some(pruner) = &range_pruner {
                 if entry.meta.record_count == 0 {
                     continue;
@@ -197,6 +235,11 @@ impl SnapshotManifestIndex {
                 }
             }
 
+            let file_id = u32::try_from(entry_idx).map_err(|_| {
+                databend_common_exception::ErrorCode::Internal(
+                    "Iceberg snapshot exceeds u32 row_id file index limit",
+                )
+            })?;
             read_rows += entry.meta.record_count as usize;
             read_bytes += entry.file_size_in_bytes as usize;
             let non_null_fill_ids = spec_ids_map
@@ -210,13 +253,13 @@ impl SnapshotManifestIndex {
                 non_null_fill_ids,
                 entry.meta.to_parquet_file_stats(),
                 entry.deletes.clone(),
+                Some(file_id),
                 entry.first_row_id,
                 entry.data_sequence_number,
                 &mut parts,
             );
         }
 
-        assign_row_id_file_indices(&mut parts)?;
         let partitions_total = parts.len();
         Ok((
             PartStatistics::new_exact(read_rows, read_bytes, parts.len(), partitions_total),
@@ -326,6 +369,7 @@ mod tests {
             SnapshotManifestEntry {
                 path: "s3://bucket/wh/db/t/data/f2.parquet".to_string(),
                 file_size_in_bytes: 1024,
+                partition: Struct::empty(),
                 meta: IcebergDataFileMeta {
                     partition_spec_id: 0,
                     record_count: 100,
@@ -343,6 +387,7 @@ mod tests {
             SnapshotManifestEntry {
                 path: "s3://bucket/wh/db/t/data/f1.parquet".to_string(),
                 file_size_in_bytes: 1024,
+                partition: Struct::empty(),
                 meta: IcebergDataFileMeta {
                     partition_spec_id: 0,
                     record_count: 100,
@@ -361,6 +406,7 @@ mod tests {
             SnapshotManifestEntry {
                 path: "s3://bucket/wh/db/t/data/f3_unbounded.parquet".to_string(),
                 file_size_in_bytes: 1024,
+                partition: Struct::empty(),
                 meta: IcebergDataFileMeta {
                     partition_spec_id: 0,
                     record_count: 50,

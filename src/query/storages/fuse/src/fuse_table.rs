@@ -36,6 +36,7 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::table::Bound;
@@ -1452,6 +1453,28 @@ impl Table for FuseTable {
         // The `_row_id` of a CHANGES scan does not address blocks of the table snapshot, see
         // `FusePruner::stream_pruning`, so its rows can not be fetched back by row id.
         !self.table_info.is_shared() && self.changes_desc.is_none()
+    }
+
+    fn create_row_fetcher(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        row_id_col_offset: usize,
+        source: &DataSourcePlan,
+        projection: Projection,
+        need_wrap_nullable: bool,
+        cache_policy: CachePolicy,
+        semaphores: databend_common_catalog::row_fetch::RowFetchSemaphores,
+    ) -> Result<databend_common_catalog::row_fetch::RowFetcher> {
+        crate::operations::read::create_fuse_row_fetcher(
+            self,
+            ctx,
+            row_id_col_offset,
+            source,
+            projection,
+            need_wrap_nullable,
+            cache_policy,
+            semaphores,
+        )
     }
 
     fn support_column_projection(&self) -> bool {

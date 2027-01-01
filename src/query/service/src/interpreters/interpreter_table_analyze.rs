@@ -17,9 +17,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::table::TableExt;
+use databend_common_catalog::table_context::TableContextCluster;
 use databend_common_catalog::table_context::TableContextSettings;
+use databend_common_catalog::table_context::TableContextTableManagement;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ScalarRef;
+use databend_common_expression::types::NumberScalar;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_settings::Settings;
 use databend_common_sql::BindContext;
@@ -32,13 +36,17 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::AnalyzeHistogramInfo;
 use databend_common_storages_fuse::operations::AnalyzeOptions;
 use databend_common_storages_fuse::operations::HistogramInfoSink;
+use databend_common_storages_iceberg::IcebergTable;
 use databend_storages_common_index::Index;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::table::OPT_KEY_ANALYZE_HISTOGRAM_ALGORITHM;
 use databend_storages_common_table_meta::table::OPT_KEY_ANALYZE_HISTOGRAM_KLL_RELATIVE_ERROR;
+use futures::TryStreamExt;
 use log::info;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::InterpreterFactory;
+use crate::interpreters::QueryFinishHooks;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::pipelines::PipelineBuildResult;
@@ -148,6 +156,103 @@ impl AnalyzeTableInterpreter {
         };
         Ok((select_plan, bind_context))
     }
+
+    async fn execute_iceberg_analyze(&self, iceberg_table: &IcebergTable) -> Result<()> {
+        const ANALYZE_COLUMNS_PER_BATCH: usize = 64;
+
+        if self.plan.no_scan {
+            if self.plan.histogram_requested {
+                return Err(ErrorCode::BadArguments(
+                    "ANALYZE TABLE NOSCAN cannot be used with histogram collection because histogram collection must scan table data",
+                ));
+            }
+            return Ok(());
+        }
+
+        let Some(snapshot_id) = iceberg_table
+            .iceberg_table()
+            .metadata()
+            .current_snapshot_id()
+        else {
+            return Ok(());
+        };
+        let columns = iceberg_table.analyzable_columns()?;
+        if columns.is_empty() {
+            return Ok(());
+        }
+
+        let quote = self
+            .ctx
+            .get_settings()
+            .get_sql_dialect()?
+            .default_ident_quote();
+        let quote_ident = |ident: &str| -> String {
+            let escaped = ident.replace(quote, &format!("{quote}{quote}"));
+            format!("{quote}{escaped}{quote}")
+        };
+        let fq_table = format!(
+            "{}.{}.{}",
+            quote_ident(&self.plan.catalog),
+            quote_ident(&self.plan.database),
+            quote_ident(&self.plan.table),
+        );
+
+        let mut column_ndvs = Vec::with_capacity(columns.len());
+        for chunk in columns.chunks(ANALYZE_COLUMNS_PER_BATCH) {
+            let exprs: Vec<String> = chunk
+                .iter()
+                .map(|c| format!("APPROX_COUNT_DISTINCT({})", quote_ident(&c.column_name)))
+                .collect();
+            let sql = format!("SELECT {} FROM {fq_table}", exprs.join(", "));
+            let child_ctx = QueryContext::create_from(self.ctx.as_ref());
+            if !child_ctx.get_cluster().is_empty() {
+                child_ctx.next_exchange_generation();
+            }
+            let mut planner = Planner::new(child_ctx.clone());
+            let extras = planner.parse_sql(&sql)?;
+            let query_plan = planner.plan_stmt(&extras.statement, false).await?;
+            let interpreter = InterpreterFactory::get(child_ctx.clone(), &query_plan).await?;
+            let stream = interpreter
+                .execute_with_hooks(child_ctx, QueryFinishHooks::nested_with_hooks())
+                .await?;
+            let blocks = stream.try_collect::<Vec<_>>().await?;
+
+            for (col_idx, spec) in chunk.iter().enumerate() {
+                let mut ndv = 0u64;
+                for block in &blocks {
+                    if block.is_empty() || col_idx >= block.num_columns() {
+                        continue;
+                    }
+                    let col = block.columns()[col_idx].to_column();
+                    if let Some(scalar) = col.index(0) {
+                        ndv = match scalar {
+                            ScalarRef::Number(NumberScalar::UInt64(v)) => v,
+                            ScalarRef::Number(NumberScalar::Int64(v)) => {
+                                u64::try_from(v).unwrap_or(0)
+                            }
+                            ScalarRef::Number(NumberScalar::UInt32(v)) => u64::from(v),
+                            ScalarRef::Number(NumberScalar::Int32(v)) => {
+                                u64::try_from(v).unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                        break;
+                    }
+                }
+                column_ndvs.push((spec.field_id, ndv));
+            }
+        }
+
+        iceberg_table
+            .commit_analyzed_column_ndvs(snapshot_id, column_ndvs)
+            .await?;
+        let _ = self.ctx.evict_table_from_cache(
+            &self.plan.catalog,
+            &self.plan.database,
+            &self.plan.table,
+        );
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -175,6 +280,11 @@ impl Interpreter for AnalyzeTableInterpreter {
 
             // check mutability
             table.check_mutable()?;
+
+            if let Ok(iceberg_table) = IcebergTable::try_from_table(table.as_ref()) {
+                self.execute_iceberg_analyze(iceberg_table).await?;
+                return Ok(PipelineBuildResult::create());
+            }
 
             // Only fuse table can apply analyze
             let table = match FuseTable::try_from_table(table.as_ref()) {

@@ -50,12 +50,14 @@ use databend_common_sql::plans::Mutation;
 use databend_common_sql::plans::SourceLazyTable;
 use databend_storages_common_table_meta::meta::NUM_BLOCK_ID_BITS;
 
+use super::guard;
 use super::guard::build_matched_pre_filter;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::CommitType;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::Filter;
 use crate::physical_plans::MutationBuildInfo;
+use crate::physical_plans::MutationSplit;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::RowFetch;
 use crate::physical_plans::RowFetchBranch;
@@ -256,6 +258,123 @@ impl PhysicalPlanBuilder {
             unmatched_needed_cols,
             payload_columns,
         })
+    }
+
+    /// Prunes target lazy columns against `matched_evaluators` and appends `MutationSplit` plus
+    /// source and target `RowFetch` stages (shared across FUSE CoW `Mutation` and `IcebergMutation`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_split_and_mutation_row_fetches(
+        &self,
+        mut plan: PhysicalPlan,
+        mutation: &Mutation,
+        target_schema_with_stream: &databend_common_expression::TableSchema,
+        input_schema: DataSchemaRef,
+        row_id_offset: usize,
+        post_split_matched_guard: Option<RemoteExpr>,
+        single_matched_pre_filtered: bool,
+        direct_update_without_predicate: bool,
+        matched_needed_cols: &ColumnSet,
+        unmatched_needed_cols: &ColumnSet,
+        active_source_lazy_tables: &[SourceLazyTable],
+    ) -> Result<(PhysicalPlan, DataSchemaRef, DataSchemaRef)> {
+        let raw_lazy_columns = self
+            .metadata
+            .read()
+            .get_table_lazy_columns(&mutation.target_table_index)
+            .filter(|cols| !cols.is_empty());
+        let computed_fields = guard::computed_field_indices(target_schema_with_stream);
+        let lazy_columns = guard::prune_lazy_columns(
+            raw_lazy_columns,
+            &mutation.matched_evaluators,
+            &mutation.target_field_symbols,
+            &computed_fields,
+            input_schema.as_ref(),
+            post_split_matched_guard.is_some()
+                || (matches!(mutation.strategy, MutationStrategy::MatchedOnly)
+                    && single_matched_pre_filtered
+                    && mutation.matched_evaluators[0].condition.is_some()),
+            direct_update_without_predicate,
+        );
+
+        if matches!(mutation.strategy, MutationStrategy::MixedMatched) {
+            plan = PhysicalPlan::new(MutationSplit {
+                input: plan,
+                split_index: row_id_offset,
+                // Skip pre-split target block_id exchange when source RowFetch runs first
+                // (source and target RowFetch will each perform their own branched exchange).
+                has_row_fetch: lazy_columns.is_some() && active_source_lazy_tables.is_empty(),
+                matched_guard: post_split_matched_guard,
+                meta: PhysicalPlanMeta::new("MutationSplit"),
+            });
+        }
+
+        let mut matched_schema = input_schema.clone();
+        let mut unmatched_schema = input_schema;
+        match mutation.strategy {
+            MutationStrategy::NotMatchedOnly => {
+                (plan, unmatched_schema) = build_source_row_fetch_all(
+                    plan,
+                    &mutation.metadata,
+                    unmatched_schema,
+                    active_source_lazy_tables,
+                    unmatched_needed_cols,
+                )?;
+            }
+            MutationStrategy::MatchedOnly => {
+                if let Some(target_lazy) = lazy_columns {
+                    (plan, matched_schema) = build_mutation_row_fetch(
+                        plan,
+                        mutation.metadata.clone(),
+                        matched_schema,
+                        target_lazy,
+                        mutation.target_table_index,
+                        row_id_offset,
+                        false,
+                        RowFetchBranch::All,
+                        true,
+                        None,
+                    )?;
+                }
+                (plan, matched_schema) = build_source_row_fetch_all(
+                    plan,
+                    &mutation.metadata,
+                    matched_schema,
+                    active_source_lazy_tables,
+                    matched_needed_cols,
+                )?;
+            }
+            MutationStrategy::MixedMatched => {
+                let had_source_row_fetch;
+                (plan, matched_schema, unmatched_schema, had_source_row_fetch) =
+                    build_source_row_fetch_split(
+                        plan,
+                        &mutation.metadata,
+                        matched_schema,
+                        unmatched_schema,
+                        row_id_offset,
+                        active_source_lazy_tables,
+                        matched_needed_cols,
+                        unmatched_needed_cols,
+                    )?;
+                if let Some(target_lazy) = lazy_columns {
+                    (plan, matched_schema) = build_mutation_row_fetch(
+                        plan,
+                        mutation.metadata.clone(),
+                        matched_schema,
+                        target_lazy,
+                        mutation.target_table_index,
+                        row_id_offset,
+                        true,
+                        RowFetchBranch::MatchedOnly,
+                        had_source_row_fetch,
+                        had_source_row_fetch.then_some(row_id_offset),
+                    )?;
+                }
+            }
+            MutationStrategy::Direct => {}
+        }
+
+        Ok((plan, matched_schema, unmatched_schema))
     }
 }
 

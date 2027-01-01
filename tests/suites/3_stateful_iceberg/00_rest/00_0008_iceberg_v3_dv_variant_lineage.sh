@@ -37,8 +37,8 @@ error_of() {
 }
 
 cleanup() {
-	printf 'CREATE CATALOG IF NOT EXISTS iceberg_glue_v3 TYPE = ICEBERG CONNECTION = (TYPE = '\''glue'\'' ADDRESS = '\''%s'\'' warehouse = '\''%s'\'' %s %s);\nDROP TABLE IF EXISTS default.default.fuse_v3_merge_src_0008;\nUSE CATALOG iceberg_glue_v3;\nDROP TABLE IF EXISTS %s.t_v3_events;\nDROP TABLE IF EXISTS %s.t_v3_auto;\nDROP TABLE IF EXISTS %s.t_bad_v2;\nDROP TABLE IF EXISTS %s.t_upgrade;\nDROP DATABASE IF EXISTS %s;\nDROP CATALOG IF EXISTS iceberg_glue_v3;\n' \
-		"$glue_addr" "$glue_warehouse" "$glue_aws_opts" "$s3_extra" "$db" "$db" "$db" "$db" "$db" | bendsql_connect_root >/dev/null 2>&1 || true
+	printf 'CREATE CATALOG IF NOT EXISTS iceberg_glue_v3 TYPE = ICEBERG CONNECTION = (TYPE = '\''glue'\'' ADDRESS = '\''%s'\'' warehouse = '\''%s'\'' %s %s);\nDROP VIEW IF EXISTS default.default.v_ice_shred_0008;\nDROP TABLE IF EXISTS default.default.fuse_v3_merge_src_0008;\nUSE CATALOG iceberg_glue_v3;\nDROP TABLE IF EXISTS %s.t_v3_events;\nDROP TABLE IF EXISTS %s.t_v3_auto;\nDROP TABLE IF EXISTS %s.t_bad_v2;\nDROP TABLE IF EXISTS %s.t_upgrade;\nDROP TABLE IF EXISTS %s.t_v3_shred_bloom;\nDROP TABLE IF EXISTS %s.t_v3_upd_src;\nDROP DATABASE IF EXISTS %s;\nDROP CATALOG IF EXISTS iceberg_glue_v3;\n' \
+		"$glue_addr" "$glue_warehouse" "$glue_aws_opts" "$s3_extra" "$db" "$db" "$db" "$db" "$db" "$db" "$db" | bendsql_connect_root >/dev/null 2>&1 || true
 }
 
 cleanup
@@ -209,3 +209,88 @@ EOF
 run "SELECT id, _iceberg_row_id IS NOT NULL, val, v3_tag, meta['up'] FROM ${db}.t_upgrade ORDER BY id;"
 run "SELECT min(format_version), sum(if(deletion_vector_path LIKE '%.puffin', 1, 0)), sum(deleted_rows) FROM iceberg_row_lineage('${db}', 't_upgrade');"
 run "SELECT summary['total-delete-files'] FROM iceberg_snapshot('${db}', 't_upgrade') ORDER BY committed_at DESC, snapshot_id DESC LIMIT 1;"
+
+echo "=== 6. Shredded Variant Subcolumn Pushdown, Parquet SBBF Bloom Pruning, and Multi-File RowFetch ==="
+cat <<EOF | bendsql_connect_root
+USE CATALOG iceberg_glue_v3;
+CREATE TABLE ${db}.t_v3_shred_bloom (
+    id BIGINT,
+    price DECIMAL(18,2),
+    doc VARIANT
+) PROPERTIES (
+    "format-version" = '3',
+    "write.parquet.bloom-filter-enabled.column.id" = 'true',
+    "write.parquet.bloom-filter-fpp.column.id" = '0.01'
+);
+INSERT INTO ${db}.t_v3_shred_bloom VALUES
+    (10, 19.50, parse_json('{"is_test":false,"item":{"id":"SKU10","site":"US","seller_id":1001,"title":"Phone A"}}')),
+    (40, 89.00, parse_json('{"is_test":true,"item":{"id":"SKU40","site":"EU","seller_id":1002,"title":"Test Phone"}}'));
+INSERT INTO ${db}.t_v3_shred_bloom VALUES
+    (25, 45.25, parse_json('{"is_test":false,"item":{"id":"SKU25","site":"US","seller_id":1003,"title":"Tablet B"}}')),
+    (60, 120.00, parse_json('{"is_test":false,"item":{"id":"SKU60","site":"AP","seller_id":"hetero_seller","title":"Laptop C"}}'));
+
+CREATE TABLE ${db}.t_v3_upd_src (id BIGINT, new_price DECIMAL(18,2)) PROPERTIES ("format-version" = '3');
+INSERT INTO ${db}.t_v3_upd_src VALUES (25, 55.75), (60, 135.00);
+EOF
+
+# Bloom filter `=` and `IN (...)` + shredded Variant VirtualColumn Prewhere pushdown
+run "SELECT id, price, doc['item']['id']::STRING, doc['item']['seller_id']::STRING FROM ${db}.t_v3_shred_bloom WHERE id IN (25, 60, 999) AND TRY_CAST(doc['is_test'] AS BOOLEAN) = FALSE ORDER BY id;"
+# Top-N RowFetch late materialization across multiple files
+run "SELECT id, doc['item']['title']::STRING FROM ${db}.t_v3_shred_bloom ORDER BY id DESC LIMIT 2;"
+# Partial UPDATE ... FROM fetching untouched `doc` lazily via IcebergRowsFetcher across multiple files
+run "UPDATE ${db}.t_v3_shred_bloom AS t SET price = s.new_price FROM ${db}.t_v3_upd_src AS s WHERE t.id = s.id;"
+run "SELECT id, price, doc['item']['id']::STRING, doc['item']['title']::STRING FROM ${db}.t_v3_shred_bloom ORDER BY id;"
+# Cross-catalog VIEW in default catalog over external Iceberg v3 table with shredded Variant subcolumn pushdown
+cat <<EOF | bendsql_connect_root
+CREATE OR REPLACE VIEW default.default.v_ice_shred_0008 AS
+SELECT id, price, doc['item']['id']::STRING AS item_code, doc['item']['title']::STRING AS item_title
+FROM iceberg_glue_v3.${db}.t_v3_shred_bloom;
+SELECT id, price, item_code, item_title FROM default.default.v_ice_shred_0008 WHERE id >= 25 ORDER BY id;
+DROP VIEW default.default.v_ice_shred_0008;
+EOF
+
+echo "=== 7. Iceberg ANALYZE TABLE Puffin Statistics, Sort-Order Clustering, and OPTIMIZE TABLE Compaction ==="
+# Capture pre-compaction snapshot and exact v3 row-lineage pairs (_iceberg_row_id, _last_updated_sequence_number)
+pre_compact_snap=$(run "SELECT snapshot_id FROM iceberg_snapshot('${db}', 't_v3_shred_bloom') ORDER BY committed_at DESC, snapshot_id DESC LIMIT 1;" | tr -d '[:space:]')
+lineage_before=$(run "SELECT id, _iceberg_row_id, _last_updated_sequence_number FROM ${db}.t_v3_shred_bloom ORDER BY id;")
+
+# Before compaction: 3 data files (2 base + 1 update delta) and 1 Puffin DV deleting 2 updated base rows
+run "SELECT count(*), sum(if(deletion_vector_path LIKE '%.puffin', 1, 0)), sum(deleted_rows) FROM iceberg_row_lineage('${db}', 't_v3_shred_bloom');"
+
+# ANALYZE TABLE writes a standard Puffin v1 StatisticsFile and commits SetStatistics;
+# SET OPTIONS ('write.sort-order' = ...) persists a native Iceberg SortOrder;
+# OPTIMIZE TABLE compacts all 3 files into 1 sorted file and physically eliminates the Puffin DV.
+cat <<EOF | bendsql_connect_root
+USE CATALOG iceberg_glue_v3;
+ANALYZE TABLE ${db}.t_v3_shred_bloom;
+ALTER TABLE ${db}.t_v3_shred_bloom SET OPTIONS ("write.sort-order" = 'id ASC NULLS LAST');
+OPTIMIZE TABLE ${db}.t_v3_shred_bloom;
+EOF
+
+# After compaction: 1 data file, 0 Puffin DVs, 0 deleted_rows, summary['total-delete-files'] = '0'
+run "SELECT count(*), sum(if(deletion_vector_path LIKE '%.puffin', 1, 0)), sum(deleted_rows) FROM iceberg_row_lineage('${db}', 't_v3_shred_bloom');"
+run "SELECT operation, summary['total-data-files'], summary['total-delete-files'] FROM iceberg_snapshot('${db}', 't_v3_shred_bloom') ORDER BY committed_at DESC, snapshot_id DESC LIMIT 1;"
+run "SELECT id, price, doc['item']['id']::STRING, doc['item']['title']::STRING FROM ${db}.t_v3_shred_bloom ORDER BY id;"
+
+# Every surviving row MUST preserve its exact pre-compaction _iceberg_row_id and _last_updated_sequence_number
+lineage_after=$(run "SELECT id, _iceberg_row_id, _last_updated_sequence_number FROM ${db}.t_v3_shred_bloom ORDER BY id;")
+if [ "$lineage_before" = "$lineage_after" ]; then
+	echo "v3_compaction_lineage_preserved:true"
+else
+	echo "v3_compaction_lineage_mismatch: before=[$lineage_before] after=[$lineage_after]"
+	exit 1
+fi
+
+# Re-running OPTIMIZE TABLE on an already-compacted delete-free table MUST be an idempotent no-op
+snaps_before_rerun=$(run "SELECT count(*) FROM iceberg_snapshot('${db}', 't_v3_shred_bloom');" | tr -d '[:space:]')
+run "OPTIMIZE TABLE ${db}.t_v3_shred_bloom COMPACT;"
+snaps_after_rerun=$(run "SELECT count(*) FROM iceberg_snapshot('${db}', 't_v3_shred_bloom');" | tr -d '[:space:]')
+if [ "$snaps_before_rerun" = "$snaps_after_rerun" ]; then
+	echo "v3_compaction_idempotent_noop:true"
+else
+	echo "v3_compaction_not_idempotent: $snaps_before_rerun vs $snaps_after_rerun"
+	exit 1
+fi
+
+# Time travel to pre-compaction snapshot continues reading historical files + Puffin DV cleanly
+run "SELECT count(*), sum(price) FROM ${db}.t_v3_shred_bloom AT (SNAPSHOT => '${pre_compact_snap}');"

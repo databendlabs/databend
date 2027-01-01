@@ -56,22 +56,40 @@ use parquet::basic::Compression;
 use parquet::basic::GzipLevel;
 use parquet::basic::ZstdLevel;
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
 use tokio::sync::Mutex;
 
 use super::parquet_file_writer::IcebergParquetWriterBuilder;
 use super::partition_batch::PreparedPartitionBatch;
 use super::partition_batch::prepare_partition_batches;
 use crate::IcebergTable;
-use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_lineage;
+use crate::meta::sort_order::sort_record_batches_by_iceberg_order;
+use crate::meta::v3::IcebergLineageWriteMode;
+use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema_with_mode;
 
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_CODEC: &str = "write.parquet.compression-codec";
 pub(crate) const PROPERTY_PARQUET_COMPRESSION_LEVEL: &str = "write.parquet.compression-level";
+pub(crate) const PROPERTY_PARQUET_BLOOM_ENABLED_PREFIX: &str =
+    "write.parquet.bloom-filter-enabled.column.";
+pub(crate) const PROPERTY_PARQUET_BLOOM_FPP_PREFIX: &str = "write.parquet.bloom-filter-fpp.column.";
+pub(crate) const PROPERTY_PARQUET_BLOOM_MAX_BYTES: &str = "write.parquet.bloom-filter-max-bytes";
 const DEFAULT_ZSTD_COMPRESSION_LEVEL: i32 = 3;
+const DEFAULT_ICEBERG_BLOOM_FPP: f64 = 0.01;
 
 /// Bound concurrent open `ParquetWriter`s per processor lane so high-cardinality partitioned
 /// writes evict and close LRU writers within a bounded memory budget while keeping active
 /// partitions open across consecutive `DataBlock`s.
 pub(crate) const MAX_CONCURRENT_PARTITION_WRITERS: usize = 8;
+const MAX_STAGED_SORT_PARTITIONS: usize = 256;
+const MAX_SORT_BUFFER_BYTES_PER_PARTITION: usize = 768 << 20;
+const MAX_SORT_BUFFER_BYTES_PER_LANE: usize = 1024 << 20;
+const SORTED_WRITE_CHUNK_ROWS: usize = 65_536;
+
+struct StagedSortPartition {
+    partition_key: Option<PartitionKey>,
+    batches: Vec<arrow_array::RecordBatch>,
+    buffered_bytes: usize,
+}
 
 /// Metadata for iceberg data files that flows from `IcebergDataFileWriter` to `IcebergCommitSink`.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -100,6 +118,13 @@ pub(crate) fn parse_target_file_size_bytes(props: &HashMap<String, String>) -> u
 
 pub(crate) fn build_parquet_writer_properties(
     props: &HashMap<String, String>,
+) -> Result<WriterProperties> {
+    build_parquet_writer_properties_for_schema(props, None)
+}
+
+pub(crate) fn build_parquet_writer_properties_for_schema(
+    props: &HashMap<String, String>,
+    schema: Option<&iceberg::spec::Schema>,
 ) -> Result<WriterProperties> {
     let codec = props
         .get(PROPERTY_PARQUET_COMPRESSION_CODEC)
@@ -152,9 +177,95 @@ pub(crate) fn build_parquet_writer_properties(
         }
     };
 
-    Ok(WriterProperties::builder()
-        .set_compression(compression)
-        .build())
+    let mut builder = WriterProperties::builder().set_compression(compression);
+
+    let bloom_max_bytes = props
+        .get(PROPERTY_PARQUET_BLOOM_MAX_BYTES)
+        .map(|v| {
+            v.trim().parse::<u64>().map_err(|err| {
+                ErrorCode::BadArguments(format!(
+                    "Invalid Iceberg property `{PROPERTY_PARQUET_BLOOM_MAX_BYTES}`={v:?}: {err}"
+                ))
+            })
+        })
+        .transpose()?
+        .filter(|&b| b >= 32)
+        .unwrap_or(1024 * 1024);
+
+    let resolve_col_path = |raw_col: &str| -> ColumnPath {
+        let parts: Vec<String> = raw_col
+            .split('.')
+            .map(|seg| {
+                if let Some(s) = schema
+                    && let Some(f) = s
+                        .as_struct()
+                        .fields()
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(seg))
+                {
+                    return f.name.clone();
+                }
+                seg.to_string()
+            })
+            .collect();
+        ColumnPath::new(parts)
+    };
+
+    let mut fpp_overrides: HashMap<ColumnPath, f64> = HashMap::new();
+    for (k, v) in props {
+        if let Some(raw_col) = k.strip_prefix(PROPERTY_PARQUET_BLOOM_FPP_PREFIX)
+            && !raw_col.is_empty()
+        {
+            let fpp = v.trim().parse::<f64>().map_err(|err| {
+                ErrorCode::BadArguments(format!("Invalid Iceberg property `{k}`={v:?}: {err}"))
+            })?;
+            if !fpp.is_finite() || fpp <= 0.0 || fpp >= 1.0 {
+                return Err(ErrorCode::BadArguments(format!(
+                    "Iceberg property `{k}` must be in (0.0, 1.0), got {fpp}"
+                )));
+            }
+            fpp_overrides.insert(resolve_col_path(raw_col), fpp);
+        }
+    }
+
+    for (k, v) in props {
+        if let Some(raw_col) = k.strip_prefix(PROPERTY_PARQUET_BLOOM_ENABLED_PREFIX)
+            && !raw_col.is_empty()
+        {
+            let enabled = match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "t" | "on" => true,
+                "false" | "0" | "f" | "off" => false,
+                _ => {
+                    return Err(ErrorCode::BadArguments(format!(
+                        "Invalid boolean value for Iceberg property `{k}`={v:?}"
+                    )));
+                }
+            };
+            let col_path = resolve_col_path(raw_col);
+            builder = builder.set_column_bloom_filter_enabled(col_path.clone(), enabled);
+            if enabled {
+                let fpp = fpp_overrides
+                    .get(&col_path)
+                    .copied()
+                    .unwrap_or(DEFAULT_ICEBERG_BLOOM_FPP);
+                let max_ndv = max_ndv_for_bloom_budget(bloom_max_bytes, fpp);
+                builder = builder
+                    .set_column_bloom_filter_fpp(col_path.clone(), fpp)
+                    .set_column_bloom_filter_ndv(col_path, max_ndv);
+            }
+        }
+    }
+
+    Ok(builder.build())
+}
+
+fn max_ndv_for_bloom_budget(max_bytes: u64, fpp: f64) -> u64 {
+    let denom = -(1.0 - fpp.powf(1.0 / 8.0)).ln();
+    if !denom.is_finite() || denom <= 0.0 {
+        return 100_000;
+    }
+    let ndv = ((max_bytes as f64) * 8.0 * denom / 8.0) as u64;
+    ndv.clamp(32, 4_000_000)
 }
 
 type ActiveDataWriter =
@@ -164,9 +275,14 @@ struct PartitionWriterPool {
     table: iceberg::table::Table,
     writer_props: WriterProperties,
     target_file_size: usize,
-    preserve_row_id: bool,
+    lineage_mode: IcebergLineageWriteMode,
+    sort_order: Option<Arc<iceberg::spec::SortOrder>>,
+    sort_flush_bytes: usize,
+    total_sort_buffered_bytes: usize,
     unpartitioned_writer: Option<ActiveDataWriter>,
+    unpartitioned_sort_buf: Option<StagedSortPartition>,
     partition_writers: LruCache<IcebergStruct, ActiveDataWriter>,
+    partition_sort_bufs: LruCache<IcebergStruct, StagedSortPartition>,
     closed_files_json: Vec<String>,
 }
 
@@ -174,7 +290,8 @@ async fn open_data_writer(
     table: iceberg::table::Table,
     writer_props: WriterProperties,
     target_file_size: usize,
-    preserve_row_id: bool,
+    lineage_mode: IcebergLineageWriteMode,
+    sort_order_id: Option<i32>,
     partition_key: Option<PartitionKey>,
 ) -> Result<ActiveDataWriter> {
     let metadata = table.metadata().clone();
@@ -185,10 +302,12 @@ async fn open_data_writer(
         Some(uuid::Uuid::new_v4().to_string()),
         DataFileFormat::Parquet,
     );
-    let parquet_writer_builder = IcebergParquetWriterBuilder::try_new_with_lineage(
+    let parquet_writer_builder = IcebergParquetWriterBuilder::try_new_with_mode(
         writer_props,
         table.metadata().current_schema().clone(),
-        preserve_row_id,
+        lineage_mode,
+        sort_order_id,
+        target_file_size,
     )?;
     let rolling_writer_builder = RollingFileWriterBuilder::new(
         parquet_writer_builder,
@@ -208,19 +327,80 @@ impl PartitionWriterPool {
         table: iceberg::table::Table,
         writer_props: WriterProperties,
         target_file_size: usize,
-        preserve_row_id: bool,
+        lineage_mode: IcebergLineageWriteMode,
+        sort_order: Option<Arc<iceberg::spec::SortOrder>>,
     ) -> Self {
+        let writer_cap =
+            NonZeroUsize::new(MAX_CONCURRENT_PARTITION_WRITERS).expect("non-zero capacity");
+        let sort_cap = NonZeroUsize::new(MAX_STAGED_SORT_PARTITIONS).expect("non-zero capacity");
+        let sort_flush_bytes = target_file_size
+            .saturating_mul(8)
+            .clamp(8 << 20, MAX_SORT_BUFFER_BYTES_PER_PARTITION);
         Self {
             table,
             writer_props,
             target_file_size,
-            preserve_row_id,
+            lineage_mode,
+            sort_order,
+            sort_flush_bytes,
+            total_sort_buffered_bytes: 0,
             unpartitioned_writer: None,
-            partition_writers: LruCache::new(
-                NonZeroUsize::new(MAX_CONCURRENT_PARTITION_WRITERS).expect("non-zero capacity"),
-            ),
+            unpartitioned_sort_buf: None,
+            partition_writers: LruCache::new(writer_cap),
+            partition_sort_bufs: LruCache::new(sort_cap),
             closed_files_json: Vec::new(),
         }
+    }
+
+    fn active_sort_order_id(&self) -> Option<i32> {
+        self.sort_order
+            .as_ref()
+            .filter(|o| !o.is_unsorted())
+            .and_then(|o| i32::try_from(o.order_id).ok())
+    }
+
+    async fn flush_staged_sort_partition(
+        &mut self,
+        staged: StagedSortPartition,
+    ) -> Result<(usize, usize)> {
+        let Some(order) = self.sort_order.as_ref() else {
+            return Ok((0, 0));
+        };
+        let ice_schema = self.table.metadata().current_schema().clone();
+        let order_clone = order.clone();
+        let batches = staged.batches;
+        let sorted_opt = GlobalQueryRuntime::run("IcebergCompaction::sort_partition", async move {
+            sort_record_batches_by_iceberg_order(batches, ice_schema.as_ref(), order_clone.as_ref())
+        })
+        .await?;
+        let Some(sorted) = sorted_opt else {
+            return Ok((0, 0));
+        };
+
+        let mut writer = open_data_writer(
+            self.table.clone(),
+            self.writer_props.clone(),
+            self.target_file_size,
+            self.lineage_mode,
+            self.active_sort_order_id(),
+            staged.partition_key,
+        )
+        .await?;
+        let total_rows = sorted.num_rows();
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let len = (total_rows - offset).min(SORTED_WRITE_CHUNK_ROWS);
+            let slice = sorted.slice(offset, len);
+            writer
+                .write(slice)
+                .await
+                .map_err(|e| ErrorCode::Internal(format!("Failed to write sorted batch: {e:?}")))?;
+            offset += len;
+        }
+        let files = writer.close().await.map_err(|e| {
+            ErrorCode::Internal(format!("Failed to close sorted data file writer: {e:?}"))
+        })?;
+        self.record_closed_files(files)
     }
 
     fn record_closed_files(&mut self, files: Vec<DataFile>) -> Result<(usize, usize)> {
@@ -250,6 +430,94 @@ impl PartitionWriterPool {
         let mut closed_rows = 0usize;
         let mut closed_bytes = 0usize;
 
+        if self.sort_order.as_ref().is_some_and(|o| !o.is_unsorted()) {
+            for batch in batches {
+                let batch_bytes = batch.record_batch.get_array_memory_size();
+                match batch.partition_key {
+                    None => {
+                        let buf = self.unpartitioned_sort_buf.get_or_insert_with(|| {
+                            StagedSortPartition {
+                                partition_key: None,
+                                batches: Vec::new(),
+                                buffered_bytes: 0,
+                            }
+                        });
+                        buf.buffered_bytes = buf.buffered_bytes.saturating_add(batch_bytes);
+                        buf.batches.push(batch.record_batch);
+                        if buf.buffered_bytes >= self.sort_flush_bytes
+                            && let Some(staged) = self.unpartitioned_sort_buf.take()
+                        {
+                            let (r, b) = self.flush_staged_sort_partition(staged).await?;
+                            closed_rows += r;
+                            closed_bytes += b;
+                        }
+                    }
+                    Some(pk) => {
+                        let key = pk.data().clone();
+                        if let Some(buf) = self.partition_sort_bufs.get_mut(&key) {
+                            buf.buffered_bytes = buf.buffered_bytes.saturating_add(batch_bytes);
+                            buf.batches.push(batch.record_batch);
+                            self.total_sort_buffered_bytes =
+                                self.total_sort_buffered_bytes.saturating_add(batch_bytes);
+                            if buf.buffered_bytes >= self.sort_flush_bytes
+                                && let Some(staged) = self.partition_sort_bufs.pop(&key)
+                            {
+                                self.total_sort_buffered_bytes = self
+                                    .total_sort_buffered_bytes
+                                    .saturating_sub(staged.buffered_bytes);
+                                let (r, b) = self.flush_staged_sort_partition(staged).await?;
+                                closed_rows += r;
+                                closed_bytes += b;
+                            } else {
+                                while self.total_sort_buffered_bytes
+                                    > MAX_SORT_BUFFER_BYTES_PER_LANE
+                                    && let Some((_, evicted)) = self.partition_sort_bufs.pop_lru()
+                                {
+                                    self.total_sort_buffered_bytes = self
+                                        .total_sort_buffered_bytes
+                                        .saturating_sub(evicted.buffered_bytes);
+                                    let (r, b) = self.flush_staged_sort_partition(evicted).await?;
+                                    closed_rows += r;
+                                    closed_bytes += b;
+                                }
+                            }
+                            continue;
+                        }
+
+                        while (self.partition_sort_bufs.len() >= MAX_STAGED_SORT_PARTITIONS
+                            || self.total_sort_buffered_bytes.saturating_add(batch_bytes)
+                                > MAX_SORT_BUFFER_BYTES_PER_LANE)
+                            && let Some((_, evicted)) = self.partition_sort_bufs.pop_lru()
+                        {
+                            self.total_sort_buffered_bytes = self
+                                .total_sort_buffered_bytes
+                                .saturating_sub(evicted.buffered_bytes);
+                            let (r, b) = self.flush_staged_sort_partition(evicted).await?;
+                            closed_rows += r;
+                            closed_bytes += b;
+                        }
+
+                        let should_flush = batch_bytes >= self.sort_flush_bytes;
+                        let staged = StagedSortPartition {
+                            partition_key: Some(pk),
+                            batches: vec![batch.record_batch],
+                            buffered_bytes: batch_bytes,
+                        };
+                        if should_flush {
+                            let (r, b) = self.flush_staged_sort_partition(staged).await?;
+                            closed_rows += r;
+                            closed_bytes += b;
+                        } else {
+                            self.total_sort_buffered_bytes =
+                                self.total_sort_buffered_bytes.saturating_add(batch_bytes);
+                            self.partition_sort_bufs.put(key, staged);
+                        }
+                    }
+                }
+            }
+            return Ok((closed_rows, closed_bytes));
+        }
+
         for batch in batches {
             match batch.partition_key {
                 None => {
@@ -258,7 +526,8 @@ impl PartitionWriterPool {
                             self.table.clone(),
                             self.writer_props.clone(),
                             self.target_file_size,
-                            self.preserve_row_id,
+                            self.lineage_mode,
+                            None,
                             None,
                         )
                         .await?;
@@ -299,7 +568,8 @@ impl PartitionWriterPool {
                         self.table.clone(),
                         self.writer_props.clone(),
                         self.target_file_size,
-                        self.preserve_row_id,
+                        self.lineage_mode,
+                        None,
                         Some(pk),
                     )
                     .await?;
@@ -317,6 +587,20 @@ impl PartitionWriterPool {
     async fn finish(&mut self) -> Result<(usize, usize, Vec<String>)> {
         let mut rows = 0usize;
         let mut bytes = 0usize;
+
+        if let Some(staged) = self.unpartitioned_sort_buf.take() {
+            let (r, b) = self.flush_staged_sort_partition(staged).await?;
+            rows += r;
+            bytes += b;
+        }
+        while let Some((_, staged)) = self.partition_sort_bufs.pop_lru() {
+            self.total_sort_buffered_bytes = self
+                .total_sort_buffered_bytes
+                .saturating_sub(staged.buffered_bytes);
+            let (r, b) = self.flush_staged_sort_partition(staged).await?;
+            rows += r;
+            bytes += b;
+        }
 
         if let Some(mut writer) = self.unpartitioned_writer.take() {
             let files = writer.close().await.map_err(|e| {
@@ -341,7 +625,10 @@ impl PartitionWriterPool {
 
     fn abort(&mut self) {
         self.unpartitioned_writer = None;
+        self.unpartitioned_sort_buf = None;
+        self.total_sort_buffered_bytes = 0;
         self.partition_writers.clear();
+        self.partition_sort_bufs.clear();
         self.closed_files_json.clear();
     }
 }
@@ -376,19 +663,52 @@ impl IcebergDataFileWriter {
         output: Arc<OutputPort>,
         preserve_row_id: bool,
     ) -> Result<ProcessorPtr> {
+        let mode = if preserve_row_id {
+            IcebergLineageWriteMode::RowIdOnly
+        } else {
+            IcebergLineageWriteMode::None
+        };
+        Self::try_create_with_options(ctx, table, input, output, mode, false)
+    }
+
+    pub fn try_create_for_compaction(
+        ctx: Arc<dyn TableContext>,
+        table: &IcebergTable,
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        lineage_mode: IcebergLineageWriteMode,
+    ) -> Result<ProcessorPtr> {
+        Self::try_create_with_options(ctx, table, input, output, lineage_mode, true)
+    }
+
+    fn try_create_with_options(
+        ctx: Arc<dyn TableContext>,
+        table: &IcebergTable,
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        lineage_mode: IcebergLineageWriteMode,
+        apply_table_sort_order: bool,
+    ) -> Result<ProcessorPtr> {
         let iceberg_table = table.iceberg_table().clone();
         let props = iceberg_table.metadata().properties();
-        let writer_props = build_parquet_writer_properties(props)?;
-        let target_file_size = parse_target_file_size_bytes(props);
-        let arrow_schema = iceberg_schema_to_parquet_arrow_schema_with_lineage(
-            iceberg_table.metadata().current_schema().as_ref(),
-            preserve_row_id,
+        let writer_props = build_parquet_writer_properties_for_schema(
+            props,
+            Some(iceberg_table.metadata().current_schema().as_ref()),
         )?;
+        let target_file_size = parse_target_file_size_bytes(props);
+        let arrow_schema = iceberg_schema_to_parquet_arrow_schema_with_mode(
+            iceberg_table.metadata().current_schema().as_ref(),
+            lineage_mode,
+        )?;
+        let sort_order = apply_table_sort_order
+            .then(|| iceberg_table.metadata().default_sort_order().clone())
+            .filter(|order| !order.is_unsorted());
         let pool = Arc::new(Mutex::new(PartitionWriterPool::new(
             iceberg_table.clone(),
             writer_props,
             target_file_size,
-            preserve_row_id,
+            lineage_mode,
+            sort_order,
         )));
 
         Ok(ProcessorPtr::create(Box::new(Self {
@@ -582,6 +902,28 @@ mod tests {
                 "67108864".to_string(),
             )])),
             64 << 20
+        );
+
+        let bloom_props = build_parquet_writer_properties(&HashMap::from([
+            (
+                "write.parquet.bloom-filter-enabled.column.item_id".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "write.parquet.bloom-filter-fpp.column.item_id".to_string(),
+                "0.02".to_string(),
+            ),
+        ]))
+        .unwrap();
+        assert!(
+            bloom_props
+                .bloom_filter_properties(&ColumnPath::from("item_id"))
+                .is_some()
+        );
+        assert!(
+            bloom_props
+                .bloom_filter_properties(&ColumnPath::from("other"))
+                .is_none()
         );
     }
 }

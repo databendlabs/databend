@@ -612,6 +612,81 @@ struct ParquetMetaReader {
     prefix_len: usize,
 }
 
+async fn read_parquet_footer_via_disk_cache(
+    disk: &DiskCachedStorage,
+    path: &str,
+    file_size: u64,
+) -> Result<ParquetMetaData> {
+    const FOOTER_TAIL_LEN: u64 = 8;
+    const DEFAULT_FOOTER_READ_SIZE: u64 = 64 * 1024;
+
+    if file_size < FOOTER_TAIL_LEN {
+        return Err(ErrorCode::BadBytes(format!(
+            "Not a parquet file ({path}): only {file_size} bytes."
+        )));
+    }
+
+    let kind = CacheKind::of::<kinds::parquet::Meta>();
+    let tail_len = DEFAULT_FOOTER_READ_SIZE.min(file_size);
+    let tail_start = file_size - tail_len;
+    let tail_bytes = disk
+        .read(
+            kind,
+            path,
+            Some(tail_start..file_size),
+            CacheFill::ReadWrite,
+        )
+        .await?;
+    if tail_bytes.len() < FOOTER_TAIL_LEN as usize {
+        return Err(ErrorCode::BadBytes(format!(
+            "Truncated parquet footer tail for '{path}': got {} bytes, expected {tail_len}",
+            tail_bytes.len()
+        )));
+    }
+
+    let map_err = |e: parquet::errors::ParquetError| {
+        ErrorCode::BadBytes(format!("Invalid Parquet file '{path}': {e}"))
+    };
+    let footer_tail = parquet::file::metadata::FooterTail::try_from(
+        &tail_bytes[(tail_bytes.len() - FOOTER_TAIL_LEN as usize)..],
+    )
+    .map_err(map_err)?;
+    let metadata_len = footer_tail.metadata_length() as u64;
+    let footer_len = FOOTER_TAIL_LEN.saturating_add(metadata_len);
+    if footer_len > file_size {
+        return Err(ErrorCode::BadBytes(format!(
+            "Invalid Parquet file '{path}': Reported metadata length of {metadata_len} + {FOOTER_TAIL_LEN} byte footer, but file is only {file_size} bytes"
+        )));
+    }
+
+    let full_footer: Bytes = if (footer_len as usize) <= tail_bytes.len() {
+        let offset = tail_bytes.len() - (footer_len as usize);
+        tail_bytes.slice(offset..)
+    } else {
+        let prefix_start = file_size - footer_len;
+        let prefix_end = file_size - (tail_bytes.len() as u64);
+        let prefix_bytes = disk
+            .read(
+                kind,
+                path,
+                Some(prefix_start..prefix_end),
+                CacheFill::ReadWrite,
+            )
+            .await?;
+        let mut combined = Vec::with_capacity(prefix_bytes.len() + tail_bytes.len());
+        combined.extend_from_slice(&prefix_bytes);
+        combined.extend_from_slice(&tail_bytes);
+        Bytes::from(combined)
+    };
+
+    let owned_path = path.to_owned();
+    GlobalQueryRuntime::run("decode_cached_parquet_footer", async move {
+        parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&full_footer)
+            .map_err(|e| ErrorCode::BadBytes(format!("Invalid Parquet file '{owned_path}': {e}")))
+    })
+    .await
+}
+
 impl Reader for ParquetMetaReader {
     type Key = (String, Option<u64>);
     type Item = Arc<ParquetMetaData>;
@@ -631,6 +706,17 @@ impl Reader for ParquetMetaReader {
             Some(v) => *v,
             None => self.operator.stat(path).await?.content_length(),
         };
+        let disk = DiskCachedStorage::new(self.operator.clone());
+        if ParquetChunkCache::is_cacheable_operator(&self.operator)
+            && disk.uses_disk(
+                CacheKind::of::<kinds::parquet::Meta>(),
+                CacheFill::ReadWrite,
+            )
+        {
+            return Ok(Arc::new(
+                read_parquet_footer_via_disk_cache(&disk, path, size).await?,
+            ));
+        }
         Ok(Arc::new(
             read_metadata_async(path, &self.operator, Some(size)).await?,
         ))

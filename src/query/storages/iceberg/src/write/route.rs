@@ -13,12 +13,13 @@
 // limitations under the License.
 
 //! Cross-node (`TransformIcebergWriteRoute`) and intra-node (`IcebergPartitionExchange`)
-//! partition-aware write routing with hot-partition stripe salting.
+//! partition-aware write routing with adaptive concurrent hot-partition fanout.
 //!
-//! Small and normal partitions (`< target_file_size`) deterministically route to a single
+//! Small and normal partitions (`< fanout_ramp_bytes`) deterministically route to a single
 //! writer node and lane across the MPP cluster (eliminating `N_nodes × N_threads` small files),
-//! while hot partitions exceeding `target_file_size` automatically rotate in `target_file_size / 4`
-//! stripes across all available lanes/nodes so skewed bulk loads utilize full cluster parallelism.
+//! while hot partitions (`>= fanout_ramp_bytes`) exponentially widen their concurrent fanout
+//! (`1 -> 2 -> 4 -> 8 -> 16 -> 32`) across available lanes and nodes so skewed single-partition
+//! bulk loads utilize full cluster CPU & S3 upload parallelism immediately.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -45,7 +46,9 @@ use super::rolling_writer::parse_target_file_size_bytes;
 use crate::meta::v3::iceberg_schema_to_parquet_arrow_schema;
 
 const MAX_TRACKED_PARTITIONS: usize = 4096;
-const MIN_SALT_STRIPE_BYTES: u64 = 16 << 20;
+const MIN_FANOUT_RAMP_BYTES: u64 = 8 << 20;
+const MAX_FANOUT_RAMP_BYTES: u64 = 32 << 20;
+const MAX_CLUSTER_ROUTE_FANOUT: usize = 32;
 
 fn bind_table_partition_fields(table: &iceberg::table::Table) -> Result<Vec<BoundPartitionField>> {
     let metadata = table.metadata();
@@ -82,52 +85,49 @@ fn compute_block_partition_hashes(
 #[derive(Default)]
 struct PartitionSaltState {
     total_bytes: AtomicU64,
-    stripe_bytes: AtomicU64,
-    step: AtomicU64,
+    rr: AtomicU64,
 }
 
 struct HotPartitionTracker {
     partitions: RwLock<HashMap<u64, PartitionSaltState>>,
-    salt_threshold_bytes: u64,
-    salt_stripe_bytes: u64,
+    fanout_ramp_bytes: u64,
 }
 
 impl HotPartitionTracker {
     fn new(target_file_size_bytes: usize) -> Self {
-        let threshold = (target_file_size_bytes as u64).max(MIN_SALT_STRIPE_BYTES);
-        let stripe = (threshold / 4).max(MIN_SALT_STRIPE_BYTES);
+        let ramp = ((target_file_size_bytes as u64) / 16)
+            .clamp(MIN_FANOUT_RAMP_BYTES, MAX_FANOUT_RAMP_BYTES);
         Self {
             partitions: RwLock::new(HashMap::new()),
-            salt_threshold_bytes: threshold,
-            salt_stripe_bytes: stripe,
+            fanout_ramp_bytes: ramp,
         }
     }
 
-    fn step_for(&self, hash: u64, bytes: u64) -> u64 {
+    fn new_for_compaction(target_file_size_bytes: usize) -> Self {
+        let ramp = (target_file_size_bytes as u64)
+            .saturating_mul(4)
+            .max(MAX_FANOUT_RAMP_BYTES);
+        Self {
+            partitions: RwLock::new(HashMap::new()),
+            fanout_ramp_bytes: ramp,
+        }
+    }
+
+    fn slot_for(&self, hash: u64, bytes: u64, max_fanout: usize) -> u64 {
+        let max_fanout = max_fanout.max(1);
         let advance = |state: &PartitionSaltState| -> u64 {
             let prev = state.total_bytes.fetch_add(bytes, Ordering::Relaxed);
-            let salt_start = self
-                .salt_threshold_bytes
-                .saturating_add(self.salt_stripe_bytes);
-            if prev < salt_start {
+            if max_fanout <= 1 || prev < self.fanout_ramp_bytes {
                 return 0;
             }
-            if bytes >= self.salt_stripe_bytes {
-                state.step.fetch_add(1, Ordering::Relaxed) + 1
+            let multiple = (prev / self.fanout_ramp_bytes) as usize;
+            let fanout = (multiple.saturating_add(1))
+                .next_power_of_two()
+                .min(max_fanout);
+            if fanout <= 1 {
+                0
             } else {
-                let prev_stripe = state.stripe_bytes.fetch_add(bytes, Ordering::Relaxed);
-                let next_stripe = prev_stripe.saturating_add(bytes);
-                if next_stripe >= self.salt_stripe_bytes {
-                    let _ = state.stripe_bytes.compare_exchange(
-                        next_stripe,
-                        next_stripe % self.salt_stripe_bytes,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                    state.step.fetch_add(1, Ordering::Relaxed) + 1
-                } else {
-                    state.step.load(Ordering::Relaxed)
-                }
+                state.rr.fetch_add(1, Ordering::Relaxed) % (fanout as u64)
             }
         };
 
@@ -137,7 +137,7 @@ impl HotPartitionTracker {
 
         let mut map = self.partitions.write();
         if map.len() >= MAX_TRACKED_PARTITIONS && !map.contains_key(&hash) {
-            let cutoff = self.salt_threshold_bytes / 2;
+            let cutoff = self.fanout_ramp_bytes / 2;
             map.retain(|_, st| st.total_bytes.load(Ordering::Relaxed) >= cutoff);
             if map.len() >= MAX_TRACKED_PARTITIONS {
                 map.clear();
@@ -152,16 +152,16 @@ impl HotPartitionTracker {
         if n <= 1 {
             return base_lane;
         }
-        let step = self.step_for(hash, bytes);
-        ((base_lane as u64).wrapping_add(step) % (n as u64)) as usize
+        let slot = self.slot_for(hash, bytes, n);
+        ((base_lane as u64).wrapping_add(slot) % (n as u64)) as usize
     }
 
     fn salted_hash(&self, hash: u64, bytes: u64) -> u64 {
-        let step = self.step_for(hash, bytes);
-        if step == 0 {
+        let slot = self.slot_for(hash, bytes, MAX_CLUSTER_ROUTE_FANOUT);
+        if slot == 0 {
             hash
         } else {
-            hash ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            hash ^ slot.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         }
     }
 }
@@ -180,6 +180,15 @@ impl IcebergPartitionExchange {
         Ok(Self {
             specs,
             tracker: HotPartitionTracker::new(target_file_size),
+        })
+    }
+
+    pub fn try_create_for_compaction(table: &iceberg::table::Table) -> Result<Self> {
+        let specs = bind_table_partition_fields(table)?;
+        let target_file_size = parse_target_file_size_bytes(table.metadata().properties());
+        Ok(Self {
+            specs,
+            tracker: HotPartitionTracker::new_for_compaction(target_file_size),
         })
     }
 }
@@ -234,6 +243,15 @@ impl TransformIcebergWriteRoute {
         Ok(Self {
             specs,
             tracker: Arc::new(HotPartitionTracker::new(target_file_size)),
+        })
+    }
+
+    pub fn try_create_for_compaction(table: &iceberg::table::Table) -> Result<Self> {
+        let specs = bind_table_partition_fields(table)?;
+        let target_file_size = parse_target_file_size_bytes(table.metadata().properties());
+        Ok(Self {
+            specs,
+            tracker: Arc::new(HotPartitionTracker::new_for_compaction(target_file_size)),
         })
     }
 }
@@ -347,12 +365,20 @@ mod tests {
         let total_rows: usize = lanes.iter().map(DataBlock::num_rows).sum();
         assert_eq!(total_rows, 4);
 
-        // Hot-partition tracker rotates lanes once threshold + stripe is exceeded.
+        // Small partitions (< 8 MiB ramp for 16 MiB target) stay pinned to 1 deterministic lane,
+        // while hot partitions widen concurrent fanout (2 -> 4) across consecutive blocks.
         let tracker = HotPartitionTracker::new(16 << 20);
-        let base = tracker.select_lane(7, 16 << 20, 4);
-        let still_base = tracker.select_lane(7, 16 << 20, 4);
+        let base = tracker.select_lane(7, 4 << 20, 4);
+        let still_base = tracker.select_lane(7, 4 << 20, 4);
         assert_eq!(base, still_base);
-        let rotated = tracker.select_lane(7, 16 << 20, 4);
-        assert_eq!(rotated, (base + 1) % 4);
+        // Now total_bytes == 8 MiB (`fanout = 2`): consecutive blocks spray across 2 lanes concurrently.
+        let slot0 = tracker.select_lane(7, 4 << 20, 4);
+        let slot1 = tracker.select_lane(7, 16 << 20, 4);
+        assert_eq!(slot0, base);
+        assert_eq!(slot1, (base + 1) % 4);
+        // Now total_bytes >= 24 MiB (`fanout = 4`): consecutive blocks spray across all 4 lanes.
+        let seen: std::collections::HashSet<usize> =
+            (0..4).map(|_| tracker.select_lane(7, 1 << 20, 4)).collect();
+        assert_eq!(seen.len(), 4);
     }
 }

@@ -35,6 +35,7 @@ use crate::partition::ParquetRowGroupPart;
 use crate::read_settings::ReadSettings;
 use crate::row_lineage::FileRowLineageDescriptor;
 use crate::row_lineage::RowGroupLineageCursor;
+use crate::runtime_filter::ParquetRuntimeFilter;
 
 /// The compressed bytes a source fetches ahead of the row group it decodes. The next row group
 /// is always fetched ahead, whatever its size.
@@ -45,6 +46,7 @@ pub(crate) struct RowGroupTask {
     pub reader: Arc<RowGroupReader>,
     pub part: ParquetRowGroupPart,
     pub deletes: Option<DeleteFilter>,
+    pub runtime_filter: Option<Arc<ParquetRuntimeFilter>>,
     pub file_meta: ParquetFileMeta,
     pub inline_bytes: Option<Bytes>,
     pub row_id_file_index: Option<u32>,
@@ -284,6 +286,7 @@ impl RowGroupPrefetcher {
                 reader,
                 part,
                 deletes,
+                runtime_filter,
                 file_meta,
                 inline_bytes,
                 row_id_file_index,
@@ -296,6 +299,7 @@ impl RowGroupPrefetcher {
                 part,
                 &self.topk_sorter,
                 deletes,
+                runtime_filter,
                 inline_bytes,
                 row_lineage,
             )?

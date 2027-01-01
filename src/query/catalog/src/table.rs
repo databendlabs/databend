@@ -54,8 +54,11 @@ use crate::plan::DataSourceInfo;
 use crate::plan::DataSourcePlan;
 use crate::plan::PartStatistics;
 use crate::plan::Partitions;
+use crate::plan::Projection;
 use crate::plan::PushDownInfo;
 use crate::plan::StreamColumn;
+use crate::row_fetch::RowFetchSemaphores;
+use crate::row_fetch::RowFetcher;
 use crate::statistics::BasicColumnStatistics;
 use crate::table_args::TableArgs;
 use crate::table_context::TableContext;
@@ -83,6 +86,33 @@ pub trait Table: Sync + Send {
 
     fn supported_lazy_materialize(&self) -> bool {
         false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_row_fetcher(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        row_id_col_offset: usize,
+        source: &DataSourcePlan,
+        projection: Projection,
+        need_wrap_nullable: bool,
+        cache_policy: CachePolicy,
+        semaphores: RowFetchSemaphores,
+    ) -> Result<RowFetcher> {
+        let _ = (
+            ctx,
+            row_id_col_offset,
+            source,
+            projection,
+            need_wrap_nullable,
+            cache_policy,
+            semaphores,
+        );
+        Err(ErrorCode::Unimplemented(format!(
+            "RowFetch is not supported for table '{}' using the '{}' engine.",
+            self.name(),
+            self.get_table_info().meta.engine
+        )))
     }
 
     fn schema(&self) -> Arc<TableSchema> {
@@ -190,9 +220,15 @@ pub trait Table: Sync + Send {
     }
 
     /// Whether the table engine supports prewhere optimization.
-    /// only Fuse Engine supports this.
     fn support_prewhere(&self) -> bool {
         false
+    }
+
+    /// Whether the table engine natively pushes down static `VARIANT` path accesses
+    /// into storage-level `VirtualColumnInfo` subcolumn projection.
+    fn support_virtual_column(&self) -> bool {
+        self.get_table_info()
+            .get_option("enable_virtual_column", false)
     }
 
     fn support_index(&self) -> bool {

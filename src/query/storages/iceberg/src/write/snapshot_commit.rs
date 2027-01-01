@@ -25,6 +25,7 @@ use databend_common_exception::Result;
 use iceberg::TableRequirement;
 use iceberg::TableUpdate;
 use iceberg::spec::DataFile;
+use iceberg::spec::DataFileBuilder;
 use iceberg::spec::DataFileFormat;
 use iceberg::spec::FormatVersion;
 use iceberg::spec::MAIN_BRANCH;
@@ -46,8 +47,13 @@ use iceberg::spec::UNASSIGNED_SEQUENCE_NUMBER;
 use uuid::Uuid;
 
 use super::deletion_vector_writer::SupersededDvKey;
+use crate::catalog::commit_client::COMMIT_CONFLICT_MARKER;
 use crate::catalog::commit_client::IcebergCommitBackend;
+use crate::io::IcebergFileIO;
 use crate::meta::cache::invalidate_table_statistics;
+use crate::meta::manifest_io::load_manifest_cached;
+use crate::meta::manifest_io::load_manifest_list_with_io;
+use crate::meta::v3::resolve_manifest_entries_lineage;
 
 const META_ROOT_PATH: &str = "metadata";
 
@@ -132,6 +138,38 @@ fn build_manifest_writer(
         (FormatVersion::V3, ManifestContentType::Data) => Ok(builder.build_v3_data()),
         (FormatVersion::V3, ManifestContentType::Deletes) => Ok(builder.build_v3_deletes()),
     }
+}
+
+fn clone_data_file_with_first_row_id(df: &DataFile, first_row_id: i64) -> Result<DataFile> {
+    let mut builder = DataFileBuilder::default();
+    builder
+        .content(df.content_type())
+        .file_path(df.file_path().to_string())
+        .file_format(df.file_format())
+        .partition(df.partition().clone())
+        .record_count(df.record_count())
+        .file_size_in_bytes(df.file_size_in_bytes())
+        .column_sizes(df.column_sizes().clone())
+        .value_counts(df.value_counts().clone())
+        .null_value_counts(df.null_value_counts().clone())
+        .nan_value_counts(df.nan_value_counts().clone())
+        .lower_bounds(df.lower_bounds().clone())
+        .upper_bounds(df.upper_bounds().clone())
+        .key_metadata(df.key_metadata().map(|b| b.to_vec()))
+        .split_offsets(df.split_offsets().map(|s| s.to_vec()))
+        .equality_ids(df.equality_ids())
+        .first_row_id(Some(first_row_id))
+        .referenced_data_file(df.referenced_data_file())
+        .content_offset(df.content_offset())
+        .content_size_in_bytes(df.content_size_in_bytes());
+    if let Some(order_id) = df.sort_order_id() {
+        builder.sort_order_id(order_id);
+    }
+    builder.build().map_err(|e| {
+        ErrorCode::Internal(format!(
+            "Failed to pin v3 first_row_id on surviving existing file: {e:?}"
+        ))
+    })
 }
 
 fn build_manifest_list_writer(
@@ -289,15 +327,10 @@ pub(crate) async fn commit_replace_all(
     type DeletedManifestGroup = Vec<(DataFile, i64, Option<i64>)>;
     let mut deleted_groups: BTreeMap<(i32, bool), DeletedManifestGroup> = BTreeMap::new();
     if let Some(snap) = &current_snapshot {
-        let manifest_list = snap
-            .load_manifest_list(table.file_io(), &metadata)
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?;
+        let ice_file_io = IcebergFileIO::new(table.file_io().clone(), metadata.location());
+        let manifest_list = load_manifest_list_with_io(&table, snap, &ice_file_io).await?;
         for mf in manifest_list.entries() {
-            let manifest = mf
-                .load_manifest(table.file_io())
-                .await
-                .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest: {e:?}")))?;
+            let manifest = load_manifest_cached(&ice_file_io, table.file_io(), mf).await?;
             let is_deletes = mf.content == ManifestContentType::Deletes;
             for entry in manifest.entries() {
                 if !entry.is_alive() {
@@ -452,10 +485,10 @@ pub(crate) async fn commit_row_delta(
     };
 
     let current_snapshot = metadata.current_snapshot().cloned();
+    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), metadata.location());
     let existing_manifests: Vec<ManifestFile> = if let Some(snap) = &current_snapshot {
-        snap.load_manifest_list(table.file_io(), &metadata)
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("Failed to load manifest list: {e:?}")))?
+        load_manifest_list_with_io(&table, snap, &ice_file_io)
+            .await?
             .consume_entries()
             .into_iter()
             .collect()
@@ -480,9 +513,7 @@ pub(crate) async fn commit_row_delta(
                 manifests.push(mf);
                 continue;
             }
-            let decoded = mf.load_manifest(table.file_io()).await.map_err(|e| {
-                ErrorCode::Internal(format!("Failed to load delete manifest: {e:?}"))
-            })?;
+            let decoded = load_manifest_cached(&ice_file_io, table.file_io(), &mf).await?;
             let touches_superseded = decoded.entries().iter().any(|entry| {
                 entry.is_alive()
                     && superseded_dvs.contains(&(
@@ -671,6 +702,290 @@ pub(crate) async fn commit_row_delta(
         requirements,
     )
     .await
+}
+
+/// Atomically commits an Iceberg `Operation::Replace` compaction snapshot:
+/// - Marks `replaced_data_files` and `retired_delete_files` as `ManifestStatus::Deleted` in
+///   rewritten manifests while leaving untouched manifests intact;
+/// - Preserves exact resolved `first_row_id` on surviving sibling `Existing` data files inside
+///   partially-rewritten v3 data manifests;
+/// - Pins `first_row_id = Some(metadata.next_row_id())` on v3 replacement/added data manifests
+///   (whose compacted Parquet files store physical `_row_id` `2147483540` and
+///   `_last_updated_sequence_number` `2147483539`), ensuring `Operation::Replace` commits record
+///   `added-rows = 0` and never advance `TableMetadata.next_row_id`.
+pub(crate) async fn commit_compaction_replace(
+    table: iceberg::table::Table,
+    committer: &dyn IcebergCommitBackend,
+    expected_snapshot_id: i64,
+    replaced_data_files: &HashSet<String>,
+    retired_delete_files: &HashSet<SupersededDvKey>,
+    added_data_files: Vec<DataFile>,
+) -> Result<iceberg::table::Table> {
+    if replaced_data_files.is_empty()
+        && retired_delete_files.is_empty()
+        && added_data_files.is_empty()
+    {
+        return Ok(table);
+    }
+
+    let metadata = table.metadata().clone();
+    if metadata.current_snapshot_id() != Some(expected_snapshot_id) {
+        return Err(ErrorCode::Internal(format!(
+            "{COMMIT_CONFLICT_MARKER}: Iceberg table '{}' changed concurrently during compaction (expected snapshot {}, found {:?})",
+            table.identifier(),
+            expected_snapshot_id,
+            metadata.current_snapshot_id()
+        )));
+    }
+    let Some(current_snapshot) = metadata.snapshot_by_id(expected_snapshot_id).cloned() else {
+        return Err(ErrorCode::Internal(format!(
+            "Iceberg compaction base snapshot {expected_snapshot_id} missing on '{}'",
+            table.identifier()
+        )));
+    };
+
+    let format_version = metadata.format_version();
+    let v3_manifest_row_id = (format_version >= FormatVersion::V3).then(|| metadata.next_row_id());
+    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), metadata.location());
+    let existing_manifests: Vec<ManifestFile> =
+        load_manifest_list_with_io(&table, &current_snapshot, &ice_file_io)
+            .await?
+            .consume_entries()
+            .into_iter()
+            .collect();
+
+    let snapshot_id = allocate_next_snapshot_id(&metadata);
+    let commit_uuid = Uuid::new_v4();
+    let current_schema = metadata.current_schema().clone();
+    let default_spec = metadata.default_partition_spec().clone();
+    let mut summary_collector = SnapshotSummaryCollector::default();
+    let mut manifest_idx = 0u64;
+    let mut manifests: Vec<ManifestFile> = Vec::with_capacity(existing_manifests.len() + 1);
+
+    for mf in existing_manifests {
+        match mf.content {
+            ManifestContentType::Data => {
+                let decoded = load_manifest_cached(&ice_file_io, table.file_io(), &mf).await?;
+                let touches_replaced = decoded.entries().iter().any(|entry| {
+                    entry.is_alive() && replaced_data_files.contains(entry.file_path())
+                });
+                if !touches_replaced {
+                    manifests.push(mf);
+                    continue;
+                }
+
+                let spec = metadata
+                    .partition_spec_by_id(mf.partition_spec_id)
+                    .cloned()
+                    .unwrap_or_else(|| default_spec.clone());
+                let schema_for_spec = schema_for_partition_spec(&metadata, &spec);
+                let mut writer = build_manifest_writer(
+                    &table,
+                    snapshot_id,
+                    commit_uuid,
+                    manifest_idx,
+                    format_version,
+                    schema_for_spec.clone(),
+                    spec.as_ref().clone(),
+                    ManifestContentType::Data,
+                )?;
+                manifest_idx += 1;
+
+                let lineage = resolve_manifest_entries_lineage(&mf, decoded.entries());
+                for (entry, resolved) in decoded.entries().iter().zip(lineage) {
+                    let Some((resolved_first_row_id, _)) = resolved else {
+                        continue;
+                    };
+                    let entry_snap_id = entry.snapshot_id().unwrap_or(mf.added_snapshot_id);
+                    let seq = entry.sequence_number().unwrap_or(mf.sequence_number);
+                    let file_seq = entry.file_sequence_number.unwrap_or(mf.sequence_number);
+                    if replaced_data_files.contains(entry.file_path()) {
+                        summary_collector.remove_file(
+                            entry.data_file(),
+                            schema_for_spec.clone(),
+                            spec.clone(),
+                        );
+                        writer
+                            .add_delete_file(entry.data_file().clone(), seq, Some(file_seq))
+                            .map_err(|e| {
+                                ErrorCode::Internal(format!(
+                                    "Failed to mark compacted data file as deleted: {e:?}"
+                                ))
+                            })?;
+                    } else {
+                        let mut existing_df = entry.data_file().clone();
+                        if format_version >= FormatVersion::V3
+                            && existing_df.first_row_id().is_none()
+                            && let Some(fid) = resolved_first_row_id
+                        {
+                            existing_df = clone_data_file_with_first_row_id(&existing_df, fid)?;
+                        }
+                        writer
+                            .add_existing_file(existing_df, entry_snap_id, seq, Some(file_seq))
+                            .map_err(|e| {
+                                ErrorCode::Internal(format!(
+                                    "Failed to preserve untouched data file in rewritten manifest: {e:?}"
+                                ))
+                            })?;
+                    }
+                }
+                let mut rewritten_mf = writer.write_manifest_file().await.map_err(|e| {
+                    ErrorCode::Internal(format!(
+                        "Failed to write rewritten compaction data manifest: {e:?}"
+                    ))
+                })?;
+                if let Some(fid) = v3_manifest_row_id {
+                    rewritten_mf.first_row_id = Some(fid);
+                }
+                manifests.push(rewritten_mf);
+            }
+            ManifestContentType::Deletes => {
+                if retired_delete_files.is_empty() {
+                    manifests.push(mf);
+                    continue;
+                }
+                let decoded = load_manifest_cached(&ice_file_io, table.file_io(), &mf).await?;
+                let is_retired = |entry: &iceberg::spec::ManifestEntryRef| -> bool {
+                    let path = entry.file_path().to_string();
+                    retired_delete_files
+                        .contains(&(path.clone(), entry.data_file().content_offset()))
+                        || retired_delete_files.contains(&(path, None))
+                };
+                let touches_retired = decoded
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.is_alive() && is_retired(entry));
+                if !touches_retired {
+                    manifests.push(mf);
+                    continue;
+                }
+
+                let spec = metadata
+                    .partition_spec_by_id(mf.partition_spec_id)
+                    .cloned()
+                    .unwrap_or_else(|| default_spec.clone());
+                let schema_for_spec = schema_for_spec_or_current(&metadata, &spec);
+                let mut writer = build_manifest_writer(
+                    &table,
+                    snapshot_id,
+                    commit_uuid,
+                    manifest_idx,
+                    format_version,
+                    schema_for_spec.clone(),
+                    spec.as_ref().clone(),
+                    ManifestContentType::Deletes,
+                )?;
+                manifest_idx += 1;
+
+                for entry in decoded.entries() {
+                    if !entry.is_alive() {
+                        continue;
+                    }
+                    let entry_snap_id = entry.snapshot_id().unwrap_or(mf.added_snapshot_id);
+                    let seq = entry.sequence_number().unwrap_or(mf.sequence_number);
+                    let file_seq = entry.file_sequence_number.unwrap_or(mf.sequence_number);
+                    if is_retired(entry) {
+                        summary_collector.remove_file(
+                            entry.data_file(),
+                            schema_for_spec.clone(),
+                            spec.clone(),
+                        );
+                        writer
+                            .add_delete_file(entry.data_file().clone(), seq, Some(file_seq))
+                            .map_err(|e| {
+                                ErrorCode::Internal(format!(
+                                    "Failed to mark retired delete entry as deleted: {e:?}"
+                                ))
+                            })?;
+                    } else {
+                        writer
+                            .add_existing_file(
+                                entry.data_file().clone(),
+                                entry_snap_id,
+                                seq,
+                                Some(file_seq),
+                            )
+                            .map_err(|e| {
+                                ErrorCode::Internal(format!(
+                                    "Failed to preserve live delete entry during compaction: {e:?}"
+                                ))
+                            })?;
+                    }
+                }
+                let rewritten_mf = writer.write_manifest_file().await.map_err(|e| {
+                    ErrorCode::Internal(format!(
+                        "Failed to write rewritten compaction delete manifest: {e:?}"
+                    ))
+                })?;
+                manifests.push(rewritten_mf);
+            }
+        }
+    }
+
+    if !added_data_files.is_empty() {
+        let mut writer = build_manifest_writer(
+            &table,
+            snapshot_id,
+            commit_uuid,
+            manifest_idx,
+            format_version,
+            current_schema.clone(),
+            default_spec.as_ref().clone(),
+            ManifestContentType::Data,
+        )?;
+        for df in added_data_files {
+            summary_collector.add_file(&df, current_schema.clone(), default_spec.clone());
+            writer
+                .add_file(df, UNASSIGNED_SEQUENCE_NUMBER)
+                .map_err(|e| {
+                    ErrorCode::Internal(format!("Failed to add compacted data entry: {e:?}"))
+                })?;
+        }
+        let mut mf = writer.write_manifest_file().await.map_err(|e| {
+            ErrorCode::Internal(format!("Failed to write compacted manifest: {e:?}"))
+        })?;
+        if let Some(fid) = v3_manifest_row_id {
+            mf.first_row_id = Some(fid);
+        }
+        manifests.push(mf);
+    }
+
+    let summary = finalize_snapshot_summary(
+        Operation::Replace,
+        &summary_collector,
+        Some(current_snapshot.summary()),
+    );
+    let requirements = vec![
+        TableRequirement::UuidMatch {
+            uuid: metadata.uuid(),
+        },
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: MAIN_BRANCH.to_string(),
+            snapshot_id: Some(expected_snapshot_id),
+        },
+        TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: metadata.current_schema_id(),
+        },
+        TableRequirement::DefaultSpecIdMatch {
+            default_spec_id: metadata.default_partition_spec_id(),
+        },
+    ];
+    write_manifest_list_and_commit(
+        &table,
+        committer,
+        format_version,
+        false,
+        snapshot_id,
+        Some(expected_snapshot_id),
+        summary,
+        manifests,
+        requirements,
+    )
+    .await
+}
+
+fn schema_for_spec_or_current(metadata: &TableMetadata, spec: &PartitionSpec) -> SchemaRef {
+    schema_for_partition_spec(metadata, spec)
 }
 
 #[cfg(test)]

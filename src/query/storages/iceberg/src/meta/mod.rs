@@ -14,8 +14,11 @@
 
 pub(crate) mod cache;
 pub(crate) mod manifest_index;
+pub(crate) mod manifest_io;
 pub(crate) mod ndv;
+pub(crate) mod partition_pruner;
 pub(crate) mod schema;
+pub(crate) mod sort_order;
 pub(crate) mod statistics;
 pub(crate) mod v3;
 pub(crate) mod wire;
