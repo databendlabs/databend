@@ -142,21 +142,20 @@ impl TableContextAuthorization for QueryContext {
             return Ok(true);
         }
         let catalog_name = table.catalog();
-        let catalog = self.get_catalog(catalog_name).await?;
-        // Refresh by ID keeps the old description. Never authorize a renamed or
-        // replaced table using the owner of the database at its former name.
         let Some(db_name) = table.database_name_from_desc() else {
             return Ok(false);
         };
-        let (resolved, Some(db_id)) = catalog
-            .get_table_with_db_id(&self.get_tenant(), db_name, &table.name)
-            .await?
-        else {
-            return Ok(false);
+        // Use the query's database binding, not the storage database_id, which
+        // can still point to the old database after a cross-database rename.
+        // COMMIT may lack the writer's binding, so resolve only the database by name.
+        let db_id = match self.get_resolved_database_id(catalog_name, db_name) {
+            Some(id) => id,
+            None => {
+                let catalog = self.get_catalog(catalog_name).await?;
+                let db = catalog.get_database(&self.get_tenant(), db_name).await?;
+                db.get_db_info().database_id.db_id
+            }
         };
-        if resolved.get_id() != table.ident.table_id {
-            return Ok(false);
-        }
         let owner = OwnershipObject::Table {
             catalog_name: catalog_name.to_owned(),
             db_id,
