@@ -1141,6 +1141,13 @@ async fn test_iceberg_lazy_materialization_and_variant_virtual_column_pushdown()
             "{non_null_variant_fmt}"
         );
     }
+    assert!(
+        optimize_sql(
+            "SELECT * FROM (SELECT true AS k) a JOIN (SELECT '2024-01-01'::DATE AS k) b USING (k)",
+        )
+        .await
+        .is_err()
+    );
 
     // 3. Top-N SELECT and partial UPDATE ... FROM enable `RowFetch` lazy materialization.
 
