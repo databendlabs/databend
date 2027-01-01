@@ -212,7 +212,7 @@ impl SegmentBuilder for ColumnOrientedSegmentBuilder {
             col_stat.push(&block_meta.col_stats[col_id]);
         }
         for (col_id, col_meta) in self.column_meta.iter_mut() {
-            let meta = &block_meta.col_metas[col_id].as_parquet().unwrap();
+            let meta = block_meta.col_metas[col_id].parquet();
             col_meta.offset.push(meta.offset);
             col_meta.length.push(meta.len);
             col_meta.num_values.push(meta.num_values);

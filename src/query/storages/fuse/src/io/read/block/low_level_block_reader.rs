@@ -457,9 +457,8 @@ impl FuseLowLevelDataReader {
                 let (path, meta, compression) = block
                     .leaf_chunk(&column_id)
                     .expect("field presence validated");
-                let (offset, len, num_values) = match meta {
-                    ColumnMeta::Parquet(meta) => (meta.offset, meta.len, meta.num_values),
-                };
+                let (offset, len) = meta.offset_length();
+                let num_values = meta.parquet().num_values;
                 let Some(end) = offset.checked_add(len) else {
                     return Err(ErrorCode::BadArguments(format!(
                         "Parquet leaf {column_id} range overflows: offset {offset}, length {len}"
@@ -1938,8 +1937,7 @@ mod tests {
         block_meta.row_count = 2;
         block_meta.compression = Compression::None;
         let column_id = schema.to_leaf_column_ids()[0];
-        let ColumnMeta::Parquet(mut column_meta) =
-            block_meta.col_metas.get(&column_id).unwrap().clone();
+        let mut column_meta = block_meta.col_metas[&column_id].parquet().clone();
         column_meta.offset = 0;
         column_meta.len = chunk_len;
         column_meta.num_values = 5;
@@ -2026,8 +2024,7 @@ mod tests {
         meta.location.0 = "independent-pages.parquet".to_string();
         meta.compression = Compression::None;
         for (index, column_id) in schema.to_leaf_column_ids().into_iter().enumerate() {
-            let ColumnMeta::Parquet(mut column_meta) =
-                meta.col_metas.get(&column_id).unwrap().clone();
+            let mut column_meta = meta.col_metas[&column_id].parquet().clone();
             column_meta.offset = if index == 0 { 0 } else { left_len };
             column_meta.len = if index == 0 { left_len } else { right_len };
             column_meta.num_values = 5;
@@ -2220,8 +2217,7 @@ mod tests {
         meta.location.0 = "independent-repeated-pages.parquet".to_string();
         meta.compression = Compression::None;
         for (index, column_id) in schema.to_leaf_column_ids().into_iter().enumerate() {
-            let ColumnMeta::Parquet(mut column_meta) =
-                meta.col_metas.get(&column_id).unwrap().clone();
+            let mut column_meta = meta.col_metas[&column_id].parquet().clone();
             column_meta.offset = if index == 0 { 0 } else { left_len };
             column_meta.len = if index == 0 { left_len } else { right_len };
             column_meta.num_values = 10;
@@ -2592,7 +2588,7 @@ mod tests {
         let leaf = schema.to_leaf_column_ids()[0];
         let original = meta.col_metas.get(&leaf).unwrap().clone();
         let (offset, len) = original.offset_length();
-        let ColumnMeta::Parquet(mut value) = original;
+        let mut value = original.parquet().clone();
         value.len = len + 1;
         value.offset = offset;
         meta.col_metas.insert(leaf, ColumnMeta::Parquet(value));

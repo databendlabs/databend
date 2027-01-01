@@ -636,7 +636,7 @@ impl BlockReader {
             .collect();
         let mut per_field: Vec<Vec<Column>> = vec![Vec::with_capacity(1); present_fields.len()];
         for batch in reader {
-            let batch = batch?;
+            let batch = dictionary_values_as_utf8(batch?)?;
             for (slot, (&pos, dt)) in present_fields.iter().zip(&data_types).enumerate() {
                 let array = super::column_by_name(&batch, &self.parquet_name_paths[pos]);
                 per_field[slot].push(Column::from_arrow_rs(array, dt)?);

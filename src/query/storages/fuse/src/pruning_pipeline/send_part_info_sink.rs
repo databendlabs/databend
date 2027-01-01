@@ -46,6 +46,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use parking_lot::Mutex;
 
 use crate::FuseTable;
+use crate::fuse_part::ColumnSizes;
 use crate::io::FuseCaches;
 use crate::pruning::FusePruner;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
@@ -58,6 +59,7 @@ pub struct SendPartCache {
 }
 
 pub struct SendPartState {
+    column_sizes: Option<ColumnSizes>,
     cache: Mutex<SendPartCache>,
     limit: AtomicUsize,
     /// Set once the pruning result stops being a function of the plan alone:
@@ -76,10 +78,12 @@ impl SendPartState {
         fuse_pruner: Arc<FusePruner>,
         data_metrics: Arc<StorageMetrics>,
         partitions_total: usize,
+        column_sizes: Option<ColumnSizes>,
     ) -> Self {
         let mut statistics = PartStatistics::default_exact();
         statistics.partitions_total = partitions_total;
         SendPartState {
+            column_sizes,
             cache: Mutex::new(SendPartCache {
                 partitions: Partitions::default(),
                 statistics,
@@ -294,6 +298,9 @@ impl AsyncSink for SendPartInfoSink {
             self.partitions.partitions.extend(info_ptr.clone());
         }
 
+        if let Some(sizes) = &self.send_part_state.column_sizes {
+            sizes.observe(&info_ptr);
+        }
         for info in info_ptr {
             let Some(sender) = &self.sender else {
                 break;

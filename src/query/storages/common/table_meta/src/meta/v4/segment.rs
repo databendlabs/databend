@@ -651,7 +651,7 @@ mod tests {
         assert!(block.partition_stats.is_none());
         assert_eq!(block.row_count, 3);
         assert_eq!(block.location.0, "block.parquet");
-        assert!(block.col_metas[&1].as_parquet().is_some());
+        assert!(block.col_metas[&1].page_directory().is_none());
         assert_eq!(block.col_stats[&1].max, Scalar::String("zzz".to_string()));
         Ok(())
     }

@@ -217,7 +217,7 @@ impl<'a, const IS_SEMI: bool> JoinStream for LeftSemiAntiFilterStream<'a, IS_SEM
                 );
                 self.eval_batch_limit.observe(&result_block);
 
-                let selected_rows = self.filter_executor.select(&result_block)?;
+                let selected_rows = self.filter_executor.select(&result_block, None)?;
 
                 if selected_rows == result_block.num_rows() {
                     for probe_idx in &self.probed_rows.matched_probe {

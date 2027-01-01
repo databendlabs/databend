@@ -209,7 +209,10 @@ pub struct FuseTable {
     pub pruned_result_receiver: Arc<Mutex<PartInfoReceiver>>,
 }
 
-type PartInfoReceiver = Option<Receiver<Result<PartInfoPtr>>>;
+pub type PartInfoReceiver = Option<(
+    Receiver<Result<PartInfoPtr>>,
+    Option<crate::fuse_part::ColumnSizes>,
+)>;
 
 impl FuseTable {
     /// Whether the blocks that lack a STORED computed column compute it on read, see

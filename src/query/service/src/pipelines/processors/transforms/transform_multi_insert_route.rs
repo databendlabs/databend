@@ -130,7 +130,7 @@ impl Transform for TransformMultiInsertRoute {
             match &unmatched {
                 _ if num_rows == 0 => {}
                 None => {
-                    matched_count = executor.select(&condition_block)?;
+                    matched_count = executor.select(&condition_block, None)?;
                     for row in &executor.true_selection()[..matched_count] {
                         matched.set(*row as usize, true);
                     }
@@ -138,7 +138,7 @@ impl Transform for TransformMultiInsertRoute {
                 Some(rows) if rows.is_empty() => {}
                 Some(rows) => {
                     let rest = condition_block.take(rows.as_slice())?;
-                    matched_count = executor.select(&rest)?;
+                    matched_count = executor.select(&rest, None)?;
                     for row in &executor.true_selection()[..matched_count] {
                         matched.set(rows[*row as usize] as usize, true);
                     }

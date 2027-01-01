@@ -135,9 +135,7 @@ impl TableMetaFunc for FusePage {
                         let Some(chunk) = block.column_chunk(&column_id) else {
                             continue;
                         };
-                        let Some(parquet_meta) = chunk.meta.as_parquet() else {
-                            continue;
-                        };
+                        let parquet_meta = chunk.meta.parquet();
 
                         let column_bytes = read_parquet_column_chunk(
                             &tbl.operator,

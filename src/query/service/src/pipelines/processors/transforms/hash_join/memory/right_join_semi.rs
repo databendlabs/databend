@@ -164,7 +164,7 @@ impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUN
             self.batch_limit.observe(&result_block);
 
             if !result_block.is_empty() {
-                let result_count = filter_executor.select(&result_block)?;
+                let result_count = filter_executor.select(&result_block, None)?;
                 for idx in filter_executor.true_selection().iter().take(result_count) {
                     let row_ptr = self.probed_rows.matched_build[*idx as usize];
                     self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]

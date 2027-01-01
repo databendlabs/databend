@@ -33,6 +33,8 @@ pub use segment::DraftVirtualColumnMeta;
 pub use segment::DraftVirtualColumnPathStatistics;
 pub use segment::ExtendedBlockMeta;
 pub use segment::IndexFileLocation;
+pub use segment::PageDirectory;
+pub use segment::PageMeta;
 pub use segment::SegmentInfo;
 pub use segment::VirtualBlockMeta;
 pub use segment::VirtualColumnMeta;

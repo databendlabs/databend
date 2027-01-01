@@ -23,6 +23,7 @@ mod read_block_context;
 mod read_data_transform;
 mod read_state;
 pub mod top_n_boundary_cache;
+mod two_phase_prewhere;
 mod two_phase_rf;
 
 mod block_partition_meta;

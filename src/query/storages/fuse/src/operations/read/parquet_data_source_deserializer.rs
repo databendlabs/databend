@@ -84,6 +84,7 @@ pub struct DeserializeDataTransform {
     /// [`condition_cache::enabled`].
     condition_cache: bool,
     read_state: Option<ReadState>,
+    shared: Option<Arc<super::two_phase_prewhere::SharedPlan>>,
     /// The reader of the output columns, for the blocks where the statistics show the prewhere
     /// filter true for every row (`BlockMetaIndex::prewhere_all_true`), and their read state
     /// with the schema of the blocks it returns. `None` without a prewhere filter, or with
@@ -113,11 +114,13 @@ struct PendingBlock {
 unsafe impl Send for DeserializeDataTransform {}
 
 impl DeserializeDataTransform {
-    pub fn create(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create(
         ctx: Arc<dyn TableContext>,
         block_reader: Arc<BlockReader>,
         plan: &DataSourcePlan,
         bounded: Option<PrewhereInfo>,
+        shared: Option<Arc<super::two_phase_prewhere::SharedPlan>>,
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
         virtual_reader: Arc<Option<VirtualColumnReader>>,
@@ -162,6 +165,7 @@ impl DeserializeDataTransform {
             prewhere_info,
             condition_cache,
             read_state: None,
+            shared,
             all_true_reader,
             all_true_state: None,
             pending: None,
@@ -190,14 +194,14 @@ impl DeserializeDataTransform {
     fn deserialize_parquet(
         &mut self,
         part_info: PartInfoPtr,
-        read_res: ParquetDataSource,
+        mut read_res: ParquetDataSource,
     ) -> Result<()> {
         let start = Instant::now();
         let mut columns_chunks = read_res.data.columns_chunks()?;
         let part = FuseBlockPartInfo::from_part(&part_info)?;
 
         let all_true = self.all_true_reader.is_some() && part.prewhere_all_true();
-        self.init_read_state(all_true)?;
+        self.init_read_state(all_true, part)?;
 
         let no_output_columns =
             self.output_schema.fields().is_empty() && self.virtual_reader.is_none();
@@ -208,6 +212,7 @@ impl DeserializeDataTransform {
                 part,
                 no_output_columns,
                 query_internal_columns,
+                &mut read_res.early,
             )? {
                 Ok(batches) => {
                     // The batches own the column chunks they decode from.
@@ -235,6 +240,7 @@ impl DeserializeDataTransform {
             no_output_columns,
             read_res.condition.as_ref(),
             read_res.io_skipped,
+            read_res.early,
         )?;
 
         // Virtual columns are read in addition to the columns `ReadState`
@@ -360,7 +366,7 @@ impl DeserializeDataTransform {
 
     /// Creates the read state of the blocks where the prewhere filter is true for every row, or
     /// of the others, if not yet.
-    fn init_read_state(&mut self, all_true: bool) -> Result<()> {
+    fn init_read_state(&mut self, all_true: bool, part: &FuseBlockPartInfo) -> Result<()> {
         if all_true {
             if self.all_true_state.is_none() {
                 let reader = self.all_true_reader.clone().unwrap();
@@ -372,12 +378,17 @@ impl DeserializeDataTransform {
             return Ok(());
         }
         if self.read_state.is_none() {
-            let read_state = ReadState::create(
+            let read_state = ReadState::new(
                 self.ctx.clone(),
                 self.scan_id,
                 self.prewhere_info.as_ref(),
                 self.condition_cache,
                 self.block_reader.clone(),
+                Some(part),
+                self.shared
+                    .as_ref()
+                    .and_then(|shared| shared.get())
+                    .and_then(Option::as_ref),
             )?;
             // The read state leaves out the columns only its early stage reads.
             self.src_schema = with_virtual_fields(

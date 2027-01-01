@@ -275,7 +275,7 @@ fn test_eval_on_encoded_columns() {
                     &BUILTIN_FUNCTIONS,
                     false,
                 )
-                .select(block)
+                .select(block, None)
                 .unwrap()
             };
             assert_eq!(count(&encoded_block), count(&plain_block), "{text}");

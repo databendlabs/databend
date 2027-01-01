@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use databend_common_expression::ColumnId;
@@ -40,6 +41,58 @@ impl PlannedSegment {
 pub(crate) struct CoalescedRanges {
     pub(crate) segments: Vec<PlannedSegment>,
     pub(crate) column_offsets: Vec<(ColumnId, usize, Range<usize>)>,
+}
+
+/// Keep original segment boundaries for adaptive splitting. Only the returned
+/// buffers and their logical column offsets use the shortened windows.
+pub struct TrimmedRead {
+    pub(crate) plan: CoalescedRanges,
+    pub(crate) windows: Vec<Range<u64>>,
+}
+
+impl CoalescedRanges {
+    /// Each trim is relative to its original column. Never re-coalesce the
+    /// shortened columns: a new gap must not turn one GET into two.
+    pub(crate) fn trim(mut self, trims: &HashMap<ColumnId, Range<u64>>) -> Option<TrimmedRead> {
+        let mut windows: Vec<_> = self
+            .segments
+            .iter()
+            .map(|s| s.range.end..s.range.start)
+            .collect();
+        for (id, idx, range) in &mut self.column_offsets {
+            if range.start == range.end {
+                continue;
+            }
+            if let Some(keep) = trims.get(id) {
+                if keep.is_empty() || keep.end > range.len() as u64 {
+                    return None;
+                }
+                *range = range.start + keep.start as usize..range.start + keep.end as usize;
+            }
+            let base = self.segments[*idx].range.start;
+            let window = &mut windows[*idx];
+            window.start = window.start.min(base + range.start as u64);
+            window.end = window.end.max(base + range.end as u64);
+        }
+        if self
+            .segments
+            .iter()
+            .zip(&windows)
+            .all(|(s, w)| s.range == *w)
+        {
+            return None;
+        }
+        for (_, idx, range) in &mut self.column_offsets {
+            if range.start != range.end {
+                let skip = (windows[*idx].start - self.segments[*idx].range.start) as usize;
+                *range = range.start - skip..range.end - skip;
+            }
+        }
+        Some(TrimmedRead {
+            plan: self,
+            windows,
+        })
+    }
 }
 
 /// Coalesce small adjacent/nearby column ranges while strictly enforcing the
@@ -155,6 +208,17 @@ pub(crate) fn desired_split_parts(len: u64, split_size: u64, max_splits: usize) 
     (parts.clamp(2, max_splits as u64)) as usize
 }
 
+/// Clip the original GETs, dropping empty intersections. A gap inside a GET
+/// stays in the response, and no split boundary moves into a different GET.
+pub(crate) fn trim_splits(mut splits: Vec<Range<u64>>, window: &Range<u64>) -> Vec<Range<u64>> {
+    splits.retain_mut(|r| {
+        r.start = r.start.max(window.start);
+        r.end = r.end.min(window.end);
+        !r.is_empty()
+    });
+    splits
+}
+
 /// Partition `range` into `parts` contiguous balanced sub-ranges differing by at most 1 byte.
 pub(crate) fn split_range_balanced(range: Range<u64>, parts: usize) -> Vec<Range<u64>> {
     let len = range.end.saturating_sub(range.start);
@@ -178,6 +242,51 @@ pub(crate) fn split_range_balanced(range: Range<u64>, parts: usize) -> Vec<Range
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_never_splits_a_merged_request() {
+        let plan = coalesce_ranges(
+            &[(1, 100..120), (2, 123..150), (3, 200..220), (4, 0..0)],
+            4,
+            64,
+        );
+        // New interior gaps alone don't justify changing the read path.
+        assert!(
+            plan.clone()
+                .trim(&HashMap::from([(1, 0..5), (2, 20..27)]))
+                .is_none()
+        );
+        assert!(plan.clone().trim(&HashMap::from([(1, 0..21)])).is_none());
+        let trimmed = plan
+            .trim(&HashMap::from([(1, 5..10), (2, 20..25)]))
+            .unwrap();
+        assert_eq!(trimmed.windows, [105..148, 200..220]);
+        assert_eq!(trimmed.plan.column_offsets, [
+            (1, 0, 0..5),
+            (2, 0, 38..43),
+            (3, 1, 0..20),
+            (4, 0, 0..0)
+        ]);
+    }
+
+    #[test]
+    fn trim_preserves_original_split_boundaries() {
+        for parts in 1..=16 {
+            let full = split_range_balanced(100..133, parts);
+            for start in 100..133 {
+                for end in start + 1..=133 {
+                    let clipped = trim_splits(full.clone(), &(start..end));
+                    assert!(clipped.len() <= full.len());
+                    assert!(
+                        clipped
+                            .iter()
+                            .all(|r| full.iter().any(|s| s.start <= r.start && r.end <= s.end))
+                    );
+                    assert!(clipped.into_iter().flatten().eq(start..end));
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_coalesce_small_columns_and_isolate_giant_column() {

@@ -185,7 +185,7 @@ impl<'a, const CONJUNCT: bool, const FULL: bool> JoinStream
             self.both_batch_limit.observe(&result_block);
 
             if CONJUNCT && let Some(filter_executor) = self.filter_executor.as_mut() {
-                let result_count = filter_executor.select(&result_block)?;
+                let result_count = filter_executor.select(&result_block, None)?;
 
                 if result_count == 0 {
                     continue;
