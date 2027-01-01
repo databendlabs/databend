@@ -40,13 +40,16 @@ pub struct JoinKeyType(DataType);
 
 impl JoinKeyType {
     /// The keys of an equality, compared as `=` compares them. Keys that differ in nullability
-    /// and have no common type as they are compared as both nullable.
+    /// (or compare a non-nullable `Variant` via `TRY_CAST`) and have no common type as they are
+    /// compared as both nullable.
     pub fn equality(left: &DataType, right: &DataType) -> Option<Self> {
         let rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
         let compare_type = common_super_type(left.clone(), right.clone(), rules).or_else(|| {
-            (left.is_nullable() != right.is_nullable())
-                .then(|| common_super_type(left.wrap_nullable(), right.wrap_nullable(), rules))
-                .flatten()
+            (left.is_nullable() != right.is_nullable()
+                || matches!(left, DataType::Variant)
+                || matches!(right, DataType::Variant))
+            .then(|| common_super_type(left.wrap_nullable(), right.wrap_nullable(), rules))
+            .flatten()
         })?;
         Some(Self(compare_type))
     }

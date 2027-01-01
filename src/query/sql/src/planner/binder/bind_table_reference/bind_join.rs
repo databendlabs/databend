@@ -1116,19 +1116,22 @@ impl<'a> JoinConditionResolver<'a> {
         let right_used_columns = right.used_columns();
         let (left_columns, right_columns) = self.left_right_columns(join_context)?;
         if !left_used_columns.is_empty() && !right_used_columns.is_empty() {
-            if left_used_columns.is_subset(&left_columns)
+            let pair = if left_used_columns.is_subset(&left_columns)
                 && right_used_columns.is_subset(&right_columns)
             {
-                let (left, right) = coerce_auto_try_cast_equi_operands(left, right);
-                left_join_conditions.push(left);
-                right_join_conditions.push(right);
-                return Ok(true);
+                Some((left, right))
             } else if left_used_columns.is_subset(&right_columns)
                 && right_used_columns.is_subset(&left_columns)
             {
-                let (right, left) = coerce_auto_try_cast_equi_operands(right, left);
-                left_join_conditions.push(right);
-                right_join_conditions.push(left);
+                Some((right, left))
+            } else {
+                None
+            };
+            if let Some((probe, build)) = pair
+                && let Some((probe, build)) = coerce_auto_try_cast_equi_operands(probe, build)
+            {
+                left_join_conditions.push(probe);
+                right_join_conditions.push(build);
                 return Ok(true);
             }
         }
@@ -1282,10 +1285,8 @@ impl RightColumnReplacements {
 fn coerce_auto_try_cast_equi_operands(
     left: ScalarExpr,
     right: ScalarExpr,
-) -> (ScalarExpr, ScalarExpr) {
-    let Some(key_type) = JoinKeyType::equality(&left.data_type(), &right.data_type()) else {
-        return (left, right);
-    };
+) -> Option<(ScalarExpr, ScalarExpr)> {
+    let key_type = JoinKeyType::equality(&left.data_type(), &right.data_type())?;
     let compare_type = key_type.compare_type();
     let coerce = |expr: ScalarExpr| {
         if is_auto_try_cast(&expr.data_type(), compare_type) {
@@ -1299,7 +1300,7 @@ fn coerce_auto_try_cast_equi_operands(
             expr
         }
     };
-    (coerce(left), coerce(right))
+    Some((coerce(left), coerce(right)))
 }
 
 fn collect_context_tables(ctx: &BindContext, out: &mut HashSet<crate::IndexType>) {

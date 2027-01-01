@@ -1131,6 +1131,16 @@ async fn test_iceberg_lazy_materialization_and_variant_virtual_column_pushdown()
             "{asof_untyped_fmt}"
         );
     }
+    let (non_null_variant_join, non_null_variant_fmt) = optimize_sql(
+        "SELECT a.k, b.k FROM target a LEFT JOIN source b ON assume_not_null(a.k) = assume_not_null(b.doc['item']['id'])",
+    )
+    .await?;
+    if let Plan::Query { s_expr, .. } = &non_null_variant_join {
+        assert!(
+            has_try_cast_equi_join(s_expr.planned()?.expr()),
+            "{non_null_variant_fmt}"
+        );
+    }
 
     // 3. Top-N SELECT and partial UPDATE ... FROM enable `RowFetch` lazy materialization.
 
