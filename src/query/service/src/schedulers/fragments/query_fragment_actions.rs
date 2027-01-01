@@ -220,11 +220,11 @@ impl QueryFragmentsActions {
             user: self.ctx.get_current_user()?,
             audit_role_name: self.ctx.audit_role_name(),
             cache_policy: self.ctx.cache_policy(),
-            session_roles: Some(SessionRoles {
+            session_roles: SessionRoles {
                 current_role: session.get_current_role().map(|role| role.name),
                 auth_role: session.privilege_mgr().get_auth_role(),
                 secondary_roles: session.get_secondary_roles(),
-            }),
+            },
         })
     }
 

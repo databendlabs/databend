@@ -1,0 +1,13 @@
+== SET ROLE narrow + SECONDARY ROLES NONE
+8	true
+8
+error: 1063
+error: 1063
+== SET ROLE narrow + SECONDARY ROLES wide
+8	true
+8
+== SET ROLE narrow + SECONDARY ROLES ALL
+8	true
+8
+== EXECUTE IMMEDIATE revoking current child role under SECONDARY ROLES ALL
+8

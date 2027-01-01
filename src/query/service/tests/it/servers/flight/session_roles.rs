@@ -15,12 +15,12 @@
 use std::sync::Arc;
 
 use chrono::Duration;
-use databend_common_catalog::session_type::SessionType;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::schema::CreateOption;
+use databend_common_users::BUILTIN_ROLE_PUBLIC;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
 use databend_common_version::BUILD_INFO;
@@ -52,59 +52,30 @@ async fn remote_context(ctx: &Arc<QueryContext>) -> anyhow::Result<Arc<QueryCont
     Ok(received.create_query_ctx().await?)
 }
 
-/// A node authorizes the fragments of a statement with the effective roles of the
-/// coordinator session: the user's default role and the roles that `SET ROLE` and
-/// `SET SECONDARY ROLES` left out must not take effect there.
+/// Both name-only and instance-bound `AuthRole` values propagate through `QueryEnv`
+/// (states SQL cannot construct), a mismatched `expected_created_on` is rejected, and
+/// `QueryEnv` rejects wire payloads missing `session_roles`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_session_roles_reach_every_node() -> anyhow::Result<()> {
+async fn test_auth_role_and_wire_contract() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
-    for sql in ["CREATE ROLE wide", "CREATE ROLE narrow"] {
-        fixture.execute_command(sql).await?;
-    }
-    let mut user = UserInfo::new("role_user", "%", AuthInfo::None);
-    user.grants.grant_role("wide".to_string());
-    user.grants.grant_role("narrow".to_string());
-    user.option.set_default_role(Some("wide".to_string()));
-
     let session = fixture.default_session();
-    session.set_authed_user(user, None).await?;
-    for secondary_roles in [Some(vec![]), Some(vec!["wide".to_string()]), None] {
-        session.set_current_role_checked("narrow").await?;
-        session
-            .set_secondary_roles_checked(secondary_roles.clone())
-            .await?;
-        let ctx = session.create_query_context(&BUILD_INFO).await?;
-        let remote = remote_context(&ctx).await?;
-        let remote_session = remote.get_current_session();
+    let tenant = session.get_current_tenant();
 
-        assert_eq!(
-            remote_session.get_current_role().map(|role| role.name),
-            Some("narrow".to_string())
-        );
-        assert_eq!(remote_session.get_secondary_roles(), secondary_roles);
-        assert_eq!(
-            effective_roles(&remote_session).await?,
-            effective_roles(&session).await?,
-            "secondary roles {secondary_roles:?}"
-        );
-    }
-    Ok(())
-}
+    let narrow_role = RoleInfo::new("narrow", None);
+    let narrow_created_on = narrow_role.created_on;
+    UserApiProvider::instance()
+        .create_role(&tenant, RoleInfo::new("wide", None), &CreateOption::Create)
+        .await?;
+    UserApiProvider::instance()
+        .create_role(&tenant, narrow_role, &CreateOption::Create)
+        .await?;
+    RoleCacheManager::instance().invalidate_cache(&tenant);
 
-/// Both name-only and instance-bound `AuthRole` values propagate through `QueryEnv`,
-/// and a bound role whose `expected_created_on` no longer matches is rejected.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_auth_role_reaches_every_node() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    for sql in ["CREATE ROLE wide", "CREATE ROLE narrow"] {
-        fixture.execute_command(sql).await?;
-    }
     let mut user = UserInfo::new("auth_role_user", "%", AuthInfo::None);
     user.grants.grant_role("wide".to_string());
     user.grants.grant_role("narrow".to_string());
 
     // Name-only auth role (external authenticator).
-    let session = fixture.default_session();
     session
         .set_authed_user(user.clone(), Some("narrow".to_string()))
         .await?;
@@ -117,18 +88,13 @@ async fn test_auth_role_reaches_every_node() -> anyhow::Result<()> {
     assert_eq!(effective_roles(&remote_session).await?, expected);
 
     // Instance-bound auth role (`expected_created_on` preserved and checked).
-    let tenant = session.get_current_tenant();
-    let narrow_role = RoleCacheManager::instance()
-        .find_role(&tenant, "narrow")
-        .await?
-        .expect("narrow role exists");
     let bound_auth = AuthRole {
         name: "narrow".to_string(),
-        expected_created_on: Some(narrow_role.created_on),
+        expected_created_on: Some(narrow_created_on),
     };
     session
         .privilege_mgr()
-        .set_authed_user(user.clone(), Some(bound_auth.clone()))
+        .set_authed_user(user, Some(bound_auth.clone()))
         .await?;
     let ctx = session.create_query_context(&BUILD_INFO).await?;
     let remote = remote_context(&ctx).await?;
@@ -141,9 +107,21 @@ async fn test_auth_role_reaches_every_node() -> anyhow::Result<()> {
 
     // A mismatched `expected_created_on` must fail instead of falling back to PUBLIC.
     let mut env = QueryFragmentsActions::create(ctx).get_query_env()?;
-    env.session_roles.as_mut().unwrap().auth_role = Some(AuthRole {
+    let mut raw = serde_json::to_value(&env)?;
+    assert!(
+        raw.as_object_mut()
+            .unwrap()
+            .remove("session_roles")
+            .is_some()
+    );
+    assert!(
+        serde_json::from_value::<QueryEnv>(raw).is_err(),
+        "QueryEnv must require session_roles without a mixed-version fallback"
+    );
+
+    env.session_roles.auth_role = Some(AuthRole {
         name: "narrow".to_string(),
-        expected_created_on: Some(narrow_role.created_on - Duration::seconds(1)),
+        expected_created_on: Some(narrow_created_on - Duration::seconds(1)),
     });
     let received: QueryEnv = serde_json::from_value(serde_json::to_value(&env)?)?;
     let err = received
@@ -185,12 +163,12 @@ async fn test_worker_reloads_stale_role_cache() -> anyhow::Result<()> {
     user.grants.grant_role("fresh_worker_role".to_string());
     let base_ctx = session.create_query_context(&BUILD_INFO).await?;
     let mut env = QueryFragmentsActions::create(base_ctx).get_query_env()?;
-    env.user = user.clone();
-    env.session_roles = Some(SessionRoles {
+    env.user = user;
+    env.session_roles = SessionRoles {
         current_role: Some("fresh_worker_role".to_string()),
         auth_role: None,
         secondary_roles: None,
-    });
+    };
     let received: QueryEnv = serde_json::from_value(serde_json::to_value(&env)?)?;
     let remote = received.create_query_ctx().await?;
     assert_eq!(
@@ -213,14 +191,14 @@ async fn test_worker_reloads_stale_role_cache() -> anyhow::Result<()> {
             .await?
             .is_none()
     );
-    env.session_roles = Some(SessionRoles {
+    env.session_roles = SessionRoles {
         current_role: Some("fresh_bound_role".to_string()),
         auth_role: Some(AuthRole {
             name: "fresh_bound_role".to_string(),
             expected_created_on: Some(bound_created_on),
         }),
         secondary_roles: None,
-    });
+    };
     let received: QueryEnv = serde_json::from_value(serde_json::to_value(&env)?)?;
     let remote = received.create_query_ctx().await?;
     assert_eq!(
@@ -234,24 +212,65 @@ async fn test_worker_reloads_stale_role_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `QueryEnv` without the roles, as a coordinator of an older version sends, still
-/// creates the context of the node.
+/// With `SECONDARY ROLES ALL`, resolving effective roles revalidates `current_role`
+/// so a child role revoked mid-session resets to `PUBLIC` instead of failing on workers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_query_env_without_session_roles() -> anyhow::Result<()> {
+async fn test_revoked_current_role_revalidated_under_secondary_roles_all() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
-    let session = fixture.new_session_with_type(SessionType::MySQL).await?;
-    let ctx = session.create_query_context(&BUILD_INFO).await?;
-    let env = QueryFragmentsActions::create(ctx.clone()).get_query_env()?;
-    let mut value = serde_json::to_value(&env)?;
-    assert!(
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("session_roles")
-            .is_some()
+    let session = fixture.default_session();
+    let tenant = session.get_current_tenant();
+
+    UserApiProvider::instance()
+        .create_role(
+            &tenant,
+            RoleInfo::new("parent_role", None),
+            &CreateOption::Create,
+        )
+        .await?;
+    UserApiProvider::instance()
+        .create_role(
+            &tenant,
+            RoleInfo::new("child_role", None),
+            &CreateOption::Create,
+        )
+        .await?;
+    UserApiProvider::instance()
+        .grant_role_to_role(
+            &tenant,
+            &"parent_role".to_string(),
+            "child_role".to_string(),
+        )
+        .await?;
+    RoleCacheManager::instance().invalidate_cache(&tenant);
+
+    let mut user = UserInfo::new("script_user", "%", AuthInfo::None);
+    user.grants.grant_role("parent_role".to_string());
+    session.set_authed_user(user, None).await?;
+    session.set_current_role_checked("child_role").await?;
+    assert_eq!(session.get_secondary_roles(), None);
+
+    // Revoke child_role from parent_role while keeping the session open (like ScriptClient).
+    UserApiProvider::instance()
+        .revoke_role_from_role(&tenant, "parent_role", &"child_role".to_string())
+        .await?;
+    RoleCacheManager::instance().invalidate_cache(&tenant);
+
+    // Resolving effective roles under SECONDARY ROLES ALL must reset current_role to PUBLIC.
+    let roles = effective_roles(&session).await?;
+    assert!(!roles.contains(&"child_role".to_string()));
+    assert_eq!(
+        session.get_current_role().map(|r| r.name),
+        Some(BUILTIN_ROLE_PUBLIC.to_string())
     );
-    let received: QueryEnv = serde_json::from_value(value)?;
-    assert_eq!(received.session_roles, None::<SessionRoles>);
-    received.create_query_ctx().await?;
+
+    let ctx = session.create_query_context(&BUILD_INFO).await?;
+    let remote = remote_context(&ctx).await?;
+    assert_eq!(
+        remote
+            .get_current_session()
+            .get_current_role()
+            .map(|r| r.name),
+        Some(BUILTIN_ROLE_PUBLIC.to_string())
+    );
     Ok(())
 }

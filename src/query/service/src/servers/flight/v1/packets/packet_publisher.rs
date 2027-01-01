@@ -182,9 +182,8 @@ pub struct QueryEnv {
     pub cache_policy: CachePolicy,
     /// The roles the coordinator session authorizes with. Workers restore them so the
     /// privilege checks of fragments, like those of `read_file` and `nextval`, see the
-    /// same effective roles. `None` comes from a coordinator of an older version.
-    #[serde(default)]
-    pub session_roles: Option<SessionRoles>,
+    /// same effective roles.
+    pub session_roles: SessionRoles,
 }
 
 /// The role state of a session, see `SessionPrivilegeManager::get_all_effective_roles`.
@@ -221,42 +220,41 @@ impl QueryEnv {
         let session = session_manager.register_session(session_manager.create_with_settings(
             SessionType::FlightRPC,
             self.settings.clone(),
-            Some(self.user.clone()),
+            None,
         )?)?;
 
         if let Some(workload_group) = &self.workload_group {
             session.set_current_workload_group(workload_group.clone());
         }
 
-        if let Some(roles) = &self.session_roles {
-            // Without them the session would authorize with the user's default role and all
-            // the secondary roles, more than the coordinator may use. A role created on the
-            // coordinator may not yet be in this worker's role cache, so reload once before
-            // failing rather than falling back to PUBLIC.
-            session
-                .privilege_mgr()
-                .set_authed_user(self.user.clone(), roles.auth_role.clone())
-                .await?;
-            if let Some(role) = &roles.current_role
-                && session
-                    .get_current_role()
-                    .as_ref()
-                    .map(|current| current.name.as_str())
-                    != Some(role.as_str())
-            {
-                if let Err(err) = session.set_current_role_checked(role).await {
-                    if err.code() == ErrorCode::INVALID_ROLE {
-                        RoleCacheManager::instance()
-                            .force_reload(&session.get_current_tenant())
-                            .await?;
-                        session.set_current_role_checked(role).await?;
-                    } else {
-                        return Err(err);
-                    }
+        // Restore the coordinator's roles so workers do not authorize with the user's
+        // default role and all secondary roles. A role created on the coordinator may
+        // not yet be in this worker's role cache, so reload once before failing rather
+        // than falling back to PUBLIC.
+        let roles = &self.session_roles;
+        session
+            .privilege_mgr()
+            .set_authed_user(self.user.clone(), roles.auth_role.clone())
+            .await?;
+        if let Some(role) = &roles.current_role
+            && session
+                .get_current_role()
+                .as_ref()
+                .map(|current| current.name.as_str())
+                != Some(role.as_str())
+        {
+            if let Err(err) = session.set_current_role_checked(role).await {
+                if err.code() == ErrorCode::INVALID_ROLE {
+                    RoleCacheManager::instance()
+                        .force_reload(&session.get_current_tenant())
+                        .await?;
+                    session.set_current_role_checked(role).await?;
+                } else {
+                    return Err(err);
                 }
             }
-            session.set_secondary_roles_unchecked(roles.secondary_roles.clone());
         }
+        session.set_secondary_roles_unchecked(roles.secondary_roles.clone());
 
         let query_ctx = session.create_query_context_with_cluster(
             Arc::new(Cluster {

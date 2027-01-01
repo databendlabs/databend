@@ -260,6 +260,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
     #[async_backtrace::framed]
     async fn get_all_effective_roles(&self) -> Result<Vec<RoleInfo>> {
         let available = self.get_all_available_roles().await?;
+        let current = self.select_current_role(&available);
         let Some(secondary_roles) = self.session_ctx.get_secondary_roles() else {
             // SET SECONDARY ROLES ALL, return all the available roles
             return Ok(available);
@@ -268,7 +269,6 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
         // Expand a restricted selection only within the validated available closure.
         // A second lookup by name could observe a different generation of the cache.
         // The current role is always included in the effective roles.
-        let current = self.select_current_role(&available);
         if self
             .get_auth_role()
             .is_some_and(|auth| auth.name == current)
