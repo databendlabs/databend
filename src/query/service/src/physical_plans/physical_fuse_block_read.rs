@@ -35,6 +35,7 @@ use super::explain::PlanStatsInfo;
 use super::physical_plan::IPhysicalPlan;
 use super::physical_plan::PhysicalPlan;
 use super::physical_plan::PhysicalPlanMeta;
+use super::physical_table_scan::AddPartTransform;
 use super::physical_table_scan::build_scan_output_pipeline;
 use crate::pipelines::PipelineBuilder;
 use crate::servers::flight::v1::exchange::FusePartExchangeInjector;
@@ -136,6 +137,16 @@ impl IPhysicalPlan for FuseBlockRead {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        self.build_block_read_pipeline(builder, None)
+    }
+}
+
+impl FuseBlockRead {
+    pub(crate) fn build_block_read_pipeline(
+        &self,
+        builder: &mut PipelineBuilder,
+        add_part_transform: Option<AddPartTransform<'_>>,
+    ) -> Result<()> {
         if !self.rewritten_stored_columns.is_empty() {
             databend_common_sql::inc_stored_column_rewrite_scans();
         }
@@ -143,6 +154,10 @@ impl IPhysicalPlan for FuseBlockRead {
         builder.exchange_injector = FusePartExchangeInjector::create();
         self.input.build_pipeline(builder)?;
         builder.exchange_injector = old_injector;
+
+        if let Some(add_part_transform) = add_part_transform {
+            add_part_transform(&mut builder.main_pipeline)?;
+        }
 
         let table = builder.ctx.build_table_from_source_plan(&self.source)?;
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
@@ -159,9 +174,7 @@ impl IPhysicalPlan for FuseBlockRead {
             &self.internal_column,
         )
     }
-}
 
-impl FuseBlockRead {
     pub fn create(scan: TableScan) -> PhysicalPlan {
         let TableScan {
             scan_id,

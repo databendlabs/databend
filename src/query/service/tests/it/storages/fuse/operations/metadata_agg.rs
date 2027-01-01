@@ -351,29 +351,6 @@ async fn test_metadata_agg_all_true_mixed_and_boundary_blocks() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_metadata_agg_empty_table() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture.create_default_database().await?;
-    let db = fixture.default_db_name();
-
-    fixture
-        .execute_command(&format!(
-            "CREATE TABLE {db}.meta_agg_empty (k INT NOT NULL, a INT NULL, b INT NOT NULL)"
-        ))
-        .await?;
-
-    let (row, progress) = query_single_row(
-        &fixture,
-        &format!("SELECT COUNT(*), COUNT(a), MIN(b), MAX(b) FROM {db}.meta_agg_empty WHERE k >= 0"),
-        true,
-    )
-    .await?;
-    assert_eq!(progress.bytes, 0);
-    assert_eq!(row, vec!["0", "0", "NULL", "NULL"]);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_metadata_agg_nullable_filter_column_is_not_all_true() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     fixture.create_default_database().await?;

@@ -35,15 +35,12 @@ use bumpalo::Bump;
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::profile::Profile;
-use databend_common_base::runtime::profile::ProfileLabel;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
-use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
@@ -64,21 +61,17 @@ use databend_common_expression::aggregate::aggregate_function::AggregateStateSet
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::UInt64Type;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
-use databend_common_pipeline::core::PlanScope;
+use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::core::profile::PlanScopeGuard;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
-use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::processors::BlockMetaTransform;
 use databend_common_pipeline_transforms::processors::BlockMetaTransformer;
 use databend_common_pipeline_transforms::processors::UnknownMode;
 use databend_common_sql::Symbol;
-use databend_common_sql::evaluator::BlockOperator;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockPartitionMeta;
@@ -88,17 +81,14 @@ use databend_storages_common_table_meta::meta::supported_stat_type;
 use super::AggregatorParams;
 use super::PartialSingleStateAggregator;
 use super::transform_single_key::serialize_single_state;
+use crate::physical_plans::AddPartTransform;
 use crate::physical_plans::AggregatePartial;
 use crate::physical_plans::EvalScalar;
 use crate::physical_plans::FuseBlockRead;
 use crate::physical_plans::IPhysicalPlan;
 use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::TableScan;
-use crate::physical_plans::build_scan_output_pipeline;
 use crate::pipelines::PipelineBuilder;
-use crate::servers::flight::v1::exchange::FusePartExchangeInjector;
-use crate::sessions::TableContextPartitionStats;
-use crate::sessions::TableContextTableFactory;
 
 /// Flush buffered block `min`/`max` scalars into the aggregate state in small batches so peak
 /// memory per worker stays O(1) even across hundreds of thousands of blocks.
@@ -145,13 +135,13 @@ pub(crate) struct MetadataFoldConfig {
     pub(crate) record_partitions: bool,
 }
 
-enum MetadataAggScan {
-    TableScan(TableScan),
-    FuseBlockRead(FuseBlockRead),
+enum MetadataAggScan<'a> {
+    TableScan(&'a TableScan),
+    FuseBlockRead(&'a FuseBlockRead),
 }
 
-impl MetadataAggScan {
-    fn source(&self) -> &DataSourcePlan {
+impl<'a> MetadataAggScan<'a> {
+    fn source(&self) -> &'a DataSourcePlan {
         match self {
             Self::TableScan(scan) => &scan.source,
             Self::FuseBlockRead(read) => &read.source,
@@ -182,6 +172,23 @@ impl MetadataAggScan {
     fn record_partitions(&self) -> bool {
         matches!(self, Self::FuseBlockRead(_))
     }
+
+    fn build_pipeline(
+        &self,
+        builder: &mut PipelineBuilder,
+        add_part_transform: AddPartTransform<'_>,
+    ) -> Result<()> {
+        match self {
+            Self::TableScan(scan) => {
+                let _scope = scan.enter_plan_scope()?;
+                scan.build_scan_pipeline(builder, Some(add_part_transform))
+            }
+            Self::FuseBlockRead(read) => {
+                let _scope = read.enter_plan_scope()?;
+                read.build_block_read_pipeline(builder, Some(add_part_transform))
+            }
+        }
+    }
 }
 
 enum ResolvedInput {
@@ -192,17 +199,17 @@ enum ResolvedInput {
 
 /// A scalar `AggregatePartial` over a FUSE scan that can fold eligible `AllTrue` blocks from
 /// block metadata while streaming only boundary blocks through the Parquet reader.
-pub struct MetadataAggPlan {
-    scan: MetadataAggScan,
-    eval_scalar: Option<EvalScalar>,
+pub struct MetadataAggPlan<'a> {
+    scan: MetadataAggScan<'a>,
+    eval_scalar: Option<&'a EvalScalar>,
     config: Arc<MetadataFoldConfig>,
 }
 
-impl MetadataAggPlan {
+impl<'a> MetadataAggPlan<'a> {
     /// Matches an ungrouped scalar `AggregatePartial` over a FUSE `TableScan` or `FuseBlockRead`
     /// (with an optional pure pass-through/constant `EvalScalar`) whose every aggregate function
     /// can be answered exactly from block statistics.
-    pub fn try_create(partial: &AggregatePartial) -> Option<Self> {
+    pub fn try_create(partial: &'a AggregatePartial) -> Option<Self> {
         if !partial.group_by.is_empty()
             || partial.rank_limit.is_some()
             || partial.agg_funcs.is_empty()
@@ -222,16 +229,16 @@ impl MetadataAggPlan {
                 if !pure {
                     return None;
                 }
-                (Some(eval_scalar.clone()), &eval_scalar.input)
+                (Some(eval_scalar), &eval_scalar.input)
             }
             None => (None, &partial.input),
         };
 
         let scan = if let Some(table_scan) = TableScan::from_physical_plan(scan_plan) {
-            MetadataAggScan::TableScan(table_scan.clone())
+            MetadataAggScan::TableScan(table_scan)
         } else {
             let block_read = FuseBlockRead::from_physical_plan(scan_plan)?;
-            MetadataAggScan::FuseBlockRead(block_read.clone())
+            MetadataAggScan::FuseBlockRead(block_read)
         };
 
         if scan.has_internal_columns() {
@@ -306,7 +313,7 @@ impl MetadataAggPlan {
                         } else {
                             match resolve_symbol(
                                 *arg_sym,
-                                eval_scalar.as_ref(),
+                                eval_scalar,
                                 &scan_schema,
                                 scan.name_mapping(),
                             )? {
@@ -345,12 +352,8 @@ impl MetadataAggPlan {
                     if !supported_stat_type(arg_type) {
                         return None;
                     }
-                    let ResolvedInput::ColumnName(col_name) = resolve_symbol(
-                        *arg_sym,
-                        eval_scalar.as_ref(),
-                        &scan_schema,
-                        scan.name_mapping(),
-                    )?
+                    let ResolvedInput::ColumnName(col_name) =
+                        resolve_symbol(*arg_sym, eval_scalar, &scan_schema, scan.name_mapping())?
                     else {
                         return None;
                     };
@@ -399,134 +402,37 @@ impl MetadataAggPlan {
         })
     }
 
-    /// Builds the hybrid metadata-folding + boundary-scan pipeline. Returns `Ok(false)` without
-    /// mutating `builder` if the resolved runtime table is not a `FuseTable`.
-    pub fn try_build_pipeline(
+    /// Builds the hybrid metadata-folding + boundary-scan pipeline.
+    pub fn build_pipeline(
         &self,
         builder: &mut PipelineBuilder,
         params: Arc<AggregatorParams>,
-    ) -> Result<bool> {
-        let table = builder
-            .ctx
-            .build_table_from_source_plan(self.scan.source())?;
-        let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref()) else {
-            return Ok(false);
-        };
-
+    ) -> Result<()> {
         let (tx, rx) = async_channel::unbounded::<DataBlock>();
-        let config = self.config.clone();
 
-        match &self.scan {
-            MetadataAggScan::TableScan(scan) => {
-                let _scan_scope = enter_plan_scope(scan)?;
-                if !scan.rewritten_stored_columns.is_empty() {
-                    databend_common_sql::inc_stored_column_rewrite_scans();
-                }
-                builder.ctx.set_partitions(scan.source.parts.clone())?;
-
-                if builder.ctx.get_settings().get_enable_prune_pipeline()? {
-                    if let Some(prune_pipeline) = table.build_prune_pipeline(
-                        builder.ctx.clone(),
-                        &scan.source,
-                        &mut builder.main_pipeline,
-                        scan.get_id(),
-                    )? {
-                        builder.pipelines.push(prune_pipeline);
-                    }
-                }
-
-                let ctx = builder.ctx.clone();
-                let split_params = params.clone();
-                fuse_table.do_read_data_with_part_transform(
+        let ctx = builder.ctx.clone();
+        let add_splitters = |pipeline: &mut Pipeline| {
+            pipeline.add_transform(|input, output| {
+                MetadataAggPartitionSplitter::create(
+                    input,
+                    output,
                     ctx.clone(),
-                    &scan.source,
-                    &mut builder.main_pipeline,
-                    CachePolicy::DEFAULT,
-                    |pipeline| {
-                        pipeline.add_transform(|input, output| {
-                            MetadataAggPartitionSplitter::create(
-                                input,
-                                output,
-                                ctx.clone(),
-                                config.clone(),
-                                split_params.clone(),
-                                tx.clone(),
-                            )
-                        })
-                    },
-                )?;
-
-                build_scan_output_pipeline(
-                    builder,
-                    &scan.source,
-                    &scan.name_mapping,
-                    &scan.internal_column,
-                )?;
+                    self.config.clone(),
+                    &params,
+                    tx.clone(),
+                )
+            })
+        };
+        match self.eval_scalar {
+            Some(eval_scalar) => {
+                let _scope = eval_scalar.enter_plan_scope()?;
+                self.scan.build_pipeline(builder, &add_splitters)?;
+                eval_scalar.add_eval_transform(builder)?;
             }
-            MetadataAggScan::FuseBlockRead(block_read) => {
-                let _scan_scope = enter_plan_scope(block_read)?;
-                if !block_read.rewritten_stored_columns.is_empty() {
-                    databend_common_sql::inc_stored_column_rewrite_scans();
-                }
-                let old_injector = builder.exchange_injector.clone();
-                builder.exchange_injector = FusePartExchangeInjector::create();
-                block_read.input.build_pipeline(builder)?;
-                builder.exchange_injector = old_injector;
-
-                let ctx = builder.ctx.clone();
-                let split_params = params.clone();
-                builder.main_pipeline.add_transform(|input, output| {
-                    MetadataAggPartitionSplitter::create(
-                        input,
-                        output,
-                        ctx.clone(),
-                        config.clone(),
-                        split_params.clone(),
-                        tx.clone(),
-                    )
-                })?;
-
-                fuse_table.do_read_data_from_partitions(
-                    ctx,
-                    &block_read.source,
-                    &mut builder.main_pipeline,
-                    CachePolicy::DEFAULT,
-                )?;
-
-                build_scan_output_pipeline(
-                    builder,
-                    &block_read.source,
-                    &block_read.name_mapping,
-                    &block_read.internal_column,
-                )?;
-            }
+            None => self.scan.build_pipeline(builder, &add_splitters)?,
         }
         // Drop the builder's sender handle so `rx` closes as soon as all splitter processors finish.
         drop(tx);
-
-        if let Some(eval_scalar) = &self.eval_scalar
-            && !eval_scalar.exprs.is_empty()
-        {
-            let _eval_scope = enter_plan_scope(eval_scalar)?;
-            let input_schema = eval_scalar.input.output_schema()?;
-            let exprs = eval_scalar
-                .exprs
-                .iter()
-                .map(|(scalar, _)| scalar.as_expr(&BUILTIN_FUNCTIONS))
-                .collect::<Vec<_>>();
-            let op = BlockOperator::Map {
-                exprs,
-                projections: Some(eval_scalar.projections.clone()),
-            };
-            let num_input_columns = input_schema.num_fields();
-            builder.main_pipeline.add_transformer(|| {
-                CompoundBlockOperator::new(
-                    vec![op.clone()],
-                    builder.func_ctx.clone(),
-                    num_input_columns,
-                )
-            });
-        }
 
         builder
             .main_pipeline
@@ -538,27 +444,8 @@ impl MetadataAggPlan {
             1,
         )?;
         builder.main_pipeline.extend_sinks(boundary_sinks);
-        Ok(true)
+        Ok(())
     }
-}
-
-fn enter_plan_scope(plan: &dyn IPhysicalPlan) -> Result<Option<PlanScopeGuard>> {
-    if !plan.display_in_profile() {
-        return Ok(None);
-    }
-    let desc = plan.get_desc()?;
-    let plan_labels = plan.get_labels()?;
-    let mut profile_labels = Vec::with_capacity(plan_labels.len());
-    for (name, value) in plan_labels {
-        profile_labels.push(ProfileLabel::create(name, value));
-    }
-    let scope = PlanScope::create(
-        plan.get_id(),
-        plan.get_name(),
-        Arc::new(desc),
-        Arc::new(profile_labels),
-    );
-    Ok(Some(scope.enter_scope_guard()))
 }
 
 fn resolve_symbol(
@@ -727,50 +614,25 @@ fn extract_part_contributions<'a>(
     Some(contributions)
 }
 
-/// Synchronous `BlockPartitionMeta` transform that folds eligible `AllTrue` blocks directly into a
-/// local partial aggregate state and forwards only boundary blocks downstream for Parquet reading.
-pub(crate) struct MetadataAggPartitionSplitter {
-    ctx: Arc<dyn TableContext>,
-    scan_progress: Arc<Progress>,
-    runtime_scan_filters: RuntimeScanFilters,
+/// The partial aggregate state of the blocks folded from their metadata.
+struct MetadataFoldState {
     config: Arc<MetadataFoldConfig>,
-    tx: Option<Sender<DataBlock>>,
 
     #[allow(dead_code)]
     arena: Bump,
     addr: StateAddr,
     states_layout: StatesLayout,
     funcs: Vec<AggregateCallRef>,
-    states_dropped: bool,
 
     counts: Vec<u64>,
     pending_extremes: Vec<Vec<Scalar>>,
     folded_blocks: usize,
 }
 
-unsafe impl Send for MetadataAggPartitionSplitter {}
+unsafe impl Send for MetadataFoldState {}
 
-impl MetadataAggPartitionSplitter {
-    pub(crate) fn create(
-        input: Arc<InputPort>,
-        output: Arc<OutputPort>,
-        ctx: Arc<dyn TableContext>,
-        config: Arc<MetadataFoldConfig>,
-        params: Arc<AggregatorParams>,
-        tx: Sender<DataBlock>,
-    ) -> Result<ProcessorPtr> {
-        let splitter = Self::try_new(ctx, config, params, tx)?;
-        Ok(ProcessorPtr::create(BlockMetaTransformer::create(
-            input, output, splitter,
-        )))
-    }
-
-    fn try_new(
-        ctx: Arc<dyn TableContext>,
-        config: Arc<MetadataFoldConfig>,
-        params: Arc<AggregatorParams>,
-        tx: Sender<DataBlock>,
-    ) -> Result<Self> {
+impl MetadataFoldState {
+    fn try_new(config: Arc<MetadataFoldConfig>, params: &AggregatorParams) -> Result<Self> {
         let states_layout = params
             .states_layout
             .as_ref()
@@ -787,24 +649,42 @@ impl MetadataAggPartitionSplitter {
         }
 
         let num_items = config.items.len();
-        let scan_progress = ctx.get_scan_progress();
-        let runtime_scan_filters = ctx.get_runtime_scan_filters(config.scan_id);
-
         Ok(Self {
-            ctx,
-            scan_progress,
-            runtime_scan_filters,
             config,
-            tx: Some(tx),
             arena,
             addr,
             states_layout,
             funcs: params.aggregate_functions.clone(),
-            states_dropped: false,
             counts: vec![0; num_items],
             pending_extremes: vec![Vec::new(); num_items],
             folded_blocks: 0,
         })
+    }
+
+    /// Folds `part` if its metadata answers every aggregate; `false` if it has to be scanned.
+    fn try_fold(&mut self, part: &FuseBlockPartInfo) -> Result<bool> {
+        let Some(contributions) = extract_part_contributions(part, &self.config) else {
+            return Ok(false);
+        };
+
+        for (idx, contribution) in contributions.into_iter().enumerate() {
+            match contribution {
+                PartItemContribution::Count(delta) => {
+                    self.counts[idx] = self.counts[idx].checked_add(delta).ok_or_else(|| {
+                        ErrorCode::Overflow("Metadata aggregation row count overflow")
+                    })?;
+                }
+                PartItemContribution::Extreme(Some(scalar)) => {
+                    self.pending_extremes[idx].push(scalar.clone());
+                    if self.pending_extremes[idx].len() >= EXTREME_FLUSH_BATCH_SIZE {
+                        self.flush_extremes(idx)?;
+                    }
+                }
+                PartItemContribution::Extreme(None) => {}
+            }
+        }
+        self.folded_blocks += 1;
+        Ok(true)
     }
 
     fn flush_extremes(&mut self, idx: usize) -> Result<()> {
@@ -857,48 +737,73 @@ impl MetadataAggPartitionSplitter {
         Ok(())
     }
 
-    fn drop_states(&mut self) {
-        if self.states_dropped {
-            return;
+    /// The serialized partial state, unless no block was folded.
+    fn finish(mut self) -> Result<Option<DataBlock>> {
+        if self.folded_blocks == 0 {
+            return Ok(None);
         }
-        self.states_dropped = true;
+        self.flush_all()?;
+        serialize_single_state(self.addr, &self.states_layout, &self.funcs).map(Some)
+    }
+}
+
+impl Drop for MetadataFoldState {
+    fn drop(&mut self) {
         for (loc, func) in self.states_layout.states_loc.iter().zip(self.funcs.iter()) {
             if func.state().need_manual_drop() {
                 unsafe { func.drop_state(AggrState::new(self.addr, loc)) }
             }
         }
     }
+}
+
+/// Synchronous `BlockPartitionMeta` transform that folds eligible `AllTrue` blocks directly into a
+/// local partial aggregate state and forwards only boundary blocks downstream for Parquet reading.
+pub(crate) struct MetadataAggPartitionSplitter {
+    ctx: Arc<dyn TableContext>,
+    scan_progress: Arc<Progress>,
+    runtime_scan_filters: RuntimeScanFilters,
+    config: Arc<MetadataFoldConfig>,
+    /// Taken when the input is finished.
+    fold: Option<(MetadataFoldState, Sender<DataBlock>)>,
+}
+
+impl MetadataAggPartitionSplitter {
+    pub(crate) fn create(
+        input: Arc<InputPort>,
+        output: Arc<OutputPort>,
+        ctx: Arc<dyn TableContext>,
+        config: Arc<MetadataFoldConfig>,
+        params: &AggregatorParams,
+        tx: Sender<DataBlock>,
+    ) -> Result<ProcessorPtr> {
+        let state = MetadataFoldState::try_new(config.clone(), params)?;
+        let scan_progress = ctx.get_scan_progress();
+        let runtime_scan_filters = ctx.get_runtime_scan_filters(config.scan_id);
+        Ok(ProcessorPtr::create(BlockMetaTransformer::create(
+            input,
+            output,
+            Self {
+                ctx,
+                scan_progress,
+                runtime_scan_filters,
+                config,
+                fold: Some((state, tx)),
+            },
+        )))
+    }
 
     fn try_fold_part(&mut self, part: &PartInfoPtr) -> Result<bool> {
+        let Some((state, _)) = &mut self.fold else {
+            return Ok(false);
+        };
         let Ok(part_info) = FuseBlockPartInfo::from_part(part) else {
             return Ok(false);
         };
-        let Some(contributions) = extract_part_contributions(part_info, &self.config) else {
+        if !state.try_fold(part_info)? {
             return Ok(false);
-        };
-
-        let mut to_flush = Vec::new();
-        for (idx, contribution) in contributions.into_iter().enumerate() {
-            match contribution {
-                PartItemContribution::Count(delta) => {
-                    self.counts[idx] = self.counts[idx].checked_add(delta).ok_or_else(|| {
-                        ErrorCode::Overflow("Metadata aggregation row count overflow")
-                    })?;
-                }
-                PartItemContribution::Extreme(Some(scalar)) => {
-                    self.pending_extremes[idx].push(scalar.clone());
-                    if self.pending_extremes[idx].len() >= EXTREME_FLUSH_BATCH_SIZE {
-                        to_flush.push(idx);
-                    }
-                }
-                PartItemContribution::Extreme(None) => {}
-            }
-        }
-        for idx in to_flush {
-            self.flush_extremes(idx)?;
         }
 
-        self.folded_blocks += 1;
         self.scan_progress.incr(&ProgressValues {
             rows: part_info.nums_rows,
             bytes: 0,
@@ -907,13 +812,6 @@ impl MetadataAggPartitionSplitter {
             Profile::record_usize_profile(ProfileStatisticsName::ScanPartitions, 1);
         }
         Ok(true)
-    }
-}
-
-impl Drop for MetadataAggPartitionSplitter {
-    fn drop(&mut self) {
-        self.tx.take();
-        self.drop_states();
     }
 }
 
@@ -947,15 +845,11 @@ impl BlockMetaTransform<BlockPartitionMeta> for MetadataAggPartitionSplitter {
     }
 
     fn on_finish(&mut self) -> Result<()> {
-        let Some(tx) = self.tx.take() else {
-            return Ok(());
-        };
-        if self.folded_blocks > 0 {
-            self.flush_all()?;
-            let block = serialize_single_state(self.addr, &self.states_layout, &self.funcs)?;
+        if let Some((state, tx)) = self.fold.take()
+            && let Some(block) = state.finish()?
+        {
             let _ = tx.try_send(block);
         }
-        self.drop_states();
         Ok(())
     }
 }
@@ -1039,8 +933,13 @@ impl Processor for MetadataAggStateSource {
 mod tests {
     use std::collections::HashMap;
 
+    use databend_common_expression::DataField;
+    use databend_common_expression::DataSchemaRefExt;
+    use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
     use databend_common_expression::types::F64;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_functions::aggregates::AGGR_REGISTRY;
+    use databend_common_pipeline::core::port::connect;
     use databend_storages_common_pruner::BlockMetaIndex;
     use databend_storages_common_pruner::IndexMatches;
     use databend_storages_common_table_meta::meta::ColumnMeta;
@@ -1048,6 +947,7 @@ mod tests {
     use databend_storages_common_table_meta::meta::Compression;
     use databend_storages_common_table_meta::meta::SingleColumnMeta;
 
+    use super::super::FinalSingleStateAggregator;
     use super::*;
 
     fn make_part(
@@ -1339,50 +1239,29 @@ mod tests {
     }
 
     #[test]
-    fn test_splitter_flushes_extremes_across_multiple_batches() -> Result<()> {
-        use databend_common_expression::DataField;
-        use databend_common_expression::DataSchemaRefExt;
-        use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
-        use databend_common_functions::aggregates::AGGR_REGISTRY;
-
+    fn test_fold_state_flushes_extremes_across_multiple_batches() -> Result<()> {
         let int32 = DataType::Number(NumberDataType::Int32);
         let nullable_int32 = int32.wrap_nullable();
-        let schema = DataSchemaRefExt::create(vec![DataField::new("0", nullable_int32.clone())]);
-
-        let count_star = AGGR_REGISTRY.resolve(RawAggregateCall {
-            name: "count",
-            params: &[],
-            args_type: &[],
-            distinct: false,
-            order_by: &[],
-        })?;
-        let count_col = AGGR_REGISTRY.resolve(RawAggregateCall {
-            name: "count",
-            params: &[],
-            args_type: std::slice::from_ref(&nullable_int32),
-            distinct: false,
-            order_by: &[],
-        })?;
-        let min_col = AGGR_REGISTRY.resolve(RawAggregateCall {
-            name: "min",
-            params: &[],
-            args_type: std::slice::from_ref(&nullable_int32),
-            distinct: false,
-            order_by: &[],
-        })?;
-        let max_col = AGGR_REGISTRY.resolve(RawAggregateCall {
-            name: "max",
-            params: &[],
-            args_type: std::slice::from_ref(&nullable_int32),
-            distinct: false,
-            order_by: &[],
-        })?;
-
+        let resolve = |name: &str, args_type: &[DataType]| {
+            AGGR_REGISTRY.resolve(RawAggregateCall {
+                name,
+                params: &[],
+                args_type,
+                distinct: false,
+                order_by: &[],
+            })
+        };
+        let args = std::slice::from_ref(&nullable_int32);
         let params = AggregatorParams::try_create(
-            schema,
+            DataSchemaRefExt::create(vec![DataField::new("0", nullable_int32.clone())]),
             vec![],
             &[],
-            &[count_star, count_col, min_col, max_col],
+            &[
+                resolve("count", &[])?,
+                resolve("count", args)?,
+                resolve("min", args)?,
+                resolve("max", args)?,
+            ],
             &[vec![], vec![0], vec![0], vec![0]],
             65536,
             1024 * 1024,
@@ -1408,137 +1287,54 @@ mod tests {
             },
         ]));
 
-        // Feed > EXTREME_FLUSH_BATCH_SIZE blocks (300 AllTrue + 2 KeepSome) through the folding
-        // state directly and verify serialized partial states match exact counts and extremes.
-        let (tx, rx) = async_channel::unbounded();
-        let states_layout = params.states_layout.as_ref().unwrap().clone();
-        let arena = Bump::new();
-        let addr: StateAddr = arena.alloc_layout(states_layout.layout).into();
-        for (func, loc) in params
-            .aggregate_functions
-            .iter()
-            .zip(states_layout.states_loc.iter())
-        {
-            func.init_state(AggrState::new(addr, loc));
-        }
+        let make_int_part = |all_true: bool, min: i32, max: i32| {
+            let stats = ColumnStatistics::new(Scalar::from(min), Scalar::from(max), 1, 16, None);
+            make_part(4, all_true, HashMap::from([(0, stats)]), &[0])
+        };
+        let blocks = EXTREME_FLUSH_BATCH_SIZE as i32 + 44;
+        // Ascending values have the min in the batch flushed while folding and the max in the one
+        // flushed by `finish`; descending values have them the other way around.
+        for descending in [false, true] {
+            let mut state = MetadataFoldState::try_new(config.clone(), &params)?;
+            for i in 0..blocks {
+                let value = if descending { blocks - 1 - i } else { i };
+                assert!(state.try_fold(&make_int_part(true, value, value + 1000))?);
+                // A boundary block is left to the scan and contributes nothing.
+                assert!(!state.try_fold(&make_int_part(false, -1, 9999))?);
+            }
+            let partial = state.finish()?.unwrap();
 
-        let mut counts = vec![0u64; config.items.len()];
-        let mut pending: Vec<Vec<Scalar>> = vec![Vec::new(); config.items.len()];
-        let mut boundary_count = 0usize;
-
-        for i in 0..(EXTREME_FLUSH_BATCH_SIZE + 44) {
-            let all_true = i % 150 != 0;
-            let val = (i as i32) * 10 - 500;
-            let part = make_part(
-                4,
-                all_true,
-                HashMap::from([(
-                    0,
-                    ColumnStatistics::new(Scalar::from(val), Scalar::from(val + 3), 1, 16, Some(3)),
-                )]),
-                &[0],
-            );
-            let Some(contribs) = extract_part_contributions(&part, &config) else {
-                boundary_count += 1;
-                continue;
+            let input = InputPort::create();
+            let output = OutputPort::create();
+            let upstream = OutputPort::create();
+            let downstream = InputPort::create();
+            unsafe {
+                connect(&input, &upstream);
+                connect(&downstream, &output);
+            }
+            let mut finalizer = FinalSingleStateAggregator::try_create(input, output, &params)?;
+            downstream.set_need_data();
+            upstream.push_data(Ok(partial));
+            upstream.finish();
+            let result = loop {
+                match finalizer.event()? {
+                    Event::Sync => finalizer.process()?,
+                    Event::NeedConsume | Event::Finished if downstream.has_data() => {
+                        break downstream.pull_data().unwrap()?;
+                    }
+                    event => unreachable!("unexpected event {event:?}"),
+                }
             };
-            for (idx, contrib) in contribs.into_iter().enumerate() {
-                match contrib {
-                    PartItemContribution::Count(delta) => counts[idx] += delta,
-                    PartItemContribution::Extreme(Some(s)) => {
-                        pending[idx].push(s.clone());
-                        if pending[idx].len() >= EXTREME_FLUSH_BATCH_SIZE {
-                            let arg_type = match &config.items[idx] {
-                                MetadataAggItem::MinColumn { arg_type, .. }
-                                | MetadataAggItem::MaxColumn { arg_type, .. } => arg_type,
-                                _ => unreachable!(),
-                            };
-                            let mut b = ColumnBuilder::with_capacity(arg_type, pending[idx].len());
-                            for sc in pending[idx].drain(..) {
-                                b.push(sc.as_ref());
-                            }
-                            let blk = DataBlock::new_from_columns(vec![b.build()]);
-                            params.aggregate_functions[idx].accumulate(
-                                AggrState::new(addr, &states_layout.states_loc[idx]),
-                                ProjectedBlock::project(&[0], &blk),
-                            )?;
-                        }
-                    }
-                    PartItemContribution::Extreme(None) => {}
-                }
-            }
-        }
-        assert_eq!(boundary_count, 2);
-
-        for idx in 0..config.items.len() {
-            match &config.items[idx] {
-                MetadataAggItem::CountRows
-                | MetadataAggItem::CountZero
-                | MetadataAggItem::CountColumn { .. } => {
-                    let serialized = BlockEntry::Column(Column::Tuple(vec![
-                        UInt64Type::from_data(vec![counts[idx]]),
-                    ]));
-                    params.aggregate_functions[idx].merge_serialized(
-                        AggregateStateSet::new(
-                            std::slice::from_ref(&addr),
-                            &states_layout.states_loc[idx],
-                        ),
-                        &serialized,
-                    )?;
-                }
-                MetadataAggItem::MinColumn { arg_type, .. }
-                | MetadataAggItem::MaxColumn { arg_type, .. } => {
-                    if !pending[idx].is_empty() {
-                        let mut b = ColumnBuilder::with_capacity(arg_type, pending[idx].len());
-                        for sc in pending[idx].drain(..) {
-                            b.push(sc.as_ref());
-                        }
-                        let blk = DataBlock::new_from_columns(vec![b.build()]);
-                        params.aggregate_functions[idx].accumulate(
-                            AggrState::new(addr, &states_layout.states_loc[idx]),
-                            ProjectedBlock::project(&[0], &blk),
-                        )?;
-                    }
-                }
-            }
+            let result = (0..result.num_columns())
+                .map(|idx| result.get_by_offset(idx).index(0).unwrap().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(result, vec!["1200", "900", "0", "1299"]);
         }
 
-        let state_block =
-            serialize_single_state(addr, &states_layout, &params.aggregate_functions)?;
-        tx.try_send(state_block).unwrap();
-        drop(tx);
-        let received = rx.try_recv().unwrap();
-
-        // Finalize via the standard merge_serialized + merge_result path.
-        let final_addr: StateAddr = arena.alloc_layout(states_layout.layout).into();
-        let mut results = Vec::new();
-        for (idx, (func, loc)) in params
-            .aggregate_functions
-            .iter()
-            .zip(states_layout.states_loc.iter())
-            .enumerate()
-        {
-            func.init_state(AggrState::new(final_addr, loc));
-            func.merge_serialized(
-                AggregateStateSet::new(std::slice::from_ref(&final_addr), loc),
-                received.get_by_offset(idx),
-            )?;
-            let mut builder = ColumnBuilder::with_capacity(&func.signature().return_type, 1);
-            func.merge_result(AggrState::new(final_addr, loc), &mut builder)?;
-            let col = builder.build();
-            results.push(col.index(0).unwrap().to_string());
-            if func.state().need_manual_drop() {
-                unsafe {
-                    func.drop_state(AggrState::new(addr, loc));
-                    func.drop_state(AggrState::new(final_addr, loc));
-                }
-            }
-        }
-
-        // 298 AllTrue blocks (indices 1..300 excluding 150):
-        // count(*) = 298 * 4 = 1192, count(col) = 298 * 3 = 894,
-        // min = 1*10 - 500 = -490, max = 299*10 - 500 + 3 = 2493.
-        assert_eq!(results, vec!["1192", "894", "-490", "2493"]);
+        // Without a folded block there is no partial state to merge.
+        let mut state = MetadataFoldState::try_new(config, &params)?;
+        assert!(!state.try_fold(&make_int_part(false, 1, 2))?);
+        assert!(state.finish()?.is_none());
         Ok(())
     }
 }

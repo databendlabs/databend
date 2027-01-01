@@ -50,36 +50,10 @@ use crate::operations::read::partition_stream::PartitionStreamSource;
 use crate::operations::read::partition_stream::ReceiverPartitionStream;
 use crate::operations::read::partition_stream::StealPartitionStream;
 
+/// `add_part_transform` may insert a transform on the `BlockPartitionMeta` stream, before block
+/// I/O and Parquet deserialization.
 #[allow(clippy::too_many_arguments)]
-pub fn build_fuse_source_pipeline(
-    ctx: Arc<dyn TableContext>,
-    storage_format: FuseStorageFormat,
-    table_schema: Arc<TableSchema>,
-    pipeline: &mut Pipeline,
-    block_reader: Arc<BlockReader>,
-    max_threads: usize,
-    plan: &DataSourcePlan,
-    max_io_requests: usize,
-    virtual_reader: Arc<Option<VirtualColumnReader>>,
-    receiver: Option<Receiver<Result<PartInfoPtr>>>,
-) -> Result<()> {
-    build_fuse_source_pipeline_with_part_transform(
-        ctx,
-        storage_format,
-        table_schema,
-        pipeline,
-        block_reader,
-        max_threads,
-        plan,
-        max_io_requests,
-        virtual_reader,
-        receiver,
-        |_| Ok(()),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn build_fuse_source_pipeline_with_part_transform<F>(
+pub fn build_fuse_source_pipeline<F>(
     ctx: Arc<dyn TableContext>,
     storage_format: FuseStorageFormat,
     table_schema: Arc<TableSchema>,

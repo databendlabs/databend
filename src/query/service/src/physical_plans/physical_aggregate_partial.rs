@@ -152,22 +152,19 @@ impl IPhysicalPlan for AggregatePartial {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
-        if self.group_by.is_empty()
-            && let Some(metadata_agg) = MetadataAggPlan::try_create(self)
-        {
-            let max_block_rows = builder.settings.get_max_block_size()? as usize;
-            let max_block_bytes = builder.settings.get_max_block_bytes()? as usize;
-            let params = PipelineBuilder::build_aggregator_params(
-                &builder.ctx,
-                self.input.output_schema()?,
-                &self.group_by,
-                &self.agg_funcs,
-                max_block_rows,
-                max_block_bytes,
-            )?;
-            if metadata_agg.try_build_pipeline(builder, params)? {
-                return Ok(());
-            }
+        let max_block_rows = builder.settings.get_max_block_size()? as usize;
+        let max_block_bytes = builder.settings.get_max_block_bytes()? as usize;
+        let params = PipelineBuilder::build_aggregator_params(
+            &builder.ctx,
+            self.input.output_schema()?,
+            &self.group_by,
+            &self.agg_funcs,
+            max_block_rows,
+            max_block_bytes,
+        )?;
+
+        if let Some(metadata_agg) = MetadataAggPlan::try_create(self) {
+            return metadata_agg.build_pipeline(builder, params);
         }
 
         let runtime_top_n_filter = self.rank_limit.as_ref().and_then(|(order_by, limit)| {
@@ -180,18 +177,6 @@ impl IPhysicalPlan for AggregatePartial {
         });
 
         self.input.build_pipeline(builder)?;
-
-        let max_block_rows = builder.settings.get_max_block_size()? as usize;
-        let max_block_bytes = builder.settings.get_max_block_bytes()? as usize;
-
-        let params = PipelineBuilder::build_aggregator_params(
-            &builder.ctx,
-            self.input.output_schema()?,
-            &self.group_by,
-            &self.agg_funcs,
-            max_block_rows,
-            max_block_bytes,
-        )?;
 
         if params.group_columns.is_empty() {
             return builder.main_pipeline.try_add_accumulating_transformer(|| {
