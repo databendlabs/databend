@@ -21,6 +21,7 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_management::UserApi;
+use databend_common_management::UserUpdateError;
 use databend_common_management::errors::meta_service_error;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
@@ -225,14 +226,20 @@ impl UserApiProvider {
         Ok(res)
     }
 
-    // Add a new user info.
-    #[async_backtrace::framed]
-    pub async fn create_user(
-        &self,
-        tenant: &Tenant,
-        user_info: UserInfo,
-        create_option: &CreateOption,
-    ) -> Result<()> {
+    /// Read the tenant's persisted rollout setting, not a session or watched snapshot.
+    pub async fn user_stage_instance_id_enabled(&self, tenant: &Tenant) -> Result<bool> {
+        match self
+            .setting_api(tenant)
+            .get_setting("enable_stage_instance_id")
+            .await?
+        {
+            // Higher rollout levels must keep user-stage IDs enabled.
+            Some(setting) => Ok(setting.data.value.as_u64()? >= 1),
+            None => Ok(false),
+        }
+    }
+
+    async fn validate_new_user_info(&self, tenant: &Tenant, user_info: &UserInfo) -> Result<()> {
         // The user name is the directory of the user stage `@~` under the storage root.
         if !StageInfo::is_valid_prefix_name(&user_info.name) {
             return Err(ErrorCode::IllegalUser(format!(
@@ -263,21 +270,89 @@ impl UserApiProvider {
                 user_info.name
             )));
         }
-        let client = self.user_api(tenant);
-        let overriding = create_option.is_overriding();
-        let res = client
-            .create_user(user_info.clone(), overriding)
+        Ok(())
+    }
+
+    async fn allocate_user_stage_id(&self, tenant: &Tenant) -> Result<Option<u64>> {
+        if self.user_stage_instance_id_enabled(tenant).await? {
+            Ok(Some(self.allocate_stage_id().await?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Add a user, returning the previous account if its stage prefix was retired.
+    #[async_backtrace::framed]
+    pub async fn create_user(
+        &self,
+        tenant: &Tenant,
+        mut user_info: UserInfo,
+        create_option: &CreateOption,
+    ) -> Result<Option<UserInfo>> {
+        self.validate_new_user_info(tenant, &user_info).await?;
+        user_info.stage_id = self.allocate_user_stage_id(tenant).await?;
+        let stage_id = user_info.stage_id;
+        let identity = user_info.identity();
+        let res = self
+            .user_api(tenant)
+            .create_user(user_info, create_option.is_overriding())
             .await
             .map_err(meta_service_error)?;
 
         match (res, create_option) {
-            (Ok(_), _) => Ok(()),
-            (Err(_), CreateOption::CreateIfNotExists) => Ok(()),
+            (Ok(prev), _) => Ok(prev.filter(|prev| prev.stage_id != stage_id)),
+            (Err(_), CreateOption::CreateIfNotExists) => Ok(None),
             (Err(_), _) => Err(ErrorCode::UserAlreadyExists(format!(
                 "User {} already exists.",
-                user_info.identity().display()
+                identity.display()
             ))),
         }
+    }
+
+    /// Upsert account metadata without changing the stage of an existing user.
+    #[async_backtrace::framed]
+    pub async fn upsert_user_preserving_stage(
+        &self,
+        tenant: &Tenant,
+        mut user_info: UserInfo,
+    ) -> Result<()> {
+        const MAX_ATTEMPTS: usize = 8;
+
+        self.validate_new_user_info(tenant, &user_info).await?;
+        let identity = user_info.identity();
+        let client = self.user_api(tenant);
+        let created_on = user_info.created_on;
+        for _ in 0..MAX_ATTEMPTS {
+            let seq = match client
+                .get_user(&identity)
+                .await
+                .map_err(meta_service_error)?
+            {
+                Some(current) => {
+                    user_info.stage_id = current.data.stage_id;
+                    user_info.created_on = current.data.created_on;
+                    current.seq
+                }
+                None => {
+                    user_info.stage_id = self.allocate_user_stage_id(tenant).await?;
+                    user_info.created_on = created_on;
+                    0
+                }
+            };
+            // Re-read on conflict so we never attach a retired stage after DROP or replacement.
+            if client
+                .upsert_user_info(&user_info, seq)
+                .await
+                .map_err(meta_service_error)?
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err(ErrorCode::UnresolvableConflict(format!(
+            "User {} changed while updating it",
+            identity.display()
+        )))
     }
 
     #[async_backtrace::framed]
@@ -371,7 +446,7 @@ impl UserApiProvider {
         Ok(client
             .update_user_with(&user, |ui: &mut UserInfo| {
                 ui.update_user_time();
-                ui.grants.grant_role(grant_role)
+                ui.grants.grant_role(grant_role.clone())
             })
             .await
             .map_err(|e| meta_service_error(e).add_message_back("(while grant role to user)"))??)
@@ -402,14 +477,14 @@ impl UserApiProvider {
             })??)
     }
 
-    // Drop a user by name and hostname.
+    // Drop a user by name and hostname and return the removed record, if any.
     #[async_backtrace::framed]
     pub async fn drop_user(
         &self,
         tenant: &Tenant,
         user: UserIdentity,
         if_exists: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<UserInfo>> {
         if self.get_configured_user(&user.username).is_some() {
             return Err(ErrorCode::UserAlreadyExists(format!(
                 "Built-in user `{}` cannot be dropped",
@@ -420,17 +495,9 @@ impl UserApiProvider {
         let dropped = client.drop_user(&user).await.map_err(meta_service_error)?;
 
         match dropped {
-            Ok(_) => Ok(()),
-            Err(_) => {
-                if if_exists {
-                    Ok(())
-                } else {
-                    Err(ErrorCode::UnknownUser(format!(
-                        "User {} does not exist.",
-                        user.display()
-                    )))
-                }
-            }
+            Ok(retired) => Ok(Some(retired)),
+            Err(_) if if_exists => Ok(None),
+            Err(_) => Err(unknown_user(&user)),
         }
     }
 
@@ -480,7 +547,7 @@ impl UserApiProvider {
         Ok(())
     }
 
-    // Update an user's default role
+    // Update a user's default role after the caller has checked its grants.
     #[async_backtrace::framed]
     pub async fn update_user_default_role(
         &self,
@@ -488,17 +555,28 @@ impl UserApiProvider {
         user: UserIdentity,
         default_role: Option<String>,
     ) -> Result<u64> {
-        let seqv = self.get_meta_user(tenant, user.clone()).await?;
-        let seq = seqv.seq;
-        let mut user_info = seqv.data;
-        user_info.option.set_default_role(default_role);
-        user_info.update_user_time();
+        self.update_user_once(tenant, user, |ui| {
+            ui.option.set_default_role(default_role);
+            ui.update_user_time();
+        })
+        .await
+        .map_err(|e| e.add_message_back("(while alter user)."))
+    }
 
-        let client = self.user_api(tenant);
-        Ok(client
-            .upsert_user_info(&user_info, seq)
+    // Do not replay decisions based on an earlier authorization or login check.
+    async fn update_user_once(
+        &self,
+        tenant: &Tenant,
+        user: UserIdentity,
+        f: impl FnOnce(&mut UserInfo) + Send,
+    ) -> Result<u64> {
+        let mut current = self.get_meta_user(tenant, user).await?;
+        f(&mut current.data);
+        Ok(self
+            .user_api(tenant)
+            .upsert_user_info(&current.data, current.seq)
             .await
-            .map_err(|e| meta_service_error(e).add_message_back("(while alter user)."))??)
+            .map_err(meta_service_error)??)
     }
 
     #[async_backtrace::framed]
@@ -515,22 +593,35 @@ impl UserApiProvider {
             return Ok(());
         }
 
-        let client = self.user_api(&tenant);
-        client
-            .update_user_with(&user, |ui: &mut UserInfo| {
-                if authed {
-                    ui.clear_login_fail_history()
-                } else {
-                    ui.update_login_fail_history()
+        self.user_api(&tenant)
+            .try_update_user_with(&user, |current| {
+                // The password check cannot be replayed on another account or after
+                // a change to the credentials or login policy used by the caller.
+                if current.stage_id != user_info.stage_id
+                    || current.created_on != user_info.created_on
+                    || current.auth_info != user_info.auth_info
+                    || current.password_update_on != user_info.password_update_on
+                    || current.option.password_policy() != user_info.option.password_policy()
+                    || current.option.network_policy() != user_info.option.network_policy()
+                    || current.option.disabled() != user_info.option.disabled()
+                    || (authed && current.lockout_time.is_some_and(|until| until > Utc::now()))
+                {
+                    return Err(UserUpdateError::Conflict(user.clone()));
                 }
+                if authed {
+                    if current.password_fails.is_empty() && current.lockout_time.is_none() {
+                        return Ok(false);
+                    }
+                    current.clear_login_fail_history();
+                } else {
+                    current.update_login_fail_history();
+                }
+                Ok(true)
             })
             .await
-            .map_err(|e| {
-                meta_service_error(e).add_message_back("(while update user login result).")
-            })?
-            .map_err(|e| {
-                ErrorCode::from(e).add_message_back("(while update user login result).")
-            })?;
+            .map_err(meta_service_error)
+            .and_then(|result| result.map_err(ErrorCode::from))
+            .map_err(|e| e.add_message_back("(while update user login result)."))?;
         Ok(())
     }
 
@@ -544,18 +635,11 @@ impl UserApiProvider {
         if self.get_configured_user(&user.username).is_some() {
             return Ok(());
         }
-        let client = self.user_api(tenant);
-        client
-            .update_user_with(&user, |ui: &mut UserInfo| {
-                ui.update_lockout_time(lockout_time);
-            })
-            .await
-            .map_err(|e| {
-                meta_service_error(e).add_message_back("(while update user lockout time).")
-            })?
-            .map_err(|e| {
-                ErrorCode::from(e).add_message_back("(while update user lockout time).")
-            })?;
+        self.update_user_once(tenant, user, |ui| {
+            ui.update_lockout_time(lockout_time);
+        })
+        .await
+        .map_err(|e| e.add_message_back("(while update user lockout time)."))?;
         Ok(())
     }
 }

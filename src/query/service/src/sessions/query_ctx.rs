@@ -944,7 +944,7 @@ impl QueryContext {
             "ICEBERG" => {
                 let sp = StageResolver::from_authorization_ref(
                     self.get_tenant(),
-                    self.get_current_user()?.identity(),
+                    self.get_current_user()?,
                     self.get_settings(),
                     self,
                     UserApiProvider::instance(),

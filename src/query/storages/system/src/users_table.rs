@@ -24,8 +24,10 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::BooleanType;
+use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
+use databend_common_expression::types::number::UInt64Type;
 use databend_common_expression::utils::FromData;
 use databend_common_management::WorkloadApi;
 use databend_common_management::WorkloadMgr;
@@ -115,7 +117,9 @@ impl AsyncSystemTable for UsersTable {
             .collect();
 
         let mut workload_groups = vec![];
+        let mut stage_ids = Vec::with_capacity(users.len());
         for user in users {
+            stage_ids.push(user.stage_id);
             match user.option.workload_group() {
                 Some(w) => {
                     let wg = workload_mgr
@@ -146,6 +150,7 @@ impl AsyncSystemTable for UsersTable {
             created_on.push(None);
             update_on.push(None);
             workload_groups.push(None);
+            stage_ids.push(None);
         }
 
         // please note that do NOT display the auth_string field in the result, because there're risks of
@@ -165,6 +170,7 @@ impl AsyncSystemTable for UsersTable {
             TimestampType::from_opt_data(created_on),
             TimestampType::from_opt_data(update_on),
             StringType::from_opt_data(workload_groups),
+            UInt64Type::from_opt_data(stage_ids),
         ]))
     }
 }
@@ -205,6 +211,10 @@ impl UsersTable {
             TableField::new(
                 "workload_groups",
                 TableDataType::Nullable(Box::new(TableDataType::String)),
+            ),
+            TableField::new(
+                "stage_id",
+                TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::UInt64))),
             ),
         ]);
 

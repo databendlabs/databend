@@ -32,6 +32,7 @@ use crate::MIN_READER_VER;
 use crate::ToProtoOptionExt;
 use crate::VER;
 use crate::reader_check_msg;
+use crate::util::USER_STAGE_ID_VER;
 
 impl FromToProto for mt::principal::PublicKeyEntry {
     type PB = pb::auth_info::PublicKeyEntry;
@@ -469,6 +470,7 @@ impl FromToProto for mt::principal::UserInfo {
                 .collect::<Result<Vec<DateTime<Utc>>, Incompatible>>()?,
             password_update_on: p.password_update_on.from_pb_opt()?,
             lockout_time: p.lockout_time.from_pb_opt()?,
+            stage_id: p.stage_id,
             created_on: p
                 .created_on
                 .map(FromToProto::from_pb)
@@ -485,7 +487,12 @@ impl FromToProto for mt::principal::UserInfo {
     fn to_pb(&self) -> pb::UserInfo {
         pb::UserInfo {
             ver: VER,
-            min_reader_ver: MIN_READER_VER,
+            min_reader_ver: if self.stage_id.is_some() {
+                USER_STAGE_ID_VER
+            } else {
+                MIN_READER_VER
+            },
+            stage_id: self.stage_id,
             name: self.name.clone(),
             hostname: self.hostname.clone(),
             auth_info: Some(mt::principal::AuthInfo::to_pb(&self.auth_info)),

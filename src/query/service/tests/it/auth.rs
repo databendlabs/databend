@@ -15,7 +15,10 @@
 use base64::engine::general_purpose;
 use base64::prelude::*;
 use databend_common_meta_app::principal::AuthInfo;
+use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::principal::UserSetting;
+use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_users::CustomClaims;
 use databend_common_users::EnsureUser;
@@ -23,6 +26,7 @@ use databend_common_users::UserApiProvider;
 use databend_query::auth::AuthMgr;
 use databend_query::auth::Credential;
 use databend_query::test_kits::*;
+use futures_util::future::try_join_all;
 use jwt_simple::prelude::*;
 use p256::EncodedPoint;
 use wiremock::Mock;
@@ -30,6 +34,69 @@ use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_concurrent_password_policy_logins() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let tenant = fixture.default_tenant();
+    fixture
+        .execute_command("CREATE PASSWORD POLICY concurrent_login_policy PASSWORD_MAX_RETRIES = 3")
+        .await?;
+    fixture
+        .execute_command(
+            "CREATE USER concurrent_login IDENTIFIED BY 'LoginTest123' \
+             WITH SET PASSWORD POLICY = 'concurrent_login_policy'",
+        )
+        .await?;
+
+    let auth = AuthMgr::instance();
+    let users = UserApiProvider::instance();
+    let identity = UserIdentity::new("concurrent_login", "%");
+    let credential = |password: &str| Credential::Password {
+        name: identity.username.clone(),
+        password: Some(password.as_bytes().to_vec()),
+        client_ip: None,
+    };
+    let mut session = TestFixture::create_dummy_session().await;
+    assert!(
+        auth.auth(&mut session, &credential("WrongTest123"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        users
+            .get_user(&tenant, identity.clone())
+            .await?
+            .password_fails
+            .len(),
+        1
+    );
+
+    const LOGINS: usize = 8;
+    let barrier = tokio::sync::Barrier::new(LOGINS);
+    let credential = credential("LoginTest123");
+    let mut logins = Vec::with_capacity(LOGINS);
+    for _ in 0..LOGINS {
+        let mut session = TestFixture::create_dummy_session().await;
+        let (auth, credential, barrier) = (&auth, &credential, &barrier);
+        logins.push(async move {
+            barrier.wait().await;
+            auth.auth(&mut session, credential).await
+        });
+    }
+    // Poll all logins on the test thread, where TestFixture registered its services.
+    for username in try_join_all(logins).await? {
+        assert_eq!(username, identity.username);
+    }
+    assert!(
+        users
+            .get_user(&tenant, identity)
+            .await?
+            .password_fails
+            .is_empty()
+    );
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct NonCustomClaims {
@@ -822,8 +889,18 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
     let mut session = TestFixture::create_dummy_session().await;
     let auth_mgr = AuthMgr::instance();
     let user_name = "test-ensure-default-role-user";
+    let tenant = session.get_current_tenant();
+    let user_api = UserApiProvider::instance();
+    user_api
+        .setting_api(&tenant)
+        .set_setting(UserSetting::create(
+            "enable_stage_instance_id",
+            UserSettingValue::UInt64(1),
+        ))
+        .await?;
 
-    // First, create a user with some roles but no default role
+    // First, create a user with some roles but no default role.
+    let stage_id;
     {
         let custom_claims = CustomClaims::new().with_ensure_user(EnsureUser {
             roles: Some(vec!["role1".to_string(), "role2".to_string()]),
@@ -846,6 +923,8 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         assert!(roles.contains(&"role1".to_string()));
         assert!(roles.contains(&"role2".to_string()));
         assert!(user_info.option.default_role().is_none());
+        stage_id = user_info.stage_id;
+        assert!(stage_id.is_some());
     }
 
     // Now test ensure default role - set JWT role as default
@@ -938,6 +1017,13 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         assert!(roles.contains(&"role2".to_string()));
         assert!(roles.contains(&"role3".to_string()));
         assert_eq!(user_info.option.default_role(), Some(&"role3".to_string()));
+        assert_eq!(user_info.stage_id, stage_id);
+        let persisted = user_api.get_user(&tenant, user_info.identity()).await?;
+        assert_eq!(
+            persisted.option.default_role(),
+            user_info.option.default_role()
+        );
+        assert_eq!(persisted.stage_id, stage_id);
     }
 
     Ok(())

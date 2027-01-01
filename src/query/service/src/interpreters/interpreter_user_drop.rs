@@ -21,6 +21,7 @@ use databend_common_users::UserApiProvider;
 use log::debug;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::purge_retired_user_stage;
 use crate::interpreters::interpreter_object_tag::cleanup_object_tags;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -55,13 +56,15 @@ impl Interpreter for DropUserInterpreter {
         Box::pin(async move {
             debug!("ctx.id" = self.ctx.get_id().as_str(); "drop_user_execute");
 
-            let plan = self.plan.clone();
             let tenant = self.ctx.get_tenant();
-            UserApiProvider::instance()
-                .drop_user(&tenant, plan.user.clone(), plan.if_exists)
+            let user = &self.plan.user;
+            let user_mgr = UserApiProvider::instance();
+            let retired = user_mgr
+                .drop_user(&tenant, user.clone(), self.plan.if_exists)
                 .await?;
 
-            cleanup_object_tags(&tenant, TaggableObject::User { user: plan.user }).await?;
+            purge_retired_user_stage(self.ctx.clone(), &tenant, retired).await;
+            cleanup_object_tags(&tenant, TaggableObject::User { user: user.clone() }).await?;
 
             Ok(PipelineBuildResult::create())
         })

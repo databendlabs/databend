@@ -17,30 +17,30 @@ CREATE TABLE sample_table
 );
 EOF
 
-aws --endpoint-url ${STORAGE_S3_ENDPOINT_URL} s3 cp s3://testbucket/data/csv/sample.csv s3://testbucket/admin/stage/internal/s1/sample.csv >/dev/null
-
 ## Copy from internal stage
 echo "CREATE STAGE s1 FILE_FORMAT = (TYPE = CSV)" | bendsql_connect_root
+prefix=$(stage_s3_prefix @s1 -uroot) || exit 1
+aws_s3 cp s3://testbucket/data/csv/sample.csv "${prefix}sample.csv" || exit 1
 echo "list @s1" | bendsql_connect_root | awk '{print $1}'
 
 ## Insert with stage use http API
 curl -s -u root: -XPOST "http://localhost:${QUERY_HTTP_HANDLER_PORT}/v1/query" --header 'Content-Type: application/json' -d '{"sql": "insert into sample_table (Id, City, Score) values", "stage_attachment": {"location": "@s1/sample.csv", "copy_options": {"purge": "true"}}, "pagination": { "wait_time_secs": 3}}' | jq -r '.state, .stats.scan_progress.bytes, .error'
 
-## list stage has metacache, so we just we aws client to ensure the data are purged
-aws --endpoint-url ${STORAGE_S3_ENDPOINT_URL} s3 ls s3://testbucket/admin/stage/internal/s1/sample.csv
+# LIST may be cached, so check the actual objects in S3.
+[[ $(count_s3_objects "${prefix}sample.csv") == 0 ]] || exit 1
 
 echo "select * from sample_table" | bendsql_connect_root
 
 
 # use placeholder (?, ?, ?)
 echo "truncate table sample_table" | bendsql_connect_root
-aws --endpoint-url ${STORAGE_S3_ENDPOINT_URL} s3 cp s3://testbucket/data/csv/sample.csv s3://testbucket/admin/stage/internal/s1/sample1.csv >/dev/null
+aws_s3 cp s3://testbucket/data/csv/sample.csv "${prefix}sample1.csv" || exit 1
 curl -s -u root: -XPOST "http://localhost:${QUERY_HTTP_HANDLER_PORT}/v1/query" --header 'Content-Type: application/json' -d '{"sql": "insert into sample_table (Id, City, Score) values (?,?,?)", "stage_attachment": {"location": "@s1/sample1.csv", "copy_options": {"purge": "true"}}, "pagination": { "wait_time_secs": 3}}' | jq -r '.state, .stats.scan_progress.bytes, .error'
 echo "select * from sample_table" | bendsql_connect_root
 
 # use placeholder (?, ?, 1+1)
 echo "truncate table sample_table" | bendsql_connect_root
-aws --endpoint-url ${STORAGE_S3_ENDPOINT_URL} s3 cp s3://testbucket/data/csv/sample_2_columns.csv s3://testbucket/admin/stage/internal/s1/sample2.csv  >/dev/null
+aws_s3 cp s3://testbucket/data/csv/sample_2_columns.csv "${prefix}sample2.csv" || exit 1
 
 curl -s -u root: -XPOST "http://localhost:${QUERY_HTTP_HANDLER_PORT}/v1/query" --header 'Content-Type: application/json' -d '{"sql": "insert into sample_table (Id, City, Score) values (?,?,1+1)", "stage_attachment": {"location": "@s1/sample2.csv", "copy_options": {"purge": "true"}}, "pagination": { "wait_time_secs": 3}}' | jq -r '.state, .stats.scan_progress.bytes, .error'
 echo "select * from sample_table" | bendsql_connect_root

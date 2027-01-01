@@ -74,6 +74,7 @@ fn test_decode_v50_user_info() -> anyhow::Result<()> {
         password_fails: vec![],
         password_update_on: None,
         lockout_time: None,
+        stage_id: None,
         created_on: DateTime::<Utc>::default(),
         update_on: DateTime::<Utc>::default(),
     };

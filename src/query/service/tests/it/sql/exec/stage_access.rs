@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::Utc;
+use concurrent_queue::ConcurrentQueue;
 use databend_common_base::runtime::CaptureLogSettings;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
@@ -24,6 +26,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::principal::UDFDefinition;
 use databend_common_meta_app::principal::UDFServer;
 use databend_common_meta_app::principal::UDTFServer;
@@ -34,7 +37,12 @@ use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_sql::binder::StagePathAccess;
 use databend_common_sql::binder::StageResolver;
+use databend_common_storage::FaultInjection;
+use databend_common_storage::FaultKind;
+use databend_common_storage::FaultOp;
+use databend_common_storage::FaultRule;
 use databend_common_storage::HistoryLogStorage;
+use databend_common_storage::init_stage_operator;
 use databend_common_users::UserApiProvider;
 use databend_common_version::BUILD_INFO;
 use databend_query::test_kits::ConfigBuilder;
@@ -43,6 +51,7 @@ use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_query;
 use databend_query::test_kits::set_meta_user;
 use futures_util::TryStreamExt;
+use log::LevelFilter;
 
 async fn query_error(fixture: &TestFixture, sql: &str) -> ErrorCode {
     let result = match fixture.execute_query(sql).await {
@@ -206,6 +215,119 @@ async fn test_user_name_must_be_a_single_path_component() -> Result<()> {
         .execute_command("create user 'user@example.com' identified by 'password'")
         .await?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let tenant = fixture.default_tenant();
+    let users = UserApiProvider::instance();
+    // Current CREATE STAGE cannot produce a LegacyInternal stage.
+    let stage = StageInfo {
+        stage_type: StageType::LegacyInternal,
+        ..StageInfo::new_internal_stage("user")
+    };
+    let op = init_stage_operator(&stage)?;
+    users.add_stage(&tenant, stage, false, None).await?;
+    op.write("legacy_stage_owner/keep.csv", "1\n").await?;
+
+    fixture
+        .execute_command("CREATE USER legacy_stage_owner IDENTIFIED BY 'password'")
+        .await?;
+    fixture
+        .execute_command("DROP USER legacy_stage_owner")
+        .await?;
+
+    let user = UserIdentity::new("legacy_stage_owner", "%");
+    let err = users.get_meta_user(&tenant, user).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNKNOWN_USER);
+    assert!(op.exists("legacy_stage_owner/keep.csv").await?);
+    Ok(())
+}
+
+// Simulate a listed object vanishing before stat; SQL alone cannot inject this error.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_drop_user_does_not_stat_listed_files() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("SET GLOBAL enable_stage_instance_id = 1")
+        .await?;
+    let tenant = fixture.default_tenant();
+    fixture
+        .execute_command("CREATE USER purge_no_stat IDENTIFIED BY 'password'")
+        .await?;
+    let user = UserApiProvider::instance()
+        .get_meta_user(&tenant, UserIdentity::new("purge_no_stat", "%"))
+        .await?
+        .data;
+    assert!(user.stage_id.is_some());
+    let stage = StageInfo::new_user_stage(&user.name, user.stage_id);
+    let op = init_stage_operator(&stage)?;
+    op.write("nested/file.csv", "1\n").await?;
+    let path = format!("{}nested/file.csv", stage.stage_prefix());
+    let fault = FaultInjection::install(
+        FaultRule::new(
+            FaultOp::Stat,
+            path.trim_start_matches('/'),
+            FaultKind::NotFound,
+        )
+        .in_root(fixture.storage_root()),
+    );
+    fixture.execute_command("DROP USER purge_no_stat").await?;
+    assert_eq!(fault.hits(), 0);
+    fault.remove();
+    assert!(!op.exists("nested/file.csv").await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_drop_user_logs_retired_stage_after_permanent_purge_failure() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("SET GLOBAL enable_stage_instance_id = 1")
+        .await?;
+    let tenant = fixture.default_tenant();
+    let users = UserApiProvider::instance();
+    let identity = UserIdentity::new("purge_failure", "%");
+    fixture
+        .execute_command("CREATE USER purge_failure IDENTIFIED BY 'password'")
+        .await?;
+    let user = users.get_meta_user(&tenant, identity.clone()).await?.data;
+    let id = user.stage_id.expect("an isolated user stage");
+    let stage = StageInfo::new_user_stage(&user.name, Some(id));
+    let prefix = stage.stage_prefix();
+    let op = init_stage_operator(&stage)?;
+    op.write("file.csv", "1\n").await?;
+    let fault = FaultInjection::install(
+        FaultRule::new(
+            FaultOp::Delete,
+            prefix.trim_start_matches('/'),
+            FaultKind::Permanent,
+        )
+        .in_root(fixture.storage_root()),
+    );
+    let logs = Arc::new(ConcurrentQueue::unbounded());
+    let mut payload = ThreadTracker::new_tracking_payload();
+    payload.capture_log_settings = Some(CaptureLogSettings::capture_query(
+        LevelFilter::Warn,
+        logs.clone(),
+    ));
+    payload
+        .tracking(fixture.execute_command("DROP USER purge_failure"))
+        .await?;
+    assert!(fault.hits() > 0);
+    fault.remove();
+
+    let err = users.get_meta_user(&tenant, identity).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNKNOWN_USER);
+    assert!(op.exists("file.csv").await?);
+    let expected = format!("Failed to purge retired user stage {prefix} for ");
+    assert!(std::iter::from_fn(|| logs.pop().ok()).any(|log| log.contains(&expected)));
+    op.delete("file.csv").await?;
+    fixture
+        .execute_command("UNSET GLOBAL enable_stage_instance_id")
+        .await?;
     Ok(())
 }
 

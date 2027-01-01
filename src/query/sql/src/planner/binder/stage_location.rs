@@ -25,6 +25,7 @@ use databend_common_meta_app::principal::FileFormatParams;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::UserDefinedConnection;
 use databend_common_meta_app::principal::UserIdentity;
+use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
@@ -171,6 +172,7 @@ impl StagePathAccess {
 pub struct StageResolver<A = ()> {
     tenant: Tenant,
     current_user: UserIdentity,
+    user_stage_id: Option<u64>,
     user_api_provider: Arc<UserApiProvider>,
     storage_allow_insecure: bool,
     settings: Arc<Settings>,
@@ -185,7 +187,7 @@ impl StageResolver<Arc<dyn TableContext>> {
     ) -> Result<Self> {
         Self::from_authorization(
             ctx.get_tenant(),
-            ctx.get_current_user()?.identity(),
+            ctx.get_current_user()?,
             ctx.get_settings(),
             ctx,
             user_api_provider,
@@ -199,7 +201,7 @@ where A: TableContextAuthorization + ?Sized + 'static
 {
     pub fn from_authorization(
         tenant: Tenant,
-        current_user: UserIdentity,
+        current_user: UserInfo,
         settings: Arc<Settings>,
         authorization: Arc<A>,
         user_api_provider: Arc<UserApiProvider>,
@@ -207,7 +209,8 @@ where A: TableContextAuthorization + ?Sized + 'static
     ) -> Result<Self> {
         Ok(Self {
             tenant,
-            current_user,
+            current_user: current_user.identity(),
+            user_stage_id: current_user.stage_id,
             user_api_provider,
             storage_allow_insecure,
             settings,
@@ -221,7 +224,7 @@ where A: TableContextAuthorization + ?Sized
 {
     pub fn from_authorization_ref(
         tenant: Tenant,
-        current_user: UserIdentity,
+        current_user: UserInfo,
         settings: Arc<Settings>,
         authorization: &'a A,
         user_api_provider: Arc<UserApiProvider>,
@@ -229,7 +232,8 @@ where A: TableContextAuthorization + ?Sized
     ) -> Result<Self> {
         Ok(Self {
             tenant,
-            current_user,
+            current_user: current_user.identity(),
+            user_stage_id: current_user.stage_id,
             user_api_provider,
             storage_allow_insecure,
             settings,
@@ -356,9 +360,11 @@ impl StageResolver {
         user_api_provider: Arc<UserApiProvider>,
         storage_allow_insecure: bool,
     ) -> Result<Self> {
+        let user = ctx.get_current_user()?;
         Ok(Self {
             tenant: ctx.get_tenant(),
-            current_user: ctx.get_current_user()?.identity(),
+            current_user: user.identity(),
+            user_stage_id: user.stage_id,
             user_api_provider,
             storage_allow_insecure,
             settings: ctx.get_settings(),
@@ -377,7 +383,7 @@ impl<A> StageResolver<A> {
         let (stage_name, path) = parse_stage_location(location)?;
 
         let mut stage = if stage_name == "~" {
-            StageInfo::new_user_stage(&self.current_user.username)
+            StageInfo::new_user_stage(&self.current_user.username, self.user_stage_id)
         } else {
             self.user_api_provider
                 .get_stage(&self.tenant, &stage_name)

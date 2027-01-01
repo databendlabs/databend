@@ -19,7 +19,6 @@ use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeSet;
 use databend_common_meta_app::principal::UserPrivilegeType;
-use databend_common_meta_app::schema::CreateOption;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::UserApiProvider;
 use poem::IntoResponse;
@@ -166,9 +165,8 @@ async fn create_user(ctx: &HttpQueryContext, req: CreateUserRequest) -> Result<(
     }
     let tenant = ctx.session.get_current_tenant();
     user_api
-        .create_user(&tenant, user_info, &CreateOption::CreateOrReplace)
-        .await?;
-    Ok(())
+        .upsert_user_preserving_stage(&tenant, user_info)
+        .await
 }
 
 #[poem::handler]

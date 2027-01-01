@@ -444,6 +444,8 @@ pub struct CopyOptions {
 pub struct StageInfo {
     pub stage_name: String,
     pub stage_type: StageType,
+    /// Storage identity of an isolated stage; copied from UserInfo for user stages.
+    pub stage_id: Option<u64>,
     pub stage_params: StageParams,
     /// Runtime flag to allow ambient credential chain usage for stage operators.
     ///
@@ -483,10 +485,11 @@ impl StageInfo {
     }
 
     /// Create a new user stage.
-    pub fn new_user_stage(user: &str) -> StageInfo {
+    pub fn new_user_stage(user: &str, stage_id: Option<u64>) -> StageInfo {
         StageInfo {
             stage_name: user.to_string(),
             stage_type: StageType::User,
+            stage_id,
             ..Default::default()
         }
     }
@@ -522,7 +525,11 @@ impl StageInfo {
                 unreachable!("stage_prefix should never be called on external stage, must be a bug")
             }
             StageType::Internal => format!("/stage/internal/{}/", self.stage_name),
-            StageType::User => format!("/stage/user/{}/", self.stage_name),
+            StageType::User => match self.stage_id {
+                // Keep the object key independent of username length and outside legacy /stage/.
+                Some(id) => format!("/stage_v2/user/{id}/"),
+                None => format!("/stage/user/{}/", self.stage_name),
+            },
         }
     }
 }

@@ -54,6 +54,7 @@ pub use stage::StageMgr;
 pub use task::TaskMgr;
 pub use user::UserApi;
 pub use user::UserMgr;
+pub use user::UserUpdateError;
 pub use warehouse::SelectedNode;
 pub use warehouse::SystemManagedCluster;
 pub use warehouse::SystemManagedWarehouse;

@@ -16,4 +16,5 @@ mod user_api;
 mod user_mgr;
 
 pub use user_api::UserApi;
+pub use user_api::UserUpdateError;
 pub use user_mgr::UserMgr;

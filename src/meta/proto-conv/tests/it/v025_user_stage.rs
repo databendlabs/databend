@@ -47,6 +47,7 @@ fn test_decode_v25_user_stage() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Fs(StorageFsConfig {
                 root: "/dir/to/files".to_string(),
