@@ -110,6 +110,17 @@ impl TableInfo {
         matches!(self.db_type, DatabaseType::SharedDB)
     }
 
+    /// Extract the database name recorded in `'<db>'.'<table>'` for any engine.
+    /// Strip the known table suffix since either name can contain dots and quotes.
+    /// The description may be stale after a rename; it does not prove ownership.
+    pub fn database_name_from_desc(&self) -> Option<&str> {
+        self.desc
+            .strip_prefix('\'')?
+            .strip_suffix('\'')?
+            .strip_suffix(self.name.as_str())?
+            .strip_suffix("'.'")
+    }
+
     pub fn database_name(&self) -> Result<&str> {
         if self.engine() != "FUSE" {
             return Err(ErrorCode::Internal(format!(
@@ -1350,9 +1361,38 @@ mod tests {
     use databend_meta_client::kvapi::StructKey;
     use structkey::testing::assert_round_trip;
 
+    use crate::schema::DYNAMIC_TABLE_ENGINE;
+    use crate::schema::MATERIALIZED_VIEW_ENGINE;
     use crate::schema::TableCopiedFileNameIdent;
     use crate::schema::TableIdToName;
+    use crate::schema::TableInfo;
     use crate::schema::TableMeta;
+
+    #[test]
+    fn test_database_name_from_desc() {
+        for (db, table) in [
+            ("system_history", "t"),
+            ("system_history'.'x", "t"),
+            ("a.b", "t'.'x"),
+            ("'system_history'", "t"),
+            ("", "t"),
+        ] {
+            let mut info = TableInfo::new(db, table, Default::default(), TableMeta::default());
+            for engine in ["FUSE", DYNAMIC_TABLE_ENGINE, MATERIALIZED_VIEW_ENGINE] {
+                info.meta.engine = engine.into();
+                assert_eq!(info.database_name_from_desc(), Some(db), "{}", info.desc);
+            }
+        }
+
+        let mut info = TableInfo {
+            name: "t".into(),
+            ..Default::default()
+        };
+        for desc in ["", "'system_history'.'other'", "system_history.t", "'t'"] {
+            info.desc = desc.to_string();
+            assert_eq!(info.database_name_from_desc(), None, "{desc}");
+        }
+    }
 
     #[test]
     fn test_table_id_to_name_key_format() {

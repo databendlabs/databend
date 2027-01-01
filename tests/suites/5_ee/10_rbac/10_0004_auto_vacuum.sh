@@ -8,6 +8,7 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cleanup() {
 	bendsql_connect_root_null --query="
 		DROP DATABASE IF EXISTS auto_vacuum_rbac;
+		DROP DATABASE IF EXISTS \`auto_vacuum.rbac\`;
 		DROP USER IF EXISTS av_writer;
 		DROP ROLE IF EXISTS av_insert;"
 }
@@ -49,16 +50,16 @@ for tbl in manual managed fixed; do
 		       (SELECT count(*) FROM fuse_snapshot('auto_vacuum_rbac', '$tbl'));"
 done
 
-# With ownership the same user can supply a policy, first for a single table,
-# then for the other tables in the database.
+# A dot in the database name must not prevent either owner from setting a policy.
+bendsql_connect_root_null --query="ALTER DATABASE auto_vacuum_rbac RENAME TO \`auto_vacuum.rbac\`;"
 for object in manual '*'; do
-	bendsql_connect_root_null --query="GRANT OWNERSHIP ON auto_vacuum_rbac.$object TO ROLE av_insert;"
+	bendsql_connect_root_null --query="GRANT OWNERSHIP ON \`auto_vacuum.rbac\`.$object TO ROLE av_insert;"
 	tbl=manual
 	if [[ "$object" == '*' ]]; then tbl=managed; fi
 	bendsql_connect_user av_writer av-writer-test -o null --query="
 		SET enable_auto_vacuum = 1;
 		SET data_retention_num_snapshots_to_keep = 1;
-		INSERT INTO auto_vacuum_rbac.$tbl VALUES (4);
+		INSERT INTO \`auto_vacuum.rbac\`.$tbl VALUES (4);
 		UNSET (enable_auto_vacuum, data_retention_num_snapshots_to_keep);"
-	bendsql_connect_root -o tsv --query="SELECT '$tbl', count(*) FROM fuse_snapshot('auto_vacuum_rbac', '$tbl');"
+	bendsql_connect_root -o tsv --query="SELECT '$tbl', count(*) FROM fuse_snapshot('auto_vacuum.rbac', '$tbl');"
 done

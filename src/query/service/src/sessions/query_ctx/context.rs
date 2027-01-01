@@ -145,8 +145,11 @@ impl TableContextAuthorization for QueryContext {
         let catalog = self.get_catalog(catalog_name).await?;
         // Refresh by ID keeps the old description. Never authorize a renamed or
         // replaced table using the owner of the database at its former name.
+        let Some(db_name) = table.database_name_from_desc() else {
+            return Ok(false);
+        };
         let (resolved, Some(db_id)) = catalog
-            .get_table_with_db_id(&self.get_tenant(), table.database_name()?, &table.name)
+            .get_table_with_db_id(&self.get_tenant(), db_name, &table.name)
             .await?
         else {
             return Ok(false);
