@@ -1189,7 +1189,26 @@ impl FuseTable {
             cache_policy,
             max_threads,
             max_io_requests,
+            |_| Ok(()),
         )
+    }
+
+    /// Like `Table::read_data`, but `add_part_transform` may insert a transform on the
+    /// `BlockPartitionMeta` stream, before block I/O and Parquet deserialization.
+    pub fn read_data_with_part_transform<F>(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+        pipeline: &mut Pipeline,
+        cache_policy: CachePolicy,
+        add_part_transform: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut Pipeline) -> Result<()>,
+    {
+        self.check_data_sharing_license(ctx.as_ref())?;
+        self.check_format_supported()?;
+        self.do_read_data(ctx, plan, pipeline, cache_policy, add_part_transform)
     }
 
     /// Reject any data-touching operation on a table whose storage format is no
@@ -1564,9 +1583,7 @@ impl Table for FuseTable {
         pipeline: &mut Pipeline,
         cache_policy: CachePolicy,
     ) -> Result<()> {
-        self.check_data_sharing_license(ctx.as_ref())?;
-        self.check_format_supported()?;
-        self.do_read_data(ctx, plan, pipeline, cache_policy)
+        self.read_data_with_part_transform(ctx, plan, pipeline, cache_policy, |_| Ok(()))
     }
 
     fn append_data(

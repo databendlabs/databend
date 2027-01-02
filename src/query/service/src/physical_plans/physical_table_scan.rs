@@ -49,6 +49,7 @@ use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
+use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddInternalColumns;
@@ -210,6 +211,20 @@ impl IPhysicalPlan for TableScan {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        self.build_scan_pipeline(builder, None)
+    }
+}
+
+/// Adds a transform on the `BlockPartitionMeta` stream of a Fuse scan, before block I/O.
+pub(crate) type AddPartTransform<'a> = &'a dyn Fn(&mut Pipeline) -> Result<()>;
+
+impl TableScan {
+    /// Only a Fuse table accepts `add_part_transform`.
+    pub(crate) fn build_scan_pipeline(
+        &self,
+        builder: &mut PipelineBuilder,
+        add_part_transform: Option<AddPartTransform<'_>>,
+    ) -> Result<()> {
         if !self.rewritten_stored_columns.is_empty() {
             databend_common_sql::inc_stored_column_rewrite_scans();
         }
@@ -227,12 +242,19 @@ impl IPhysicalPlan for TableScan {
             }
         }
 
-        table.read_data(
-            builder.ctx.clone(),
-            &self.source,
-            &mut builder.main_pipeline,
-            CachePolicy::DEFAULT,
-        )?;
+        let ctx = builder.ctx.clone();
+        let pipeline = &mut builder.main_pipeline;
+        match add_part_transform {
+            Some(add_part_transform) => FuseTable::try_from_table(table.as_ref())?
+                .read_data_with_part_transform(
+                    ctx,
+                    &self.source,
+                    pipeline,
+                    CachePolicy::DEFAULT,
+                    add_part_transform,
+                )?,
+            None => table.read_data(ctx, &self.source, pipeline, CachePolicy::DEFAULT)?,
+        }
 
         build_scan_output_pipeline(
             builder,
@@ -243,7 +265,7 @@ impl IPhysicalPlan for TableScan {
     }
 }
 
-pub(crate) fn build_scan_output_pipeline(
+pub(super) fn build_scan_output_pipeline(
     builder: &mut PipelineBuilder,
     source: &DataSourcePlan,
     name_mapping: &BTreeMap<String, String>,

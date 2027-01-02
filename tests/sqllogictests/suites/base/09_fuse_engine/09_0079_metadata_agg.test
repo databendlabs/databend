@@ -1,0 +1,291 @@
+statement ok
+create or replace database test_metadata_agg
+
+statement ok
+use test_metadata_agg
+
+# COUNT, MIN and MAX of the blocks whose statistics show the filter true for every row are answered
+# from block metadata; the other blocks are scanned. Each insert writes its own block. The queries
+# on expressions of the same columns (`v + 0`, `concat(s, '')`) always scan: both must agree.
+
+# A NULL in the filter column: `k >= 5` is not true for the row of v = -999, although the bounds of
+# its block satisfy the filter.
+statement ok
+create or replace table nullable_filter(k int null, v int not null)
+
+statement ok
+insert into nullable_filter values (10, 10), (20, 20), (null, -999), (30, 30)
+
+statement ok
+insert into nullable_filter values (40, 40), (50, 50)
+
+statement ok
+insert into nullable_filter values (null, 100), (null, 200)
+
+query IIII
+select count(*), count(k), min(v), max(v) from nullable_filter where k >= 5
+----
+5 5 10 50
+
+query IIII
+select count(*), count(k + 0), min(v + 0), max(v + 0) from nullable_filter where k >= 5
+----
+5 5 10 50
+
+query IIII
+select count(*), count(k), min(v), max(v) from nullable_filter where k is not null
+----
+5 5 10 50
+
+query IIII
+select count(*), count(k + 0), min(v + 0), max(v + 0) from nullable_filter where k is not null
+----
+5 5 10 50
+
+query IIII
+select count(*), count(k), min(v), max(v) from nullable_filter where k is null
+----
+3 0 -999 200
+
+query IIII
+select count(*), count(k + 0), min(v + 0), max(v + 0) from nullable_filter where k is null
+----
+3 0 -999 200
+
+# NULLs in the aggregated column; the second block has nothing else.
+statement ok
+create or replace table nullable_arg(k int not null, a int null)
+
+statement ok
+insert into nullable_arg values (1, null), (2, 5), (3, 7)
+
+statement ok
+insert into nullable_arg values (11, null), (12, null)
+
+statement ok
+insert into nullable_arg values (21, 1), (22, 9)
+
+query IIIII
+select count(*), count(1), count(a), min(a), max(a) from nullable_arg where k >= 1
+----
+7 7 4 1 9
+
+query IIIII
+select count(*), count(1), count(a + 0), min(a + 0), max(a + 0) from nullable_arg where k >= 1
+----
+7 7 4 1 9
+
+query IIII
+select count(*), count(a), min(a), max(a) from nullable_arg where k >= 11 and k <= 12
+----
+2 0 NULL NULL
+
+query IIII
+select count(*), count(a + 0), min(a + 0), max(a + 0) from nullable_arg where k >= 11 and k <= 12
+----
+2 0 NULL NULL
+
+# The first and the last block are scanned, the one between them is not.
+query IIII
+select count(*), count(a), min(a), max(a) from nullable_arg where k >= 2 and k <= 21
+----
+5 3 1 7
+
+query IIII
+select count(*), count(a + 0), min(a + 0), max(a + 0) from nullable_arg where k >= 2 and k <= 21
+----
+5 3 1 7
+
+# No row matches: every block is pruned, then one block is scanned in vain.
+query IIII
+select count(*), count(a), min(a), max(a) from nullable_arg where k > 100
+----
+0 0 NULL NULL
+
+query IIII
+select count(*), count(a + 0), min(a + 0), max(a + 0) from nullable_arg where k > 100
+----
+0 0 NULL NULL
+
+query IIII
+select count(*), count(a), min(a), max(a) from nullable_arg where k = 2 and a = 6
+----
+0 0 NULL NULL
+
+query IIII
+select count(*), count(a + 0), min(a + 0), max(a + 0) from nullable_arg where k = 2 and a = 6
+----
+0 0 NULL NULL
+
+statement ok
+create or replace table empty_table(k int not null, a int null)
+
+query IIII
+select count(*), count(a), min(a), max(a) from empty_table where k >= 0
+----
+0 0 NULL NULL
+
+query IIII
+select count(*), count(a + 0), min(a + 0), max(a + 0) from empty_table where k >= 0
+----
+0 0 NULL NULL
+
+# NaN is greater than any other float.
+statement ok
+create or replace table float_nan(k int not null, f double not null)
+
+statement ok
+insert into float_nan values (1, 1.5), (2, 2.5)
+
+statement ok
+insert into float_nan values (11, 5.5), (12, 'nan'::double)
+
+query I??
+select count(f), min(f), max(f) from float_nan where k >= 1
+----
+4 1.5 NaN
+
+query I??
+select count(f + 0), min(f + 0), max(f + 0) from float_nan where k >= 1
+----
+4 1.5 NaN
+
+query I??
+select count(f), min(f), max(f) from float_nan where k <= 2
+----
+2 1.5 2.5
+
+query I??
+select count(f + 0), min(f + 0), max(f + 0) from float_nan where k <= 2
+----
+2 1.5 2.5
+
+query I??
+select count(f), min(f), max(f) from float_nan where k >= 11
+----
+2 5.5 NaN
+
+query I??
+select count(f + 0), min(f + 0), max(f + 0) from float_nan where k >= 11
+----
+2 5.5 NaN
+
+# The statistics of strings longer than 16 characters keep a prefix, which is not a value.
+statement ok
+create or replace table long_string(k int not null, s string not null)
+
+statement ok
+insert into long_string values (1, 'aaa'), (2, 'bbb')
+
+statement ok
+insert into long_string values (11, 'xxxxxxxxxxxxxxxxxxxx_min'), (12, 'xxxxxxxxxxxxxxxxxxxx_zzz')
+
+query ITT
+select count(s), min(s), max(s) from long_string where k >= 1
+----
+4 aaa xxxxxxxxxxxxxxxxxxxx_zzz
+
+query ITT
+select count(concat(s, '')), min(concat(s, '')), max(concat(s, '')) from long_string where k >= 1
+----
+4 aaa xxxxxxxxxxxxxxxxxxxx_zzz
+
+query ITT
+select count(s), min(s), max(s) from long_string where k >= 11
+----
+2 xxxxxxxxxxxxxxxxxxxx_min xxxxxxxxxxxxxxxxxxxx_zzz
+
+query ITT
+select count(concat(s, '')), min(concat(s, '')), max(concat(s, '')) from long_string where k >= 11
+----
+2 xxxxxxxxxxxxxxxxxxxx_min xxxxxxxxxxxxxxxxxxxx_zzz
+
+# STATS_TRUNCATE_LEN 4: values of 3, 4 and 5 characters. Bounds of 4 characters may be either exact
+# or the prefix of a longer value.
+statement ok
+create or replace table truncate_len(k int not null, s string not null stats_truncate_len 4)
+
+statement ok
+insert into truncate_len values (1, 'abc'), (2, 'abd')
+
+statement ok
+insert into truncate_len values (11, 'bbcd'), (12, 'bbce')
+
+statement ok
+insert into truncate_len values (21, 'cbcde'), (22, 'cbcdz')
+
+query ITT
+select count(s), min(s), max(s) from truncate_len where k <= 2
+----
+2 abc abd
+
+query ITT
+select count(concat(s, '')), min(concat(s, '')), max(concat(s, '')) from truncate_len where k <= 2
+----
+2 abc abd
+
+query ITT
+select count(s), min(s), max(s) from truncate_len where k >= 11 and k <= 12
+----
+2 bbcd bbce
+
+query ITT
+select count(concat(s, '')), min(concat(s, '')), max(concat(s, '')) from truncate_len where k >= 11 and k <= 12
+----
+2 bbcd bbce
+
+query ITT
+select count(s), min(s), max(s) from truncate_len where k >= 21
+----
+2 cbcde cbcdz
+
+query ITT
+select count(concat(s, '')), min(concat(s, '')), max(concat(s, '')) from truncate_len where k >= 21
+----
+2 cbcde cbcdz
+
+query ITT
+select count(s), min(s), max(s) from truncate_len where k >= 1
+----
+6 abc cbcdz
+
+query ITT
+select count(concat(s, '')), min(concat(s, '')), max(concat(s, '')) from truncate_len where k >= 1
+----
+6 abc cbcdz
+
+# A block written before ADD COLUMN has no statistics of the column: its rows have the default.
+statement ok
+create or replace table added_column(k int not null)
+
+statement ok
+insert into added_column values (1), (2), (3)
+
+statement ok
+alter table added_column add column v int null default 42
+
+statement ok
+insert into added_column values (100, 7), (101, null), (102, 99)
+
+query IIII
+select count(*), count(v), min(v), max(v) from added_column where k >= 1
+----
+6 5 7 99
+
+query IIII
+select count(*), count(v + 0), min(v + 0), max(v + 0) from added_column where k >= 1
+----
+6 5 7 99
+
+query IIII
+select count(*), count(v), min(v), max(v) from added_column where k <= 3
+----
+3 3 42 42
+
+query IIII
+select count(*), count(v + 0), min(v + 0), max(v + 0) from added_column where k <= 3
+----
+3 3 42 42
+
+statement ok
+drop database test_metadata_agg

@@ -38,6 +38,31 @@ use itertools::Itertools;
 
 use crate::pipelines::processors::transforms::aggregator::AggregatorParams;
 
+/// Serializes a single-group aggregate state row at `addr` into a 1-row `DataBlock`.
+pub(super) fn serialize_single_state(
+    addr: StateAddr,
+    states_layout: &StatesLayout,
+    funcs: &[AggregateCallRef],
+) -> Result<DataBlock> {
+    let mut builders = states_layout.serialize_builders(1);
+
+    for ((func, loc), builder) in funcs
+        .iter()
+        .zip(states_layout.states_loc.iter())
+        .zip(builders.iter_mut())
+    {
+        let builders = builder.as_tuple_mut().unwrap().as_mut_slice();
+        func.serialize(
+            AggregateStateSet::new(std::slice::from_ref(&addr), loc),
+            builders,
+        )?;
+        debug_assert!(builders.iter().map(ColumnBuilder::len).all_equal());
+    }
+
+    let columns = builders.into_iter().map(|b| b.build()).collect();
+    Ok(DataBlock::new_from_columns(columns))
+}
+
 /// SELECT COUNT | SUM FROM table;
 pub struct PartialSingleStateAggregator {
     #[allow(dead_code)]
@@ -122,24 +147,11 @@ impl AccumulatingTransform for PartialSingleStateAggregator {
 
     fn on_finish(&mut self, generate_data: bool) -> Result<Vec<DataBlock>> {
         let blocks = if generate_data {
-            let mut builders = self.states_layout.serialize_builders(1);
-
-            for ((func, loc), builder) in self
-                .funcs
-                .iter()
-                .zip(self.states_layout.states_loc.iter())
-                .zip(builders.iter_mut())
-            {
-                let builders = builder.as_tuple_mut().unwrap().as_mut_slice();
-                func.serialize(
-                    AggregateStateSet::new(std::slice::from_ref(&self.addr), loc),
-                    builders,
-                )?;
-                debug_assert!(builders.iter().map(ColumnBuilder::len).all_equal());
-            }
-
-            let columns = builders.into_iter().map(|b| b.build()).collect();
-            vec![DataBlock::new_from_columns(columns)]
+            vec![serialize_single_state(
+                self.addr,
+                &self.states_layout,
+                &self.funcs,
+            )?]
         } else {
             vec![]
         };

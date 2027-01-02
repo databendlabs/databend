@@ -206,14 +206,19 @@ impl FuseTable {
         )
     }
 
-    #[inline]
-    pub fn do_read_data(
+    /// `add_part_transform` may insert a transform on the `BlockPartitionMeta` stream, before
+    /// block I/O and Parquet deserialization.
+    pub(crate) fn do_read_data<F>(
         &self,
         ctx: Arc<dyn TableContext>,
         plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
         policy: CachePolicy,
-    ) -> Result<()> {
+        add_part_transform: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut Pipeline) -> Result<()>,
+    {
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
         self.do_read_data_with_parallelism(
@@ -223,10 +228,12 @@ impl FuseTable {
             policy,
             max_threads,
             max_io_requests,
+            add_part_transform,
         )
     }
 
-    pub(crate) fn do_read_data_with_parallelism(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn do_read_data_with_parallelism<F>(
         &self,
         ctx: Arc<dyn TableContext>,
         plan: &DataSourcePlan,
@@ -234,7 +241,11 @@ impl FuseTable {
         policy: CachePolicy,
         max_threads: usize,
         max_io_requests: usize,
-    ) -> Result<()> {
+        add_part_transform: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&mut Pipeline) -> Result<()>,
+    {
         let snapshot_loc = plan.statistics.snapshot.clone();
         let mut lazy_init_segments = Vec::with_capacity(plan.parts.len());
 
@@ -317,6 +328,7 @@ impl FuseTable {
             max_io_requests,
             virtual_reader,
             rx,
+            add_part_transform,
         )?;
 
         Ok(())

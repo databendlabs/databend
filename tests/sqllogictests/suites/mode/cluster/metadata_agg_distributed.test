@@ -1,0 +1,80 @@
+statement ok
+create or replace database metadata_agg_distributed
+
+statement ok
+use metadata_agg_distributed
+
+statement ok
+set enable_prune_pipeline = 1
+
+statement ok
+set enable_distributed_pruning = 1
+
+# One block per segment makes the lazy segment count comfortably larger than the cluster size, so
+# that the pruned block metadata is exchanged between the nodes before the blocks are read. Every
+# block has NULLs in `v`.
+statement ok
+create or replace table t(id int not null, v int null, s string not null) row_per_block = 10 block_per_segment = 1
+
+statement ok
+insert into t select number, if(number % 4 = 0, null, number * 2), concat('s', lpad(number::string, 3, '0')) from numbers(200)
+
+# The filter is true for every row of the blocks between the first and the last one.
+query IIIITT
+select count(*), count(v), min(v), max(v), min(s), max(s) from t where id between 37 and 183
+----
+147 111 74 366 s037 s183
+
+query IIIITT
+select count(*), count(v + 0), min(v + 0), max(v + 0), min(concat(s, '')), max(concat(s, '')) from t where id between 37 and 183
+----
+147 111 74 366 s037 s183
+
+# The filter is true for every row of every block that is left.
+query IIIITT
+select count(*), count(v), min(v), max(v), min(s), max(s) from t where id between 40 and 179
+----
+140 105 82 358 s040 s179
+
+query IIIITT
+select count(*), count(v + 0), min(v + 0), max(v + 0), min(concat(s, '')), max(concat(s, '')) from t where id between 40 and 179
+----
+140 105 82 358 s040 s179
+
+# No block has the filter true for every row: part of one block, then NULLs in the filter column.
+query IIII
+select count(*), count(v), min(v), max(v) from t where id between 42 and 47
+----
+6 5 84 94
+
+query IIII
+select count(*), count(v), min(v), max(v) from t where v >= 100
+----
+113 113 100 398
+
+query IIII
+select count(*), count(v + 0), min(v + 0), max(v + 0) from t where v >= 100
+----
+113 113 100 398
+
+query IIII
+select count(*), count(v), min(v), max(v) from t where id < 0
+----
+0 0 NULL NULL
+
+statement ok
+set enable_distributed_pruning = 0
+
+query IIIITT
+select count(*), count(v), min(v), max(v), min(s), max(s) from t where id between 37 and 183
+----
+147 111 74 366 s037 s183
+
+statement ok
+unset enable_distributed_pruning
+
+statement ok
+unset enable_prune_pipeline
+
+statement ok
+drop database metadata_agg_distributed

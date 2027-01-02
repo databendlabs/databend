@@ -174,7 +174,13 @@ impl IPhysicalPlan for EvalScalar {
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         self.input.build_pipeline(builder)?;
+        self.add_eval_transform(builder)
+    }
+}
 
+impl EvalScalar {
+    /// Evaluates the expressions on the blocks of a pipeline that already outputs the input.
+    pub(crate) fn add_eval_transform(&self, builder: &mut PipelineBuilder) -> Result<()> {
         let input_schema = self.input.output_schema()?;
         let exprs = self
             .exprs

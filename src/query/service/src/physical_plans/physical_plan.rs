@@ -29,6 +29,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::PlanProfile;
 use databend_common_pipeline::core::PlanScope;
+use databend_common_pipeline::core::profile::PlanScopeGuard;
 use databend_common_sql::Metadata;
 use dyn_clone::DynClone;
 use serde::Deserializer;
@@ -181,10 +182,10 @@ pub trait IPhysicalPlan: DynClone + Debug + Send + Sync + 'static {
 
     fn derive(&self, children: Vec<PhysicalPlan>) -> PhysicalPlan;
 
-    #[recursive::recursive]
-    fn build_pipeline(&self, builder: &mut PipelineBuilder) -> Result<()> {
+    /// Attributes the processors added while the guard is alive to this plan in the profile.
+    fn enter_plan_scope(&self) -> Result<Option<PlanScopeGuard>> {
         if !self.display_in_profile() {
-            return self.build_pipeline2(builder);
+            return Ok(None);
         }
 
         let desc = self.get_desc()?;
@@ -201,7 +202,12 @@ pub trait IPhysicalPlan: DynClone + Debug + Send + Sync + 'static {
             Arc::new(profile_labels),
         );
 
-        let _guard = scope.enter_scope_guard();
+        Ok(Some(scope.enter_scope_guard()))
+    }
+
+    #[recursive::recursive]
+    fn build_pipeline(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        let _guard = self.enter_plan_scope()?;
         self.build_pipeline2(builder)
     }
 

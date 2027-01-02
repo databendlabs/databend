@@ -125,6 +125,7 @@ pub use physical_sequence::*;
 pub use physical_sort::Sort;
 pub use physical_sort::SortStep;
 pub use physical_spatial_join::PhysicalSpatialJoin;
+pub(crate) use physical_table_scan::AddPartTransform;
 pub use physical_table_scan::TableScan;
 pub use physical_table_write_prepare::TableWritePrepare;
 pub use physical_table_write_route::TableWriteRoute;
