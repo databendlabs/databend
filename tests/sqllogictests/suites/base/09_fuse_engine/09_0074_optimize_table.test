@@ -16,6 +16,9 @@ SET enable_compact_after_write = 0
 statement ok
 SET vector_index_build_threshold = 0
 
+statement ok
+SET inverted_index_build_threshold = 0
+
 ## 1. A rewrite builds every index and the virtual columns of the blocks it writes, so nothing
 ## is left to a refresh.
 
@@ -648,7 +651,7 @@ SELECT id FROM t_dml WHERE match(body, 'in_txn_five') AND body LIKE '%txn_five%'
 5
 
 statement ok
-UNSET (enable_compact_after_write, vector_index_build_threshold)
+UNSET (enable_compact_after_write, vector_index_build_threshold, inverted_index_build_threshold)
 
 # Clustered temporary table runs post-write auto-compaction and recluster without distributed table locks.
 statement ok

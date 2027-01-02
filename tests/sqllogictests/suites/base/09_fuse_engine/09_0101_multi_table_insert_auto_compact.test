@@ -2,6 +2,9 @@ statement ok
 set enable_compact_after_multi_table_insert = 1;
 
 statement ok
+set inverted_index_build_threshold = 0;
+
+statement ok
 create or replace database multi_table_insert_auto_compact;
 
 statement ok
@@ -128,4 +131,4 @@ select count_if(inverted_index_size > 0), count(*) from fuse_block('multi_table_
 1 1
 
 statement ok
-unset (enable_compact_after_multi_table_insert, auto_compaction_imperfect_blocks_threshold);
+unset (enable_compact_after_multi_table_insert, auto_compaction_imperfect_blocks_threshold, inverted_index_build_threshold);

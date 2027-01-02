@@ -24,6 +24,7 @@ mod spec;
 mod vector;
 
 pub(crate) use handler::BlockIndexState;
+pub use handler::IndexBuildThresholds;
 pub(crate) use handler::InspectContext;
 pub(crate) use presence::IndexPresence;
 pub(crate) use registry::create_block_index_specs;

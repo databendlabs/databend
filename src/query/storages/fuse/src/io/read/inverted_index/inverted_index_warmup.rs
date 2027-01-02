@@ -165,6 +165,21 @@ impl InvertedIndexWarmupInfo {
         *self.full_posting_fields.entry(field).or_default() |= with_positions;
     }
 
+    /// Returns the distinct Tantivy fields referenced by the query, sorted by field id.
+    pub(crate) fn referenced_fields(&self) -> Vec<Field> {
+        let mut fields: Vec<Field> = self
+            .exact_postings
+            .keys()
+            .map(Term::field)
+            .chain(self.full_posting_fields.keys().copied())
+            .chain(self.dictionary_fields.iter().copied())
+            .chain(self.fast_fields.iter().copied())
+            .collect();
+        fields.sort_unstable_by_key(|field| field.field_id());
+        fields.dedup();
+        fields
+    }
+
     fn normalize(&mut self) {
         for (term, with_positions) in &self.exact_postings {
             if let Some(full_positions) = self.full_posting_fields.get_mut(&term.field()) {

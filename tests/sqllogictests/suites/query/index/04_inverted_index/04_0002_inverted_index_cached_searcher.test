@@ -2,6 +2,9 @@
 # with no postings in its segment, and still return the same scored matches afterward.
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 CREATE OR REPLACE TABLE cached_fts_docs (
     id INT NOT NULL,
     body STRING NOT NULL,
@@ -34,6 +37,9 @@ SELECT id FROM cached_fts_docs WHERE match(body, 'amber') ORDER BY score() DESC
 ----
 1
 2
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 DROP TABLE cached_fts_docs

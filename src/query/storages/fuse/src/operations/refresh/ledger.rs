@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 use crate::FuseTable;
 use crate::operations::stored_column::stored_sql;
 use crate::operations::table_index;
+use crate::operations::table_index::IndexBuildThresholds;
 use crate::operations::virtual_column::virtual_column_source_fields;
 
 const DEFAULT_CAPACITY: usize = 65_536;
@@ -34,7 +35,10 @@ type TableKey = (String, String, u64);
 
 /// Identifies the derived data that a refresh of all components builds for `table`; `None` if
 /// it has none.
-pub fn compute_refresh_digest(table: &FuseTable, vector_threshold: usize) -> Option<u64> {
+pub fn compute_refresh_digest(
+    table: &FuseTable,
+    build_thresholds: IndexBuildThresholds,
+) -> Option<u64> {
     let schema = table.schema();
     let mut hasher = DefaultHasher::new();
     let mut has_any = false;
@@ -61,7 +65,7 @@ pub fn compute_refresh_digest(table: &FuseTable, vector_threshold: usize) -> Opt
             }
         }
     }
-    table_index::hash_index_refresh_configs(table, vector_threshold, &mut hasher);
+    table_index::hash_index_refresh_configs(table, build_thresholds, &mut hasher);
     if table.enable_virtual_column() {
         let (_, variant_indices) = virtual_column_source_fields(&schema);
         if !variant_indices.is_empty() {

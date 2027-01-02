@@ -111,6 +111,7 @@ use crate::operations::recluster::base::range_wave_budgets;
 use crate::operations::recluster::base::select_scalar_segments;
 use crate::operations::recluster::base::split_windows_by_block_limit;
 use crate::operations::stored_leaf_column_ids;
+use crate::operations::table_index::IndexBuildThresholds;
 use crate::operations::table_index::create_block_index_specs;
 use crate::statistics::RangeMaxTree;
 
@@ -2004,16 +2005,14 @@ pub async fn plan_range_round(
         && settings.get_enable_recluster_inverted_index_merge()?
         && !table.table_info.meta.indexes.is_empty()
     {
-        let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
-        create_block_index_specs(
-            table,
-            table.schema_with_stream(),
-            vector_build_threshold,
-            false,
-        )?
-        .into_iter()
-        .filter(|spec| spec.index_name().is_some())
-        .collect()
+        let build_thresholds = IndexBuildThresholds {
+            vector: settings.get_vector_index_build_threshold()? as usize,
+            inverted: settings.get_inverted_index_build_threshold()? as usize,
+        };
+        create_block_index_specs(table, table.schema_with_stream(), build_thresholds, false)?
+            .into_iter()
+            .filter(|spec| spec.index_name().is_some())
+            .collect()
     } else {
         Vec::new()
     };

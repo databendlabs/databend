@@ -14,6 +14,7 @@
 
 //! Full-text inverted index (`_i_i_v2`) refresh handler.
 
+use std::collections::hash_map::DefaultHasher;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,8 +34,10 @@ use lindera::dictionary::UserDictionary;
 use opendal::Operator;
 
 use super::handler::BlockIndexState;
+use super::handler::IndexBuildThresholds;
 use super::handler::InspectContext;
 use super::handler::RefreshIndexHandler;
+use super::handler::hash_threshold_config;
 use super::presence::ObjectCheck;
 use super::spec::IndexArtifactAssembler;
 use super::spec::IndexSpec;
@@ -78,12 +81,29 @@ impl InvertedRefreshHandler {
 impl RefreshIndexHandler for InvertedRefreshHandler {
     type Built = PendingInvertedIndex;
 
-    fn inspect(
+    fn size_dependent(&self) -> bool {
+        true
+    }
+
+    fn hash_config(
         &self,
-        spec: &IndexSpec,
-        block: &BlockMeta,
-        _cx: &InspectContext,
-    ) -> BlockIndexState {
+        table: &FuseTable,
+        build_thresholds: IndexBuildThresholds,
+        hasher: &mut DefaultHasher,
+    ) {
+        hash_threshold_config(table, build_thresholds.inverted, hasher);
+    }
+
+    fn inspect(&self, spec: &IndexSpec, block: &BlockMeta, cx: &InspectContext) -> BlockIndexState {
+        let eligible = cx.thresholds.should_build_index(
+            cx.build_thresholds.inverted,
+            block.row_count as usize,
+            block.block_size as usize,
+            block.file_size as usize,
+        );
+        if !eligible {
+            return BlockIndexState::Clean;
+        }
         let meta = block.inverted_index_meta(&spec.index.name).filter(|m| {
             !m.location.0.is_empty()
                 && m.index_version == spec.index.version

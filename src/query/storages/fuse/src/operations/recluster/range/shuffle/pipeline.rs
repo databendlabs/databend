@@ -61,6 +61,7 @@ use crate::operations::recluster::base::recommended_recluster_serializers;
 use crate::operations::recluster::base::table_has_inverted_index;
 use crate::operations::recluster::range::lineage::mount_recluster_lineage_source;
 use crate::operations::recluster::range::planner::NodeTightBlocks;
+use crate::operations::table_index::IndexBuildThresholds;
 use crate::statistics::ClusterStatsGenerator;
 
 /// Captures `RangeDeletedRows` sideband meta blocks before `SortPipelineBuilder` drops empty blocks.
@@ -137,7 +138,7 @@ pub fn build_range_lineage_sink_pipeline(
             &local_tight.parts,
             &local_tight.inverted_index_sources,
             None,
-            settings.get_vector_index_build_threshold()? as usize,
+            IndexBuildThresholds::from_ctx(ctx.as_ref())?,
         )?
     {
         let max_live_writer_bytes = (lineage_budget / 2).max(256 << 20);

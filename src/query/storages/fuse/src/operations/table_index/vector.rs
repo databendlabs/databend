@@ -16,7 +16,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::Hash;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
@@ -33,8 +32,10 @@ use futures::future::try_join_all;
 use opendal::Operator;
 
 use super::handler::BlockIndexState;
+use super::handler::IndexBuildThresholds;
 use super::handler::InspectContext;
 use super::handler::RefreshIndexHandler;
+use super::handler::hash_threshold_config;
 use super::presence::ObjectCheck;
 use super::spec::IndexArtifactAssembler;
 use super::spec::IndexSpec;
@@ -78,23 +79,18 @@ impl RefreshIndexHandler for VectorRefreshHandler {
         true
     }
 
-    fn hash_config(&self, table: &FuseTable, vector_threshold: usize, hasher: &mut DefaultHasher) {
-        let thresholds = table.get_block_thresholds();
-        vector_threshold.hash(hasher);
-        (
-            thresholds.max_rows_per_block,
-            thresholds.min_rows_per_block,
-            thresholds.max_bytes_per_block,
-            thresholds.min_bytes_per_block,
-            thresholds.max_compressed_per_block,
-            thresholds.min_compressed_per_block,
-        )
-            .hash(hasher);
+    fn hash_config(
+        &self,
+        table: &FuseTable,
+        build_thresholds: IndexBuildThresholds,
+        hasher: &mut DefaultHasher,
+    ) {
+        hash_threshold_config(table, build_thresholds.vector, hasher);
     }
 
     fn inspect(&self, spec: &IndexSpec, block: &BlockMeta, cx: &InspectContext) -> BlockIndexState {
-        let eligible = cx.thresholds.should_build_vector_index(
-            cx.vector_build_threshold,
+        let eligible = cx.thresholds.should_build_index(
+            cx.build_thresholds.vector,
             block.row_count as usize,
             block.block_size as usize,
             block.file_size as usize,

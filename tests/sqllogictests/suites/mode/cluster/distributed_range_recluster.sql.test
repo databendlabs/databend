@@ -144,6 +144,9 @@ statement ok
 SET enable_compact_after_write = 0
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 UNSET recluster_block_size
 
 statement ok
@@ -731,6 +734,9 @@ query T
 EXPLAIN ALTER TABLE t_dist_hilbert RECLUSTER FINAL
 ----
 ReclusterNoOp
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 UNSET enable_compact_after_write

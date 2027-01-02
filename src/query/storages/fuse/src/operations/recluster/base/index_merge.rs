@@ -61,6 +61,7 @@ use crate::io::block_index::WrittenBlockIndexOutput;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 use crate::operations::mutation::CompactIndexTarget;
+use crate::operations::table_index::IndexBuildThresholds;
 use crate::operations::table_index::create_block_index_specs;
 
 /// Shared wave-level lineage across `LineageSource`, `ReclusterIndexMergeState`, and `RowMapping`
@@ -107,7 +108,7 @@ impl ReclusterIndexMergeInputs {
         parts: &Partitions,
         inverted_index_sources: &[Vec<BlockIndexMeta>],
         expected_total_rows: Option<u64>,
-        vector_build_threshold: usize,
+        build_thresholds: IndexBuildThresholds,
     ) -> Result<Option<Self>> {
         if parts.is_empty() || inverted_index_sources.len() != parts.len() {
             return Ok(None);
@@ -129,7 +130,7 @@ impl ReclusterIndexMergeInputs {
             table,
             source_rows,
             inverted_index_sources.iter().map(Vec::as_slice),
-            vector_build_threshold,
+            build_thresholds,
         )
     }
 
@@ -139,7 +140,7 @@ impl ReclusterIndexMergeInputs {
         table: &FuseTable,
         source_rows: Vec<u32>,
         inverted_index_sources: impl ExactSizeIterator<Item = &'a [BlockIndexMeta]>,
-        vector_build_threshold: usize,
+        build_thresholds: IndexBuildThresholds,
     ) -> Result<Option<Self>> {
         debug_assert_eq!(inverted_index_sources.len(), source_rows.len());
         if source_rows.iter().all(|&rows| rows == 0) {
@@ -152,7 +153,7 @@ impl ReclusterIndexMergeInputs {
             .collect();
         let mut indexes = Vec::new();
         let schema = table.schema_with_stream();
-        for spec in create_block_index_specs(table, schema, vector_build_threshold, false)? {
+        for spec in create_block_index_specs(table, schema, build_thresholds, false)? {
             if let Some(index) = spec.prepare_merge(&sources)? {
                 indexes.push(index);
             }

@@ -28,6 +28,9 @@ statement ok
 SET data_retention_time_in_days = 0
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 CREATE TABLE source(id INT)
 
 statement ok
@@ -313,6 +316,9 @@ query I
 SELECT count(*) FROM source
 ----
 2
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 DROP DATABASE db_03_vacuum_clone

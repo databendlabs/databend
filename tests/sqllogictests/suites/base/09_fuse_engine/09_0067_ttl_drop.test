@@ -10,6 +10,9 @@ statement ok
 set enable_compact_after_write = 0
 
 statement ok
+set inverted_index_build_threshold = 0
+
+statement ok
 set max_threads = 1
 
 # The newest data waits for the next writes otherwise; these cases are about the TTL.
@@ -897,6 +900,9 @@ unset max_threads
 
 statement ok
 unset enable_compact_after_write
+
+statement ok
+unset inverted_index_build_threshold
 
 statement ok
 unset enable_recluster_multiway_merge

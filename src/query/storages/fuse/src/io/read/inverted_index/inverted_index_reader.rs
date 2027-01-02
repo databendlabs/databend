@@ -123,6 +123,22 @@ impl InvertedIndexReader {
         query: Box<dyn Query>,
         row_count: u64,
     ) -> Result<InvertedIndexFilterResult> {
+        let start = Instant::now();
+        let result = self.collect_search(searcher, statistics, query, row_count)?;
+        metrics_inc_block_inverted_index_search_milliseconds(
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        Ok(result)
+    }
+
+    /// Evaluates `query` against `searcher` without recording search latency metrics.
+    pub(crate) fn collect_search(
+        &self,
+        searcher: &Searcher,
+        statistics: &dyn Bm25StatisticsProvider,
+        query: Box<dyn Query>,
+        row_count: u64,
+    ) -> Result<InvertedIndexFilterResult> {
         let row_limit = usize::try_from(row_count).map_err(|_| {
             ErrorCode::StorageOther("inverted-index row count exceeds this platform")
         })?;
@@ -131,7 +147,6 @@ impl InvertedIndexReader {
         if row_limit == 0 || (self.has_score && score_limit == 0) {
             return Ok(None);
         }
-        let start = Instant::now();
         let (matched_rows, matched_scores) = if self.has_score {
             let collector = TopDocs::with_limit(score_limit);
             let docs = searcher.search_with_statistics_provider(
@@ -155,9 +170,6 @@ impl InvertedIndexReader {
                 .collect::<Vec<_>>();
             (matched_rows, None)
         };
-        metrics_inc_block_inverted_index_search_milliseconds(
-            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-        );
 
         Ok((!matched_rows.is_empty()).then_some((matched_rows, matched_scores)))
     }

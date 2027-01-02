@@ -21,6 +21,9 @@ SET enable_range_recluster = 1
 statement ok
 SET enable_recluster_inverted_index_merge = 1
 
+statement ok
+SET inverted_index_build_threshold = 0
+
 # 1. Text + JSON inverted indexes across 240 interleaved overlapping blocks.
 statement ok
 CREATE TABLE indexed(
@@ -385,6 +388,9 @@ SELECT k FROM renamed_idx WHERE match(new_doc, 'rn421')
 
 statement ok
 UNSET recluster_block_size
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 UNSET enable_recluster_inverted_index_merge

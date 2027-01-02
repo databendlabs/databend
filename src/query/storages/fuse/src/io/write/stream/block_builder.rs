@@ -40,7 +40,6 @@ use databend_storages_common_blocks::SerializedParquet;
 use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::BloomIndexBuilder;
-use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::Index;
 use databend_storages_common_index::NgramArgs;
 use databend_storages_common_index::RangeIndex;
@@ -57,8 +56,8 @@ use crate::FuseTable;
 use crate::io::BlockSerialization;
 use crate::io::BloomIndexState;
 use crate::io::InvertedIndexBuilder;
-use crate::io::InvertedIndexWriter;
 use crate::io::JsonPathStatisticsBuilder;
+use crate::io::LazyInvertedIndexWriter;
 use crate::io::SpatialIndexBuilder;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VectorIndexBuilder;
@@ -70,7 +69,6 @@ use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::PendingIndexFile;
 use crate::io::write::block_index::PendingSpatialIndex;
 use crate::io::write::block_index::PendingVectorIndex;
-use crate::io::write::block_index::WrittenInvertedIndex;
 use crate::io::write::block_index::collect_block_index_metas;
 use crate::io::write::stream::ColumnStatisticsState;
 use crate::io::write::stream::block_builder::ArrowParquetWriter::Initialized;
@@ -180,7 +178,7 @@ impl NdvProvider for ColumnsNdvInfo {
 pub struct StreamBlockBuilder {
     properties: Arc<StreamBlockProperties>,
     block_writer: ArrowParquetWriter,
-    inverted_index_writers: Vec<(String, InvertedIndexWriter)>,
+    inverted_index_writers: Vec<LazyInvertedIndexWriter>,
     bloom_index_builder: BloomIndexBuilder,
     virtual_column_builder: Option<VirtualColumnBuilder>,
     json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
@@ -206,21 +204,29 @@ impl StreamBlockBuilder {
             }
         };
 
+        let inverted_build_threshold = properties
+            .ctx
+            .get_settings()
+            .get_inverted_index_build_threshold()? as usize;
         let mut inverted_index_writers =
             Vec::with_capacity(properties.inverted_index_builders.len());
         for builder in &properties.inverted_index_builders {
-            let location = builder.gen_inverted_index_location(
-                &properties.meta_locations,
-                properties.table_meta_timestamps,
+            let location = (
+                builder.gen_inverted_index_location(
+                    &properties.meta_locations,
+                    properties.table_meta_timestamps,
+                ),
+                databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION,
             );
-            let writer = InvertedIndexWriter::try_create(
-                Arc::new(builder.schema.clone()),
-                &builder.options,
+            let writer = LazyInvertedIndexWriter::try_create(
+                builder.clone(),
                 properties.operator.clone(),
-                location.clone(),
-                builder.user_dictionary.clone(),
+                location,
+                &properties.source_schema,
+                properties.block_thresholds,
+                inverted_build_threshold,
             )?;
-            inverted_index_writers.push((location, writer));
+            inverted_index_writers.push(writer);
         }
 
         let bloom_index_builder = BloomIndexBuilder::create(
@@ -291,8 +297,8 @@ impl StreamBlockBuilder {
             .add_block(&self.properties.source_schema, &block)?;
         self.bloom_index_builder.add_block(&block)?;
         self.block_stats_builder.add_block(&block)?;
-        for (_, writer) in self.inverted_index_writers.iter_mut() {
-            writer.add_block(&self.properties.source_schema, &block)?;
+        for writer in self.inverted_index_writers.iter_mut() {
+            writer.add_block(&block)?;
         }
         if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
             virtual_column_builder.add_block(&block)?;
@@ -362,20 +368,6 @@ impl StreamBlockBuilder {
         }
         let col_stats = self.column_stats_state.finalize(column_distinct_count);
 
-        let mut written_inverted = Vec::with_capacity(self.inverted_index_writers.len());
-        for (i, (location, writer)) in std::mem::take(&mut self.inverted_index_writers)
-            .into_iter()
-            .enumerate()
-        {
-            let sizes = writer.finalize()?;
-            written_inverted.push(WrittenInvertedIndex {
-                index_name: self.properties.inverted_index_builders[i].name.clone(),
-                index_version: self.properties.inverted_index_builders[i].version.clone(),
-                location: (location, INVERTED_INDEX_FILE_FORMAT_VERSION),
-                bundle_size: sizes.bundle,
-                total_size: sizes.bundle + sizes.siblings,
-            });
-        }
         let virtual_column_state =
             if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
                 let virtual_column_state = virtual_column_builder.finalize_for_table(
@@ -400,6 +392,12 @@ impl StreamBlockBuilder {
         let (col_metas, block_raw_data) =
             self.block_writer.finish(&self.properties.source_schema)?;
         let file_size = block_raw_data.len();
+        let mut written_inverted = Vec::with_capacity(self.inverted_index_writers.len());
+        for writer in std::mem::take(&mut self.inverted_index_writers) {
+            if let Some(written) = writer.finish(self.block_size, file_size)? {
+                written_inverted.push(written);
+            }
+        }
         let (vector_index_state, vector_stats) =
             if let Some(ref mut vector_index_builder) = self.vector_index_builder {
                 let threshold = self
@@ -411,7 +409,7 @@ impl StreamBlockBuilder {
                     &self.properties.meta_locations,
                     self.properties.table_meta_timestamps,
                     |rows| {
-                        self.properties.block_thresholds.should_build_vector_index(
+                        self.properties.block_thresholds.should_build_index(
                             threshold,
                             rows,
                             self.block_size,

@@ -301,12 +301,14 @@ impl PruningContext {
         let inverted_index_pruner = if lightweight_pruning {
             None
         } else {
+            let build_threshold = ctx.get_settings().get_inverted_index_build_threshold()? as usize;
             InvertedIndexPruner::try_create(
                 dal.clone(),
                 read_settings,
                 ctx.cache_policy(),
                 push_down,
                 table_schema.clone(),
+                build_threshold,
             )?
         };
 
@@ -564,6 +566,13 @@ impl FusePruner {
             block_thresholds: BlockThresholds::default(),
             stat_columns: None,
         })
+    }
+
+    pub fn set_block_thresholds(&mut self, block_thresholds: BlockThresholds) {
+        self.block_thresholds = block_thresholds;
+        if let Some(pruner) = &self.pruning_ctx.inverted_index_pruner {
+            pruner.set_block_thresholds(block_thresholds);
+        }
     }
 
     #[async_backtrace::framed]

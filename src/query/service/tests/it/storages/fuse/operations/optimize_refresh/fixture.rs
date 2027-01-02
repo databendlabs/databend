@@ -52,6 +52,9 @@ pub(super) async fn setup_fixture() -> anyhow::Result<(TestFixture, String)> {
     fixture
         .execute_command("SET enable_compact_after_write = 0")
         .await?;
+    fixture
+        .execute_command("SET inverted_index_build_threshold = 0")
+        .await?;
     Ok((fixture, db))
 }
 

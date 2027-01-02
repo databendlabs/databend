@@ -1,3 +1,7 @@
+# The blocks are smaller than the default inverted index build threshold.
+statement ok
+SET inverted_index_build_threshold = 0
+
 statement ok
 drop database if exists test_inverted_index
 
@@ -988,6 +992,9 @@ SELECT id FROM t_unmatched WHERE match(title, concat('apple OR', char(10), 'bana
 1
 2
 3
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 use default

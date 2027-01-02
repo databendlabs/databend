@@ -113,6 +113,10 @@ async fn new_worker_session(
     settings.set_enable_table_lock(enable_table_lock)?;
     settings.set_setting("enable_compact_after_write".to_string(), "0".to_string())?;
     settings.set_setting("vector_index_build_threshold".to_string(), "0".to_string())?;
+    settings.set_setting(
+        "inverted_index_build_threshold".to_string(),
+        "0".to_string(),
+    )?;
     Ok(session)
 }
 

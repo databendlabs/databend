@@ -22,7 +22,9 @@ use std::sync::OnceLock;
 use databend_common_catalog::plan::InvertedIndexInfo;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_exception::Result;
+use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataSchema;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
 use databend_common_expression::TableSchemaRef;
@@ -64,13 +66,18 @@ pub struct InvertedIndexPruner {
     reader: InvertedIndexReader,
     query: Box<dyn Query>,
     table_schema: TableSchemaRef,
+    index_data_schema: DataSchema,
     index_schema: Schema,
     query_fields: Vec<Field>,
+    referenced_fields: Vec<Field>,
     // Keep the shared dictionary, not Lindera's private copy in the query parser.
     index_options: BTreeMap<String, String>,
     user_dictionary: Option<Arc<UserDictionary>>,
     read_settings: ReadSettings,
     top_k: Option<usize>,
+    /// Only used to distinguish intentionally skipped small blocks from blocks REFRESH would build.
+    build_threshold: usize,
+    block_thresholds: OnceLock<BlockThresholds>,
     column_reader: OnceLock<Result<Box<InvertedColumnReader>>>,
     /// The filter of the query is the index match alone: the rows the index did
     /// not match fail it, so the scan outputs only the matched rows.
@@ -89,6 +96,7 @@ impl InvertedIndexPruner {
         cache_policy: CachePolicy,
         push_down: &Option<PushDownInfo>,
         table_schema: TableSchemaRef,
+        build_threshold: usize,
     ) -> Result<Option<Arc<InvertedIndexPruner>>> {
         let inverted_index_info = push_down.as_ref().and_then(|p| p.inverted_index.as_ref());
         if let Some(inverted_index_info) = inverted_index_info {
@@ -98,6 +106,7 @@ impl InvertedIndexPruner {
             )?;
             let prepared =
                 create_inverted_index_query(inverted_index_info, user_dictionary.clone())?;
+            let referenced_fields = prepared.warmup.referenced_fields();
             let has_score = inverted_index_info.has_score;
             let index_name = inverted_index_info.index_name.clone();
             let index_version = inverted_index_info.index_version.clone();
@@ -122,12 +131,16 @@ impl InvertedIndexPruner {
                 reader,
                 query: prepared.query,
                 table_schema,
+                index_data_schema: inverted_index_info.index_schema.clone(),
                 index_schema: prepared.schema,
                 query_fields: prepared.query_fields,
+                referenced_fields,
                 index_options: inverted_index_info.index_options.clone(),
                 user_dictionary,
                 read_settings,
                 top_k,
+                build_threshold,
+                block_thresholds: OnceLock::new(),
                 column_reader: OnceLock::new(),
                 rows_only,
                 drop_unmatched,
@@ -137,14 +150,22 @@ impl InvertedIndexPruner {
         Ok(None)
     }
 
+    pub(crate) fn set_block_thresholds(&self, thresholds: BlockThresholds) {
+        let _ = self.block_thresholds.set(thresholds);
+    }
+
+    pub(crate) fn block_thresholds(&self) -> BlockThresholds {
+        self.block_thresholds.get().copied().unwrap_or_default()
+    }
+
     #[async_backtrace::framed]
     pub async fn should_keep(
         &self,
         ctx: &PruningContext,
-        block_location: &str,
         inverted_index_metas: Option<&[BlockIndexMeta]>,
         row_count: u64,
         block_size: u64,
+        file_size: u64,
         read: impl AsyncFnOnce(&BlockReader, &ReadSettings) -> Result<DataBlock>,
     ) -> Result<Option<IndexMatches>> {
         let index_meta = inverted_index_metas.and_then(|index_metas| {
@@ -171,11 +192,11 @@ impl InvertedIndexPruner {
         } else {
             let reader = self
                 .column_reader
-                .get_or_init(|| InvertedColumnReader::try_create(ctx, self, block_location))
+                .get_or_init(|| InvertedColumnReader::try_create(ctx, self))
                 .as_ref()
                 .map_err(Clone::clone)?;
             // Keep the projected block read future out of every indexed block task.
-            Box::pin(reader.search(ctx, row_count, block_size, read)).await?
+            Box::pin(reader.search(ctx, row_count, block_size, file_size, read)).await?
         };
         let result = match matches {
             Some((rows, scores)) => Some(IndexMatches {

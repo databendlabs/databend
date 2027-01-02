@@ -1,0 +1,193 @@
+# run-with-settings: enable_block_stream_write=0
+# run-with-settings: enable_block_stream_write=1
+
+statement ok
+DROP DATABASE IF EXISTS test_inverted_index_build_threshold
+
+statement ok
+CREATE DATABASE test_inverted_index_build_threshold
+
+statement ok
+USE test_inverted_index_build_threshold
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET inverted_index_build_threshold = 5000
+
+# 1. Small blocks skip building inverted indexes on write, yet full-text search
+#    (including phrase, fuzzy, boost, range, multi-term SCORE(), and VARIANT JSON)
+#    evaluates on the fly with exact Tantivy semantics.
+statement ok
+CREATE TABLE t_small (
+    id INT NOT NULL,
+    title STRING NOT NULL,
+    body STRING NULL,
+    meta VARIANT NULL,
+    INVERTED INDEX ft(title, body, meta) tokenizer='english' filters='english_stop,english_stemmer'
+)
+
+statement ok
+INSERT INTO t_small VALUES
+    (1, 'red', 'run run run blue', parse_json('{"tag":"alpha","rank":10}')),
+    (2, 'green', 'running fast', parse_json('{"tag":"beta","rank":20}')),
+    (3, 'red', NULL, parse_json('{"tag":"alpha","rank":30}')),
+    (4, 'plain', 'run blue fast', parse_json('{"tag":"gamma","rank":40}'))
+
+query II
+SELECT count(), count_if(inverted_index_size IS NOT NULL)
+FROM fuse_block('test_inverted_index_build_threshold', 't_small')
+----
+1 0
+
+query I
+SELECT id FROM t_small WHERE match(body, 'run') ORDER BY id
+----
+1
+2
+4
+
+query I
+SELECT id FROM t_small WHERE query('title:red OR body:"run blue"') ORDER BY id
+----
+1
+3
+4
+
+query I
+SELECT id FROM t_small WHERE match(body, 'blu', 'fuzziness=1') ORDER BY id
+----
+1
+4
+
+query I
+SELECT id FROM t_small WHERE query('meta.tag:alpha') ORDER BY id
+----
+1
+3
+
+statement ok
+CREATE TABLE small_unbuilt_scores AS
+SELECT id, score() AS s FROM t_small WHERE match(body, 'run blue')
+
+# Lowering the threshold lets REFRESH build the skipped block, and persisted scores match bit-for-bit.
+statement ok
+SET inverted_index_build_threshold = 0
+
+query I
+REFRESH INVERTED INDEX ft ON t_small
+----
+1
+
+query II
+SELECT count(), count_if(inverted_index_size IS NOT NULL)
+FROM fuse_block('test_inverted_index_build_threshold', 't_small')
+----
+1 1
+
+query II
+WITH built AS (SELECT id, score() AS s FROM t_small WHERE match(body, 'run blue'))
+SELECT count(*), count_if(u.s = b.s)
+FROM built b FULL JOIN small_unbuilt_scores u ON b.id = u.id
+----
+3 3
+
+statement ok
+SET inverted_index_build_threshold = 5000
+
+# 2. A wide block can be full by file size alone (80% of 4096 bytes = 3277 bytes).
+statement ok
+CREATE TABLE t_wide(
+    id INT NOT NULL,
+    body STRING NOT NULL,
+    INVERTED INDEX idx(body) tokenizer='english'
+) file_size=4096
+
+statement ok
+INSERT INTO t_wide
+SELECT number, array_to_string(array_transform(range(0, 64), x -> sin(x + number::Int64 * 64)::STRING), ' ')
+FROM numbers(64)
+
+query BB
+SELECT count_if(row_count < 5000 AND file_size >= 3277) > 0,
+       count_if((inverted_index_size IS NOT NULL) = (file_size >= 3277)) = count()
+FROM fuse_block('test_inverted_index_build_threshold', 't_wide')
+----
+1 1
+
+# REFRESH must admit the exact same blocks, even with LIMIT, and be idempotent afterward.
+statement ok
+CREATE TABLE t_async(id INT NOT NULL, body STRING NOT NULL) file_size=4096
+
+statement ok
+INSERT INTO t_async SELECT * FROM t_wide
+
+statement ok
+CREATE ASYNC INVERTED INDEX idx ON t_async(body) tokenizer='english'
+
+query I
+REFRESH INVERTED INDEX idx ON t_async LIMIT 1
+----
+1
+
+statement ok
+REFRESH INVERTED INDEX idx ON t_async
+
+query BB
+SELECT count_if(row_count < 5000 AND file_size >= 3277) > 0,
+       count_if((inverted_index_size IS NOT NULL) = (file_size >= 3277)) = count()
+FROM fuse_block('test_inverted_index_build_threshold', 't_async')
+----
+1 1
+
+query I
+REFRESH INVERTED INDEX idx ON t_async
+----
+0
+
+# 3. Compaction merges small unindexed blocks across the threshold and builds an index.
+statement ok
+SET inverted_index_build_threshold = 10
+
+statement ok
+CREATE TABLE t_compact(
+    id INT NOT NULL,
+    body STRING NOT NULL,
+    INVERTED INDEX idx(body) tokenizer='english'
+)
+
+statement ok
+INSERT INTO t_compact SELECT number, concat('item_', number::STRING, ' common') FROM numbers(6)
+
+statement ok
+INSERT INTO t_compact SELECT number + 6, concat('item_', (number + 6)::STRING, ' common') FROM numbers(6)
+
+query II
+SELECT count(), count_if(inverted_index_size IS NOT NULL)
+FROM fuse_block('test_inverted_index_build_threshold', 't_compact')
+----
+2 0
+
+statement ok
+OPTIMIZE TABLE t_compact COMPACT
+
+query II
+SELECT count(), count_if(inverted_index_size IS NOT NULL)
+FROM fuse_block('test_inverted_index_build_threshold', 't_compact')
+----
+1 1
+
+query I
+SELECT count(*) FROM t_compact WHERE match(body, 'common')
+----
+12
+
+statement ok
+UNSET (enable_compact_after_write, inverted_index_build_threshold)
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_inverted_index_build_threshold

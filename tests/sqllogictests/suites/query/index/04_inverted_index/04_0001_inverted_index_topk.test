@@ -15,6 +15,9 @@ statement ok
 USE test_inverted_index_topk
 
 statement ok
+SET inverted_index_build_threshold = 0
+
+statement ok
 CREATE TABLE docs (
     id INT NOT NULL,
     tenant INT NOT NULL,
@@ -246,6 +249,9 @@ SELECT count(*) FROM (
 
 statement ok
 USE default
+
+statement ok
+UNSET inverted_index_build_threshold
 
 statement ok
 DROP DATABASE test_inverted_index_topk

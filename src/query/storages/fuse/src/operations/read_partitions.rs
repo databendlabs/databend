@@ -1228,12 +1228,12 @@ impl FuseTable {
             spatial_index_columns,
             bloom_index_builder,
         )?;
+        pruner.set_block_thresholds(self.get_block_thresholds());
         if push_downs
             .as_ref()
             .is_some_and(|push_downs| push_downs.vector_index.is_some())
         {
             pruner.vector_cluster_column = self.vector_cluster_column_id(ctx.clone());
-            pruner.block_thresholds = self.get_block_thresholds();
         }
         Ok(pruner)
     }
