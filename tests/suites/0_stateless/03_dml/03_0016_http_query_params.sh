@@ -9,6 +9,26 @@ curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
   -d '{"sql": "SELECT ?, ?, ?", "params": [42, "hello", true], "pagination": {"wait_time_secs": 6}}' \
   | jq -r '.data, .error'
 
+echo "=== exact numeric params ==="
+curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
+  --header 'Content-Type: application/json' \
+  -d '{"sql": "SELECT ?, ?, ?, typeof(?) = typeof(1.50)", "params": [12345678901234567.89, 18446744073709551617, -9223372036854775809, 1.50], "pagination": {"wait_time_secs": 6}}' \
+  | jq -r '.data, .error'
+
+# Fractional parameters bind as decimals like SQL literals, so division keeps
+# the decimal scale; clients that need floating-point arithmetic cast to DOUBLE.
+echo "=== decimal division params ==="
+curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
+  --header 'Content-Type: application/json' \
+  -d '{"sql": "SELECT ? / ?", "params": [1.0, 3.0], "pagination": {"wait_time_secs": 6}}' \
+  | jq -r '.data, .error'
+
+echo "=== DOUBLE cast params ==="
+curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
+  --header 'Content-Type: application/json' \
+  -d '{"sql": "SELECT CAST(? AS DOUBLE) / CAST(? AS DOUBLE)", "params": [1.0, 3.0], "pagination": {"wait_time_secs": 6}}' \
+  | jq -r '.data, .error'
+
 echo "=== positional params in CASE follow SQL order ==="
 curl -s -u root: -XPOST "http://localhost:8000/v1/query" \
   --header 'Content-Type: application/json' \
