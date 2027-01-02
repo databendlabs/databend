@@ -122,19 +122,12 @@ fn record_scan(scan: &Scan, sum: &mut SubtreeSummary) -> Option<f64> {
     let ts = st.table_stats.as_ref();
     let rows = ts.and_then(|s| s.num_rows);
 
-    if let Some(num_rows) = rows.filter(|&r| r > 0) {
-        let num_rows_f = num_rows as f64;
-        for (&col, col_stat) in &st.column_stats {
-            if let Some(col_stat) = col_stat {
-                let mem_size = col_stat.basic.in_memory_size();
-                if mem_size > 0 {
-                    let per_row = (mem_size as f64 / num_rows_f).max(1.0);
-                    sum.exact_col_bytes
-                        .entry(col)
-                        .and_modify(|v| *v = v.max(per_row))
-                        .or_insert(per_row);
-                }
-            }
+    for &col in st.column_stats.keys() {
+        if let Some(per_row) = st.column_bytes_per_row(col) {
+            sum.exact_col_bytes
+                .entry(col)
+                .and_modify(|v| *v = v.max(per_row))
+                .or_insert(per_row);
         }
     }
 

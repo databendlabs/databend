@@ -115,6 +115,18 @@ impl Statistics {
             _ => 1.0,
         }
     }
+
+    /// Uncompressed bytes per row of `column`, when storage recorded its size.
+    pub fn column_bytes_per_row(&self, column: Symbol) -> Option<f64> {
+        let num_rows = self.table_stats.as_ref()?.num_rows.filter(|&r| r > 0)?;
+        let mem_size = self
+            .column_stats
+            .get(&column)?
+            .as_ref()?
+            .basic
+            .in_memory_size();
+        (mem_size > 0).then(|| (mem_size as f64 / num_rows as f64).max(1.0))
+    }
 }
 
 #[derive(Clone, Debug, Default)]

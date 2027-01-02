@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod index_predicates;
+mod prewhere_order;
 mod rule_eliminate_filter;
 mod rule_filter_nulls;
 mod rule_merge_filter;

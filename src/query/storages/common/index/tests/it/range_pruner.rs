@@ -1405,3 +1405,55 @@ fn test_range_index_default_of_absent_column() {
     assert!(!keeps_rows("is_true(a = 8)", seven.clone(), None));
     assert!(!keeps_rows("a is null", seven, None));
 }
+
+#[test]
+fn test_range_index_date_timestamp_interval_pruning_and_all_true() {
+    let schema = Arc::new(TableSchema::new(vec![TableField::new(
+        "l_shipdate",
+        TableDataType::Date,
+    )]));
+    let columns = [("l_shipdate", DataType::Date)];
+
+    // 1994-01-01 = 8766, 1994-06-01 = 8917, 1994-12-31 = 9130, 1995-01-01 = 9131, 1995-06-01 = 9282
+    let fold_block = |filter: &str, tz_name: &str, min_d: i32, max_d: i32| {
+        let func_ctx = FunctionContext {
+            tz: tz_name.parse().unwrap(),
+            ..Default::default()
+        };
+        let expr = parse_expr(filter, &columns);
+        let (expr, _) = ConstantFolder::fold(Cow::Owned(expr), &func_ctx, &BUILTIN_FUNCTIONS);
+        // Verify CAST(l_shipdate AS Timestamp) was narrowed away to a direct Date comparison.
+        assert!(
+            !expr.to_string().contains("Timestamp"),
+            "expected Date comparison after narrowing, got: {expr}"
+        );
+        let index =
+            RangeIndex::try_create(func_ctx, &expr, schema.clone(), Default::default()).unwrap();
+        let stats = create_stats(
+            &[("l_shipdate", Scalar::Date(min_d), Scalar::Date(max_d))],
+            &schema,
+        );
+        index
+            .fold(&stats, Some(100), None, None, |_| false)
+            .unwrap()
+    };
+
+    // TPC-H Q6 shape: `l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01 00:00:00'::timestamp`
+    let q6_date =
+        "l_shipdate >= '1994-01-01'::date and l_shipdate < '1995-01-01 00:00:00'::timestamp";
+    for tz in ["UTC", "Asia/Shanghai", "America/New_York"] {
+        // Interior 1994 block: proven all-true (`Some(true)`).
+        assert_eq!(fold_block(q6_date, tz, 8766, 9130), Some(true), "{tz}");
+        // Boundary block straddling 1995-01-01: uncertain (`None`).
+        assert_eq!(fold_block(q6_date, tz, 9100, 9200), None, "{tz}");
+        // Disjoint 1995 block: pruned (`Some(false)`).
+        assert_eq!(fold_block(q6_date, tz, 9131, 9282), Some(false), "{tz}");
+    }
+
+    // Non-midnight timestamp bound: `l_shipdate < '1994-06-01 12:00:00'::timestamp` in UTC
+    // includes `1994-06-01` (8917) and excludes `1994-06-02` (8918).
+    let noon_bound = "l_shipdate < '1994-06-01 12:00:00'::timestamp";
+    assert_eq!(fold_block(noon_bound, "UTC", 8766, 8917), Some(true));
+    assert_eq!(fold_block(noon_bound, "UTC", 8917, 8918), None);
+    assert_eq!(fold_block(noon_bound, "UTC", 8918, 9130), Some(false));
+}

@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::Datelike;
 use chrono::Timelike;
-use chrono_tz::Tz;
 use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
@@ -27,28 +25,8 @@ use databend_common_expression::try_vectorize_with_row_builder_1_arg;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
-use databend_common_expression::types::date::date_from_days;
 use databend_common_expression::types::number::Int64Type;
-use databend_common_expression::types::timestamp::check_timestamp;
-use databend_common_timezone::fast_utc_from_local;
 use databend_common_timezone::local_datetime_at;
-
-/// Midnight of a calendar date, as microseconds since the epoch.
-///
-/// Midnight does not exist on every date: `Asia/Shanghai` skipped
-/// 1947-04-15 00:00:00 when DST began. Those cases follow the shared timezone
-/// policy and move forward to the first instant that does exist.
-pub fn calc_date_to_timestamp(val: i32, tz: &Tz) -> std::result::Result<i64, String> {
-    let local_date = date_from_days(val);
-    let year = local_date.year();
-    let month = local_date.month() as u8;
-    let day = local_date.day() as u8;
-
-    let timestamp = fast_utc_from_local(tz, year, month, day, 0, 0, 0, 0).ok_or_else(|| {
-        format!("Failed to convert date {local_date} to a timestamp in timezone {tz}")
-    })?;
-    check_timestamp(timestamp)
-}
 
 fn normalize_time_precision(raw: i64) -> Result<u8, String> {
     if (0..=9).contains(&raw) {

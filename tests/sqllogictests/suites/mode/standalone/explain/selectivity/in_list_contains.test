@@ -142,7 +142,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: <slt:ignore>
 ├── push downs: [filters: [items.seller_id (#2) >= 5 and contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#2))], limit: NONE]
-└── estimated rows: 19.98
+└── estimated rows: 20.00
 
 statement ok
 CREATE OR REPLACE TABLE items_null (
