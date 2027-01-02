@@ -1,0 +1,278 @@
+# A single integer key with a positive SUM over a table is summed by direct addressing on one
+# node. Every query is repeated with `k + 0` as the key, which aggregates by hash.
+
+statement ok
+CREATE OR REPLACE DATABASE dense_sum
+
+statement ok
+USE dense_sum
+
+# Small range: up to 2^23 slots.
+
+statement ok
+CREATE TABLE small (k BIGINT NOT NULL, k_i32 INT NOT NULL, k_u32 INT UNSIGNED NOT NULL, k_u64 BIGINT UNSIGNED NOT NULL, d DECIMAL(15, 2) NOT NULL, i INT NOT NULL)
+
+statement ok
+INSERT INTO small
+SELECT number % 100000 - 50000, number % 100000 - 50000, number % 100000 + 4294800000, number % 100000 + 9223372036854775807, number % 5 + 0.25, number % 1000 + 1
+FROM numbers(200000)
+
+query TIIR rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) > 4.5)
+UNION ALL
+SELECT 'gte', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) >= 4.5)
+UNION ALL
+SELECT 'lt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) < 4.5)
+UNION ALL
+SELECT 'lte', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) <= 4.5)
+UNION ALL
+SELECT 'eq', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) = 4.5)
+UNION ALL
+SELECT 'left', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING 4.5 < sum(d))
+UNION ALL
+SELECT 'range', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) BETWEEN 2.5 AND 6.5)
+UNION ALL
+SELECT 'scale_gt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) > 4.499)
+UNION ALL
+SELECT 'scale_eq', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) = 4.501)
+UNION ALL
+SELECT 'null', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM small GROUP BY k HAVING sum(d) = NULL)
+----
+all 100000 -50000 450000.00
+eq 20000 -10000 90000.00
+gt 40000 40000 300000.00
+gte 60000 30000 390000.00
+left 40000 40000 300000.00
+lt 40000 -80000 60000.00
+lte 60000 -90000 150000.00
+null 0 NULL NULL
+range 60000 -30000 270000.00
+scale_eq 0 NULL NULL
+scale_gt 60000 30000 390000.00
+
+query TIIR rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) > 4.5)
+UNION ALL
+SELECT 'gte', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) >= 4.5)
+UNION ALL
+SELECT 'lt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) < 4.5)
+UNION ALL
+SELECT 'lte', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) <= 4.5)
+UNION ALL
+SELECT 'eq', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) = 4.5)
+UNION ALL
+SELECT 'left', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING 4.5 < sum(d))
+UNION ALL
+SELECT 'range', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) BETWEEN 2.5 AND 6.5)
+UNION ALL
+SELECT 'scale_gt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) > 4.499)
+UNION ALL
+SELECT 'scale_eq', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) = 4.501)
+UNION ALL
+SELECT 'null', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM small GROUP BY k + 0 HAVING sum(d) = NULL)
+----
+all 100000 -50000 450000.00
+eq 20000 -10000 90000.00
+gt 40000 40000 300000.00
+gte 60000 30000 390000.00
+left 40000 40000 300000.00
+lt 40000 -80000 60000.00
+lte 60000 -90000 150000.00
+null 0 NULL NULL
+range 60000 -30000 270000.00
+scale_eq 0 NULL NULL
+scale_gt 60000 30000 390000.00
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k_i32 AS k, sum(i) AS s FROM small GROUP BY k_i32)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k_i32 AS k, sum(i) AS s FROM small GROUP BY k_i32 HAVING sum(i) > 1500)
+----
+all 100000 -50000 100100000
+gt 25000 9362500 43775000
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k_i32 + 0 AS k, sum(i) AS s FROM small GROUP BY k_i32 + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k_i32 + 0 AS k, sum(i) AS s FROM small GROUP BY k_i32 + 0 HAVING sum(i) > 1500)
+----
+all 100000 -50000 100100000
+gt 25000 9362500 43775000
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k_u32 AS k, sum(i) AS s FROM small GROUP BY k_u32)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k_u32 AS k, sum(i) AS s FROM small GROUP BY k_u32 HAVING sum(i) > 1500)
+----
+all 100000 429484999950000 100100000
+gt 25000 107371259362500 43775000
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k_u32 + 0 AS k, sum(i) AS s FROM small GROUP BY k_u32 + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k_u32 + 0 AS k, sum(i) AS s FROM small GROUP BY k_u32 + 0 HAVING sum(i) > 1500)
+----
+all 100000 429484999950000 100100000
+gt 25000 107371259362500 43775000
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k % 1000003), sum(s) FROM (SELECT k_u64 AS k, sum(i) AS s FROM small GROUP BY k_u64)
+UNION ALL
+SELECT 'gt', count(*), sum(k % 1000003), sum(s) FROM (SELECT k_u64 AS k, sum(i) AS s FROM small GROUP BY k_u64 HAVING sum(i) > 1500)
+----
+all 100000 72534350000 100100000
+gt 25000 18142962500 43775000
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k % 1000003), sum(s) FROM (SELECT k_u64 + 0 AS k, sum(i) AS s FROM small GROUP BY k_u64 + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k % 1000003), sum(s) FROM (SELECT k_u64 + 0 AS k, sum(i) AS s FROM small GROUP BY k_u64 + 0 HAVING sum(i) > 1500)
+----
+all 100000 72534350000 100100000
+gt 25000 18142962500 43775000
+
+# Partitioned: more than 2^23 slots, rows packed to 4 bytes for `d` and 8 bytes for `w` and `o`.
+
+statement ok
+CREATE TABLE large (k BIGINT NOT NULL, d DECIMAL(15, 2) NOT NULL, w BIGINT NOT NULL, o DECIMAL(18, 0) NOT NULL)
+
+statement ok
+INSERT INTO large
+SELECT if(number < 4400000, number, number % 5) * 2 - 100, number % 50 + 1, number % 100000 + 1, if(number < 4400000, 1, 70000000000000)
+FROM numbers(4500000)
+
+query TIIR rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM large GROUP BY k)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM large GROUP BY k HAVING sum(d) > 50)
+UNION ALL
+SELECT 'lt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM large GROUP BY k HAVING 50 > sum(d))
+UNION ALL
+SELECT 'eq', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(d) AS s FROM large GROUP BY k HAVING sum(d) = 50)
+----
+all 4400000 19359555600000 114750000.00
+eq 88000 387195424000 4400000.00
+gt 5 -480 2550015.00
+lt 4311995 18972360176480 107799985.00
+
+query TIIR rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM large GROUP BY k + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM large GROUP BY k + 0 HAVING sum(d) > 50)
+UNION ALL
+SELECT 'lt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM large GROUP BY k + 0 HAVING 50 > sum(d))
+UNION ALL
+SELECT 'eq', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(d) AS s FROM large GROUP BY k + 0 HAVING sum(d) = 50)
+----
+all 4400000 19359555600000 114750000.00
+eq 88000 387195424000 4400000.00
+gt 5 -480 2550015.00
+lt 4311995 18972360176480 107799985.00
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(w) AS s FROM large GROUP BY k)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(w) AS s FROM large GROUP BY k HAVING sum(w) > 99999)
+UNION ALL
+SELECT 'lt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(w) AS s FROM large GROUP BY k HAVING 99999 > sum(w))
+UNION ALL
+SELECT 'eq', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(w) AS s FROM large GROUP BY k HAVING sum(w) = 99999)
+----
+all 4400000 19359555600000 225002250000
+eq 44 197995424 4399956
+gt 49 197995032 5004450015
+lt 4399907 19359159609544 219993400029
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(w) AS s FROM large GROUP BY k + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(w) AS s FROM large GROUP BY k + 0 HAVING sum(w) > 99999)
+UNION ALL
+SELECT 'lt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(w) AS s FROM large GROUP BY k + 0 HAVING 99999 > sum(w))
+UNION ALL
+SELECT 'eq', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(w) AS s FROM large GROUP BY k + 0 HAVING sum(w) = 99999)
+----
+all 4400000 19359555600000 225002250000
+eq 44 197995424 4399956
+gt 49 197995032 5004450015
+lt 4399907 19359159609544 219993400029
+
+statement error Decimal overflow
+SELECT count(*), sum(s) FROM (SELECT k, sum(o) AS s FROM large GROUP BY k)
+
+statement error Decimal overflow
+SELECT count(*), sum(s) FROM (SELECT k + 0, sum(o) AS s FROM large GROUP BY k + 0)
+
+# Nullable columns without NULLs are summed directly; the rows inserted after that are not.
+
+statement ok
+CREATE TABLE nullable_cols (k BIGINT NULL, a BIGINT NULL)
+
+statement ok
+INSERT INTO nullable_cols SELECT number, number % 10 + 1 FROM numbers(100000)
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k HAVING sum(a) > 9)
+UNION ALL
+SELECT 'lte', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k HAVING sum(a) <= 0)
+UNION ALL
+SELECT 'is_null', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k HAVING sum(a) IS NULL)
+----
+all 100000 4999950000 550000
+gt 10000 500040000 100000
+is_null 0 NULL NULL
+lte 0 NULL NULL
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0 HAVING sum(a) > 9)
+UNION ALL
+SELECT 'lte', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0 HAVING sum(a) <= 0)
+UNION ALL
+SELECT 'is_null', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0 HAVING sum(a) IS NULL)
+----
+all 100000 4999950000 550000
+gt 10000 500040000 100000
+is_null 0 NULL NULL
+lte 0 NULL NULL
+
+statement ok
+INSERT INTO nullable_cols VALUES (NULL, 7), (NULL, NULL), (1, NULL), (200000, NULL), (2, -100), (200001, 0), (200002, -5), (3, 5000000000)
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k HAVING sum(a) > 9)
+UNION ALL
+SELECT 'lte', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k HAVING sum(a) <= 0)
+UNION ALL
+SELECT 'is_null', count(*), sum(k), sum(s) FROM (SELECT k AS k, sum(a) AS s FROM nullable_cols GROUP BY k HAVING sum(a) IS NULL)
+----
+all 100004 5000550003 5000549902
+gt 10001 500040003 5000100004
+is_null 1 200000 NULL
+lte 3 400005 -102
+
+query TIII rowsort
+SELECT 'all', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0)
+UNION ALL
+SELECT 'gt', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0 HAVING sum(a) > 9)
+UNION ALL
+SELECT 'lte', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0 HAVING sum(a) <= 0)
+UNION ALL
+SELECT 'is_null', count(*), sum(k), sum(s) FROM (SELECT k + 0 AS k, sum(a) AS s FROM nullable_cols GROUP BY k + 0 HAVING sum(a) IS NULL)
+----
+all 100004 5000550003 5000549902
+gt 10001 500040003 5000100004
+is_null 1 200000 NULL
+lte 3 400005 -102
+
+statement ok
+DROP DATABASE dense_sum

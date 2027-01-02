@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod fragments;
+mod local_execution;
 mod scheduler;
 
 pub use fragments::*;

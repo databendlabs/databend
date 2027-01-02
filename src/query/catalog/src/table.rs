@@ -54,8 +54,11 @@ use crate::plan::DataSourceInfo;
 use crate::plan::DataSourcePlan;
 use crate::plan::PartStatistics;
 use crate::plan::Partitions;
+use crate::plan::Projection;
 use crate::plan::PushDownInfo;
 use crate::plan::StreamColumn;
+use crate::row_fetch::RowFetchSemaphores;
+use crate::row_fetch::RowFetcher;
 use crate::statistics::BasicColumnStatistics;
 use crate::table_args::TableArgs;
 use crate::table_context::TableContext;
@@ -83,6 +86,33 @@ pub trait Table: Sync + Send {
 
     fn supported_lazy_materialize(&self) -> bool {
         false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_row_fetcher(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        row_id_col_offset: usize,
+        source: &DataSourcePlan,
+        projection: Projection,
+        need_wrap_nullable: bool,
+        cache_policy: CachePolicy,
+        semaphores: RowFetchSemaphores,
+    ) -> Result<RowFetcher> {
+        let _ = (
+            ctx,
+            row_id_col_offset,
+            source,
+            projection,
+            need_wrap_nullable,
+            cache_policy,
+            semaphores,
+        );
+        Err(ErrorCode::Unimplemented(format!(
+            "RowFetch is not supported for table '{}' using the '{}' engine.",
+            self.name(),
+            self.get_table_info().meta.engine
+        )))
     }
 
     fn schema(&self) -> Arc<TableSchema> {
@@ -190,9 +220,15 @@ pub trait Table: Sync + Send {
     }
 
     /// Whether the table engine supports prewhere optimization.
-    /// only Fuse Engine supports this.
     fn support_prewhere(&self) -> bool {
         false
+    }
+
+    /// Whether the table engine natively pushes down static `VARIANT` path accesses
+    /// into storage-level `VirtualColumnInfo` subcolumn projection.
+    fn support_virtual_column(&self) -> bool {
+        self.get_table_info()
+            .get_option("enable_virtual_column", false)
     }
 
     fn support_index(&self) -> bool {
@@ -200,6 +236,19 @@ pub trait Table: Sync + Send {
     }
 
     fn storage_format_as_parquet(&self) -> bool {
+        false
+    }
+
+    /// Whether `UPDATE` and `MERGE WHEN MATCHED THEN UPDATE` must carry the target row's existing
+    /// `_iceberg_row_id` into physical Parquet column `2147483540` (`_row_id`) per Iceberg v3
+    /// Row Lineage specification.
+    fn preserves_iceberg_row_id_on_update(&self) -> bool {
+        false
+    }
+
+    /// Whether bare `OPTIMIZE TABLE <t>` runs data-file/block compaction directly
+    /// instead of FUSE multi-stage index refresh and segment metadata compaction.
+    fn optimize_table_compact_blocks_only(&self) -> bool {
         false
     }
 
@@ -613,6 +662,12 @@ pub trait ColumnStatisticsProvider: Send {
     fn num_rows(&self) -> Option<u64>;
 
     fn stats_num_rows(&self) -> Option<u64>;
+
+    /// Whether `num_rows` and column `null_count`s are upper-bound estimates rather than
+    /// exact surviving counts (e.g. an Iceberg snapshot with active delete files).
+    fn has_inexact_row_count(&self) -> bool {
+        false
+    }
 
     fn average_size(&self, _column_id: ColumnId) -> Option<u64>;
 

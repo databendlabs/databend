@@ -26,6 +26,7 @@ use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BLOCK_NAME_COLUMN_ID;
+use databend_common_expression::ICEBERG_ROW_ID_COL_NAME;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::SEGMENT_NAME_COLUMN_ID;
@@ -90,6 +91,7 @@ impl MutationExpression {
         target_table_identifier: &TableIdentifier,
         target_table_schema: Arc<TableSchema>,
         bypass_row_access_policy: bool,
+        has_matched_update: bool,
     ) -> Result<MutationExpressionBindResult> {
         let mutation_type = self.mutation_type();
 
@@ -163,13 +165,22 @@ impl MutationExpression {
                         }
                         Symbol::DUMMY_COLUMN
                     } else {
-                        binder.add_row_id_column(
+                        let row_id_sym = binder.add_row_id_column(
                             &mut target_context,
                             target_table_identifier,
                             target_table_index,
                             &mut target_s_expr,
                             MutationType::Merge,
-                        )?
+                        )?;
+                        if has_matched_update && target_table.preserves_iceberg_row_id_on_update() {
+                            binder.add_iceberg_row_id_column(
+                                &mut target_context,
+                                target_table_identifier,
+                                target_table_index,
+                                &mut target_s_expr,
+                            )?;
+                        }
+                        row_id_sym
                     };
 
                 // Target scan starts clean (`is_lazy_table = false`, `update_stream_columns = false`);
@@ -296,6 +307,7 @@ impl MutationExpression {
         target_table: Arc<dyn Table>,
         target_table_identifier: &TableIdentifier,
         mut result: MutationExpressionBindResult,
+        has_matched_update: bool,
     ) -> Result<MutationExpressionBindResult> {
         if matches!(self, MutationExpression::Merge { .. }) {
             return Ok(result);
@@ -318,7 +330,10 @@ impl MutationExpression {
         let needs_scan = target_internal_columns.iter().any(|(column_id, _)| {
             !is_delete || !matches!(*column_id, BLOCK_NAME_COLUMN_ID | SEGMENT_NAME_COLUMN_ID)
         });
-        if source.is_some() || needs_scan {
+        if source.is_some()
+            || needs_scan
+            || !target_table.supported_internal_column(BLOCK_NAME_COLUMN_ID)
+        {
             result.mutation_strategy = MutationStrategy::MatchedOnly;
         }
 
@@ -361,6 +376,14 @@ impl MutationExpression {
             &mut result.input,
             result.mutation_type.clone(),
         )?;
+        if has_matched_update && target_table.preserves_iceberg_row_id_on_update() {
+            binder.add_iceberg_row_id_column(
+                &mut result.bind_context,
+                target_table_identifier,
+                result.target_table_index,
+                &mut result.input,
+            )?;
+        }
 
         if let Some(source) = source {
             let join_plan = Join {
@@ -383,10 +406,12 @@ impl MutationExpression {
             );
         }
 
-        result.input = SExpr::create_unary(
-            Arc::new(Filter { predicates }.into()),
-            Arc::new(result.input),
-        );
+        if !predicates.is_empty() {
+            result.input = SExpr::create_unary(
+                Arc::new(Filter { predicates }.into()),
+                Arc::new(result.input),
+            );
+        }
 
         let opt_ctx = OptimizerContext::new(
             binder.ctx.clone(),
@@ -634,6 +659,32 @@ impl Binder {
             .set_table_row_id_index(table_index, row_id_index);
 
         Ok(row_id_index)
+    }
+
+    fn add_iceberg_row_id_column(
+        &mut self,
+        bind_context: &mut BindContext,
+        target_table_identifier: &TableIdentifier,
+        table_index: usize,
+        expr: &mut SExpr,
+    ) -> Result<Symbol> {
+        let binding = InternalColumnBinding {
+            database_name: Some(target_table_identifier.database_name()),
+            table_name: Some(target_table_identifier.table_name()),
+            internal_column: InternalColumn {
+                column_name: ICEBERG_ROW_ID_COL_NAME.to_string(),
+                column_type: InternalColumnType::IcebergRowId,
+            },
+        };
+        let column_binding = bind_context.add_internal_column_binding(
+            &binding,
+            self.metadata.clone(),
+            Some(table_index),
+            false,
+        )?;
+        let col_index = column_binding.index;
+        *expr = expr.add_column_index_to_scans(table_index, col_index);
+        Ok(col_index)
     }
 
     pub(in crate::planner::binder) fn process_filter(

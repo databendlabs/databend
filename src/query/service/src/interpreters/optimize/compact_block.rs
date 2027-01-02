@@ -15,9 +15,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_base::base::ProgressValues;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_pipeline::core::LockGuard;
@@ -25,6 +27,7 @@ use databend_common_sql::MetadataRef;
 use databend_common_sql::bind_table;
 use databend_common_sql::plans::OptimizeCompactBlockPlan;
 use databend_common_sql::plans::PinnedTableTarget;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_fuse::operations::CompactBlocksPlan;
 use futures::future::BoxFuture;
 
@@ -39,6 +42,7 @@ use crate::interpreters::common::table_maintenance::load_maintenance_table;
 use crate::physical_plans::CompactSource;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::build_compact_block_plan;
+use crate::physical_plans::build_iceberg_compact_plan;
 use crate::pipelines::PipelineBuildResult;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
@@ -70,7 +74,8 @@ impl OptimizeCompactBlockInterpreter {
     }
 
     fn coordinator(&self, table: &dyn Table) -> Result<SegmentClaimCoordinator> {
-        let allow_claims = self.lock_opt != LockTableOption::NoLock;
+        let allow_claims = self.lock_opt != LockTableOption::NoLock
+            && matches!(StorageTable::from_table(table), StorageTable::Fuse(_));
         Ok(
             SegmentClaimCoordinator::new(&self.ctx, allow_claims, table.is_temp())?
                 .with_segment_cap(COMPACT_ROUND_SEGMENT_CAP),
@@ -97,17 +102,37 @@ impl OptimizeCompactBlockInterpreter {
             self.plan.pinned_target.get(),
         )
         .await?;
-        let claims = self.coordinator(table.as_ref())?;
-        let limit = CompactionLimits {
-            segment_limit: claims.round_segment_limit(self.plan.limit.segment_limit),
-            block_limit: Some(self.initial_block_limit()?),
-        };
         let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
-        let Some((physical_plan, _)) =
-            build_compact_block_plan(&table_ctx, &table, limit, claims, &HashSet::new())
-                .await?
-                .plan
-        else {
+        let physical_plan = match StorageTable::from_table(table.as_ref()) {
+            StorageTable::Fuse(_) => {
+                let claims = self.coordinator(table.as_ref())?;
+                let limit = CompactionLimits {
+                    segment_limit: claims.round_segment_limit(self.plan.limit.segment_limit),
+                    block_limit: Some(self.initial_block_limit()?),
+                };
+                build_compact_block_plan(&table_ctx, &table, limit, claims, &HashSet::new())
+                    .await?
+                    .plan
+                    .map(|(plan, _)| plan)
+            }
+            StorageTable::Iceberg(iceberg_table) => {
+                let iceberg_limit = CompactionLimits {
+                    segment_limit: self.plan.limit.segment_limit,
+                    block_limit: self.plan.limit.block_limit,
+                };
+                build_iceberg_compact_plan(&table_ctx, &table, iceberg_table, iceberg_limit)
+                    .await?
+                    .map(|(plan, _)| plan)
+            }
+            StorageTable::Paimon(_) | StorageTable::Other(_) => {
+                return Err(ErrorCode::Unimplemented(format!(
+                    "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
+                    table.name(),
+                    table.engine(),
+                )));
+            }
+        };
+        let Some(physical_plan) = physical_plan else {
             return Ok(None);
         };
         let (_, metadata) = bind_table(table)?;
@@ -178,14 +203,47 @@ impl CompactionDriver for CompactBlockDriver<'_> {
         claims: SegmentClaimCoordinator,
         claimed_segments: &HashSet<String>,
     ) -> Result<RoundPlanResult<Self::RoundPlan>> {
-        let limit = CompactionLimits {
-            segment_limit: claims.round_segment_limit(self.remaining_segments),
-            block_limit: Some(self.remaining_blocks),
-        };
         let table_ctx: Arc<dyn TableContext> = self.interpreter.ctx.clone();
-        Ok(RoundPlanResult::Planned(
-            build_compact_block_plan(&table_ctx, table, limit, claims, claimed_segments).await?,
-        ))
+        match StorageTable::from_table(table.as_ref()) {
+            StorageTable::Fuse(_) => {
+                let limit = CompactionLimits {
+                    segment_limit: claims.round_segment_limit(self.remaining_segments),
+                    block_limit: Some(self.remaining_blocks),
+                };
+                Ok(RoundPlanResult::Planned(
+                    build_compact_block_plan(&table_ctx, table, limit, claims, claimed_segments)
+                        .await?,
+                ))
+            }
+            StorageTable::Iceberg(iceberg_table) => {
+                let iceberg_limit = CompactionLimits {
+                    segment_limit: self.remaining_segments,
+                    block_limit: self.interpreter.plan.limit.block_limit,
+                };
+                let Some((physical_plan, compact_plan)) =
+                    build_iceberg_compact_plan(&table_ctx, table, iceberg_table, iceberg_limit)
+                        .await?
+                else {
+                    return Ok(RoundPlanResult::Finished(false));
+                };
+                let ctx = &self.interpreter.ctx;
+                let build_res =
+                    build_query_pipeline_without_render_result_set(ctx, &physical_plan).await?;
+                let _work = ctx.track_work(compact_plan.input_data_files, ProgressValues {
+                    rows: compact_plan.input_rows,
+                    bytes: compact_plan.input_bytes,
+                });
+                execute_pipeline(ctx, build_res).await?;
+                Ok(RoundPlanResult::Finished(true))
+            }
+            StorageTable::Paimon(_) | StorageTable::Other(_) => {
+                Err(ErrorCode::Unimplemented(format!(
+                    "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
+                    table.name(),
+                    table.engine(),
+                )))
+            }
+        }
     }
 
     fn touched_segments(plan: &Self::RoundPlan) -> Vec<String> {

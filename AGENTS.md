@@ -1,13 +1,14 @@
 # Repository Guidelines
 
 - **Precedence**: Maintainer explicit guidance overrides docs and repository practice.
+- **Engineering Judgment**: Treat design guidelines as defaults, not absolute requirements. For non-trivial trade-offs, look for a rationale in code comments, PR descriptions, or discussions explaining the constraints, alternatives, and why the chosen approach is the best fit under current conditions. In reviews, challenge missing or unsound reasoning, not deviations alone. When proposing alternatives, explain their concrete benefits and costs.
 - **Build & Layout**: Full builds take ~20 min; iterate with `cargo check -p <crate>`, `cargo test -p <crate>`, and `make lint-fast` (avoid full `make lint`). Core `databend-meta` server code lives in the `databend-meta` repo (`src/meta/` holds types, protos, compat, and tooling).
 - **Architecture**:
-  - Unify duplicate paths and delete redundant work or dead code instead of adding workarounds, glue layers, or settings/flags for tests, fallbacks, or A/B toggles.
+  - Prefer unified paths and remove redundant work or dead code. Avoid unnecessary workarounds, glue layers, and settings/flags for tests, fallbacks, or A/B toggles.
   - Extract sizable or separable logic into standalone modules/files rather than tangling it into existing code; refactor poor legacy file/directory layouts when touching them.
   - Repo-internal APIs, error text, and golden files may change for cleaner design (regenerate golden files; ask if keeping an existing behavior forces extra complexity).
 - **Compatibility**:
-  - Never break SQL syntax/user-visible semantics or persisted formats (Parquet blocks, segments, snapshots, indexes, Meta KV/metadata).
+  - Preserve SQL syntax, user-visible semantics, and persisted format compatibility (Parquet blocks, segments, snapshots, indexes, Meta KV/metadata). Breaking changes require explicit justification covering impact, alternatives, and migration or mitigation where applicable.
   - Cluster-internal `databend-query` Flight RPC upgrades atomically per query cluster (no mixed-version query nodes): evolve Flight messages directly without compatibility shims.
 - **Runtime**: Keep synchronous CPU work (Parquet decode/encode, virtual-column/Bloom/expression eval) off `GlobalIORuntime` (`Event::Async`, `Async*`, `IO-worker`); run it in `Processor::process` (`Event::Sync` on `QueryWorkerPool`) or a dedicated CPU runtime.
 - **Testing**:

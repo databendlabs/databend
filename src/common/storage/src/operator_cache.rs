@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::metrics::Counter;
 use databend_common_base::runtime::metrics::Gauge;
 use databend_common_base::runtime::metrics::register_counter;
@@ -45,12 +48,21 @@ const DEFAULT_CACHE_SIZE: usize = 1024;
 /// frequent recreation and token refresh operations.
 pub(crate) struct OperatorCache {
     cache: Arc<Mutex<LruCache<OperatorCacheKey, Operator>>>,
+    raw_cache: Arc<Mutex<LruCache<RawOperatorCacheKey, Operator>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct OperatorCacheKey {
     params: StorageParams,
     endpoint_policy_scope: EndpointPolicyScope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RawOperatorCacheKey {
+    scheme: &'static str,
+    endpoint_policy_scope: EndpointPolicyScope,
+    has_io_runtime: bool,
+    config: BTreeMap<String, String>,
 }
 
 impl OperatorCache {
@@ -61,11 +73,11 @@ impl OperatorCache {
             .unwrap_or(DEFAULT_CACHE_SIZE);
 
         info!("Initializing operator cache with size: {}", cache_size);
+        let cap = NonZeroUsize::new(cache_size).expect("cache size must be greater than 0");
 
         Self {
-            cache: Arc::new(Mutex::new(LruCache::new(
-                NonZeroUsize::new(cache_size).expect("cache size must be greater than 0"),
-            ))),
+            cache: Arc::new(Mutex::new(LruCache::new(cap))),
+            raw_cache: Arc::new(Mutex::new(LruCache::new(cap))),
         }
     }
 
@@ -109,6 +121,46 @@ impl OperatorCache {
             CACHE_SIZE.set(cache.len() as i64);
         }
 
+        Ok(operator)
+    }
+
+    /// Reuses layered [`Operator`]s built from dynamic scheme/option maps (such as external
+    /// catalog FileIO adapters) across scans and queries so repeated accesses do not recreate
+    /// credential loaders or re-run STS/OIDC token exchanges. In-memory operators are never shared
+    /// globally.
+    pub(crate) fn get_or_create_via_iter(
+        &self,
+        scheme: opendal::Scheme,
+        endpoint_policy_scope: EndpointPolicyScope,
+        config: HashMap<String, String>,
+        build: impl FnOnce(opendal::Scheme, HashMap<String, String>) -> std::io::Result<Operator>,
+    ) -> std::io::Result<Operator> {
+        if scheme == opendal::Scheme::Memory {
+            return build(scheme, config);
+        }
+        let key = RawOperatorCacheKey {
+            scheme: scheme.into_static(),
+            endpoint_policy_scope,
+            has_io_runtime: GlobalIORuntime::try_instance().is_some(),
+            config: config.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        };
+        {
+            let mut cache = self.raw_cache.lock().unwrap();
+            if let Some(operator) = cache.get(&key) {
+                CACHE_HIT_COUNT.inc();
+                return Ok(operator.clone());
+            }
+        }
+
+        CACHE_MISS_COUNT.inc();
+        let operator = build(scheme, config)?;
+        {
+            let mut cache = self.raw_cache.lock().unwrap();
+            if let Some(existing) = cache.get(&key) {
+                return Ok(existing.clone());
+            }
+            cache.put(key, operator.clone());
+        }
         Ok(operator)
     }
 }

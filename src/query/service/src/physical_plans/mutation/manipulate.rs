@@ -27,6 +27,7 @@ use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 use databend_common_storages_fuse::operations::MatchedSplitProcessor;
 use databend_common_storages_fuse::operations::MergeIntoNotMatchedProcessor;
+use databend_common_storages_iceberg::append_iceberg_row_id_write_field;
 
 use crate::physical_plans::format::MutationManipulateFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -55,6 +56,10 @@ pub struct MutationManipulate {
     /// may be omitted from the input when no RHS expression reads them.
     #[serde(default)]
     pub direct_update_without_predicate: bool,
+    /// When true, appends the target row's existing `_iceberg_row_id` as a trailing nullable
+    /// `Int64` column so Iceberg v3 updates preserve row lineage in physical field `2147483540`.
+    #[serde(default)]
+    pub preserve_iceberg_row_id: bool,
 }
 
 #[typetag::serde]
@@ -97,6 +102,7 @@ impl IPhysicalPlan for MutationManipulate {
             unmatched_schema: self.unmatched_schema.clone(),
             target_table_index: self.target_table_index,
             direct_update_without_predicate: self.direct_update_without_predicate,
+            preserve_iceberg_row_id: self.preserve_iceberg_row_id,
         })
     }
 
@@ -133,6 +139,13 @@ impl IPhysicalPlan for MutationManipulate {
         let tbl = builder
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
+        let target_table_schema = if self.preserve_iceberg_row_id {
+            Arc::new(DataSchema::from(&append_iceberg_row_id_write_field(
+                tbl.schema_with_stream().as_ref(),
+            )))
+        } else {
+            Arc::new(DataSchema::from(tbl.schema_with_stream()))
+        };
 
         let mut pipe_items = Vec::with_capacity(builder.main_pipeline.output_len());
         for _ in (0..builder.main_pipeline.output_len()).step_by(step) {
@@ -142,7 +155,7 @@ impl IPhysicalPlan for MutationManipulate {
                     self.row_id_idx,
                     self.matched.clone(),
                     self.field_index_of_input_schema.clone(),
-                    Arc::new(DataSchema::from(tbl.schema_with_stream())),
+                    target_table_schema.clone(),
                     self.direct_update_without_predicate,
                 )?;
                 pipe_items.push(matched_split_processor.into_pipe_item());
