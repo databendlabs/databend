@@ -31,6 +31,7 @@ DOC_LINKS = load_script("ci-check-doc-links.py", "ci_check_doc_links")
 OPT_RULES = load_script(
     "ci-check-optimizer-rule-patterns.py", "ci_check_optimizer_rule_patterns"
 )
+BUILD_TIERS = load_script("ci-check-build-tiers.py", "ci_check_build_tiers")
 
 
 class TestModuleLayoutTests(unittest.TestCase):
@@ -188,6 +189,37 @@ if filter.depends_on_other_rows() {
     def test_early_return_ok_passes(self):
         src = "if filter.depends_on_other_rows() { return Ok(()); }\n"
         self.assertEqual(OPT_RULES.find_self_transforms(src), [])
+
+
+class BuildTierTests(unittest.TestCase):
+    WRAPPER = """
+const CORE_EXACT_OR_PREFIX: &[&str] = &["databend_core"];
+const HOT_NATIVE_EXACT_OR_PREFIX: &[&str] = &["codec", "lexical_"];
+"""
+    METADATA = {
+        "packages": [
+            {"id": "databend-core", "targets": [{"name": "databend-core", "kind": ["lib"]}]},
+            {"id": "codec", "targets": [{"name": "codec-sys", "kind": ["rlib"]}]},
+            {"id": "lexical", "targets": [{"name": "lexical-core", "kind": ["lib"]}]},
+            {"id": "removed", "targets": [{"name": "removed", "kind": ["proc-macro"]}]},
+        ]
+    }
+
+    def test_entries_matching_a_crate_pass(self):
+        self.assertEqual(BUILD_TIERS.check(self.WRAPPER, self.METADATA), [])
+
+    def test_stale_entries_fail(self):
+        wrapper = self.WRAPPER.replace('"codec"', '"codec", "removed"')
+        wrapper = wrapper.replace('"databend_core"', '"databend_core", "core"')
+        self.assertEqual(
+            BUILD_TIERS.check(wrapper, self.METADATA),
+            [
+                f"{BUILD_TIERS.WRAPPER}: `core` in CORE_EXACT_OR_PREFIX matches no crate, "
+                "remove or rename it",
+                f"{BUILD_TIERS.WRAPPER}: `removed` in HOT_NATIVE_EXACT_OR_PREFIX matches no "
+                "crate, remove or rename it",
+            ],
+        )
 
 
 if __name__ == "__main__":

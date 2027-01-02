@@ -55,6 +55,8 @@ runs:
         python3 ./scripts/ci/test_ci_linters.py
         rustc --edition=2021 --test -D warnings ./scripts/build/databend_rustc_wrapper.rs -o ./target/databend-rustc-wrapper-test
         build-tool ./target/databend-rustc-wrapper-test
+        # In the container, as `cargo` prints more than its own output outside.
+        build-tool python3 ./scripts/ci/ci-check-build-tiers.py
 
     - name: Clippy
       shell: bash

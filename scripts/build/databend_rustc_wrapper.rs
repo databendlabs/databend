@@ -71,7 +71,6 @@ fn is_hot_native_crate(name: &str) -> bool {
         "databend_common_storages_parquet",
         "databend_common_storages_orc",
         "databend_common_storages_stage",
-        "databend_storages_common_parquet",
         "databend_common_compress",
         "databend_common_statistics",
         "databend_common_timezone",
