@@ -28,6 +28,7 @@ mod probe_state;
 mod row_ptr;
 
 pub use aggregate_function::AggregateCall;
+pub use aggregate_function::DenseGroupPlaces;
 pub use aggregate_function_state::*;
 pub use aggregate_hashtable::*;
 pub use aggregate_meta::*;
@@ -36,6 +37,7 @@ pub use partial_controller::*;
 pub use partitioned_payload::*;
 pub use payload::*;
 pub use payload_flush::*;
+pub use probe_state::MAX_DENSE_GROUPS;
 pub use probe_state::ProbeState;
 use probe_state::*;
 use row_ptr::*;

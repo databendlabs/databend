@@ -189,6 +189,7 @@ impl PhysicalPlanBuilder {
             &projections,
             false,
         );
+        let input = super::AggregateFinal::attach_having_predicates(input, &predicates);
 
         Ok(PhysicalPlan::new(Filter {
             meta: PhysicalPlanMeta::new("Filter"),
