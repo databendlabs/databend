@@ -358,25 +358,15 @@ fn create_unary_distinct_combinator(
     } else {
         (state, eval)
     };
-    if skip_nulls {
-        super::create_unary_distinct::<true>(
-            Combinator::Plain,
-            signature,
-            call_metadata,
-            eval,
-            &state,
-            arg_type,
-        )
-    } else {
-        super::create_unary_distinct::<false>(
-            Combinator::Plain,
-            signature,
-            call_metadata,
-            eval,
-            &state,
-            arg_type,
-        )
-    }
+    super::create_unary_distinct(
+        Combinator::Plain,
+        signature,
+        call_metadata,
+        eval,
+        &state,
+        arg_type,
+        skip_nulls,
+    )
 }
 
 impl StateCombinator {

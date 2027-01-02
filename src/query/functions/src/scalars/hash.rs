@@ -14,22 +14,31 @@
 
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::Arc;
 
+use databend_common_expression::Column;
+use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
-use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::ScalarFunction;
+use databend_common_expression::ScalarFunctionDomain;
+use databend_common_expression::Value;
 use databend_common_expression::try_vectorize_with_row_builder_1_arg;
 use databend_common_expression::try_vectorize_with_row_builder_2_arg;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMBER_CLASSES;
+use databend_common_expression::types::AccessType;
+use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::BitmapType;
 use databend_common_expression::types::BooleanType;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::GenericType;
 use databend_common_expression::types::NumberClass;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::StringType;
@@ -40,7 +49,6 @@ use databend_common_expression::types::number::F32;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::NumberScalar;
 use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_expression::with_integer_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 use databend_functions_scalar_decimal::HashFunction;
@@ -228,86 +236,219 @@ pub fn register(registry: &mut FunctionRegistry) {
     );
 }
 
+#[cold]
+#[inline(never)]
+fn set_bucket_error_row(ctx: &mut EvalContext, row: usize, msg: &'static str) {
+    ctx.set_error(row, msg);
+}
+
+#[cold]
+#[inline(never)]
+fn set_bucket_error_all(ctx: &mut EvalContext, msg: &'static str) {
+    ctx.set_all_error(msg);
+}
+
+#[cold]
+#[inline(never)]
+fn set_bucket_error_rows(ctx: &mut EvalContext, len: usize, msg: &'static str) {
+    for row in 0..len {
+        ctx.set_error(row, msg);
+    }
+}
+
+#[inline]
+fn validate_buckets(buckets: u64) -> Result<u64, &'static str> {
+    if u32::try_from(buckets).is_err() {
+        return Err("bucket count must be between 1 and 4294967295");
+    }
+    if buckets == 0 {
+        return Err("bucket count must be greater than zero");
+    }
+    Ok(buckets)
+}
+
+#[derive(Clone, Copy)]
+struct FusedBucketEval {
+    eval_fn: fn(&Value<AnyType>, &Value<AnyType>, &mut EvalContext) -> Value<AnyType>,
+}
+
+impl ScalarFunction for FusedBucketEval {
+    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
+        (self.eval_fn)(&args[0], &args[1], ctx)
+    }
+}
+
+fn eval_bucket_with<T: ArgType>(
+    buckets_arg: &Value<AnyType>,
+    val_arg: &Value<AnyType>,
+    ctx: &mut EvalContext,
+    mut hash_val: impl FnMut(T::ScalarRef<'_>) -> u64,
+) -> Value<AnyType> {
+    match (buckets_arg, val_arg) {
+        (Value::Scalar(b), Value::Scalar(v)) => {
+            let buckets = NumberType::<u64>::try_downcast_scalar(&b.as_ref()).unwrap();
+            let v_ref = v.as_ref();
+            let val = T::try_downcast_scalar(&v_ref).unwrap();
+            match validate_buckets(buckets) {
+                Ok(buckets) => Value::Scalar(Scalar::Number(NumberScalar::UInt32(
+                    (hash_val(val) % buckets) as u32,
+                ))),
+                Err(msg) => {
+                    set_bucket_error_all(ctx, msg);
+                    Value::Scalar(Scalar::Number(NumberScalar::UInt32(0)))
+                }
+            }
+        }
+        (Value::Scalar(b), Value::Column(v)) => {
+            let buckets = NumberType::<u64>::try_downcast_scalar(&b.as_ref()).unwrap();
+            let col = T::try_downcast_column(v).unwrap();
+            let len = v.len();
+            match validate_buckets(buckets) {
+                Ok(buckets) => {
+                    let mut out = Vec::with_capacity(len);
+                    for val in T::iter_column(&col) {
+                        out.push((hash_val(val) % buckets) as u32);
+                    }
+                    Value::Column(NumberType::<u32>::upcast_column(out.into()))
+                }
+                Err(msg) => {
+                    set_bucket_error_rows(ctx, len, msg);
+                    Value::Column(NumberType::<u32>::upcast_column(vec![0u32; len].into()))
+                }
+            }
+        }
+        (Value::Column(b), Value::Scalar(v)) => {
+            let b_col = NumberType::<u64>::try_downcast_column(b).unwrap();
+            let v_ref = v.as_ref();
+            let val = T::try_downcast_scalar(&v_ref).unwrap();
+            let h = hash_val(val);
+            let mut out = Vec::with_capacity(b_col.len());
+            for (row, &buckets) in b_col.iter().enumerate() {
+                match validate_buckets(buckets) {
+                    Ok(buckets) => out.push((h % buckets) as u32),
+                    Err(msg) => {
+                        out.push(0);
+                        set_bucket_error_row(ctx, row, msg);
+                    }
+                }
+            }
+            Value::Column(NumberType::<u32>::upcast_column(out.into()))
+        }
+        (Value::Column(b), Value::Column(v)) => {
+            let b_col = NumberType::<u64>::try_downcast_column(b).unwrap();
+            let col = T::try_downcast_column(v).unwrap();
+            let mut out = Vec::with_capacity(b_col.len());
+            for (row, (&buckets, val)) in b_col.iter().zip(T::iter_column(&col)).enumerate() {
+                match validate_buckets(buckets) {
+                    Ok(buckets) => out.push((hash_val(val) % buckets) as u32),
+                    Err(msg) => {
+                        out.push(0);
+                        set_bucket_error_row(ctx, row, msg);
+                    }
+                }
+            }
+            Value::Column(NumberType::<u32>::upcast_column(out.into()))
+        }
+    }
+}
+
+fn eval_bucket_string(
+    b: &Value<AnyType>,
+    v: &Value<AnyType>,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    eval_bucket_with::<StringType>(b, v, ctx, |s| bucket_hash_v1(s.as_bytes()))
+}
+
+fn eval_bucket_date(
+    b: &Value<AnyType>,
+    v: &Value<AnyType>,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    eval_bucket_with::<DateType>(b, v, ctx, |v| bucket_hash_v1(&v.to_le_bytes()))
+}
+
+fn eval_bucket_timestamp(
+    b: &Value<AnyType>,
+    v: &Value<AnyType>,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    eval_bucket_with::<TimestampType>(b, v, ctx, |v| bucket_hash_v1(&v.to_le_bytes()))
+}
+
+fn eval_bucket_int<N>(
+    b: &Value<AnyType>,
+    v: &Value<AnyType>,
+    ctx: &mut EvalContext,
+) -> Value<AnyType>
+where
+    N: databend_common_expression::types::Number,
+    for<'a> NumberType<N>: ArgType<ScalarRef<'a> = N>,
+    N: BucketLeBytes,
+{
+    eval_bucket_with::<NumberType<N>>(b, v, ctx, |v| v.bucket_hash())
+}
+
+trait BucketLeBytes: Copy {
+    fn bucket_hash(self) -> u64;
+}
+
+macro_rules! impl_bucket_le_bytes {
+    ($($t:ty),*) => {
+        $(
+            impl BucketLeBytes for $t {
+                #[inline]
+                fn bucket_hash(self) -> u64 {
+                    bucket_hash_v1(&self.to_le_bytes())
+                }
+            }
+        )*
+    };
+}
+impl_bucket_le_bytes!(u8, u16, u32, u64, i8, i16, i32, i64);
+
+fn register_bucket_erased(
+    registry: &mut FunctionRegistry,
+    val_type: DataType,
+    may_throw: &Arc<dyn ScalarFunctionDomain>,
+    eval_fn: fn(&Value<AnyType>, &Value<AnyType>, &mut EvalContext) -> Value<AnyType>,
+) {
+    let eval = FusedBucketEval { eval_fn };
+    registry
+        .scalar_builder("bucket")
+        .erased_passthrough_nullable(
+            vec![DataType::Number(NumberDataType::UInt64), val_type],
+            DataType::Number(NumberDataType::UInt32),
+            Arc::clone(may_throw),
+            Box::new(eval),
+            Box::new(eval),
+        )
+        .register();
+}
+
 fn register_bucket(registry: &mut FunctionRegistry) {
-    registry
-        .register_passthrough_nullable_2_arg::<NumberType<u64>, StringType, NumberType<u32>, _, _>(
-            "bucket",
-            |_, _, _| FunctionDomain::MayThrow,
-            try_vectorize_with_builder_2_arg::<NumberType<u64>, StringType, NumberType<u32>, _>(
-                |buckets, value, output, _| {
-                    let result = bucket(buckets, value.as_bytes());
-                    output.push(*result.as_ref().unwrap_or(&0));
-                    result.map(|_| ())
-                },
-            ),
-        );
-    registry
-        .register_passthrough_nullable_2_arg::<NumberType<u64>, DateType, NumberType<u32>, _, _>(
-            "bucket",
-            |_, _, _| FunctionDomain::MayThrow,
-            try_vectorize_with_builder_2_arg::<NumberType<u64>, DateType, NumberType<u32>, _>(
-                |buckets, value, output, _| {
-                    let result = bucket(buckets, &value.to_le_bytes());
-                    output.push(*result.as_ref().unwrap_or(&0));
-                    result.map(|_| ())
-                },
-            ),
-        );
-    registry.register_passthrough_nullable_2_arg::<
-        NumberType<u64>,
-        TimestampType,
-        NumberType<u32>,
-        _,
-        _,
-    >(
-        "bucket",
-        |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg::<NumberType<u64>, TimestampType, NumberType<u32>, _>(
-            |buckets, value, output, _| {
-                let result = bucket(buckets, &value.to_le_bytes());
-                output.push(*result.as_ref().unwrap_or(&0));
-                result.map(|_| ())
-            },
-        ),
+    let may_throw: Arc<dyn ScalarFunctionDomain> = Arc::new(FunctionDomain::<AnyType>::MayThrow);
+    register_bucket_erased(registry, DataType::String, &may_throw, eval_bucket_string);
+    register_bucket_erased(registry, DataType::Date, &may_throw, eval_bucket_date);
+    register_bucket_erased(
+        registry,
+        DataType::Timestamp,
+        &may_throw,
+        eval_bucket_timestamp,
     );
     for num_type in ALL_INTEGER_TYPES {
         with_integer_mapped_type!(|NUM_TYPE| match num_type {
             NumberDataType::NUM_TYPE => {
-                registry.register_passthrough_nullable_2_arg::<
-                    NumberType<u64>,
-                    NumberType<NUM_TYPE>,
-                    NumberType<u32>,
-                    _,
-                    _,
-                >(
-                    "bucket",
-                    |_, _, _| FunctionDomain::MayThrow,
-                    try_vectorize_with_builder_2_arg::<
-                        NumberType<u64>,
-                        NumberType<NUM_TYPE>,
-                        NumberType<u32>,
-                        _,
-                    >(|buckets, value, output, _| {
-                        let result = bucket(buckets, &value.to_le_bytes());
-                        output.push(*result.as_ref().unwrap_or(&0));
-                        result.map(|_| ())
-                    }),
+                register_bucket_erased(
+                    registry,
+                    DataType::Number(*num_type),
+                    &may_throw,
+                    eval_bucket_int::<NUM_TYPE>,
                 );
             }
             _ => unreachable!(),
         });
     }
-}
-
-fn bucket(buckets: u64, value: &[u8]) -> Result<u32, &'static str> {
-    let Ok(buckets) = u32::try_from(buckets) else {
-        return Err("bucket count must be between 1 and 4294967295");
-    };
-    if buckets == 0 {
-        return Err("bucket count must be greater than zero");
-    }
-
-    Ok((bucket_hash_v1(value) % buckets as u64) as u32)
 }
 
 fn bucket_hash_v1(value: &[u8]) -> u64 {
@@ -325,90 +466,331 @@ fn siphash64<T: DFHash + ?Sized>(value: &T) -> u64 {
     hasher.finish()
 }
 
-fn register_simple_domain_type_hash<T: ArgType>(registry: &mut FunctionRegistry)
+#[derive(Clone, Copy)]
+struct FusedHash1ArgEval {
+    eval_fn: fn(&Value<AnyType>) -> Value<AnyType>,
+}
+
+impl ScalarFunction for FusedHash1ArgEval {
+    fn eval(&self, args: &[Value<AnyType>], _ctx: &mut EvalContext) -> Value<AnyType> {
+        (self.eval_fn)(&args[0])
+    }
+}
+
+fn eval_siphash64<T: ArgType>(arg: &Value<AnyType>) -> Value<AnyType>
 where for<'a> T::ScalarRef<'a>: DFHash {
+    match arg {
+        Value::Scalar(s) => {
+            let s_ref = s.as_ref();
+            let v = T::try_downcast_scalar(&s_ref).unwrap();
+            Value::Scalar(Scalar::Number(NumberScalar::UInt64(siphash64(&v))))
+        }
+        Value::Column(c) => {
+            let col = T::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(c.len());
+            for v in T::iter_column(&col) {
+                out.push(siphash64(&v));
+            }
+            Value::Column(NumberType::<u64>::upcast_column(out.into()))
+        }
+    }
+}
+
+fn eval_xxhash64<T: ArgType>(arg: &Value<AnyType>) -> Value<AnyType>
+where for<'a> T::ScalarRef<'a>: DFHash {
+    match arg {
+        Value::Scalar(s) => {
+            let s_ref = s.as_ref();
+            let v = T::try_downcast_scalar(&s_ref).unwrap();
+            let mut hasher = XxHash64::default();
+            DFHash::hash(&v, &mut hasher);
+            Value::Scalar(Scalar::Number(NumberScalar::UInt64(hasher.finish())))
+        }
+        Value::Column(c) => {
+            let col = T::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(c.len());
+            for v in T::iter_column(&col) {
+                let mut hasher = XxHash64::default();
+                DFHash::hash(&v, &mut hasher);
+                out.push(hasher.finish());
+            }
+            Value::Column(NumberType::<u64>::upcast_column(out.into()))
+        }
+    }
+}
+
+fn eval_xxhash32<T: ArgType>(arg: &Value<AnyType>) -> Value<AnyType>
+where for<'a> T::ScalarRef<'a>: DFHash {
+    match arg {
+        Value::Scalar(s) => {
+            let s_ref = s.as_ref();
+            let v = T::try_downcast_scalar(&s_ref).unwrap();
+            let mut hasher = XxHash32::default();
+            DFHash::hash(&v, &mut hasher);
+            Value::Scalar(Scalar::Number(NumberScalar::UInt32(
+                hasher.finish().try_into().unwrap(),
+            )))
+        }
+        Value::Column(c) => {
+            let col = T::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(c.len());
+            for v in T::iter_column(&col) {
+                let mut hasher = XxHash32::default();
+                DFHash::hash(&v, &mut hasher);
+                out.push(hasher.finish().try_into().unwrap());
+            }
+            Value::Column(NumberType::<u32>::upcast_column(out.into()))
+        }
+    }
+}
+
+#[inline]
+fn number_scalar_to_seed_u64(scalar: &Scalar) -> u64 {
+    let Scalar::Number(num) = scalar else {
+        unreachable!("city64withseed expects numeric seed scalar, got {scalar:?}")
+    };
+    match *num {
+        NumberScalar::UInt8(v) => v as u64,
+        NumberScalar::UInt16(v) => v as u64,
+        NumberScalar::UInt32(v) => v as u64,
+        NumberScalar::UInt64(v) => v,
+        NumberScalar::Int8(v) => v as u64,
+        NumberScalar::Int16(v) => v as u64,
+        NumberScalar::Int32(v) => v as u64,
+        NumberScalar::Int64(v) => v as u64,
+        NumberScalar::Float32(v) => v.0 as u64,
+        NumberScalar::Float64(v) => v.0 as u64,
+    }
+}
+
+const SEED_CHUNK_LEN: usize = 1024;
+
+#[inline]
+fn fill_seed_u64_chunk<'a>(
+    col: &'a Column,
+    start: usize,
+    len: usize,
+    buf: &'a mut [u64; SEED_CHUNK_LEN],
+) -> &'a [u64] {
+    let end = start + len;
+    let Column::Number(num) = col else {
+        unreachable!(
+            "city64withseed expects numeric seed column, got {}",
+            col.data_type()
+        )
+    };
+    match num {
+        NumberColumn::UInt64(b) => &b.as_slice()[start..end],
+        NumberColumn::UInt32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt16(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt8(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int64(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int16(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int8(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Float32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s.0 as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Float64(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s.0 as u64;
+            }
+            &buf[..len]
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FusedCity64WithSeedEval {
+    eval_fn: fn(&Value<AnyType>, &Value<AnyType>) -> Value<AnyType>,
+}
+
+impl ScalarFunction for FusedCity64WithSeedEval {
+    fn eval(&self, args: &[Value<AnyType>], _ctx: &mut EvalContext) -> Value<AnyType> {
+        (self.eval_fn)(&args[0], &args[1])
+    }
+}
+
+fn eval_city64_with_seed<T: ArgType>(
+    val_arg: &Value<AnyType>,
+    seed_arg: &Value<AnyType>,
+) -> Value<AnyType>
+where
+    for<'a> T::ScalarRef<'a>: DFHash,
+{
+    match (val_arg, seed_arg) {
+        (Value::Scalar(v), Value::Scalar(s)) => {
+            let v_ref = v.as_ref();
+            let val = T::try_downcast_scalar(&v_ref).unwrap();
+            let mut hasher = CityHasher64::with_seed(number_scalar_to_seed_u64(s));
+            DFHash::hash(&val, &mut hasher);
+            Value::Scalar(Scalar::Number(NumberScalar::UInt64(hasher.finish())))
+        }
+        (Value::Column(v), Value::Scalar(s)) => {
+            let col = T::try_downcast_column(v).unwrap();
+            let seed = number_scalar_to_seed_u64(s);
+            let mut out = Vec::with_capacity(v.len());
+            for val in T::iter_column(&col) {
+                let mut hasher = CityHasher64::with_seed(seed);
+                DFHash::hash(&val, &mut hasher);
+                out.push(hasher.finish());
+            }
+            Value::Column(NumberType::<u64>::upcast_column(out.into()))
+        }
+        (Value::Scalar(v), Value::Column(s)) => {
+            let v_ref = v.as_ref();
+            let val = T::try_downcast_scalar(&v_ref).unwrap();
+            let num_rows = s.len();
+            let mut out = Vec::with_capacity(num_rows);
+            let mut buf = [0u64; SEED_CHUNK_LEN];
+            let mut start = 0;
+            while start < num_rows {
+                let len = (num_rows - start).min(SEED_CHUNK_LEN);
+                let seeds = fill_seed_u64_chunk(s, start, len, &mut buf);
+                for &seed in seeds {
+                    let mut hasher = CityHasher64::with_seed(seed);
+                    DFHash::hash(&val, &mut hasher);
+                    out.push(hasher.finish());
+                }
+                start += len;
+            }
+            Value::Column(NumberType::<u64>::upcast_column(out.into()))
+        }
+        (Value::Column(v), Value::Column(s)) => {
+            let col = T::try_downcast_column(v).unwrap();
+            let num_rows = v.len();
+            let mut out = Vec::with_capacity(num_rows);
+            let mut iter = T::iter_column(&col);
+            let mut buf = [0u64; SEED_CHUNK_LEN];
+            let mut start = 0;
+            while start < num_rows {
+                let len = (num_rows - start).min(SEED_CHUNK_LEN);
+                let seeds = fill_seed_u64_chunk(s, start, len, &mut buf);
+                for (&seed, val) in seeds.iter().zip(iter.by_ref()) {
+                    let mut hasher = CityHasher64::with_seed(seed);
+                    DFHash::hash(&val, &mut hasher);
+                    out.push(hasher.finish());
+                }
+                start += len;
+            }
+            Value::Column(NumberType::<u64>::upcast_column(out.into()))
+        }
+    }
+}
+
+fn register_simple_domain_type_hash_erased(
+    registry: &mut FunctionRegistry,
+    arg_type: DataType,
+    sip64_fn: fn(&Value<AnyType>) -> Value<AnyType>,
+    xx64_fn: fn(&Value<AnyType>) -> Value<AnyType>,
+    xx32_fn: fn(&Value<AnyType>) -> Value<AnyType>,
+    city64_fn: fn(&Value<AnyType>, &Value<AnyType>) -> Value<AnyType>,
+) {
+    let full_domain: Arc<dyn ScalarFunctionDomain> = Arc::new(FunctionDomain::<AnyType>::Full);
+    let u64_ty = DataType::Number(NumberDataType::UInt64);
+    let u32_ty = DataType::Number(NumberDataType::UInt32);
+
+    let sip_eval = FusedHash1ArgEval { eval_fn: sip64_fn };
     registry
         .scalar_builder("siphash64")
-        .function()
-        .typed_1_arg::<T, NumberType<u64>>()
-        .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(vectorize_with_builder_1_arg::<T, NumberType<u64>>(
-            |val, output, _| {
-                output.push(siphash64(&val));
-            },
-        ))
+        .erased_passthrough_nullable(
+            vec![arg_type.clone()],
+            u64_ty.clone(),
+            Arc::clone(&full_domain),
+            Box::new(sip_eval),
+            Box::new(sip_eval),
+        )
         .register();
 
+    let xx64_eval = FusedHash1ArgEval { eval_fn: xx64_fn };
     registry
         .scalar_builder("xxhash64")
-        .function()
-        .typed_1_arg::<T, NumberType<u64>>()
-        .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(vectorize_with_builder_1_arg::<T, NumberType<u64>>(
-            |val, output, _| {
-                let mut hasher = XxHash64::default();
-                DFHash::hash(&val, &mut hasher);
-                output.push(hasher.finish());
-            },
-        ))
+        .erased_passthrough_nullable(
+            vec![arg_type.clone()],
+            u64_ty.clone(),
+            Arc::clone(&full_domain),
+            Box::new(xx64_eval),
+            Box::new(xx64_eval),
+        )
         .register();
 
+    let xx32_eval = FusedHash1ArgEval { eval_fn: xx32_fn };
     registry
         .scalar_builder("xxhash32")
-        .function()
-        .typed_1_arg::<T, NumberType<u32>>()
-        .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(vectorize_with_builder_1_arg::<T, NumberType<u32>>(
-            |val, output, _| {
-                let mut hasher = XxHash32::default();
-                DFHash::hash(&val, &mut hasher);
-                output.push(hasher.finish().try_into().unwrap());
-            },
-        ))
+        .erased_passthrough_nullable(
+            vec![arg_type.clone()],
+            u32_ty,
+            Arc::clone(&full_domain),
+            Box::new(xx32_eval),
+            Box::new(xx32_eval),
+        )
         .register();
 
-    #[allow(clippy::unnecessary_cast)]
-    for num_type in ALL_INTEGER_TYPES {
-        with_integer_mapped_type!(|NUM_TYPE| match num_type {
-            NumberDataType::NUM_TYPE => {
-                registry
-                        .register_passthrough_nullable_2_arg::<T, NumberType<NUM_TYPE>, NumberType<u64>, _, _>(
-                            "city64withseed",
-                                    |_, _, _| FunctionDomain::Full,
-                            vectorize_with_builder_2_arg::<T, NumberType<NUM_TYPE>, NumberType<u64>>(
-                                |val, l, output, _| {
-                                    let mut hasher = CityHasher64::with_seed(l as u64);
-                                    DFHash::hash(&val, &mut hasher);
-                                    output.push(hasher.finish());
-                                },
-                            ),
-                        );
-            }
-            _ => unreachable!(),
-        });
+    let city_eval = FusedCity64WithSeedEval { eval_fn: city64_fn };
+    for &seed_ty in ALL_INTEGER_TYPES
+        .iter()
+        .chain(&[NumberDataType::Float32, NumberDataType::Float64])
+    {
+        registry
+            .scalar_builder("city64withseed")
+            .erased_passthrough_nullable(
+                vec![arg_type.clone(), DataType::Number(seed_ty)],
+                u64_ty.clone(),
+                Arc::clone(&full_domain),
+                Box::new(city_eval),
+                Box::new(city_eval),
+            )
+            .register();
     }
+}
 
-    registry.register_passthrough_nullable_2_arg::<T, NumberType<F32>, NumberType<u64>, _, _>(
-        "city64withseed",
-        |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<T, NumberType<F32>, NumberType<u64>>(|val, l, output, _| {
-            let mut hasher = CityHasher64::with_seed(l.0 as u64);
-            DFHash::hash(&val, &mut hasher);
-            output.push(hasher.finish());
-        }),
-    );
-
-    registry.register_passthrough_nullable_2_arg::<T, NumberType<F64>, NumberType<u64>, _, _>(
-        "city64withseed",
-        |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<T, NumberType<F64>, NumberType<u64>>(|val, l, output, _| {
-            let mut hasher = CityHasher64::with_seed(l.0 as u64);
-            DFHash::hash(&val, &mut hasher);
-            output.push(hasher.finish());
-        }),
+fn register_simple_domain_type_hash<T: ArgType>(registry: &mut FunctionRegistry)
+where for<'a> T::ScalarRef<'a>: DFHash {
+    register_simple_domain_type_hash_erased(
+        registry,
+        T::data_type(),
+        eval_siphash64::<T>,
+        eval_xxhash64::<T>,
+        eval_xxhash32::<T>,
+        eval_city64_with_seed::<T>,
     );
 }
 

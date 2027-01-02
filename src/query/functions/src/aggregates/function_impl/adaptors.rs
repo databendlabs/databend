@@ -591,9 +591,10 @@ mod tests {
     }
 
     fn distinct_sum(drop_count: Arc<AtomicUsize>) -> impl AggregateEval {
-        UnaryDistinctEval::<TypedUniqSet<UInt64Type>, false>::new(
+        UnaryDistinctEval::<TypedUniqSet<UInt64Type>>::new(
             Box::new(plain_sum(drop_count)),
             UInt64Type::data_type(),
+            false,
         )
     }
 

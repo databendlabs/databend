@@ -253,13 +253,14 @@ where
         Arc::new(function_info),
         false,
     )));
-    create_unary_distinct::<false>(
+    create_unary_distinct(
         Combinator::DistinctOrNull(Box::new(combinator)),
         signature,
         metadata,
         nested,
         &state,
         distinct_args_type[0].clone(),
+        false,
     )
 }
 

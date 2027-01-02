@@ -614,7 +614,7 @@ impl<'a> Evaluator<'a> {
         &self,
         call: &FunctionCall,
         validity: Option<Bitmap>,
-        expr_display: &impl Fn() -> String,
+        expr_display: &dyn Fn() -> String,
         options: &mut EvaluateOptions,
     ) -> Result<Value<AnyType>> {
         let FunctionCall {
@@ -733,7 +733,7 @@ impl<'a> Evaluator<'a> {
         call: EvaluatedCall,
         errors: Option<EvalErrors>,
         nested_errors: Option<EvalErrors>,
-        expr_display: &impl Fn() -> String,
+        expr_display: &dyn Fn() -> String,
         options: &mut EvaluateOptions,
     ) -> Result<Value<AnyType>> {
         let EvaluatedCall {
@@ -872,7 +872,7 @@ impl<'a> Evaluator<'a> {
         dest_type: &DataType,
         value: Value<AnyType>,
         validity: Option<Bitmap>,
-        expr_display: &impl Fn() -> String,
+        expr_display: &dyn Fn() -> String,
         options: &mut EvaluateOptions,
     ) -> Result<Value<AnyType>> {
         let plan = self.cast_plan(span, src_type, dest_type)?;
@@ -904,7 +904,7 @@ impl<'a> Evaluator<'a> {
         value: Value<AnyType>,
         validity: Option<Bitmap>,
         is_try: bool,
-        expr_display: &impl Fn() -> String,
+        expr_display: &dyn Fn() -> String,
         options: &mut EvaluateOptions,
     ) -> Result<(Value<AnyType>, Option<Bitmap>)> {
         let dest_type = &plan.dest_type;
@@ -1223,7 +1223,7 @@ impl<'a> Evaluator<'a> {
         value: Value<AnyType>,
         validity: Option<Bitmap>,
         is_try: bool,
-        expr_display: &impl Fn() -> String,
+        expr_display: &dyn Fn() -> String,
         options: &mut EvaluateOptions,
     ) -> Result<(Value<AnyType>, Option<Bitmap>)> {
         // A scalar that no active row uses, e.g. one that failed in an earlier step of a chain,

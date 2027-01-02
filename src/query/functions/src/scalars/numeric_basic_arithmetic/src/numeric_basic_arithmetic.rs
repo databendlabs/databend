@@ -46,6 +46,7 @@ use databend_common_expression::types::F32;
 use databend_common_expression::types::F64;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::Number;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberDomain;
 use databend_common_expression::types::NumberScalar;
@@ -881,13 +882,88 @@ fn set_div_zero_rows(ctx: &mut EvalContext, len: usize) {
     }
 }
 
-fn col_col_div<L, R>(lhs: &Column, rhs: &Column, ctx: &mut EvalContext) -> Column
+const DIV_CHUNK_LEN: usize = 1024;
+
+#[inline]
+fn fill_f64_div_chunk<'a>(
+    col: &'a Column,
+    start: usize,
+    len: usize,
+    buf: &'a mut [f64; DIV_CHUNK_LEN],
+) -> &'a [f64] {
+    let end = start + len;
+    let Column::Number(num) = col else {
+        unreachable!("expected number column, got {}", col.data_type())
+    };
+    match num {
+        NumberColumn::Float64(b) => {
+            let slice = &b.as_slice()[start..end];
+            // SAFETY: `F64` (`OrderedFloat<f64>`) is `#[repr(transparent)]` over `f64`.
+            unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f64>(), slice.len()) }
+        }
+        NumberColumn::Float32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s.0 as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt8(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt16(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt64(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int8(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int16(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int64(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as f64;
+            }
+            &buf[..len]
+        }
+    }
+}
+
+#[inline]
+fn div_slices<L, R>(l: &[L], r: &[R], ctx: &mut EvalContext) -> Column
 where
     L: Number + AsPrimitive<F64>,
     R: Number + AsPrimitive<F64>,
 {
-    let l = NumberType::<L>::try_downcast_column(lhs).unwrap();
-    let r = NumberType::<R>::try_downcast_column(rhs).unwrap();
     let mut out = Vec::with_capacity(l.len());
     for (row, (&a, &b)) in l.iter().zip(r.iter()).enumerate() {
         let bv: F64 = b.as_();
@@ -897,6 +973,49 @@ where
         } else {
             out.push(a.as_() / bv);
         }
+    }
+    NumberType::<F64>::upcast_column(out.into())
+}
+
+fn col_col_div_erased(lhs: &Column, rhs: &Column, ctx: &mut EvalContext) -> Column {
+    // Hot direct fused paths (0 temp buffer, single pass):
+    match (lhs, rhs) {
+        (Column::Number(NumberColumn::Float64(l)), Column::Number(NumberColumn::Float64(r))) => {
+            return div_slices(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::Int64(l)), Column::Number(NumberColumn::Int64(r))) => {
+            return div_slices(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::UInt64(l)), Column::Number(NumberColumn::UInt64(r))) => {
+            return div_slices(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::Int64(l)), Column::Number(NumberColumn::Float64(r))) => {
+            return div_slices(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::Float64(l)), Column::Number(NumberColumn::Int64(r))) => {
+            return div_slices(l.as_slice(), r.as_slice(), ctx);
+        }
+        _ => {}
+    }
+
+    let num_rows = lhs.len();
+    let mut out = Vec::with_capacity(num_rows);
+    let mut buf_l = [0.0f64; DIV_CHUNK_LEN];
+    let mut buf_r = [0.0f64; DIV_CHUNK_LEN];
+    let mut start = 0;
+    while start < num_rows {
+        let len = (num_rows - start).min(DIV_CHUNK_LEN);
+        let sl = fill_f64_div_chunk(lhs, start, len, &mut buf_l);
+        let sr = fill_f64_div_chunk(rhs, start, len, &mut buf_r);
+        for (offset, (&av, &bv)) in sl.iter().zip(sr.iter()).enumerate() {
+            if std::intrinsics::unlikely(bv == 0.0) {
+                out.push(F64::default());
+                set_div_zero(ctx, start + offset);
+            } else {
+                out.push(F64::from(av / bv));
+            }
+        }
+        start += len;
     }
     NumberType::<F64>::upcast_column(out.into())
 }
@@ -940,25 +1059,70 @@ fn scalar_scalar_div(lhs: &Scalar, rhs: &Scalar, ctx: &mut EvalContext) -> Scala
     Scalar::Number(NumberScalar::Float64(av / bv))
 }
 
-fn col_col_intdiv<L, R, O>(lhs: &Column, rhs: &Column, ctx: &mut EvalContext) -> Column
+#[inline]
+fn intdiv_slices<L, R, O>(l: &[L], r: &[R], ctx: &mut EvalContext) -> Column
 where
     L: Number + AsPrimitive<f64>,
-    R: Number + AsPrimitive<F64>,
+    R: Number + AsPrimitive<f64>,
     F64: AsPrimitive<O>,
     O: Number,
 {
-    let l = NumberType::<L>::try_downcast_column(lhs).unwrap();
-    let r = NumberType::<R>::try_downcast_column(rhs).unwrap();
     let mut out = Vec::with_capacity(l.len());
     for (row, (&a, &b)) in l.iter().zip(r.iter()).enumerate() {
-        let bv: F64 = b.as_();
+        let bv = AsPrimitive::<f64>::as_(b);
         if std::intrinsics::unlikely(bv == 0.0) {
             out.push(O::default());
             set_div_zero(ctx, row);
         } else {
-            let av = F64::from(AsPrimitive::<f64>::as_(a));
-            out.push((av / bv).as_());
+            out.push(F64::from(AsPrimitive::<f64>::as_(a) / bv).as_());
         }
+    }
+    NumberType::<O>::upcast_column(out.into())
+}
+
+fn col_col_intdiv_erased<O>(lhs: &Column, rhs: &Column, ctx: &mut EvalContext) -> Column
+where
+    F64: AsPrimitive<O>,
+    O: Number,
+{
+    // Hot direct fused paths (0 temp buffer, single pass):
+    match (lhs, rhs) {
+        (Column::Number(NumberColumn::Int64(l)), Column::Number(NumberColumn::Int64(r))) => {
+            return intdiv_slices::<i64, i64, O>(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::Int64(l)), Column::Number(NumberColumn::Int32(r))) => {
+            return intdiv_slices::<i64, i32, O>(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::UInt64(l)), Column::Number(NumberColumn::UInt64(r))) => {
+            return intdiv_slices::<u64, u64, O>(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::Int32(l)), Column::Number(NumberColumn::Int32(r))) => {
+            return intdiv_slices::<i32, i32, O>(l.as_slice(), r.as_slice(), ctx);
+        }
+        (Column::Number(NumberColumn::Float64(l)), Column::Number(NumberColumn::Float64(r))) => {
+            return intdiv_slices::<F64, F64, O>(l.as_slice(), r.as_slice(), ctx);
+        }
+        _ => {}
+    }
+
+    let num_rows = lhs.len();
+    let mut out = Vec::with_capacity(num_rows);
+    let mut buf_l = [0.0f64; DIV_CHUNK_LEN];
+    let mut buf_r = [0.0f64; DIV_CHUNK_LEN];
+    let mut start = 0;
+    while start < num_rows {
+        let len = (num_rows - start).min(DIV_CHUNK_LEN);
+        let sl = fill_f64_div_chunk(lhs, start, len, &mut buf_l);
+        let sr = fill_f64_div_chunk(rhs, start, len, &mut buf_r);
+        for (offset, (&av, &bv)) in sl.iter().zip(sr.iter()).enumerate() {
+            if std::intrinsics::unlikely(bv == 0.0) {
+                out.push(O::default());
+                set_div_zero(ctx, start + offset);
+            } else {
+                out.push(F64::from(av / bv).as_());
+            }
+        }
+        start += len;
     }
     NumberType::<O>::upcast_column(out.into())
 }
@@ -1255,7 +1419,7 @@ where
     R: Number + AsPrimitive<F64>,
 {
     let eval = FusedNumericBinaryEval {
-        col_col: col_col_div::<L, R>,
+        col_col: col_col_div_erased,
         col_scalar: col_scalar_div::<L>,
         scalar_col: scalar_col_div::<R>,
         scalar_scalar: scalar_scalar_div,
@@ -1300,7 +1464,7 @@ where
 {
     type O<L, R> = IntDivResult<L, R>;
     let eval = FusedNumericBinaryEval {
-        col_col: col_col_intdiv::<L, R, O<L, R>>,
+        col_col: col_col_intdiv_erased::<O<L, R>>,
         col_scalar: col_scalar_intdiv::<L, O<L, R>>,
         scalar_col: scalar_col_intdiv::<R, O<L, R>>,
         scalar_scalar: scalar_scalar_intdiv::<O<L, R>>,

@@ -37,7 +37,6 @@ use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::utils::column_merge_validity;
-use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_number_mapped_type;
 use simple_hll::Hasher as HllHasher;
 use simple_hll::HyperLogLog;
@@ -213,16 +212,28 @@ where
     let mut hashes = [0u64; CHUNK];
     let mut len = 0usize;
     let view = entry.downcast::<T>().unwrap();
-    with_column_view_iter!(T, &view, |iter| {
-        for_each_selected(iter, validity, |value| {
-            hashes[len] = hll_hash_value(&value);
-            len += 1;
-            if len == CHUNK {
-                state.add_hashes(&hashes);
-                len = 0;
-            }
-        });
-    });
+    match &view {
+        databend_common_expression::ColumnView::Column(col) => {
+            for_each_selected(T::iter_column(col), validity, |value| {
+                hashes[len] = hll_hash_value(&value);
+                len += 1;
+                if len == CHUNK {
+                    state.add_hashes(&hashes);
+                    len = 0;
+                }
+            });
+        }
+        _ => {
+            for_each_selected(view.iter(), validity, |value| {
+                hashes[len] = hll_hash_value(&value);
+                len += 1;
+                if len == CHUNK {
+                    state.add_hashes(&hashes);
+                    len = 0;
+                }
+            });
+        }
+    }
     if len > 0 {
         state.add_hashes(&hashes[..len]);
     }
@@ -303,15 +314,23 @@ where
     for<'a> T::ScalarRef<'a>: Hash,
 {
     let view = entry.downcast::<T>().unwrap();
-    with_column_view_iter!(T, &view, |iter| {
-        states.for_each_state_value::<ApproxCountDistinctState, _>(
-            iter,
+    match &view {
+        databend_common_expression::ColumnView::Column(col) => states
+            .for_each_state_value::<ApproxCountDistinctState, _>(
+                T::iter_column(col),
+                validity,
+                |state, value| {
+                    state.hll.add_hash(hll_hash_value(&value));
+                },
+            ),
+        _ => states.for_each_state_value::<ApproxCountDistinctState, _>(
+            view.iter(),
             validity,
             |state, value| {
                 state.hll.add_hash(hll_hash_value(&value));
             },
-        )
-    })
+        ),
+    }
 }
 
 fn hash_string_keys(
@@ -320,15 +339,23 @@ fn hash_string_keys(
     states: &AggregateStateSet<'_>,
 ) -> Result<()> {
     let view = entry.downcast::<StringType>().unwrap();
-    with_column_view_iter!(StringType, &view, |iter| {
-        states.for_each_state_value::<ApproxCountDistinctState, _>(
-            iter,
+    match &view {
+        databend_common_expression::ColumnView::Column(col) => states
+            .for_each_state_value::<ApproxCountDistinctState, _>(
+                StringType::iter_column(col),
+                validity,
+                |state, value| {
+                    state.hll.add_hash(hll_hash_value(value));
+                },
+            ),
+        _ => states.for_each_state_value::<ApproxCountDistinctState, _>(
+            view.iter(),
             validity,
             |state, value| {
                 state.hll.add_hash(hll_hash_value(value));
             },
-        )
-    })
+        ),
+    }
 }
 
 fn hash_single_row(entry: &BlockEntry, arg_type: &DataType, row: usize) -> u64 {

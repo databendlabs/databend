@@ -40,7 +40,77 @@ impl Selector<'_> {
         buffers: SelectionBuffers,
         has_false: bool,
     ) -> Result<usize> {
-        self.select_type_values_cmp_lr::<T, T>(op, left, right, validity, buffers, has_false)
+        match (left, right) {
+            (Value::Scalar(left), Value::Scalar(right)) => {
+                let left = left.as_ref();
+                let left = T::try_downcast_scalar(&left).unwrap();
+                let right = right.as_ref();
+                let right = T::try_downcast_scalar(&right).unwrap();
+                let result = with_mapped_cmp_method!(|OP| match op {
+                    SelectOp::OP => T::OP(left, right),
+                });
+                Ok(self.select_boolean_scalar_adapt(result, buffers, has_false))
+            }
+            (Value::Column(left), Value::Column(right)) => {
+                // Canonicalize Gt/Gte into Lt/Lte by swapping column operands (valid even for NaN).
+                let (op, left, right) = match op {
+                    SelectOp::Gt => (SelectOp::Lt, right, left),
+                    SelectOp::Gte => (SelectOp::Lte, right, left),
+                    other => (other.clone(), left, right),
+                };
+                let left = T::try_downcast_column(&left).unwrap();
+                let right = T::try_downcast_column(&right).unwrap();
+                macro_rules! run_cols {
+                    ($cmp:expr) => {
+                        if has_false {
+                            self.select_columns::<true, T, T, _>(
+                                $cmp, left, right, validity, buffers,
+                            )
+                        } else {
+                            self.select_columns::<false, T, T, _>(
+                                $cmp, left, right, validity, buffers,
+                            )
+                        }
+                    };
+                }
+                match op {
+                    SelectOp::Equal => run_cols!(T::equal),
+                    SelectOp::NotEqual => run_cols!(T::not_equal),
+                    SelectOp::Lt => run_cols!(T::less_than),
+                    SelectOp::Lte => run_cols!(T::less_than_equal),
+                    SelectOp::Gt | SelectOp::Gte => unreachable!(),
+                }
+            }
+            // Note: `select_values` already reversed `op` for `(Scalar, Column)`, so both
+            // `(Column, Scalar)` and `(Scalar, Column)` share the exact same single path.
+            (Value::Column(column), Value::Scalar(scalar))
+            | (Value::Scalar(scalar), Value::Column(column)) => {
+                let column = T::try_downcast_column(&column).unwrap();
+                let scalar = scalar.as_ref();
+                let scalar = T::try_downcast_scalar(&scalar).unwrap();
+                with_mapped_cmp_method!(|OP| match op {
+                    SelectOp::OP => {
+                        if has_false {
+                            self.select_column_scalar::<true, T, T, _>(
+                                T::OP,
+                                column,
+                                scalar,
+                                validity,
+                                buffers,
+                            )
+                        } else {
+                            self.select_column_scalar::<false, T, T, _>(
+                                T::OP,
+                                column,
+                                scalar,
+                                validity,
+                                buffers,
+                            )
+                        }
+                    }
+                })
+            }
+        }
     }
 
     pub(super) fn select_type_values_cmp_fn<T: AccessType>(
@@ -75,31 +145,6 @@ impl Selector<'_> {
         self.select_type_values::<L, R, fn(L::ScalarRef<'_>, L::ScalarRef<'_>) -> bool>(
             cmp, left, right, validity, buffers, has_false,
         )
-    }
-
-    pub(super) fn select_type_values_cmp_lr<L, R>(
-        &self,
-        op: &SelectOp,
-        left: Value<AnyType>,
-        right: Value<AnyType>,
-        validity: Option<Bitmap>,
-        buffers: SelectionBuffers,
-        has_false: bool,
-    ) -> Result<usize>
-    where
-        L: AccessType,
-        R: for<'a> AccessType<ScalarRef<'a> = L::ScalarRef<'a>>,
-    {
-        with_mapped_cmp_method!(|OP| match op {
-            SelectOp::OP => self.select_type_values::<L, R, _>(
-                L::OP,
-                left,
-                right,
-                validity,
-                buffers,
-                has_false,
-            ),
-        })
     }
 
     fn select_type_values<L, R, C>(

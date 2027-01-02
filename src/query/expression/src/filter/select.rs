@@ -148,7 +148,7 @@ impl Selector<'_> {
             DataType::Variant => self.select_type_values_cmp_fn::<VariantType>(
                 &op, left, right, validity, buffers, has_false,
             ),
-            DataType::Boolean => self.select_type_values_cmp::<BooleanType>(
+            DataType::Boolean => self.select_type_values_cmp_fn::<BooleanType>(
                 &op, left, right, validity, buffers, has_false,
             ),
             DataType::EmptyArray => self.select_type_values_cmp_fn::<EmptyArrayType>(
@@ -230,7 +230,7 @@ impl Selector<'_> {
                     op, left, right, validity, buffers, has_false,
                 ),
             (DecimalDataType::Decimal256(_), DecimalDataType::Decimal256(_)) => self
-                .select_type_values_cmp::<Decimal256Type>(
+                .select_type_values_cmp_fn::<Decimal256Type>(
                     op, left, right, validity, buffers, has_false,
                 ),
 
