@@ -86,8 +86,15 @@ impl UserMgr {
         let Some(value) = local else {
             return self.get_user(user).await;
         };
-        let user = decode_seqv::<UserInfo>(value, || format!("decode value of {key}"))?;
-        Ok(Some(user))
+        let stored = decode_seqv::<UserInfo>(value, || format!("decode value of {key}"))?;
+        Ok(Self::stored_user_of(user, stored))
+    }
+
+    /// `stored`, if it is the record of `user`. A key may also be reached from another name,
+    /// because the key encoding of the name is not injective: see `UserIdentity::encode`.
+    fn stored_user_of(user: &UserIdentity, stored: SeqV<UserInfo>) -> Option<SeqV<UserInfo>> {
+        (stored.data.name == user.username && stored.data.hostname == user.hostname)
+            .then_some(stored)
     }
 
     fn user_ident(&self, user: &UserIdentity) -> TenantUserIdent {
@@ -143,7 +150,8 @@ impl UserApi for UserMgr {
     #[fastrace::trace]
     async fn get_user(&self, user: &UserIdentity) -> Result<Option<SeqV<UserInfo>>, MetaError> {
         let ident = self.user_ident(user);
-        self.kv_api.get_pb(&ident).await
+        let stored = self.kv_api.get_pb(&ident).await?;
+        Ok(stored.and_then(|stored| Self::stored_user_of(user, stored)))
     }
 
     #[async_backtrace::framed]
@@ -218,12 +226,17 @@ impl UserApi for UserMgr {
         user: &UserIdentity,
     ) -> Result<Result<(), UnknownError<UserIdentResource, UserIdentity>>, MetaError> {
         let ident = self.user_ident(user);
-        let req = UpsertPB::delete(ident.clone());
-        let res = self.kv_api.upsert_pb(&req).await?;
-
-        match res.prev {
-            Some(_) => Ok(Ok(())),
-            None => Ok(Err(ident.unknown_error(func_name!()))),
+        // Delete the record only if it is the record of `user`, read by `get_user`. Retry if it
+        // changes in between.
+        loop {
+            let Some(seqv) = self.get_user(user).await? else {
+                return Ok(Err(ident.unknown_error(func_name!())));
+            };
+            let req = UpsertPB::delete(ident.clone()).with(MatchSeq::Exact(seqv.seq));
+            let res = self.kv_api.upsert_pb(&req).await?;
+            if res.is_changed() {
+                return Ok(Ok(()));
+            }
         }
     }
 }

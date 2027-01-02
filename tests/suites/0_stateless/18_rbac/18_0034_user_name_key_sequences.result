@@ -1,0 +1,11 @@
+=== names with %40 or %27 cannot be created ===
+[2218]Illegal Username: Illegal user name [kseq%40corp], user name must not contain '%40' or '%27'
+[2218]Illegal Username: Illegal user name [kseq%40corp], user name must not contain '%40' or '%27'
+[2218]Illegal Username: Illegal user name [kseq%40corp], user name must not contain '%40' or '%27'
+[2218]Illegal Username: Illegal user name [kseq%27o], user name must not contain '%40' or '%27'
+=== statements on such a name do not reach another user ===
+[2201]User 'kseq%40corp'@'%' does not exist
+[2201]User 'kseq%40corp'@'%' does not exist
+[2201]User 'kseq%40corp'@'%' does not exist
+[2201]User 'kseq%40corp'@'%' does not exist
+kseq@corp	
