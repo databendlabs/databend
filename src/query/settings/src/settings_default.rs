@@ -528,8 +528,8 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("enable_heavy_hitter_aggregate", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Optimizes a local GROUP BY of one key ordered by COUNT(*) DESC with a LIMIT using bounded heavy-hitter counting: proven exact counts return after one pass, otherwise only candidate keys or, failing that, every row is aggregated. 0 disables it, 1 applies cost heuristics, 2 skips the cost heuristics.",
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Optimizes a local pure COUNT(*) GROUP BY (1-2 keys) ordered by COUNT(*) DESC with a LIMIT using two-pass exact 65536-bucket heavy-hitter counting: Pass 1 tallies key hash buckets in L2 cache while caching post-filter chunks up to min(1 GiB, memory_limit / 8), and Pass 2 aggregates only the heaviest buckets (replaying from RAM when cached or rescanning FUSE on overflow) before certifying exact Top-K counts or falling back to full aggregation. 0 disables it, 1 applies cost heuristics, 2 skips the cost heuristics.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=2)),

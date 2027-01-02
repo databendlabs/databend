@@ -1,8 +1,9 @@
 # run-with-settings: enable_heavy_hitter_aggregate=2
 
 # GROUP BY key ORDER BY COUNT(*) DESC LIMIT n must return the same rows with and without the
-# heavy hitter aggregation. A local pure COUNT tries bounded exact counting in one pass, then
-# candidate validation, then full aggregation. Other aggregates and cluster plans are not rewritten.
+# heavy hitter aggregation. A local pure COUNT counts the rows of 65536 hash buckets of the keys,
+# then aggregates only the heaviest buckets, and aggregates every row if their counts do not prove
+# the result. Other aggregates and cluster plans are not rewritten.
 
 statement ok
 create or replace database heavy_hitter_aggregate
@@ -69,7 +70,7 @@ NULL 20000
 4 2958
 3 2957
 
-# Every key occurs once: the candidates cannot be proven, so every row is aggregated.
+# Every key occurs once: no bucket stands out, so every row is aggregated.
 query II
 select v, count(*) c from events group by v order by c desc, v limit 3
 ----
@@ -113,7 +114,7 @@ select k, count(*) c from spread group by k order by c desc, k limit 2
 abc 300
 a0 101
 
-# A late hot key cannot use a residual as its exact count, even for LIMIT 1.
+# The count of a late hot key is exact, even for LIMIT 1.
 query II
 select k, count(*) c from late group by k order by c desc, k limit 1
 ----
@@ -155,8 +156,7 @@ query TI
 select k, count(*) c from empty_input group by k order by c desc limit 10
 ----
 
-# A hot key is admitted only after enough unique keys to force reduction.
-# NULL is exact, but non-NULL counts require the candidate-validation path.
+# The hot key of each block only appears after many distinct keys.
 statement ok
 create table candidate_validation(k bigint null) row_per_block = 32768
 
@@ -174,7 +174,7 @@ select k,count(*) c from candidate_validation group by k order by c desc,k nulls
 ----
 NULL 100000
 
-# The same validation must preserve typed String keys (including UTF-8) and NULL.
+# The same with String keys (including UTF-8) and NULL.
 statement ok
 create table candidate_validation_string(k string null)
 
@@ -187,8 +187,7 @@ select k,count(*) c from candidate_validation_string group by k order by c desc,
 热点 153216
 NULL 100000
 
-# The first sample may favor one key, but only the COMPLETE summary can
-# authorize filtering. A later hot key must not be pruned by a prefix proof.
+# The first rows favor one key, but a later key is more frequent.
 statement ok
 create table misleading_prefix(k bigint not null)
 
@@ -205,6 +204,100 @@ query II
 select k,count(*) c from misleading_prefix group by k order by c desc,k limit 1
 ----
 999999999 100000
+
+# Two keys with NULLs: (NULL, NULL), (NULL, x) and (x, NULL) are different groups.
+statement ok
+create table two_keys(a int null, b string null)
+
+statement ok
+insert into two_keys select if(number % 10 = 0, null, number % 3), if(number % 7 = 0, null, if(number % 2 = 0, 'hot', concat('t', number::string))) from numbers(100000)
+
+query ITI
+select a, b, count(*) c from two_keys group by a, b order by c desc, a nulls first, b nulls first limit 5
+----
+0 hot 11429
+2 hot 11429
+1 hot 11428
+NULL hot 8571
+1 NULL 4286
+
+query ITI
+select a, b, count(*) c from two_keys group by a, b order by c desc, a nulls first, b nulls first limit 4 offset 4
+----
+1 NULL 4286
+2 NULL 4286
+0 NULL 4285
+NULL NULL 1429
+
+# The limit reaches keys that occur once, which no bucket filter can prove.
+query ITI
+select a, b, count(*) c from two_keys group by a, b order by c desc, a nulls first, b nulls first limit 3 offset 7
+----
+NULL NULL 1429
+0 t10005 1
+0 t10011 1
+
+# More groups than the limit, but fewer than the smallest set of buckets to select.
+statement ok
+create table few_groups(k int not null)
+
+statement ok
+insert into few_groups select number % 5 from numbers(100000)
+
+query II
+select k, count(*) c from few_groups group by k order by c desc, k limit 2
+----
+0 20000
+1 20000
+
+query I
+select count(*) c from few_groups group by k order by c desc limit 2
+----
+20000
+20000
+
+query II
+select k % 2 as m, count(*) c from few_groups group by m order by c desc, m limit 1
+----
+0 60000
+
+statement ok
+create table sixteen_groups(k int not null)
+
+statement ok
+insert into sixteen_groups select number % 16 from numbers(100000)
+
+query II
+select k, count(*) c from sixteen_groups group by k order by c desc, k limit 2 offset 13
+----
+13 6250
+14 6250
+
+# The input does not fit in the cache of the first pass, so the second pass scans the table again.
+statement ok
+create table wide_keys(a int not null, b string not null) row_per_block = 16384
+
+statement ok
+insert into wide_keys select number % 4, if(number % 3 = 0, concat('hot_prefix_padding_0123456789abcdef_', (floor(number / 3)::int % 12)::string), concat('tail_prefix_padding_0123456789abcdef_', number::string)) from numbers(200000)
+
+statement ok
+set max_query_memory_usage = 32 * 1024 * 1024
+
+query ITI
+select a, b, count(*) c from wide_keys group by a, b order by c desc, a, b limit 3
+----
+0 hot_prefix_padding_0123456789abcdef_0 5556
+0 hot_prefix_padding_0123456789abcdef_4 5556
+1 hot_prefix_padding_0123456789abcdef_3 5556
+
+query ITI
+select a, b, count(*) c from wide_keys group by a, b order by c desc, a, b limit 2 offset 47
+----
+0 tail_prefix_padding_0123456789abcdef_100172 1
+0 tail_prefix_padding_0123456789abcdef_100180 1
+
+statement ok
+unset max_query_memory_usage
 
 statement ok
 drop database heavy_hitter_aggregate

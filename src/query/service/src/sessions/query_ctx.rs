@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -1159,6 +1160,10 @@ impl QueryContext {
 
     pub fn set_query_memory_tracking(&self, mem_stat: Option<Arc<MemStat>>) {
         self.shared.set_query_memory_tracking(mem_stat)
+    }
+
+    pub fn heavy_hitter_cached_bytes(&self) -> Arc<AtomicUsize> {
+        self.shared.heavy_hitter_cached_bytes.clone()
     }
 
     pub fn get_node_memory_updater(&self, node: &str) -> Arc<MemoryUpdater> {

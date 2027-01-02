@@ -206,6 +206,8 @@ pub struct QueryContextShared {
     pub(super) spilled_files: Arc<RwLock<HashSet<String>>>,
     pub(super) unload_callbacked: AtomicBool,
     pub(super) mem_stat: Arc<RwLock<Option<Arc<MemStat>>>>,
+    /// Bytes cached by all heavy hitter aggregations of this query, which share one budget.
+    pub(super) heavy_hitter_cached_bytes: Arc<AtomicUsize>,
     pub(super) node_memory_usage: Arc<RwLock<HashMap<String, Arc<MemoryUpdater>>>>,
 
     pub(super) pruned_partitions_stats: Arc<RwLock<HashMap<u32, PartStatistics>>>,
@@ -342,6 +344,7 @@ impl QueryContextShared {
             unload_callbacked: AtomicBool::new(false),
             warehouse_cache: Arc::new(RwLock::new(None)),
             mem_stat: Arc::new(RwLock::new(None)),
+            heavy_hitter_cached_bytes: Default::default(),
             node_memory_usage: Arc::new(RwLock::new(HashMap::new())),
             pruned_partitions_stats: Arc::new(RwLock::new(HashMap::new())),
             local_io_stats: ThreadTracker::io_stats().cloned().unwrap_or_default(),
