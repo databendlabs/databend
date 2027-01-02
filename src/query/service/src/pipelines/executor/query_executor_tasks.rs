@@ -199,6 +199,12 @@ impl QueryExecutorTasksQueue {
         }
     }
 
+    /// Blocks `completed_async_task`, for tests that must pause a waker inside it.
+    #[cfg(test)]
+    pub(crate) fn lock_workers_tasks_for_test(&self) -> impl Sized + '_ {
+        self.workers_tasks.lock()
+    }
+
     pub fn get_finished_notify(&self) -> Arc<WatchNotify> {
         self.finished_notify.clone()
     }

@@ -23,6 +23,11 @@ use petgraph::stable_graph::NodeIndex;
 
 // type WakeCallback = Box<dyn Fn(NodeIndex, usize) -> Result<()> + Send + Sync>;
 
+/// Schedules a processor when one of its pending futures is woken.
+///
+/// The caller may hold locks of the event source: `async_channel` wakes receivers under
+/// its listener lock, and dropping a pending `recv` takes the same lock. `wake` must
+/// therefore never drop a processor or its graph on the calling thread.
 pub trait WakeCallback: Send + Sync {
     fn wake(&self, id: NodeIndex, worker_id: usize) -> Result<()>;
 }
