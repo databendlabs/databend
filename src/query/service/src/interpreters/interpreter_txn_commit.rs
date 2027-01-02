@@ -19,6 +19,7 @@ use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_copy_purge_files_cost_milliseconds;
 use databend_common_metrics::storage::metrics_inc_copy_purge_files_counter;
 use databend_common_storage::init_stage_operator;
@@ -34,6 +35,7 @@ use log::warn;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::publish_lineage_logs;
+use crate::interpreters::common::secondary_index::run_index_maintenance;
 use crate::interpreters::hook::execute_deferred_table_hooks;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -89,6 +91,7 @@ impl Drop for ClearTxnManagerGuard {
 pub struct PostCommitHooks {
     ctx: Arc<QueryContext>,
     table_hooks: Vec<TxnTableHook>,
+    index_maintenance: Vec<(TableInfo, String)>,
     txn_id: String,
 }
 
@@ -96,6 +99,9 @@ impl PostCommitHooks {
     pub async fn execute(self) {
         // Maintenance builds and executes SQL pipelines. Keep its large future off the
         // caller's stack, including internal transactions nested in materialized-view refresh.
+        for (table, version) in self.index_maintenance {
+            Box::pin(run_index_maintenance(&self.ctx, table, version)).await;
+        }
         Box::pin(execute_deferred_table_hooks(
             self.ctx,
             self.table_hooks,
@@ -130,13 +136,21 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
             )
         };
         commit_with_backoff(ctx.clone(), &tenant, req).await?;
-        let (need_purge_files, tables_need_purge, table_hooks, txn_id, lineage_logs) = {
+        let (
+            need_purge_files,
+            tables_need_purge,
+            table_hooks,
+            index_maintenance,
+            txn_id,
+            lineage_logs,
+        ) = {
             let txn_mgr = ctx.txn_mgr();
             let mut txn_mgr = txn_mgr.lock();
             (
                 txn_mgr.need_purge_files(),
                 txn_mgr.table_need_purge(),
                 txn_mgr.take_table_hooks(),
+                txn_mgr.take_index_maintenance(),
                 txn_mgr.txn_id().to_string(),
                 txn_mgr.take_lineage_logs(),
             )
@@ -176,6 +190,7 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
         return Ok(Some(PostCommitHooks {
             ctx,
             table_hooks,
+            index_maintenance,
             txn_id,
         }));
     }

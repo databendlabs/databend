@@ -34,7 +34,7 @@ pub struct RuntimeFilterPruneContext {
     scan_id: usize,
     func_ctx: FunctionContext,
     table_schema: TableSchemaRef,
-    runtime_filter_ready: Vec<Arc<RuntimeFilterReady>>,
+    runtime_filter_ready: Arc<OnceLock<Vec<Arc<RuntimeFilterReady>>>>,
     statistics_column_ids: Vec<ColumnId>,
     runtime_filter_wait_finished: Arc<AtomicBool>,
     runtime_stats_pruner: Arc<OnceLock<Option<Arc<RuntimeStatsPruner>>>>,
@@ -46,8 +46,19 @@ impl RuntimeFilterPruneContext {
         scan_id: usize,
         table_schema: TableSchemaRef,
     ) -> Result<Option<Self>> {
+        Self::create(ctx, scan_id, table_schema, false)
+    }
+
+    /// Some joins register their filter watchers after the probe pipeline
+    /// has been constructed. Defer discovery until execution in that case.
+    pub fn create(
+        ctx: Arc<dyn TableContext>,
+        scan_id: usize,
+        table_schema: TableSchemaRef,
+        late_registration: bool,
+    ) -> Result<Option<Self>> {
         let runtime_filter_ready = Self::statistics_ready(&ctx.get_runtime_filter_ready(scan_id));
-        if runtime_filter_ready.is_empty() {
+        if !late_registration && runtime_filter_ready.is_empty() {
             return Ok(None);
         }
         let statistics_column_ids =
@@ -58,11 +69,25 @@ impl RuntimeFilterPruneContext {
             ctx,
             scan_id,
             table_schema,
-            runtime_filter_ready,
+            runtime_filter_ready: Arc::new(if late_registration {
+                OnceLock::new()
+            } else {
+                OnceLock::from(runtime_filter_ready)
+            }),
             statistics_column_ids,
             runtime_filter_wait_finished: Arc::new(AtomicBool::new(false)),
             runtime_stats_pruner: Arc::new(OnceLock::new()),
         }))
+    }
+
+    fn ready(&self) -> &[Arc<RuntimeFilterReady>] {
+        self.runtime_filter_ready.get_or_init(|| {
+            Self::statistics_ready(&self.ctx.get_runtime_filter_ready(self.scan_id))
+        })
+    }
+
+    pub fn filters_ready(&self) -> bool {
+        !self.ready().is_empty() && Self::all_runtime_filters_ready(self.ready())
     }
 
     pub fn statistics_column_ids(&self) -> &[ColumnId] {
@@ -75,13 +100,13 @@ impl RuntimeFilterPruneContext {
         }
 
         if !self.runtime_filter_wait_finished.load(Ordering::Acquire)
-            && !Self::all_runtime_filters_ready(&self.runtime_filter_ready)
+            && !Self::all_runtime_filters_ready(self.ready())
         {
             wait_runtime_filters(
                 self.scan_id,
                 || false,
                 self.ctx.get_abort_notify(),
-                &self.runtime_filter_ready,
+                self.ready(),
             )
             .await?;
             self.runtime_filter_wait_finished
@@ -98,7 +123,7 @@ impl RuntimeFilterPruneContext {
         Ok(Self::cache_runtime_stats_pruner(
             &self.runtime_stats_pruner,
             pruner,
-            Self::all_runtime_filters_ready(&self.runtime_filter_ready),
+            Self::all_runtime_filters_ready(self.ready()),
         ))
     }
 

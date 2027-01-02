@@ -95,7 +95,7 @@ impl RefreshTarget {
         MaintenanceReport::new(&self.database, &self.table, REFRESH, status)
     }
 
-    async fn load(&self, ctx: &Arc<QueryContext>) -> Result<Arc<dyn Table>> {
+    pub(super) async fn load(&self, ctx: &Arc<QueryContext>) -> Result<Arc<dyn Table>> {
         let table = load_maintenance_table(
             ctx,
             &self.catalog,
@@ -121,6 +121,19 @@ pub(super) struct RefreshRequest {
 }
 
 impl RefreshRequest {
+    pub fn secondary_index(&self) -> Option<&str> {
+        if let RefreshComponentFilter::Indexes {
+            names,
+            expected_type: Some(databend_common_ast::ast::TableIndexType::Secondary),
+        } = &self.component
+            && let [name] = names.as_slice()
+        {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
     pub fn all(limit: Option<u64>) -> Self {
         Self {
             component: RefreshComponentFilter::All,

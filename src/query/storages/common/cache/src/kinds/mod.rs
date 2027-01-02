@@ -22,6 +22,7 @@ pub mod iceberg;
 mod index_file;
 pub mod inverted;
 pub mod parquet;
+pub mod secondary_index;
 pub mod segment;
 pub mod spatial;
 pub mod table;

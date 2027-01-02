@@ -32,6 +32,16 @@ pub struct RealVacuumHandler {}
 
 #[async_trait::async_trait]
 impl VacuumHandler for RealVacuumHandler {
+    async fn vacuum_secondary_index(
+        &self,
+        table: &dyn Table,
+        ctx: Arc<dyn TableContext>,
+        version: &str,
+    ) -> Result<()> {
+        let table = databend_common_storages_fuse::FuseTable::try_from_table(table)?;
+        super::vacuum_derived_objects::vacuum_secondary_index(table, &ctx, version).await
+    }
+
     async fn do_vacuum2(
         &self,
         table: &dyn Table,

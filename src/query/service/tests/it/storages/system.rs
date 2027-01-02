@@ -45,7 +45,6 @@ use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_fuse::FUSE_OPT_KEY_ENABLE_AUTO_ANALYZE;
 use databend_common_storages_information_schema::CharacterSetsTable;
 use databend_common_storages_system::BuildOptionsTable;
-use databend_common_storages_system::CachesTable;
 use databend_common_storages_system::CatalogsTable;
 use databend_common_storages_system::ClustersTable;
 use databend_common_storages_system::ColumnsTable;
@@ -616,8 +615,15 @@ async fn test_caches_table() -> anyhow::Result<()> {
     let cluster_desc = ClusterDescriptor::new().with_local_id("test-node");
     let ctx = fixture.new_query_ctx_with_cluster(cluster_desc).await?;
 
-    let table = CachesTable::create(1);
-    run_table_tests(file, ctx, table).await?;
+    // Cache activity counters are process-wide and change as other tests run.
+    let blocks: Vec<_> = execute_query(
+        ctx,
+        "SELECT node, name, capacity, unit FROM system.caches ORDER BY node, name",
+    )
+    .await?
+    .try_collect()
+    .await?;
+    writeln!(file, "{}", pretty_format_blocks(&blocks)?)?;
 
     Ok(())
 }

@@ -253,6 +253,10 @@ impl FromToProto for mt::TableMeta {
     }
 
     fn to_pb(&self) -> pb::TableMeta {
+        let has_secondary_index = self
+            .indexes
+            .values()
+            .any(|index| index.index_type == mt::TableIndexType::Secondary);
         let indexes = self
             .indexes
             .iter()
@@ -269,14 +273,14 @@ impl FromToProto for mt::TableMeta {
 
         pb::TableMeta {
             ver: VER,
-            // Older queries ignore partition identity and may prune with statistics
-            // from a dropped definition. Do not let them open versioned tables.
-            //
-            // `masking_where_use_unmasked_value` intentionally does not raise the
-            // floor: an older reader ignores field 43 and falls back to masked WHERE
+            // Readers through v196 cannot publish independent SECONDARY indexes.
+            // Readers before v188 may prune with statistics from a dropped partition key.
+            // A reader unaware of masking authorization keeps the stricter
             // semantics, which never discloses more than the new behavior. A rewrite
             // by such a reader drops the authorization until it is SET again.
-            min_reader_ver: if self.partition_key_id.is_some() || self.partition_key_seq != 0 {
+            min_reader_ver: if has_secondary_index {
+                197
+            } else if self.partition_key_id.is_some() || self.partition_key_seq != 0 {
                 188
             } else {
                 MIN_READER_VER

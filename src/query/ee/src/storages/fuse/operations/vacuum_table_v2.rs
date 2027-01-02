@@ -137,6 +137,12 @@ pub async fn do_vacuum2(
     }
 
     let fuse_table = FuseTable::try_from_table(table)?;
+    for index in table_info.meta.indexes.values() {
+        if index.index_type == databend_common_meta_app::schema::TableIndexType::Secondary {
+            super::vacuum_derived_objects::vacuum_secondary_index(fuse_table, &ctx, &index.version)
+                .await?;
+        }
+    }
     let Some(GcRootSnapshotCtx {
         owner,
         gc_root_timestamp,

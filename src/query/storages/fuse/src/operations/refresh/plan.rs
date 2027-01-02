@@ -681,6 +681,7 @@ pub async fn plan_unified_refresh(
                 Some(pd),
                 schema_with_stream.clone(),
                 table.get_operator(),
+                &[],
             )
         })
         .transpose()?;

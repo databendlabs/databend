@@ -156,6 +156,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl VacuumHandler for SnapshotRecordingVacuumHandler {
+        async fn vacuum_secondary_index(
+            &self,
+            _: &dyn Table,
+            _: Arc<dyn TableContext>,
+            _: &str,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
         async fn do_vacuum2(
             &self,
             table: &dyn Table,

@@ -519,6 +519,7 @@ mod tests {
             vector_index_matches: None,
             virtual_block_meta: None,
             prewhere_all_true: false,
+            runtime_inlist_proven: Vec::new(),
         };
 
         (index, Arc::new(block_meta))

@@ -15,11 +15,13 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use databend_common_expression::ComputedExpr;
 use databend_common_meta_app::KeyExistsBuilder;
 use databend_common_meta_app::KeyWithTenant;
 use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::app_error::DuplicatedIndexColumnId;
 use databend_common_meta_app::app_error::IndexColumnIdNotFound;
+use databend_common_meta_app::app_error::TableVersionMismatched;
 use databend_common_meta_app::app_error::UnknownTableId;
 use databend_common_meta_app::schema::CreateIndexReply;
 use databend_common_meta_app::schema::CreateIndexReq;
@@ -27,6 +29,7 @@ use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::DatabaseIdToName;
 use databend_common_meta_app::schema::DropTableIndexReq;
+use databend_common_meta_app::schema::EmptyProto;
 use databend_common_meta_app::schema::GetIndexReply;
 use databend_common_meta_app::schema::GetMarkedDeletedIndexesReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
@@ -36,6 +39,7 @@ use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableIndex;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::index_id_ident::IndexId;
 use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::index_id_to_name_ident::IndexIdToNameIdent;
@@ -45,6 +49,14 @@ use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedInde
 use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
 use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
 use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
+use databend_common_meta_app::schema::secondary_index::BUILD_TTL;
+use databend_common_meta_app::schema::secondary_index::BuildAction;
+use databend_common_meta_app::schema::secondary_index::HeadIdent;
+use databend_common_meta_app::schema::secondary_index::HistoryIdent;
+use databend_common_meta_app::schema::secondary_index::RetiredIndex;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexHead;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::tenant_key::errors::UnknownError;
 use databend_meta_client::kvapi;
@@ -53,6 +65,7 @@ use databend_meta_client::kvapi::ListOptions;
 use databend_meta_client::kvapi::StructKey;
 use databend_meta_client::types::Change;
 use databend_meta_client::types::ConditionResult::Eq;
+use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::SeqV;
 use databend_meta_client::types::TxnOp;
@@ -62,8 +75,8 @@ use log::debug;
 use log::warn;
 use uuid::Uuid;
 
+use super::schema_api::append_drop_table_index;
 use super::schema_api::mark_index_as_deleted;
-use super::schema_api::mark_table_index_as_deleted;
 use crate::kv_app_error::KVAppError;
 use crate::kv_pb_api::KVPbApi;
 use crate::meta_txn_error::MetaTxnError;
@@ -71,6 +84,7 @@ use crate::name_id_value_api::CreateIdValueResult;
 use crate::name_id_value_api::NameIdValueApi;
 use crate::serialize_struct;
 use crate::txn_backoff::txn_backoff;
+use crate::txn_condition_util::txn_cond_eq_keys_with_prefix;
 use crate::txn_condition_util::txn_cond_eq_seq;
 use crate::txn_condition_util::txn_cond_seq;
 use crate::txn_core_util::send_txn;
@@ -262,6 +276,98 @@ where
         Ok(GetMarkedDeletedIndexesReply { table_indexes })
     }
 
+    async fn get_secondary_indexes(
+        &self,
+        tenant: &Tenant,
+        ids: &[SecondaryIndexId],
+    ) -> Result<Vec<Option<SeqV<SecondaryIndexHead>>>, KVAppError> {
+        Ok(self
+            .get_pb_vec(
+                ids.iter()
+                    .cloned()
+                    .map(|id| HeadIdent::new_generic(tenant, id)),
+            )
+            .await?
+            .into_iter()
+            .map(|(_, head)| head)
+            .collect())
+    }
+
+    async fn update_secondary_index_build(
+        &self,
+        tenant: &Tenant,
+        id: &SecondaryIndexId,
+        attempt: &str,
+        action: BuildAction,
+    ) -> Result<bool, KVAppError> {
+        use databend_meta_client::types::ConditionResult::Gt;
+
+        let build = id.build_key(tenant, attempt);
+        let head = HeadIdent::new_generic(tenant, id.clone());
+        let mut txn = TxnRequest::default();
+        match action {
+            BuildAction::Register(seq) => {
+                if seq == 0 {
+                    return Ok(false);
+                }
+                txn.condition.push(txn_cond_eq_seq(&head, seq));
+                txn.condition.push(txn_cond_eq_seq(&build, 0));
+            }
+            BuildAction::Renew => {
+                // Do not recreate an expired, committed or released lease.
+                txn.condition.push(txn_cond_seq(&head, Gt, 0));
+                txn.condition.push(txn_cond_seq(&build, Gt, 0));
+            }
+            BuildAction::Release => {
+                txn.if_then.push(txn_del(&build));
+                return Ok(send_txn(self, txn).await?.0);
+            }
+        }
+        txn.if_then
+            .push(txn_put_pb(&build, &EmptyProto {}).with_ttl(Some(BUILD_TTL)));
+        Ok(send_txn(self, txn).await?.0)
+    }
+
+    async fn begin_secondary_index_gc(
+        &self,
+        tenant: &Tenant,
+        id: &SecondaryIndexId,
+        before_ms: i64,
+    ) -> Result<Option<Vec<SecondaryIndexSnapshot>>, KVAppError> {
+        let key = HeadIdent::new_generic(tenant, id.clone());
+        let Some(mut current) = self.get_pb(&key).await? else {
+            return Ok(None);
+        };
+        let builds = DirName::new(id.build_key(tenant, ""));
+        let mut txn = TxnRequest::new(
+            vec![
+                txn_cond_eq_seq(&key, current.seq),
+                txn_cond_eq_keys_with_prefix(&builds, 0),
+            ],
+            vec![],
+        );
+        if before_ms > current.data.gc_before_ms {
+            current.data.gc_before_ms = before_ms;
+            txn.if_then.push(txn_put_pb(&key, &current.data));
+        }
+        if !send_txn(self, txn).await?.0 {
+            // A builder is active or a publication won. Skip this version.
+            return Ok(None);
+        }
+
+        // After this fence, a writer can only inherit from this snapshot
+        // or publish new objects at or beyond the cutoff.
+        let mut roots = current.data.snapshot.into_iter().collect::<Vec<_>>();
+        let dir = DirName::new(HistoryIdent::new_generic(tenant, RetiredIndex {
+            table_id: id.table_id,
+            version: id.version.clone(),
+            seq: 0,
+        }));
+        let history = self.list_pb_vec(ListOptions::unlimited(&dir)).await?;
+        roots.extend(history.into_iter().filter_map(|(_, old)| old.data.snapshot));
+        Ok(Some(roots))
+    }
+
     #[logcall::logcall]
     #[fastrace::trace]
     async fn create_table_index(&self, req: CreateTableIndexReq) -> Result<(), KVAppError> {
@@ -270,7 +376,6 @@ where
         let tbid = TableId {
             table_id: req.table_id,
         };
-
         let mut trials = txn_backoff(None, func_name!());
         loop {
             trials.next().unwrap()?.await;
@@ -323,25 +428,22 @@ where
                 }
             }
 
-            // If the column ids and options do not change,
+            // If the index type, column ids and options do not change,
             // use the old index version, otherwise create a new index version.
             let mut old_version = None;
-            let mut mark_delete_op = None;
+            let mut txn_req = TxnRequest::new(vec![txn_cond_eq_seq(&tbid, tb_meta_seq)], vec![]);
             if let Some(old_index) = indexes.get(&req.name) {
-                if old_index.column_ids == req.column_ids && old_index.options == req.options {
+                if old_index.index_type == req.index_type
+                    && old_index.column_ids == req.column_ids
+                    && old_index.options == req.options
+                {
                     old_version = Some(old_index.version.clone());
                 } else {
-                    let (m_key, m_value) = mark_table_index_as_deleted(
-                        &req.tenant,
-                        req.table_id,
-                        &req.name,
-                        &req.index_type,
-                        &old_index.version,
-                    )?;
-                    mark_delete_op = Some(TxnOp::put(m_key, m_value));
+                    append_drop_table_index(&req.tenant, req.table_id, old_index, &mut txn_req);
                 }
             }
-            let version = old_version.unwrap_or(Uuid::new_v4().simple().to_string());
+            let create_head = req.index_type == TableIndexType::Secondary && old_version.is_none();
+            let version = old_version.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
 
             let index = TableIndex {
                 index_type: req.index_type.clone(),
@@ -351,19 +453,45 @@ where
                 version,
                 options: req.options.clone(),
             };
-            indexes.insert(req.name.clone(), index);
-
-            let mut txn_req = TxnRequest::new(
-                //
-                vec![txn_cond_eq_seq(&tbid, tb_meta_seq)],
-                vec![
-                    txn_put_pb_with_ttl(&tbid, &table_meta, None), // tb_id -> tb_meta
-                ],
-            );
-
-            if let Some(mark_delete_op) = mark_delete_op {
-                txn_req.if_then.push(mark_delete_op);
+            if create_head {
+                // Revalidate the current schema on every DDL retry.
+                let field = req
+                    .column_ids
+                    .first()
+                    .filter(|_| req.column_ids.len() == 1)
+                    .and_then(|id| table_meta.schema.field_of_column_id(*id).ok())
+                    .filter(|field| {
+                        !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                            && TableIndex::is_supported_secondary_key_type(field.data_type())
+                            && !table_meta
+                                .options
+                                .get("segment_format")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("column_oriented"))
+                    })
+                    .ok_or_else(|| {
+                        AppError::TableVersionMismatched(TableVersionMismatched::new(
+                            req.table_id,
+                            MatchSeq::Exact(tb_meta_seq),
+                            tb_meta_seq,
+                            "invalid SECONDARY index column or segment format",
+                        ))
+                    })?;
+                let key = HeadIdent::new_generic(&req.tenant, SecondaryIndexId {
+                    table_id: req.table_id,
+                    version: index.version.clone(),
+                });
+                txn_req.condition.push(txn_cond_eq_seq(&key, 0));
+                txn_req.if_then.push(txn_put_pb(&key, &SecondaryIndexHead {
+                    key_type: field.data_type().wrap_nullable(),
+                    gc_before_ms: 0,
+                    snapshot: None,
+                }));
             }
+            table_meta.indexes.insert(req.name.clone(), index);
+            // tb_id -> tb_meta
+            txn_req
+                .if_then
+                .push(txn_put_pb_with_ttl(&tbid, &table_meta, None));
 
             let (succ, _responses) = send_txn(self, txn_req).await?;
 
@@ -428,24 +556,14 @@ where
                 )));
             }
 
-            let (m_key, m_value) = mark_table_index_as_deleted(
-                &req.tenant,
-                req.table_id,
-                &req.name,
-                &req.index_type,
-                &index.version,
-            )?;
-
-            let txn_req = TxnRequest::new(
+            let mut txn_req = TxnRequest::new(
                 vec![
                     // table is not changed
                     txn_cond_seq(&tbid, Eq, seq_meta.seq),
                 ],
-                vec![
-                    txn_put_pb(&tbid, &table_meta), // tb_id -> tb_meta
-                    TxnOp::put(m_key, m_value),
-                ],
+                vec![txn_put_pb(&tbid, &table_meta)], // tb_id -> tb_meta
             );
+            append_drop_table_index(&req.tenant, req.table_id, &index, &mut txn_req);
 
             let (succ, _responses) = send_txn(self, txn_req).await?;
             debug!(id :? =(&tbid),succ = succ;"drop_table_index");

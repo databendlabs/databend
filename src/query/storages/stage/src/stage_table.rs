@@ -115,6 +115,7 @@ impl StageTable {
             partitions_total: files.len(),
             is_exact: false,
             pruning_stats: Default::default(),
+            secondary_indexes: vec![],
         };
 
         let partitions = files

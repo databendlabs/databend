@@ -138,7 +138,7 @@ async fn test_kill_authorizes_target() -> anyhow::Result<()> {
                 },
             };
             let response = actions
-                .do_action(KILL_QUERY, &serde_json::to_vec(&request)?)
+                .do_action(KILL_QUERY, &serde_json::to_vec(&request)?)?
                 .await;
             let expected = if expected == Ok(true) && kill_connection && by_query_id {
                 Err(ErrorCode::BAD_ARGUMENTS)

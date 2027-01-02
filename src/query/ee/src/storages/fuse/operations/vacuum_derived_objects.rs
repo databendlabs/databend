@@ -189,6 +189,35 @@ async fn sweep_derived_objects(
     Ok(removed)
 }
 
+/// Index history is independent of the table snapshot retention policy.
+pub(super) async fn vacuum_secondary_index(
+    table: &FuseTable,
+    ctx: &Arc<dyn TableContext>,
+    version: &str,
+) -> Result<()> {
+    let cutoff = Utc::now() - databend_common_meta_app::schema::secondary_index::HISTORY_RETENTION;
+    let Some((prefix, protected)) =
+        databend_common_storages_fuse::secondary_index::protected_secondary_index_files(
+            ctx, table, version, cutoff,
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    sweep_derived_objects(&table.get_operator(), ctx, DerivedSweep {
+        label: "SECONDARY index",
+        prefix: &prefix,
+        listing: ListingMode::Recursive,
+        eligibility: Eligibility::UuidV7Only,
+        protected_locations: &protected,
+        gc_root_timestamp: cutoff,
+        key_mapper: identity_key,
+        evict_cache: None,
+    })
+    .await?;
+    Ok(())
+}
+
 /// Removes user dictionary objects under `prefix` that no current index definition references.
 pub(super) async fn purge_inverted_index_dict_objects(
     operator: &Operator,

@@ -24,6 +24,7 @@ mod notification;
 mod ownership;
 mod query_log;
 mod result_cache;
+pub(crate) mod secondary_index;
 pub(crate) mod segment_claim;
 mod stream;
 mod table;

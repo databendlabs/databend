@@ -282,11 +282,11 @@ async fn test_query_created_time_propagation() -> anyhow::Result<()> {
     assert_eq!(ctx.get_function_context()?.now, expected_now);
 
     let env = QueryFragmentsActions::create(ctx.clone()).get_query_env()?;
-    assert_eq!(env.query_created_time, query_created_time);
+    assert_eq!(env.session.query_created_time, query_created_time);
     let serialized = serde_json::to_value(&env)?;
     let received: QueryEnv = serde_json::from_value(serialized)?;
     let before_worker = SystemTime::now();
-    let worker = received.create_query_ctx().await?;
+    let worker = received.session.create_query_ctx()?;
     assert_eq!(worker.get_id(), ctx.get_id());
     assert_eq!(worker.get_query_created_time(), query_created_time);
     assert_eq!(worker.get_function_context()?.now, expected_now);

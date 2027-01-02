@@ -4054,9 +4054,11 @@ dependencies = [
  "async-backtrace",
  "async-channel",
  "async-trait",
+ "bincode 2.0.1",
  "bumpalo",
  "bytes",
  "chrono",
+ "crc32fast",
  "databend-common-ast",
  "databend-common-base",
  "databend-common-catalog",
@@ -4102,6 +4104,7 @@ dependencies = [
  "lindera-tantivy",
  "log",
  "lru 0.12.5",
+ "lz4_flex 0.13.0",
  "match-template",
  "opendal 0.55.0",
  "parking_lot 0.12.3",
@@ -4118,8 +4121,10 @@ dependencies = [
  "tantivy-jieba",
  "tempfile",
  "tokio",
+ "twox-hash 2.1.0",
  "typetag",
  "uuid",
+ "xorf",
  "zstd",
 ]
 
@@ -5690,6 +5695,7 @@ dependencies = [
  "tantivy",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -16705,6 +16711,7 @@ version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45e820b97864028eb5069aabf2d90ad7bc279a0ed0292f1306451ce4b91adc13"
 dependencies = [
+ "bincode 2.0.1",
  "libm",
  "rand 0.8.5",
 ]

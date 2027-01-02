@@ -353,6 +353,7 @@ impl TableContextSettings for QueryContext {
             disable_variant_check,
             enable_parse_json_variant_reparse,
             enable_selector_executor: settings.get_enable_selector_executor()?,
+            inlist_bloom_prune_threshold: settings.get_inlist_bloom_prune_threshold()?,
             geometry_output_format,
             binary_input_format,
             binary_output_format,

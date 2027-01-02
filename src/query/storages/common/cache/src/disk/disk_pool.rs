@@ -162,7 +162,7 @@ struct State {
     kinds: Vec<(u64, u64)>,
     /// Entries taken out whose files `delete` has not tried to remove yet.
     deleting: HashSet<String>,
-    /// Keys reserved by writers and not yet published or released.
+    /// Keys held by writers or by the restart scan while it checks a file.
     in_flight: HashSet<String>,
     /// The entries of each object, by object id.
     objects: HashMap<String, HashSet<String>>,
@@ -190,6 +190,11 @@ impl State {
             .is_some_and(|(removed, object)| removed.contains(object))
     }
 
+    /// A writer or the restart scan can claim a key only when neither owns its file.
+    fn vacant(&self, rel: &str) -> bool {
+        !self.index.contains(rel) && !self.deleting.contains(rel) && !self.in_flight.contains(rel)
+    }
+
     /// Whether `reserve` takes `rel` of `bytes`: see `DiskPool::reserve`. Room held by writes
     /// in flight cannot be evicted, so an entry they alone leave no room for is refused.
     fn reservable(&self, rel: &str, bytes: u64) -> bool {
@@ -197,9 +202,7 @@ impl State {
             && bytes <= self.cap / OVERSIZED_DIVISOR
             && self.writing + bytes <= self.cap
             && !self.kind_off(rel)
-            && !self.index.contains(rel)
-            && !self.deleting.contains(rel)
-            && !self.in_flight.contains(rel)
+            && self.vacant(rel)
     }
 
     /// Takes every entry of `object` out of the index.
@@ -388,7 +391,7 @@ impl DiskPool {
     /// they fit. Rejects an entry larger than a quarter of the pool, any entry when the pool is
     /// off, one that outstanding writes alone leave no room for, and `rel` while it is indexed
     /// (found by the restart scan since it was queued), its previous file is being deleted, or
-    /// another write of it runs.
+    /// another write or the restart scan holds it.
     pub fn reserve(&self, rel: &str, bytes: u64) -> Reservation {
         let _unlimited = LimitMemGuard::enter_unlimited();
         // Allocated before anything changes: an allocation that unwinds leaves no reservation.
@@ -651,43 +654,42 @@ impl DiskPool {
                 remove(path, &deleted);
                 return;
             }
-            let size = match fs::metadata(path) {
+            // Claim the key before reading its size. Otherwise a writer can publish and
+            // evict the file between stat and insertion, leaving a stale index entry.
+            {
+                let mut state = self.state.lock();
+                if !state.vacant(&rel) {
+                    return;
+                }
+                state.in_flight.insert(rel.clone());
+            }
+            let metadata = fs::metadata(path);
+            let mut state = self.state.lock();
+            state.in_flight.remove(&rel);
+            let size = match metadata {
                 Ok(meta) => meta.len(),
                 // Deleted meanwhile, by an eviction.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
                 Err(e) => {
+                    drop(state);
                     warn!("[DiskCache] failed to scan {path:?}: {e}");
                     complete.store(false, Ordering::Relaxed);
                     return;
                 }
             };
-            let admitted = {
-                let mut state = self.state.lock();
-                if state.in_flight.contains(&rel)
-                    || state.index.contains(&rel)
-                    || state.deleting.contains(&rel)
-                {
-                    // Being written, which replaces the file when published, indexed by a
-                    // write meanwhile, or being deleted: not the scan's to keep or delete.
-                    true
-                } else if state.used() + size <= state.cap
-                    && size <= state.cap / OVERSIZED_DIVISOR
-                    && !state.kind_off(&rel)
-                    && !state.removed_before_scan(&rel)
-                {
-                    state.insert(rel.clone(), size);
-                    loaded.fetch_add(1, Ordering::Relaxed);
-                    true
-                } else {
-                    // Marked until deleted, so no write of the key starts meanwhile.
-                    state.mark_deleting(&rel);
-                    false
-                }
-            };
-            if !admitted {
-                remove(path, &deleted);
-                self.state.lock().unmark_deleting(&rel);
+            if state.used() + size <= state.cap
+                && size <= state.cap / OVERSIZED_DIVISOR
+                && !state.kind_off(&rel)
+                && !state.removed_before_scan(&rel)
+            {
+                state.insert(rel, size);
+                loaded.fetch_add(1, Ordering::Relaxed);
+                return;
             }
+            state.mark_deleting(&rel);
+            drop(state);
+            remove(path, &deleted);
+            self.state.lock().unmark_deleting(&rel);
         });
         self.state.lock().removed_before_scan = None;
         if !complete.into_inner() {

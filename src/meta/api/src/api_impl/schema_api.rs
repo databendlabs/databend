@@ -51,6 +51,7 @@ use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdList;
 use databend_common_meta_app::schema::TableIdToName;
+use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::TableNameIdent;
@@ -64,6 +65,8 @@ use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedInde
 use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
 use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
 use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
+use databend_common_meta_app::schema::secondary_index::HeadIdent;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::kvapi;
@@ -785,32 +788,39 @@ pub fn mark_index_as_deleted(
     ))
 }
 
-/// add __fd_marked_deleted_table_index/<table_id>/<index_name>/<index_version> -> marked_deleted_table_index_meta
-pub fn mark_table_index_as_deleted(
+/// Removing the head invalidates every in-flight publication, including the first.
+pub(crate) fn append_drop_table_index(
     tenant: &Tenant,
     table_id: u64,
-    index_name: &str,
-    index_type: &TableIndexType,
-    index_version: &str,
-) -> Result<(String, Vec<u8>), MetaError> {
+    index: &TableIndex,
+    txn: &mut TxnRequest,
+) {
     let marked_deleted_table_index_id_ident = MarkedDeletedTableIndexIdIdent::new_generic(
         tenant,
-        MarkedDeletedTableIndexId::new(table_id, index_name.to_owned(), index_version.to_owned()),
+        MarkedDeletedTableIndexId::new(table_id, index.name.clone(), index.version.clone()),
     );
-    let deleted_index_type = match index_type {
+    let deleted_index_type = match index.index_type {
         TableIndexType::Inverted => MarkedDeletedIndexType::INVERTED,
         TableIndexType::Ngram => MarkedDeletedIndexType::NGRAM,
         TableIndexType::Vector => MarkedDeletedIndexType::VECTOR,
         TableIndexType::Spatial => MarkedDeletedIndexType::SPATIAL,
         TableIndexType::Bloom => MarkedDeletedIndexType::BLOOM,
+        TableIndexType::Secondary => {
+            txn.if_then
+                .push(txn_del(&HeadIdent::new_generic(tenant, SecondaryIndexId {
+                    table_id,
+                    version: index.version.clone(),
+                })));
+            MarkedDeletedIndexType::SECONDARY
+        }
     };
     let marked_deleted_table_index_meta = MarkedDeletedIndexMeta {
         dropped_on: Utc::now(),
         index_type: deleted_index_type,
     };
 
-    Ok((
-        marked_deleted_table_index_id_ident.to_string_key(),
-        serialize_struct(&marked_deleted_table_index_meta),
-    ))
+    txn.if_then.push(txn_put_pb(
+        &marked_deleted_table_index_id_ident,
+        &marked_deleted_table_index_meta,
+    ));
 }

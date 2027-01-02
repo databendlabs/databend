@@ -38,17 +38,20 @@ async fn test_cache_policy_reaches_every_node() -> anyhow::Result<()> {
         assert_eq!(ctx.cache_policy(), CachePolicy::DEFAULT, "a new context");
         ctx.set_cache_policy(policy);
         let env = QueryFragmentsActions::create(ctx.clone()).get_query_env()?;
-        assert_eq!(env.cache_policy, policy, "the coordinator's QueryEnv");
+        assert_eq!(
+            env.session.cache_policy, policy,
+            "the coordinator's QueryEnv"
+        );
 
         let received: QueryEnv = serde_json::from_value(serde_json::to_value(&env)?)?;
-        assert_eq!(received.cache_policy, policy, "over the wire");
-        let remote = received.create_query_ctx().await?;
+        assert_eq!(received.session.cache_policy, policy, "over the wire");
+        let remote = received.session.create_query_ctx()?;
         assert_eq!(remote.cache_policy(), policy, "the remote context");
     }
     Ok(())
 }
 
-/// A `QueryEnv` without the policy, as a node of an older version sends, reads as queries do.
+/// An omitted cache policy uses the query default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_query_env_without_the_policy_is_the_default() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
@@ -58,13 +61,13 @@ async fn test_query_env_without_the_policy_is_the_default() -> anyhow::Result<()
     let env = QueryFragmentsActions::create(ctx.clone()).get_query_env()?;
     let mut value = serde_json::to_value(&env)?;
     assert!(
-        value
+        value["session"]
             .as_object_mut()
             .unwrap()
             .remove("cache_policy")
             .is_some()
     );
     let received: QueryEnv = serde_json::from_value(value)?;
-    assert_eq!(received.cache_policy, CachePolicy::DEFAULT);
+    assert_eq!(received.session.cache_policy, CachePolicy::DEFAULT);
     Ok(())
 }

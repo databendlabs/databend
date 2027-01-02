@@ -80,6 +80,10 @@ pub struct BlockMetaIndex {
     /// reads.
     #[serde(default)]
     pub prewhere_all_true: bool,
+    /// Query-local runtime filter IDs with an exact secondary-index hit in this block.
+    /// This proves only that their Bloom tests cannot drop the block, not that every row matches.
+    #[serde(default)]
+    pub runtime_inlist_proven: Vec<usize>,
 }
 
 impl BlockMetaIndex {

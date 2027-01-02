@@ -298,6 +298,7 @@ impl FuseTable {
                 update_stream_metas: update_stream_meta.to_vec(),
                 copied_files: copied_files_req,
                 update_temp_tables,
+                ..Default::default()
             })
             .await?;
 

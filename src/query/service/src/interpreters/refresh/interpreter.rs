@@ -43,6 +43,7 @@ use crate::interpreters::Interpreter;
 use crate::interpreters::access::check_refresh_mv_source_access;
 use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
+use crate::interpreters::common::secondary_index::refresh_secondary_index;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::table_maintenance::resolve_database;
 use crate::interpreters::common::table_maintenance::verify_pinned_table;
@@ -98,6 +99,11 @@ impl RefreshInterpreter {
         match &self.plan.scope {
             RefreshScope::Table { .. } => {
                 let (target, request) = self.resolve_table_request().await?;
+                if let Some(name) = request.secondary_index() {
+                    return Ok(MaintenanceExplain::Tree(FormatTreeNode::new(format!(
+                        "RefreshSecondaryIndex {name}"
+                    ))));
+                }
                 match explain_table_refresh(&self.ctx, &target, &request).await? {
                     Some((physical_plan, metadata)) => {
                         Ok(MaintenanceExplain::Physical(physical_plan, metadata))
@@ -189,6 +195,17 @@ impl RefreshInterpreter {
 
     async fn refresh_one(&self) -> Result<MaintenanceReport> {
         let (target, request) = self.resolve_table_request().await?;
+        if let Some(name) = request.secondary_index() {
+            let table = target.load(&self.ctx).await?;
+            let count = refresh_secondary_index(&self.ctx, table, name).await?;
+            let mut report = target.report(if count.is_some() {
+                MaintenanceStatus::Done
+            } else {
+                MaintenanceStatus::Clean
+            });
+            report.refreshed_blocks = count.unwrap_or_default();
+            return Ok(report);
+        }
         refresh_table(&self.ctx, &target, &request).await
     }
 

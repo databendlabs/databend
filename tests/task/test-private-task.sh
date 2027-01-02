@@ -964,7 +964,11 @@ echo "Resume Task 2 ID: $alter_task_2_query_id"
 wait_sql_data "root:" "SELECT c1 FROM t1 ORDER BY c1" '[["0"],["0"],["1"],["1"],["2"],["2"]]' 25
 echo "✅ Query result matches expected"
 
-# Test whether the schedule can be restored after restart
+# Test schedule recovery after both AFTER runs finish. Killing the nodes between
+# the child's INSERT and its success record can trigger the same child again.
+wait_sql_data "root:" \
+    "SELECT count(*) FROM system_task.task_run WHERE task_name = 'my_task_3' AND state = 'SUCCEEDED' AND completed_at IS NOT NULL" \
+    '[["2"]]' 15
 
 killall -9 databend-query || true
 

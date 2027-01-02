@@ -36,6 +36,7 @@ use crate::FUSE_TBL_INVERTED_INDEX_DICT_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_PREFIX_V2;
 use crate::FUSE_TBL_LAST_SNAPSHOT_HINT_V2;
+use crate::FUSE_TBL_SECONDARY_INDEX_PREFIX;
 use crate::FUSE_TBL_SEGMENT_STATISTICS_PREFIX;
 use crate::FUSE_TBL_SEGMENT_ZONE_MAP_PREFIX;
 use crate::FUSE_TBL_SPATIAL_INDEX_PREFIX;
@@ -50,6 +51,8 @@ use crate::constants::FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1;
 use crate::index::filters::BlockFilter;
+use crate::secondary_index::IndexObject;
+use crate::secondary_index::IndexWrite;
 
 static SNAPSHOT_V0: SnapshotVersion = SnapshotVersion::V0(PhantomData);
 static SNAPSHOT_V1: SnapshotVersion = SnapshotVersion::V1(PhantomData);
@@ -337,6 +340,34 @@ impl TableMetaLocationGenerator {
             format!(
                 "{prefix}{VACUUM2_OBJECT_KEY_PREFIX}{}_v{version}.parquet",
                 uuid.as_simple()
+            ),
+            version,
+        )
+    }
+
+    pub fn secondary_index_prefix(&self, version: &Uuid) -> String {
+        format!(
+            "{}/{}/{}/",
+            self.prefix,
+            FUSE_TBL_SECONDARY_INDEX_PREFIX,
+            version.simple()
+        )
+    }
+
+    pub(crate) fn gen_secondary_index_location(
+        &self,
+        write: IndexWrite,
+        kind: IndexObject,
+    ) -> Location {
+        let (dir, extension) = kind.parts();
+        let root = self.secondary_index_prefix(&write.version);
+        let id = uuid_from_date_time(write.time);
+        let version =
+            databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot::VERSION;
+        (
+            format!(
+                "{root}{dir}/{VACUUM2_OBJECT_KEY_PREFIX}{}_v{version}.{extension}",
+                id.simple()
             ),
             version,
         )

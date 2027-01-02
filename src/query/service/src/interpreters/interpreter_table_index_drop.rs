@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_ast::ast;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::DropTableIndexReq;
@@ -56,12 +55,7 @@ impl Interpreter for DropTableIndexInterpreter {
             let index_name = self.plan.index_name.clone();
             let table_id = self.plan.table_id;
             let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
-            let index_type = match self.plan.index_type {
-                ast::TableIndexType::Inverted => TableIndexType::Inverted,
-                ast::TableIndexType::Ngram => TableIndexType::Ngram,
-                ast::TableIndexType::Vector => TableIndexType::Vector,
-                ast::TableIndexType::Spatial => TableIndexType::Spatial,
-            };
+            let index_type = TableIndexType::from(self.plan.index_type);
 
             if let Some(table_meta) = catalog.get_table_meta_by_id(table_id).await? {
                 check_materialized_view_license(&self.ctx, &table_meta.data.engine)?;

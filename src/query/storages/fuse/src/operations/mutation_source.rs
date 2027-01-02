@@ -386,6 +386,7 @@ impl FuseTable {
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
                 None,
+                None,
             )
         })?;
 

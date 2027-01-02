@@ -51,6 +51,7 @@ use crate::physical_plans::ReclusterRangeSource;
 use crate::physical_plans::RefreshSource;
 use crate::physical_plans::ReplaceDeduplicate;
 use crate::physical_plans::ReplaceInto;
+use crate::physical_plans::SecondaryIndexScan;
 use crate::physical_plans::TableScan;
 use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentAction;
@@ -111,7 +112,7 @@ impl PlanFragment {
                 // Otherwise distribute the fragment to all the executors.
                 for executor in Fragmenter::get_executors(ctx) {
                     let mut plan = self.plan.clone();
-                    prune_recluster_range_sink_for_executor(&mut plan, &executor);
+                    prune_worker_inputs(&mut plan, &executor);
                     let action = QueryFragmentAction::create(executor, plan);
                     fragment_actions.add_action(action);
                 }
@@ -934,9 +935,12 @@ fn scan_cache_affinity(max_threads: u64, partitions: &Partitions) -> (Partitions
     (partitions, CacheAffinity { parts_per_round })
 }
 
-/// Keep only `executor`'s own `NodeTightBlocks` inside any `ReclusterRangeSink`
-/// node of an intermediate fragment before shipping the plan over gRPC.
-fn prune_recluster_range_sink_for_executor(plan: &mut PhysicalPlan, executor: &str) {
+/// Ship only the block descriptors this executor will read.
+fn prune_worker_inputs(plan: &mut PhysicalPlan, executor: &str) {
+    if let Some(scan) = SecondaryIndexScan::from_mut_physical_plan(plan) {
+        scan.plan.retain_worker(executor);
+        return;
+    }
     if let Some(sink) = ReclusterRangeSink::from_mut_physical_plan(plan) {
         if let Some(node_idx) = sink.node_ids.iter().position(|id| id == executor) {
             for (idx, tight) in sink.tight_blocks_by_node.iter_mut().enumerate() {
@@ -948,7 +952,7 @@ fn prune_recluster_range_sink_for_executor(plan: &mut PhysicalPlan, executor: &s
         return;
     }
     for child in plan.children_mut() {
-        prune_recluster_range_sink_for_executor(child, executor);
+        prune_worker_inputs(child, executor);
     }
 }
 

@@ -26,9 +26,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use databend_common_base::runtime::RayonContext;
 use databend_common_base::runtime::ThreadTracker;
-use databend_common_base::runtime::catch_unwind;
-use databend_common_base::runtime::take_alloc_error_panic;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -129,32 +128,12 @@ impl RowFetchSemaphores {
             return items.into_iter().map(op).collect();
         }
         let pool = self.get_or_init_decode_pool()?;
-        let payload = Arc::new(ThreadTracker::new_tracking_payload());
+        let worker = RayonContext::capture();
         pool.install(|| {
             items
                 .into_par_iter()
                 .with_max_len(1)
-                .map(|item| {
-                    let guard = ThreadTracker::tracking_inner(payload.clone());
-                    if ThreadTracker::is_interrupted() {
-                        drop(guard);
-                        ThreadTracker::flush_worker_memory();
-                        return Err(ErrorCode::AbortedQuery(
-                            "Aborted query, because the processor is interrupted",
-                        ));
-                    }
-                    let res = catch_unwind(|| op(item)).flatten();
-                    let flush_res = guard.flush();
-                    ThreadTracker::replace_error_message(None);
-                    take_alloc_error_panic();
-                    drop(guard);
-                    ThreadTracker::flush_worker_memory();
-                    let out = res?;
-                    if let Err(out_of_limit) = flush_res {
-                        return Err(ErrorCode::MemoryExceedsLimit(format!("{out_of_limit:?}")));
-                    }
-                    Ok(out)
-                })
+                .map(|item| worker.run(|| op(item)))
                 .collect()
         })
     }

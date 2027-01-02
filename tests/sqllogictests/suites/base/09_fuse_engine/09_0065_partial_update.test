@@ -29,6 +29,10 @@ INSERT INTO t SELECT number, number, 's' || number::STRING, 'c' || number::STRIN
 statement ok
 INSERT INTO t_ref SELECT * FROM t
 
+# Updating a secondary index key still writes a column group.
+statement ok
+CREATE INDEX idx_a ON t(a)
+
 statement ok
 UPDATE t SET a = a + 1000, s = 'u' || id::STRING WHERE id % 7 = 0
 
@@ -176,6 +180,9 @@ query III
 SELECT count(*), sum(a), count(DISTINCT s) FROM t2
 ----
 300 87900 300
+
+statement ok
+UNSET enable_partial_update_dual_write
 
 statement ok
 DROP DATABASE db_09_0065

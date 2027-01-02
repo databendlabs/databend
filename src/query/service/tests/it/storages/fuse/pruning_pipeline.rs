@@ -111,6 +111,7 @@ async fn apply_snapshot_pruning(
         cache_key,
         partitions_total,
         plan_id,
+        vec![],
     )?;
     prune_pipeline.set_max_threads(1);
 
@@ -392,6 +393,7 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
             snapshot.summary.block_count as usize,
             ReadPartitionsPruningMode::Normal,
             None,
+            vec![],
         )
         .await?
         .0;
@@ -409,6 +411,7 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
             snapshot.summary.block_count as usize,
             ReadPartitionsPruningMode::Normal,
             None,
+            vec![],
         )
         .await?
         .0;

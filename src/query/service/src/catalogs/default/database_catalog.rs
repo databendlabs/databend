@@ -104,6 +104,9 @@ use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexHead;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::MetaId;
@@ -292,6 +295,27 @@ impl Catalog for DatabaseCatalog {
         } else {
             self.mutable_catalog.get_table_meta_by_id(table_id).await
         }
+    }
+
+    async fn get_secondary_indexes(
+        &self,
+        tenant: &Tenant,
+        ids: &[SecondaryIndexId],
+    ) -> Result<Vec<Option<SeqV<SecondaryIndexHead>>>> {
+        self.mutable_catalog
+            .get_secondary_indexes(tenant, ids)
+            .await
+    }
+
+    async fn begin_secondary_index_gc(
+        &self,
+        tenant: &Tenant,
+        id: &SecondaryIndexId,
+        before_ms: i64,
+    ) -> Result<Option<Vec<SecondaryIndexSnapshot>>> {
+        self.mutable_catalog
+            .begin_secondary_index_gc(tenant, id, before_ms)
+            .await
     }
 
     async fn mget_table_metas_by_ids(

@@ -124,6 +124,9 @@ use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexHead;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_store::MetaStoreProvider;
@@ -423,6 +426,31 @@ impl Catalog for MutableCatalog {
             .await
             .map_err(meta_service_error)?;
         Ok(res)
+    }
+
+    async fn get_secondary_indexes(
+        &self,
+        tenant: &Tenant,
+        ids: &[SecondaryIndexId],
+    ) -> Result<Vec<Option<SeqV<SecondaryIndexHead>>>> {
+        self.ctx
+            .meta
+            .get_secondary_indexes(tenant, ids)
+            .await
+            .map_err(ErrorCode::from)
+    }
+
+    async fn begin_secondary_index_gc(
+        &self,
+        tenant: &Tenant,
+        id: &SecondaryIndexId,
+        before_ms: i64,
+    ) -> Result<Option<Vec<SecondaryIndexSnapshot>>> {
+        self.ctx
+            .meta
+            .begin_secondary_index_gc(tenant, id, before_ms)
+            .await
+            .map_err(ErrorCode::from)
     }
 
     async fn mget_table_metas_by_ids(

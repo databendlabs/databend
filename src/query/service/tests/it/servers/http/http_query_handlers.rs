@@ -63,7 +63,10 @@ use databend_query::servers::http::v1::query_route;
 use databend_query::servers::http::v1::roles::ListRolesResponse;
 use databend_query::servers::http::v1::users::CreateUserRequest;
 use databend_query::servers::http::v1::users::ListUsersResponse;
+use databend_query::sessions::AcquireQueueGuard;
+use databend_query::sessions::QueriesQueueManager;
 use databend_query::sessions::QueryAffect;
+use databend_query::sessions::QueryEntry;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
 use databend_storages_common_session::TxnState;
@@ -632,33 +635,38 @@ async fn test_client_query_id() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
-    use databend_query::sessions::QueriesQueueManager;
-    use databend_query::sessions::QueryEntry;
-
+async fn setup_http_query_queue() -> Result<(TestFixture, EndpointType)> {
     let mut config = ConfigBuilder::create().config();
     config.query.common.max_running_queries = 1;
     config.query.common.global_statement_queue = false;
     let fixture = TestFixture::setup_with_config(&config).await?;
     let ep = create_endpoint()?;
-    let queue = QueriesQueueManager::instance();
+    // Queries over system tables alone bypass the queue.
     let (_, created) = post_sql_to_endpoint(
         &ep,
-        "CREATE TABLE kill_http_queue ENGINE = MEMORY AS SELECT 1 AS n",
+        "CREATE TABLE http_queue ENGINE = MEMORY AS SELECT 1 AS n",
         5,
     )
     .await?;
     assert!(created.error.is_none(), "{created:?}");
+    Ok((fixture, ep))
+}
+
+async fn hold_query_slot(fixture: &TestFixture) -> Result<AcquireQueueGuard> {
+    let ctx = fixture.new_query_ctx().await?;
+    QueriesQueueManager::instance()
+        .acquire(QueryEntry::create_entry(&ctx, true)?)
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
+    let (fixture, ep) = setup_http_query_queue().await?;
+    let queue = QueriesQueueManager::instance();
 
     for (queued, prefixed) in [(false, false), (true, false), (false, true), (true, true)] {
-        let holder_ctx = fixture.new_query_ctx().await?;
         let _holder = if queued {
-            Some(
-                queue
-                    .acquire(QueryEntry::create_entry(&holder_ctx, true)?)
-                    .await?,
-            )
+            Some(hold_query_slot(&fixture).await?)
         } else {
             None
         };
@@ -672,8 +680,7 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
         let (_, started) = post_json_to_endpoint(
             &ep,
             &serde_json::json!({
-                // numbers() alone is a light system-table query and bypasses the queue.
-                "sql": "SELECT sleep(0.5), number FROM numbers(15000000000) CROSS JOIN kill_http_queue",
+                "sql": "SELECT sleep(0.5), number FROM numbers(15000000000) CROSS JOIN http_queue",
                 "session": {"settings": {"http_handler_result_timeout_secs": "5"}},
                 "pagination": {"wait_time_secs": 0, "max_rows_in_buffer": 2, "max_rows_per_page": 2},
             }),
@@ -854,13 +861,13 @@ async fn test_active_sessions() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_wait_time_secs() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-
-    let ep = create_endpoint()?;
-    let sql = "select sleep(0.001)";
-    let json = serde_json::json!({"sql": sql.to_string(), "pagination": {"wait_time_secs": 0}});
-
-    let (status, result) = post_json_to_endpoint(&ep, &json, HeaderMap::default()).await?;
+    let (fixture, ep) = setup_http_query_queue().await?;
+    // Hold the only slot so a zero-wait response must arrive before execution starts.
+    let slot = hold_query_slot(&fixture).await?;
+    let sql = "SELECT n FROM http_queue";
+    let (status, result) =
+        tokio::time::timeout(Duration::from_secs(5), post_sql_to_endpoint(&ep, sql, 0)).await??;
+    drop(slot);
     assert_eq!(result.state, ExecuteStateKind::Starting, "{:?}", result);
     assert_eq!(status, StatusCode::OK, "{:?}", result);
     let query_id = &result.id;

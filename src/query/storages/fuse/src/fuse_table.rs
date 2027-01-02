@@ -657,7 +657,7 @@ impl FuseTable {
         Ok((len, !skipped_unexpired))
     }
 
-    async fn remove_index_files_under_prefixes<P, F>(
+    pub(crate) async fn remove_index_files_under_prefixes<P, F>(
         ctx: Arc<dyn TableContext>,
         op: &Operator,
         prefixes: &[String],

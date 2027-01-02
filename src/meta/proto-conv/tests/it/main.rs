@@ -187,3 +187,5 @@ mod v192_script_external_access;
 mod v193_csv_quote_non_numeric;
 mod v194_type_timestamp_ntz;
 mod v195_data_mask_strict;
+mod v196_table_index_secondary;
+mod v197_secondary_index_head;

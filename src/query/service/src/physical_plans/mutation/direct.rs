@@ -32,6 +32,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
@@ -305,7 +306,7 @@ impl PartialUpdate {
     /// `enable_partial_update`, the table uses what a partial UPDATE does not maintain, or the
     /// UPDATE writes every column or a cluster key column.
     ///
-    /// A partial UPDATE does not maintain table indexes (Bloom filters excepted), computed
+    /// A partial UPDATE does not maintain block indexes (Bloom filters excepted), computed
     /// columns, virtual columns, PARTITION BY statistics or column-oriented segments.
     pub(super) fn try_create(
         ctx: Arc<dyn TableContext>,
@@ -319,7 +320,12 @@ impl PartialUpdate {
         if !fuse_table.enable_partial_update() || update_list.is_empty() {
             return Ok(None);
         }
-        if !fuse_table.get_table_info().meta.indexes.is_empty()
+        if fuse_table
+            .get_table_info()
+            .meta
+            .indexes
+            .values()
+            .any(|index| index.index_type != TableIndexType::Secondary)
             || fuse_table
                 .schema()
                 .fields()

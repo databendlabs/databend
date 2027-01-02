@@ -41,6 +41,7 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::DataType;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
 use databend_common_storage::MutationStatus;
@@ -268,7 +269,12 @@ impl InPlacePatchShared {
             && block_builder.virtual_column_builder.is_none()
             && block_builder.top_n.is_none()
             && block_builder.block_index_specs.len() <= 1
-            && table.table_info.meta.indexes.is_empty();
+            && table
+                .table_info
+                .meta
+                .indexes
+                .values()
+                .all(|index| index.index_type == TableIndexType::Secondary);
         let stored_types = stored_schema
             .fields()
             .iter()

@@ -31,6 +31,8 @@ use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_meta_app::schema::UpdateTableMetaReq;
 use databend_common_meta_app::schema::UpdateTempTableReq;
 use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexUpdate;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::meta::BlockHLL;
@@ -92,11 +94,19 @@ pub struct TxnTableHook {
     pub enable_auto_analyze: bool,
 }
 
+/// Keep temporary build protection alive until the transaction is cleared.
+pub trait IndexBuildGuard: std::fmt::Debug + Send + Sync {
+    fn attempt(&self) -> &str;
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TxnBuffer {
     tenant: Option<Tenant>,
     table_desc_to_id: HashMap<String, u64>,
     mutated_tables: HashMap<u64, TableInfo>,
+    secondary_indexes: BTreeMap<SecondaryIndexId, SecondaryIndexUpdate>,
+    index_maintenance: BTreeMap<SecondaryIndexId, TableInfo>,
+    index_builds: Vec<Arc<dyn IndexBuildGuard>>,
     base_snapshot_location: HashMap<u64, Option<String>>,
     lvt_check: HashMap<u64, TableLvtCheck>,
     copied_files: HashMap<u64, Vec<UpsertTableCopiedFileReq>>,
@@ -163,6 +173,16 @@ impl TxnBuffer {
         mut req: UpdateMultiTableMetaReq,
     ) -> Result<()> {
         self.bind_tenant(tenant)?;
+
+        for mut update in req.secondary_indexes {
+            if let Some(first) = self.secondary_indexes.get(&update.id) {
+                update.builds.extend_from_slice(&first.builds);
+                update.previous = first.previous.clone();
+                update.seq = first.seq;
+                update.first_write_ms = first.first_write_ms.min(update.first_write_ms);
+            }
+            self.secondary_indexes.insert(update.id.clone(), update);
+        }
 
         for (req, table_info) in req.update_table_metas {
             let table_id = req.table_id;
@@ -481,6 +501,29 @@ impl TxnManager {
             })
     }
 
+    pub fn hold_index_build(&mut self, guard: Arc<dyn IndexBuildGuard>) {
+        self.txn_buffer.index_builds.push(guard);
+    }
+
+    pub fn defer_index_maintenance(&mut self, table: TableInfo, version: String) {
+        let id = SecondaryIndexId {
+            table_id: table.ident.table_id,
+            version,
+        };
+        self.txn_buffer.index_maintenance.insert(id, table);
+    }
+
+    pub fn take_index_maintenance(&mut self) -> Vec<(TableInfo, String)> {
+        std::mem::take(&mut self.txn_buffer.index_maintenance)
+            .into_iter()
+            .map(|(id, table)| (table, id.version))
+            .collect()
+    }
+
+    pub fn secondary_index_update(&self, id: &SecondaryIndexId) -> Option<&SecondaryIndexUpdate> {
+        self.txn_buffer.secondary_indexes.get(id)
+    }
+
     pub fn req(&self) -> UpdateMultiTableMetaReq {
         let mut copied_files = Vec::new();
         for (tbl_id, v) in &self.txn_buffer.copied_files {
@@ -489,6 +532,12 @@ impl TxnManager {
             }
         }
         UpdateMultiTableMetaReq {
+            secondary_indexes: self
+                .txn_buffer
+                .secondary_indexes
+                .values()
+                .cloned()
+                .collect(),
             update_table_metas: self
                 .txn_buffer
                 .mutated_tables

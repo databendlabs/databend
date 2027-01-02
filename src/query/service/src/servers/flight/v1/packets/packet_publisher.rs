@@ -28,6 +28,7 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
 use databend_meta_client::types::NodeInfo;
 use log::debug;
@@ -42,9 +43,13 @@ use crate::clusters::FlightParams;
 use crate::servers::flight::v1::actions::INIT_QUERY_ENV;
 use crate::sessions::QueryContext;
 use crate::sessions::SessionManager;
+use crate::sessions::TableContextAuthorization;
 use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextQueryIdentity;
+use crate::sessions::TableContextQueryInfo;
+use crate::sessions::TableContextSettings;
+use crate::sessions::TableContextTableAccess;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Edge {
@@ -158,17 +163,24 @@ impl DataflowDiagramBuilder {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QueryEnv {
+    pub session: QuerySession,
+    pub dataflow_diagram: Arc<DataflowDiagram>,
+    pub request_server_id: String,
+    pub create_rpc_clint_with_current_rt: bool,
+    #[serde(default)]
+    pub perf_config: PerfConfig,
+}
+
+/// The coordinator's execution context, shared by fragments and standalone Flight tasks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuerySession {
+    pub tenant: String,
     pub query_id: String,
     pub query_created_time: SystemTime,
     pub cluster: Arc<Cluster>,
     pub settings: Arc<Settings>,
     pub query_kind: QueryKind,
-    pub dataflow_diagram: Arc<DataflowDiagram>,
-    pub request_server_id: String,
     pub workload_group: Option<String>,
-    pub create_rpc_clint_with_current_rt: bool,
-    #[serde(default)]
-    pub perf_config: PerfConfig,
     pub user: UserInfo,
     /// Coordinator role for access history attribution, not a worker authorization grant.
     #[serde(default)]
@@ -196,15 +208,34 @@ impl QueryEnv {
 
         Ok(())
     }
+}
 
-    pub async fn create_query_ctx(&self) -> Result<Arc<QueryContext>> {
+impl QuerySession {
+    pub fn capture(ctx: &QueryContext, query_id: String) -> Result<Self> {
+        Ok(Self {
+            tenant: ctx.get_tenant().tenant_name().to_owned(),
+            query_id,
+            query_created_time: ctx.get_query_created_time(),
+            cluster: ctx.get_cluster(),
+            settings: ctx.get_settings(),
+            query_kind: ctx.get_query_kind(),
+            workload_group: ctx.get_current_session().get_current_workload_group(),
+            user: ctx.get_current_user()?,
+            audit_role_name: ctx.audit_role_name(),
+            cache_policy: ctx.cache_policy(),
+        })
+    }
+
+    pub fn create_query_ctx(&self) -> Result<Arc<QueryContext>> {
         let session_manager = SessionManager::instance();
 
-        let session = session_manager.register_session(session_manager.create_with_settings(
+        let mut session = session_manager.create_with_settings(
             SessionType::FlightRPC,
             self.settings.clone(),
             Some(self.user.clone()),
-        )?)?;
+        )?;
+        session.set_current_tenant(Tenant::new_or_err(&self.tenant, "Flight query session")?)?;
+        let session = session_manager.register_session(session)?;
 
         if let Some(workload_group) = &self.workload_group {
             session.set_current_workload_group(workload_group.clone());

@@ -67,6 +67,7 @@ struct ActiveIndexSet {
     inverted_versions: HashSet<String>,
     inverted_legacy_prefixes: HashSet<(String, String)>,
     vector_versions: HashSet<String>,
+    secondary_versions: HashSet<String>,
     spatial_versions: HashSet<String>,
     owner_has_spatial: bool,
     descendant_has_spatial: bool,
@@ -82,6 +83,9 @@ impl ActiveIndexSet {
                 self.inverted_versions.insert(index.version.clone());
                 self.inverted_legacy_prefixes
                     .insert((index.name.clone(), short_version));
+            }
+            TableIndexType::Secondary => {
+                self.secondary_versions.insert(index.version.clone());
             }
             TableIndexType::Vector => {
                 self.vector_versions.insert(index.version.clone());
@@ -112,6 +116,7 @@ impl ActiveIndexSet {
                         .inverted_legacy_prefixes
                         .contains(&(index_name.to_owned(), short_version))
             }
+            MarkedDeletedIndexType::SECONDARY => !self.secondary_versions.contains(index_version),
             MarkedDeletedIndexType::VECTOR => !self.vector_versions.contains(index_version),
             // A dropped spatial index tombstone is eligible once no active table/clone references
             // that version. Physical `_i_s/` deletion is gated separately on `owner_has_spatial`
@@ -154,6 +159,24 @@ impl IndexRemover {
                 .await
             }
         }
+    }
+
+    async fn remove_secondary(&self, ctx: Arc<dyn TableContext>, version: &str) -> Result<u64> {
+        let version = crate::secondary_index::index_version(version)?;
+        let (op, prefix) = match self {
+            Self::Table(table) => {
+                let fuse = FuseTable::try_from_table(table.as_ref())?;
+                (
+                    fuse.get_operator(),
+                    fuse.meta_location_generator()
+                        .secondary_index_prefix(&version),
+                )
+            }
+            Self::RawFuse(op, generator) => {
+                (op.clone(), generator.secondary_index_prefix(&version))
+            }
+        };
+        FuseTable::remove_index_files_under_prefixes(ctx, &op, &[prefix], |_| true, |_| {}).await
     }
 
     async fn remove_vector(
@@ -330,6 +353,13 @@ async fn vacuum_dropped_table_indexes_for_table(
     let mut indexes_to_be_vacuumed = candidate_indexes
         .into_iter()
         .filter(|(_, _, index_meta)| {
+            if index_meta.index_type == MarkedDeletedIndexType::SECONDARY
+                && index_meta.dropped_on
+                    >= scan_time
+                        - databend_common_meta_app::schema::secondary_index::HISTORY_RETENTION
+            {
+                return false;
+            }
             if retention_duration.is_zero() {
                 index_meta.dropped_on <= retention_time
             } else {
@@ -444,6 +474,12 @@ async fn vacuum_dropped_table_indexes_for_table(
             MarkedDeletedIndexType::INVERTED => (
                 remover
                     .remove_inverted(ctx.clone(), index_name.clone(), index_version.clone())
+                    .await?,
+                true,
+            ),
+            MarkedDeletedIndexType::SECONDARY => (
+                remover
+                    .remove_secondary(ctx.clone(), &index_version)
                     .await?,
                 true,
             ),

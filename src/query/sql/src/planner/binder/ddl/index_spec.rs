@@ -97,6 +97,15 @@ pub(super) fn validate_index_definition(
             },
             BTreeMap::new(),
         ),
+        AstTableIndexType::Secondary => (
+            IndexTypeSpec {
+                meta_type: TableIndexType::Secondary,
+                label: "Secondary",
+                supported_desc: "supports only cluster-key scalar",
+                is_supported: TableIndex::is_supported_secondary_key_type,
+            },
+            BTreeMap::new(),
+        ),
     };
     let column_ids = validate_columns(schema, columns, &spec)?;
     Ok((spec.meta_type, column_ids, validated_opts))
@@ -376,6 +385,7 @@ pub fn validate_table_indexes_by_schema(
             TableIndexType::Ngram => AstTableIndexType::Ngram,
             TableIndexType::Vector => AstTableIndexType::Vector,
             TableIndexType::Spatial => AstTableIndexType::Spatial,
+            TableIndexType::Secondary => AstTableIndexType::Secondary,
             TableIndexType::Bloom => {
                 return Err(ErrorCode::UnsupportedIndex(format!(
                     "Index '{}' is incompatible with the target schema: BLOOM index is not supported by this release",

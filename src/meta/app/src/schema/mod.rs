@@ -44,6 +44,7 @@ pub mod marked_deleted_table_index_id;
 pub mod marked_deleted_table_index_ident;
 mod materialized_view;
 mod ownership;
+pub mod secondary_index;
 mod segment_claim;
 pub mod segment_claim_ident;
 mod sequence;

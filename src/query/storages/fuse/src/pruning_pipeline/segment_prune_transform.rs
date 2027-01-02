@@ -31,11 +31,13 @@ use super::PrunedSegmentMeta;
 use crate::pruning::PruningContext;
 use crate::pruning::SegmentPruner;
 use crate::pruning_pipeline::LazySegmentMeta;
+use crate::secondary_index::RuntimeSecondaryIndexes;
 
 pub struct SegmentPruneTransform<T: PrunedSegmentMeta> {
     pub segment_pruner: Arc<SegmentPruner>,
     pub pruning_ctx: Arc<PruningContext>,
     runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+    runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
     pub _marker: std::marker::PhantomData<T>,
 }
 
@@ -46,6 +48,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
         segment_pruner: Arc<SegmentPruner>,
         pruning_context: Arc<PruningContext>,
         runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+        runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
@@ -54,6 +57,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
                 segment_pruner,
                 pruning_ctx: pruning_context,
                 runtime_filter_prune_context,
+                runtime_indexes,
                 _marker: std::marker::PhantomData,
             },
         )))
@@ -79,6 +83,17 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
                 };
                 if let Some(pruner) = &runtime_stats_pruner
                     && pruner.is_always_false()
+                {
+                    return Ok(None);
+                }
+                if let Some(pruner) = self
+                    .runtime_filter_prune_context
+                    .as_ref()
+                    .filter(|ctx| ctx.filters_ready())
+                    .and_then(|_| self.runtime_indexes.as_ref()?.pruner())
+                    && !pruner
+                        .keep_segment(&self.pruning_ctx, &location.location.0)
+                        .await?
                 {
                     return Ok(None);
                 }

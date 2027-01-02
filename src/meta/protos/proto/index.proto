@@ -59,6 +59,7 @@ message MarkedDeletedIndexMeta {
   enum MarkedDeletedIndexType {
     AGGREGATING = 0;
     INVERTED = 1;
+    SECONDARY = 7;
   }
 
   uint64 ver = 100;

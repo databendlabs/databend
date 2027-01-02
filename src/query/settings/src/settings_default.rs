@@ -387,6 +387,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
+                ("inlist_bloom_prune_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(256),
+                    desc: "Sets the maximum number of values in a constant array for block Bloom pruning of contains(array, column). Set to 0 to disable it.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
                 ("inlist_runtime_filter_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1024),
                     desc: "Sets the maximum number of values in an IN list for runtime filter generation.",
@@ -981,6 +988,13 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("secondary_index_lsm_compact_budget_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1 << 30),
+                    desc: "Maximum SST input bytes per secondary index maintenance round. Set to zero to disable maintenance.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: None,
                 }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),

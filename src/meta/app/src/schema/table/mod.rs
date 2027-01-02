@@ -30,6 +30,7 @@ use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::VirtualDataSchema;
 use databend_meta_client::kvapi;
@@ -295,6 +296,8 @@ pub enum TableIndexType {
     /// This release only decodes the variant so table metadata that carries it
     /// remains readable; creating or refreshing such an index is rejected.
     Bloom = 4,
+    /// Table-wide posting index with its own publication sequence.
+    Secondary = 5,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
@@ -311,6 +314,22 @@ pub struct TableIndex {
     pub version: String,
     // index options specify the index configs, like tokenizer.
     pub options: BTreeMap<String, String>,
+}
+
+impl TableIndex {
+    /// Whether `data_type` is a supported key type for a `SECONDARY` index
+    /// (scalar cluster-key types, excluding vectors and complex types).
+    pub fn is_supported_secondary_key_type(data_type: &TableDataType) -> bool {
+        matches!(
+            data_type.remove_nullable(),
+            TableDataType::Number(_)
+                | TableDataType::String
+                | TableDataType::Timestamp
+                | TableDataType::Date
+                | TableDataType::Boolean
+                | TableDataType::Decimal(_)
+        )
+    }
 }
 
 impl TableInfo {
@@ -498,6 +517,22 @@ impl Display for TableIndexType {
             TableIndexType::Bloom => {
                 write!(f, "BLOOM")
             }
+            TableIndexType::Secondary => {
+                write!(f, "SECONDARY")
+            }
+        }
+    }
+}
+
+impl From<databend_common_ast::ast::TableIndexType> for TableIndexType {
+    fn from(index_type: databend_common_ast::ast::TableIndexType) -> Self {
+        use databend_common_ast::ast::TableIndexType as Ast;
+        match index_type {
+            Ast::Inverted => TableIndexType::Inverted,
+            Ast::Ngram => TableIndexType::Ngram,
+            Ast::Vector => TableIndexType::Vector,
+            Ast::Spatial => TableIndexType::Spatial,
+            Ast::Secondary => TableIndexType::Secondary,
         }
     }
 }
@@ -885,6 +920,7 @@ pub struct UpdateTempTableReq {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct UpdateMultiTableMetaReq {
+    pub secondary_indexes: Vec<super::secondary_index::SecondaryIndexUpdate>,
     pub update_table_metas: Vec<(UpdateTableMetaReq, TableInfo)>,
     pub copied_files: Vec<(u64, UpsertTableCopiedFileReq)>,
     pub update_stream_metas: Vec<UpdateStreamMetaReq>,
@@ -893,7 +929,8 @@ pub struct UpdateMultiTableMetaReq {
 
 impl UpdateMultiTableMetaReq {
     pub fn is_empty(&self) -> bool {
-        self.update_table_metas.is_empty()
+        self.secondary_indexes.is_empty()
+            && self.update_table_metas.is_empty()
             && self.copied_files.is_empty()
             && self.update_stream_metas.is_empty()
             && self.update_temp_tables.is_empty()
@@ -901,7 +938,8 @@ impl UpdateMultiTableMetaReq {
 
     /// Temporary table updates are not persistent work.
     pub fn has_persistent_updates(&self) -> bool {
-        !self.update_table_metas.is_empty()
+        !self.secondary_indexes.is_empty()
+            || !self.update_table_metas.is_empty()
             || !self.update_stream_metas.is_empty()
             || self
                 .copied_files

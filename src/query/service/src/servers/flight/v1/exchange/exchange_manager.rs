@@ -303,7 +303,7 @@ impl DataExchangeManager {
         let with_cur_rt = env.create_rpc_clint_with_current_rt;
         let settings = match ctx {
             Some(ref ctx) => ctx.get_settings(),
-            None => env.settings.clone(),
+            None => env.session.settings.clone(),
         };
         let keep_alive = settings.get_flight_keep_alive_params()?;
         let recv_queue_bytes = settings.get_exchange_recv_queue_bytes()?;
@@ -329,7 +329,7 @@ impl DataExchangeManager {
                     let target = env.dataflow_diagram[edge.target()].clone();
                     let edge = edge.weight().clone();
 
-                    let query_id = env.query_id.clone();
+                    let query_id = env.session.query_id.clone();
                     let address = source.flight_address.clone();
                     let source_id = source.id.clone();
 
@@ -391,7 +391,7 @@ impl DataExchangeManager {
                     {
                         let target_id = target.id.clone();
                         let local_node_id = config.query.node_id.clone();
-                        let query_id = env.query_id.clone();
+                        let query_id = env.session.query_id.clone();
                         let address = target.flight_address.clone();
                         let keep_alive_params = keep_alive;
                         let num_threads = channels.len();
@@ -481,7 +481,7 @@ impl DataExchangeManager {
                 let mut query_info = Self::create_info(ctx)?;
 
                 if let Some(query_info) = query_info.as_mut() {
-                    let query_id = env.query_id.clone();
+                    let query_id = env.session.query_id.clone();
                     // The coordinator sends INIT_QUERY_FRAGMENTS to nodes one by one and each
                     // node may run heavy work (e.g. lazy block pruning of a large DELETE) before
                     // START_PREPARED_QUERY is sent, so this timeout must be tunable per query.
@@ -498,7 +498,7 @@ impl DataExchangeManager {
                 let queries_coordinator_guard = self.queries_coordinator.lock();
                 let queries_coordinator = unsafe { &mut *queries_coordinator_guard.deref().get() };
 
-                match queries_coordinator.entry(env.query_id.clone()) {
+                match queries_coordinator.entry(env.session.query_id.clone()) {
                     Entry::Occupied(mut v) => {
                         let query_coordinator = v.get_mut();
                         query_coordinator.info = query_info;

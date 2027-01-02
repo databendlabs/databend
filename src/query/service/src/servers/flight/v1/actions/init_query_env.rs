@@ -19,6 +19,7 @@ use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::MemStat;
 use databend_common_base::runtime::ParentMemStat;
 use databend_common_base::runtime::ThreadTracker;
+use databend_common_base::runtime::TrackingPayload;
 use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
@@ -26,10 +27,11 @@ use databend_common_management::WorkloadGroupResourceManager;
 
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::flight::v1::packets::QueryEnv;
+use crate::servers::flight::v1::packets::QuerySession;
 
 pub static INIT_QUERY_ENV: &str = "/actions/init_query_env";
 
-pub async fn init_query_env(env: QueryEnv) -> Result<()> {
+pub(super) async fn tracking_payload(env: &QuerySession) -> Result<TrackingPayload> {
     let mut tracking_workload_group = None;
     let mut parent_mem_stat = ParentMemStat::StaticRef(&GLOBAL_MEM_STAT);
 
@@ -49,21 +51,27 @@ pub async fn init_query_env(env: QueryEnv) -> Result<()> {
         databend_common_base::runtime::IoStats::default(),
     ));
     tracking_payload.warehouse_id = env.cluster.get_warehouse_id().ok();
-    tracking_payload.mem_stat = Some(query_mem_stat.clone());
+    tracking_payload.mem_stat = Some(query_mem_stat);
     tracking_payload.workload_group_resource = tracking_workload_group;
 
-    tracking_payload
+    Ok(tracking_payload)
+}
+
+pub async fn init_query_env(env: QueryEnv) -> Result<()> {
+    tracking_payload(&env.session)
+        .await?
         .tracking(async move {
             let ctx = match env.request_server_id == GlobalConfig::instance().query.node_id {
                 true => None,
-                false => Some(env.create_query_ctx().await?),
+                false => Some(env.session.create_query_ctx()?),
             };
 
             if let Err(e) = DataExchangeManager::instance()
                 .init_query_env(&env, ctx)
                 .await
             {
-                DataExchangeManager::instance().on_finished_query(&env.query_id, Some(e.clone()));
+                DataExchangeManager::instance()
+                    .on_finished_query(&env.session.query_id, Some(e.clone()));
                 return Err(e);
             }
 

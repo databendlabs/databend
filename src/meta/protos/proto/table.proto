@@ -19,6 +19,7 @@ package databend_proto;
 import "config.proto";
 import "user.proto";
 import "metadata.proto";
+import "datatype.proto";
 import "virtual_schema.proto";
 
 message DbIdTableName {
@@ -178,6 +179,23 @@ message RowAccessPolicyColumnMap {
   repeated uint32 columns_ids = 2;
 }
 
+// One atomic publication of a table-wide secondary index.
+message SecondaryIndexHead {
+  uint64 ver = 100;
+  uint64 min_reader_ver = 101;
+  DataType key_type = 1;
+  int64 gc_before_ms = 2;
+  optional SecondaryIndexSnapshot snapshot = 3;
+}
+
+message SecondaryIndexSnapshot {
+  uint64 format_version = 1;
+  string manifest = 2;
+  string segments = 3;
+  string blocks = 4;
+  uint64 blocks_footer_offset = 5;
+}
+
 message TableIndex {
   uint64 ver = 100;
   uint64 min_reader_ver = 101;
@@ -186,6 +204,9 @@ message TableIndex {
     INVERTED = 0;
     NGRAM = 1;
     VECTOR = 2;
+    SPATIAL = 3;
+    BLOOM = 4;
+    SECONDARY = 5;
   }
 
   string name = 1;

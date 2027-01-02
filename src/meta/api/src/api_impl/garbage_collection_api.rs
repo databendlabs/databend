@@ -50,6 +50,7 @@ use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdTagName;
 use databend_common_meta_app::schema::TableIdToName;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TagIdObjectRef;
 use databend_common_meta_app::schema::TagIdObjectRefIdent;
 use databend_common_meta_app::schema::TaggableObject;
@@ -63,6 +64,8 @@ use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedI
 use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
 use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
 use databend_common_meta_app::schema::parse_clone_group_id;
+use databend_common_meta_app::schema::secondary_index::HeadIdent;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
 use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
 use databend_common_meta_app::tenant::Tenant;
@@ -910,6 +913,16 @@ async fn remove_data_for_dropped_table(
         table_id.table_id,
     )));
 
+    // The table sequence protects its index definitions. Retired heads expire by TTL.
+    for index in seq_meta.data.indexes.values() {
+        if index.index_type == TableIndexType::Secondary {
+            txn.if_then
+                .push(txn_del(&HeadIdent::new_generic(tenant, SecondaryIndexId {
+                    table_id: table_id.table_id,
+                    version: index.version.clone(),
+                })));
+        }
+    }
     txn_delete_exact(txn, table_id, seq_meta.seq);
 
     // Get id -> name mapping

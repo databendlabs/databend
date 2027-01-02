@@ -62,6 +62,11 @@ pub(super) fn create_refresh_handler(
         TableIndexType::Vector => Ok(erase_handler(VectorRefreshHandler::new(table))),
         TableIndexType::Ngram => Ok(erase_handler(NgramRefreshHandler)),
         TableIndexType::Spatial => Ok(erase_handler(SpatialRefreshHandler)),
+        TableIndexType::Secondary => Err(ErrorCode::RefreshIndexError(format!(
+            "Use REFRESH INDEX {} ON {} to refresh a SECONDARY index",
+            index.name,
+            table.name()
+        ))),
         TableIndexType::Bloom => Err(ErrorCode::RefreshIndexError(format!(
             "BLOOM index {} is not supported by this release and cannot be refreshed",
             index.name
@@ -70,20 +75,17 @@ pub(super) fn create_refresh_handler(
 }
 
 pub(crate) fn is_refreshable_index(index: &TableIndex) -> bool {
-    index.index_type != TableIndexType::Bloom
+    !matches!(
+        index.index_type,
+        TableIndexType::Secondary | TableIndexType::Bloom
+    )
 }
 
 pub(crate) fn matches_ast_index_type(index: &TableIndex, expected: ast::TableIndexType) -> bool {
-    if !is_refreshable_index(index) {
+    if index.index_type == TableIndexType::Bloom {
         return true;
     }
-    let expected = match expected {
-        ast::TableIndexType::Inverted => TableIndexType::Inverted,
-        ast::TableIndexType::Ngram => TableIndexType::Ngram,
-        ast::TableIndexType::Vector => TableIndexType::Vector,
-        ast::TableIndexType::Spatial => TableIndexType::Spatial,
-    };
-    index.index_type == expected
+    index.index_type == TableIndexType::from(expected)
 }
 
 pub(crate) fn has_size_dependent_index(table: &FuseTable) -> bool {

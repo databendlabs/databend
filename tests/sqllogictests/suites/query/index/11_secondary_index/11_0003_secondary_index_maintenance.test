@@ -1,0 +1,177 @@
+statement ok
+DROP DATABASE IF EXISTS test_secondary_index_maintenance
+
+statement ok
+CREATE DATABASE test_secondary_index_maintenance
+
+statement ok
+USE test_secondary_index_maintenance
+
+statement ok
+CREATE TABLE t (a INT, b INT)
+
+statement ok
+CREATE INDEX idx_b ON t (b)
+
+# Each refresh adds a posting run.
+statement ok
+INSERT INTO t VALUES (1, 1), (1, 101), (1, NULL)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+statement ok
+INSERT INTO t VALUES (2, 1), (2, 102), (2, NULL)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+statement ok
+INSERT INTO t VALUES (3, 1), (3, 103)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+# A directory-only refresh removes the deleted block from the live set.
+statement ok
+DELETE FROM t WHERE a = 2
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+query I
+SELECT a FROM t WHERE b = 1 ORDER BY a
+----
+1
+3
+
+query I
+SELECT a FROM t WHERE b = 102
+----
+
+query I
+SELECT a FROM t WHERE b IS NULL
+----
+1
+
+# Inside a transaction, maintenance waits for COMMIT, and ROLLBACK discards it.
+statement ok
+INSERT INTO t VALUES (4, 1)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+statement ok
+DELETE FROM t
+
+statement ok
+BEGIN
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+statement ok
+COMMIT
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+statement ok
+INSERT INTO t VALUES (5, 1)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+query I
+SELECT a FROM t WHERE b = 1
+----
+5
+
+# Replace every block without an intervening empty refresh. A full build
+# must combine postings across spill batches before a subsequent append.
+statement ok
+DELETE FROM t
+
+statement ok
+INSERT INTO t VALUES (6, 1), (7, NULL), (8, 2)
+
+statement ok
+INSERT INTO t VALUES (9, 1), (10, NULL), (11, 2)
+
+statement ok
+SET secondary_index_lsm_compact_budget_bytes = 0
+
+statement ok
+SET force_sort_data_spill = 1
+
+statement ok
+SET max_block_size = 2
+
+query I
+REFRESH INDEX idx_b ON t
+----
+2
+
+statement ok
+UNSET max_block_size
+
+statement ok
+UNSET force_sort_data_spill
+
+statement ok
+INSERT INTO t VALUES (12, 1)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+query I
+SELECT a FROM t WHERE b = 1 OR b IS NULL ORDER BY a
+----
+6
+7
+9
+10
+12
+
+statement ok
+UNSET secondary_index_lsm_compact_budget_bytes
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_secondary_index_maintenance

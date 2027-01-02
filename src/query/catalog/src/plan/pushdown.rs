@@ -238,6 +238,9 @@ pub struct PushDownInfo {
     /// with `''`). The scan outputs them as strings of NUL bytes of those lengths.
     #[serde(default)]
     pub length_only_columns: Vec<String>,
+    /// Physical probe columns that may receive a join runtime IN list.
+    #[serde(default)]
+    pub runtime_filter_probe_columns: Vec<ColumnId>,
 }
 
 impl PushDownInfo {

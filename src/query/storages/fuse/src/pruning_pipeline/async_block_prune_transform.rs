@@ -30,10 +30,12 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use crate::pruning::BlockPruner;
 use crate::pruning_pipeline::block_metas_meta::BlockMetasMeta;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
+use crate::secondary_index::RuntimeSecondaryIndexes;
 
 pub struct AsyncBlockPruneTransform {
     pub block_pruner: Arc<BlockPruner>,
     runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+    runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
 }
 
 impl AsyncBlockPruneTransform {
@@ -42,6 +44,7 @@ impl AsyncBlockPruneTransform {
         output: Arc<OutputPort>,
         block_pruner: Arc<BlockPruner>,
         runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+        runtime_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
@@ -49,6 +52,7 @@ impl AsyncBlockPruneTransform {
             AsyncBlockPruneTransform {
                 block_pruner,
                 runtime_filter_prune_context,
+                runtime_indexes,
             },
         )))
     }
@@ -76,6 +80,10 @@ impl AsyncAccumulatingTransform for AsyncBlockPruneTransform {
                         block_meta_indexes,
                         meta.projected_virtual_schema,
                         runtime_stats_pruner,
+                        self.runtime_filter_prune_context
+                            .as_ref()
+                            .filter(|ctx| ctx.filters_ready())
+                            .and_then(|_| self.runtime_indexes.as_ref()?.pruner()),
                     )
                     .await?;
 

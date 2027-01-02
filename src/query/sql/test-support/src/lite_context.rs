@@ -1680,20 +1680,8 @@ impl LiteTableContext {
                 let Plan::CreateTableIndex(p) = plan else {
                     unreachable!("create index statement must bind to CreateTableIndexPlan");
                 };
-                let index_type = match p.index_type {
-                    databend_common_ast::ast::TableIndexType::Inverted => {
-                        databend_common_meta_app::schema::TableIndexType::Inverted
-                    }
-                    databend_common_ast::ast::TableIndexType::Ngram => {
-                        databend_common_meta_app::schema::TableIndexType::Ngram
-                    }
-                    databend_common_ast::ast::TableIndexType::Vector => {
-                        databend_common_meta_app::schema::TableIndexType::Vector
-                    }
-                    databend_common_ast::ast::TableIndexType::Spatial => {
-                        databend_common_meta_app::schema::TableIndexType::Spatial
-                    }
-                };
+                let index_type =
+                    databend_common_meta_app::schema::TableIndexType::from(p.index_type);
                 self.default_catalog.add_table_index(CreateTableIndexReq {
                     create_option: p.create_option,
                     index_type,

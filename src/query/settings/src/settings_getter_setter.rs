@@ -376,6 +376,10 @@ impl Settings {
         self.try_get_u64("max_inlist_to_or")
     }
 
+    pub fn get_inlist_bloom_prune_threshold(&self) -> Result<u64> {
+        self.try_get_u64("inlist_bloom_prune_threshold")
+    }
+
     pub fn get_inlist_runtime_filter_threshold(&self) -> Result<u64> {
         self.try_get_u64("inlist_runtime_filter_threshold")
     }
@@ -798,6 +802,10 @@ impl Settings {
 
     pub fn get_enable_maintenance_ttl(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_maintenance_ttl")? != 0)
+    }
+
+    pub fn get_secondary_index_lsm_compact_budget_bytes(&self) -> Result<u64> {
+        self.try_get_u64("secondary_index_lsm_compact_budget_bytes")
     }
 
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {

@@ -454,6 +454,7 @@ impl SchemaApiTestSuite {
         self.update_table_with_copied_files(&b.build().await)
             .await?;
         self.table_index_create_drop(&b.build().await).await?;
+        self.secondary_index_publication(&b.build().await).await?;
         self.index_create_list_drop(&b.build().await).await?;
         self.marked_deleted_indexes_scoped_by_tenant(&b.build().await)
             .await?;
@@ -9281,6 +9282,195 @@ impl SchemaApiTestSuite {
             }
         }
 
+        Ok(())
+    }
+
+    async fn secondary_index_publication<MT>(&self, mt: &MT) -> anyhow::Result<()>
+    where MT: kvapi::KVApi<Error = MetaError> + DatabaseApi + TableApi + IndexApi {
+        use databend_common_meta_app::schema::secondary_index::BuildAction;
+        use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
+        use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
+        use databend_common_meta_app::schema::secondary_index::SecondaryIndexUpdate;
+
+        let tenant = Tenant::new_literal("tenant1");
+        let mut util = DbTableHarness::new(mt, "tenant1", "db", "tbl", "FUSE");
+        util.create_db().await?;
+        let (table_id, _) = util
+            .create_table_with(
+                |mut meta| {
+                    meta.schema = Arc::new(TableSchema::new(vec![TableField::new(
+                        "k",
+                        TableDataType::String,
+                    )]));
+                    meta
+                },
+                |req| req,
+            )
+            .await?;
+        let create = CreateTableIndexReq {
+            create_option: CreateOption::Create,
+            tenant: tenant.clone(),
+            table_id,
+            name: "i".into(),
+            column_ids: vec![0],
+            sync_creation: true,
+            options: BTreeMap::new(),
+            index_type: TableIndexType::Secondary,
+        };
+        mt.create_table_index(create.clone()).await?;
+        let table = mt.get_table_by_id(table_id).await?.unwrap();
+        let id = SecondaryIndexId {
+            table_id,
+            version: table.data.indexes["i"].version.clone(),
+        };
+        let ids = std::slice::from_ref(&id);
+        let initial = mt
+            .get_secondary_indexes(&tenant, ids)
+            .await?
+            .pop()
+            .flatten()
+            .unwrap();
+        assert!(initial.seq > 0 && initial.data.snapshot.is_none());
+        let mut update = SecondaryIndexUpdate {
+            id: id.clone(),
+            seq: initial.seq,
+            previous: initial.data,
+            snapshot: SecondaryIndexSnapshot {
+                format_version: 1,
+                manifest: "m1".into(),
+                segments: "s".into(),
+                blocks: "b".into(),
+                blocks_footer_offset: 10,
+            },
+            first_write_ms: 100,
+            builds: vec![],
+        };
+        let request = |update: &SecondaryIndexUpdate| UpdateMultiTableMetaReq {
+            secondary_indexes: vec![update.clone()],
+            ..Default::default()
+        };
+        let conflict = |error| {
+            assert!(matches!(
+                error,
+                KVAppError::AppError(AppError::MultiStatementTxnCommitFailed(_))
+            ))
+        };
+
+        // Registration and the GC fence are mutually exclusive. Release or
+        // expiry must prevent a late heartbeat from reviving the same build.
+        for action in [BuildAction::Register(initial.seq), BuildAction::Renew] {
+            assert!(
+                mt.update_secondary_index_build(&tenant, &id, "load", action)
+                    .await?
+            );
+            assert_eq!(mt.begin_secondary_index_gc(&tenant, &id, 101).await?, None);
+        }
+        assert!(
+            mt.update_secondary_index_build(&tenant, &id, "load", BuildAction::Release)
+                .await?
+        );
+        assert!(
+            !mt.update_secondary_index_build(&tenant, &id, "load", BuildAction::Renew)
+                .await?
+        );
+        update.builds.push("load".into());
+        conflict(
+            mt.update_multi_table_meta(&tenant, request(&update))
+                .await
+                .unwrap_err(),
+        );
+        update.builds.clear();
+
+        // A sweep invalidates old writes even before the first publication.
+        assert_eq!(
+            mt.begin_secondary_index_gc(&tenant, &id, 101).await?,
+            Some(vec![])
+        );
+        conflict(
+            mt.update_multi_table_meta(&tenant, request(&update))
+                .await
+                .unwrap_err(),
+        );
+        update.first_write_ms = 101;
+        assert!(
+            mt.update_multi_table_meta(&tenant, request(&update))
+                .await?
+                .is_ok()
+        );
+        conflict(
+            mt.update_multi_table_meta(&tenant, request(&update))
+                .await
+                .unwrap_err(),
+        );
+        let first = mt
+            .get_secondary_indexes(&tenant, ids)
+            .await?
+            .pop()
+            .flatten()
+            .unwrap();
+        assert_eq!(first.data.snapshot.as_ref(), Some(&update.snapshot));
+        update.previous = first.data;
+        update.seq = first.seq;
+        update.snapshot.manifest = "m2".into();
+        assert!(
+            mt.update_secondary_index_build(&tenant, &id, "next", BuildAction::Register(first.seq))
+                .await?
+        );
+        update.builds.push("next".into());
+        // Repeating a sweep at the current fence must also respect a build.
+        assert_eq!(mt.begin_secondary_index_gc(&tenant, &id, 101).await?, None);
+        assert!(
+            mt.update_multi_table_meta(&tenant, request(&update))
+                .await?
+                .is_ok()
+        );
+        assert_eq!(mt.get_table_by_id(table_id).await?.unwrap().seq, table.seq);
+        let protected = mt
+            .begin_secondary_index_gc(&tenant, &id, 102)
+            .await?
+            .unwrap();
+        assert_eq!(protected, vec![
+            update.snapshot.clone(),
+            update.previous.snapshot.clone().unwrap()
+        ]);
+
+        // Even a refresh holding the last valid sequence cannot revive a dropped version.
+        let current = mt
+            .get_secondary_indexes(&tenant, ids)
+            .await?
+            .pop()
+            .flatten()
+            .unwrap();
+        update.previous = current.data;
+        update.seq = current.seq;
+        update.first_write_ms = 103;
+        update.builds.clear();
+        // The head and table metadata survive DROP DATABASE. Retrying this
+        // publication as a head conflict cannot make the owner visible.
+        util.drop_db().await?;
+        assert!(matches!(
+            mt.update_multi_table_meta(&tenant, request(&update)).await,
+            Err(KVAppError::AppError(AppError::UnknownTableId(_)))
+        ));
+        mt.undrop_database(UndropDatabaseReq {
+            name_ident: DatabaseNameIdent::new(&tenant, util.db_name()),
+        })
+        .await?;
+        mt.drop_table_index(DropTableIndexReq {
+            table_id,
+            tenant: tenant.clone(),
+            if_exists: false,
+            name: "i".into(),
+            index_type: TableIndexType::Secondary,
+        })
+        .await?;
+        mt.create_table_index(create).await?;
+        conflict(
+            mt.update_multi_table_meta(&tenant, request(&update))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(mt.get_secondary_indexes(&tenant, ids).await?, vec![None]);
         Ok(())
     }
 
