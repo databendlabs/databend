@@ -1219,9 +1219,6 @@ impl BloomIndexBuilder {
     }
 }
 
-/// Upper bound on constant array length for `contains(const_array, col)` Bloom probing.
-const MAX_BLOOM_CONTAINS_LEN: usize = 256;
-
 fn eq_bloom_scalar_for_column(
     scalar: &Scalar,
     scalar_type: &DataType,
@@ -1300,7 +1297,7 @@ where T: EqVisitor
                 }),
             ] = args.as_slice()
                 && arr_col.len() > 0
-                && arr_col.len() <= MAX_BLOOM_CONTAINS_LEN
+                && arr_col.len() as u64 <= self.0.func_ctx().inlist_bloom_prune_threshold
                 && !matches!(col_ty.remove_nullable(), DataType::Map(_))
                 && let DataType::Array(elem_ty) = arr_ty.remove_nullable()
             {
@@ -1520,6 +1517,8 @@ where T: EqVisitor
 type ResultRewrite = Result<ControlFlow<Option<Expr<String>>, Option<Expr<String>>>>;
 
 trait EqVisitor {
+    fn func_ctx(&self) -> &FunctionContext;
+
     fn enter_target(
         &mut self,
         span: Span,
@@ -1619,6 +1618,10 @@ struct RewriteVisitor<'a> {
 }
 
 impl EqVisitor for RewriteVisitor<'_> {
+    fn func_ctx(&self) -> &FunctionContext {
+        self.func_ctx
+    }
+
     fn enter_target(
         &mut self,
         span: Span,
@@ -1816,6 +1819,10 @@ impl ShortListVisitor<'_> {
 }
 
 impl EqVisitor for ShortListVisitor<'_> {
+    fn func_ctx(&self) -> &FunctionContext {
+        self.func_ctx
+    }
+
     fn enter_target(
         &mut self,
         _: Span,
@@ -2152,7 +2159,10 @@ mod tests {
         let mut f = TableField::new("id", TableDataType::Number(NumberDataType::Int64));
         f.column_id = 0;
         let schema = Arc::new(TableSchema::new(vec![f.clone()]));
-        let ctx = FunctionContext::default();
+        let ctx = FunctionContext {
+            inlist_bloom_prune_threshold: 4,
+            ..Default::default()
+        };
         let mut b = BloomIndexBuilder::create(
             ctx.clone(),
             BloomIndexType::Xor8,
@@ -2183,17 +2193,14 @@ mod tests {
             |a, b| check_function(None, "contains", &[], vec![a, b], &BUILTIN_FUNCTIONS).unwrap();
 
         let eval = |ids: Vec<i64>| {
+            let len = ids.len();
             let e = contains(
                 arr_c(Int64Type::from_data(ids), i64_ty.clone()),
                 col_ref.clone(),
             );
-            let found = BloomIndex::filter_index_field(
-                &FunctionContext::default(),
-                &e,
-                schema.fields().clone(),
-                vec![],
-            )
-            .unwrap();
+            let found =
+                BloomIndex::filter_index_field(&ctx, &e, schema.fields().clone(), vec![]).unwrap();
+            assert_eq!(found.bloom_scalars.len(), if len <= 4 { len } else { 0 });
             let eq: HashMap<_, _> = found
                 .bloom_scalars
                 .iter()
@@ -2216,6 +2223,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(eval(vec![11, 22, 33, 44]), FilterEvalResult::MustFalse);
+        assert_eq!(eval(vec![11, 22, 33, 44, 55]), FilterEvalResult::Uncertain);
         assert_eq!(eval(vec![11, 30, 33]), FilterEvalResult::Uncertain);
 
         // Synthetic Bloom column name (starting at _1) must not overwrite an existing user column.

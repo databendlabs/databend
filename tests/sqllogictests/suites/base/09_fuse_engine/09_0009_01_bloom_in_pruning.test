@@ -25,6 +25,11 @@ select * from t where a in (1, 2, 3, 4) order by a
 1 2
 3 4
 
+query II
+SETTINGS (inlist_bloom_prune_threshold = 1000) SELECT * FROM t WHERE contains(range(-997, 3), b)
+----
+1 2
+
 statement ok
 DROP TABLE t
 

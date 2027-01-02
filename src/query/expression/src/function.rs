@@ -157,6 +157,7 @@ pub struct FunctionContext {
     /// Re-serialize and re-parse VARIANT inputs of `parse_json` to repair legacy invalid JSONB.
     pub enable_parse_json_variant_reparse: bool,
     pub enable_selector_executor: bool,
+    pub inlist_bloom_prune_threshold: u64,
 
     pub geometry_output_format: GeometryDataType,
     pub binary_input_format: BinaryDisplayFormat,
@@ -259,6 +260,7 @@ impl Default for FunctionContext {
             disable_variant_check: false,
             enable_parse_json_variant_reparse: true,
             enable_selector_executor: true,
+            inlist_bloom_prune_threshold: 256,
 
             geometry_output_format: Default::default(),
             binary_input_format: BinaryDisplayFormat::Utf8,

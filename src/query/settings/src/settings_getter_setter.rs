@@ -376,6 +376,10 @@ impl Settings {
         self.try_get_u64("max_inlist_to_or")
     }
 
+    pub fn get_inlist_bloom_prune_threshold(&self) -> Result<u64> {
+        self.try_get_u64("inlist_bloom_prune_threshold")
+    }
+
     pub fn get_inlist_runtime_filter_threshold(&self) -> Result<u64> {
         self.try_get_u64("inlist_runtime_filter_threshold")
     }
