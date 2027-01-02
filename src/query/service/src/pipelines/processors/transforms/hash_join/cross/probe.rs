@@ -227,7 +227,7 @@ impl CrossJoinProbe {
         let Some(filter) = filter else {
             return Ok(Some(candidate));
         };
-        match filter.select(&candidate)? {
+        match filter.select(&candidate, None)? {
             0 => Ok(None),
             count if count == candidate.num_rows() => Ok(Some(candidate)),
             count => Ok(Some(

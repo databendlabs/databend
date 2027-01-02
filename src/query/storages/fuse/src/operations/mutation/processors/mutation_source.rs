@@ -233,9 +233,9 @@ impl Processor for MutationSource {
                                 rows,
                             ));
                         }
-                        executor.select_to_bitmap(&filter_block)
+                        executor.select_to_bitmap(&filter_block, None)
                     } else {
-                        executor.select_to_bitmap(&data_block)
+                        executor.select_to_bitmap(&data_block, None)
                     };
                     let bitmap: Bitmap = bitmap
                         .map_err(|e| e.add_message("eval filter failed:"))?

@@ -19,6 +19,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -53,6 +54,54 @@ use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::Versioned;
+
+#[derive(Clone, Default)]
+pub struct ColumnSizes(Arc<OnceLock<ColumnSample>>);
+
+pub(crate) struct ColumnSample {
+    pub blocks: usize,
+    pub bytes: HashMap<ColumnId, u64>,
+}
+
+impl ColumnSizes {
+    pub(crate) fn observe(&self, parts: &[PartInfoPtr]) {
+        if parts.is_empty() || self.0.get().is_some() {
+            return;
+        }
+        let mut blocks = parts.iter().filter_map(|part| {
+            let block = part.as_any().downcast_ref::<FuseBlockPartInfo>()?;
+            (block.nums_rows > 0 && block.column_groups.is_empty() && !block.prewhere_all_true())
+                .then_some(block)
+        });
+        let Some(first) = blocks.next() else { return };
+        self.0.get_or_init(|| {
+            let mut sizes: HashMap<_, _> = first
+                .columns_meta
+                .iter()
+                .map(|(&id, meta)| (id, meta.offset_length().1))
+                .collect();
+            let mut count = 1;
+            for block in blocks {
+                count += 1;
+                sizes.retain(|id, bytes| {
+                    let Some(meta) = block.columns_meta.get(id) else {
+                        return false;
+                    };
+                    *bytes = bytes.saturating_add(meta.offset_length().1);
+                    true
+                });
+            }
+            ColumnSample {
+                blocks: count,
+                bytes: sizes,
+            }
+        });
+    }
+
+    pub(crate) fn get(&self) -> Option<&ColumnSample> {
+        self.0.get()
+    }
+}
 
 /// Fuse table partition information.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
@@ -392,8 +441,8 @@ mod tests {
     fn part(columns: u32) -> PartInfoPtr {
         let meta = SingleColumnMeta {
             offset: 0,
-            len: 0,
-            num_values: 0,
+            len: 10,
+            num_values: 1,
         };
         let stat = || {
             let (min, max) = ("a".repeat(100), "b".repeat(100));
@@ -403,7 +452,7 @@ mod tests {
             "1/2/_b/block.parquet".to_string(),
             None,
             0,
-            0,
+            1,
             (0..columns)
                 .map(|id| (id, ColumnMeta::Parquet(meta.clone())))
                 .collect(),
@@ -414,6 +463,19 @@ mod tests {
             None,
             vec![],
         )
+    }
+
+    #[test]
+    fn test_column_sizes_freeze_first_batch() {
+        let sizes = ColumnSizes::default();
+        let reader = sizes.clone();
+        sizes.observe(&[]);
+        assert!(reader.get().is_none());
+        sizes.observe(&[part(3), part(2)]);
+        sizes.observe(&[part(1)]);
+        let sample = reader.get().unwrap();
+        assert_eq!(sample.blocks, 2);
+        assert_eq!(sample.bytes, HashMap::from([(0, 20), (1, 20)]));
     }
 
     /// Columns make most of a part: their metas and statistics, with the strings of the

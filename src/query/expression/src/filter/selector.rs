@@ -14,6 +14,8 @@
 
 use std::time::Instant;
 
+use databend_common_column::bitmap::Bitmap;
+use databend_common_column::bitmap::TrueIdxIter;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use itertools::Itertools;
@@ -66,7 +68,24 @@ impl<'a> Selector<'a> {
         select_expr: &mut SelectExpr,
         true_selection: &mut [u32],
         false_selection: &mut [u32],
+        candidates: Option<&Bitmap>,
     ) -> Result<usize> {
+        // Seed the same selection used by subsequent AND conjuncts.
+        let (strategy, count) = if let Some(mask) = candidates {
+            let count = mask.true_count();
+            if count == 0 {
+                return Ok(0);
+            }
+            for (slot, row) in true_selection[..count]
+                .iter_mut()
+                .zip(TrueIdxIter::new(self.num_rows, Some(mask)))
+            {
+                *slot = row as u32;
+            }
+            (SelectStrategy::True, count)
+        } else {
+            (SelectStrategy::All, self.num_rows)
+        };
         let mut mutable_true_idx = 0;
         let mut mutable_false_idx = 0;
         self.process_select_expr(
@@ -75,8 +94,8 @@ impl<'a> Selector<'a> {
             (false_selection, false),
             &mut mutable_true_idx,
             &mut mutable_false_idx,
-            SelectStrategy::All,
-            self.num_rows,
+            strategy,
+            count,
         )
     }
 

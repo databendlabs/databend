@@ -39,7 +39,7 @@ pub(crate) fn eval_predicate_bitmap(
         &BUILTIN_FUNCTIONS,
         false,
     )
-    .select_to_bitmap(data_block)
+    .select_to_bitmap(data_block, None)
     .map_err(|e| e.add_message("eval filter failed:"))?
     .into())
 }

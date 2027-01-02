@@ -45,6 +45,9 @@ use super::condition_cache::ConditionKeys;
 use super::parquet_data_source::BlockSource;
 use super::parquet_data_source::ParquetDataSource;
 use super::read_block_context::ReadBlockContext;
+use super::read_state::EarlyBatchesOutput;
+use super::two_phase_prewhere::SharedPlan;
+use super::two_phase_prewhere::TwoPhasePrewhere;
 use super::two_phase_rf::TwoPhaseRfGate;
 use super::two_phase_rf::TwoPhaseRfPlan;
 use crate::FuseBlockPartInfo;
@@ -54,21 +57,29 @@ use crate::operations::read::block_partition_meta::BlockPartitionMeta;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
 use crate::pruning::ExprRuntimePruner;
 
+enum FirstRead {
+    Runtime(BlockReadResult),
+    Prewhere(EarlyBatchesOutput),
+}
+
 enum TwoPhaseStage {
     Idle,
     /// Phase 1 IO completed; decode + runtime-filter probe runs on `QueryWorkerPool` (`Event::Sync`).
     EvalPhase1 {
         part: PartInfoPtr,
-        rf_data: BlockReadResult,
+        data: BlockReadResult,
+        prewhere: bool,
     },
     /// Phase 1 matched at least one row; Phase 2 IO runs on `GlobalIORuntime` (`Event::Async`).
     ReadPhase2 {
         part: PartInfoPtr,
-        rf_data: BlockReadResult,
+        first: FirstRead,
     },
 }
 
 pub struct ReadDataTransform {
+    prewhere: Option<TwoPhasePrewhere>,
+    shared: Option<Arc<SharedPlan>>,
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
     input_data: Option<DataBlock>,
@@ -111,6 +122,7 @@ impl ReadDataTransform {
         read_block_context: Arc<ReadBlockContext>,
         all_true_read_block_context: Option<Arc<ReadBlockContext>>,
         two_phase_rf_gate: Arc<TwoPhaseRfGate>,
+        shared: Option<Arc<SharedPlan>>,
         record_partitions: bool,
         prewhere_info: Option<&PrewhereInfo>,
         condition_cache: bool,
@@ -135,6 +147,8 @@ impl ReadDataTransform {
             output_data: None,
             need_data: true,
             phase: TwoPhaseStage::Idle,
+            prewhere: None,
+            shared,
             func_ctx,
             block_reader,
             read_block_context,
@@ -208,6 +222,20 @@ impl ReadDataTransform {
 
         self.expr_runtime_pruner = Some(self.create_runtime_pruners()?);
         self.ensure_two_phase_rf()?;
+        if let Some(shared) = &self.shared {
+            shared.prepare(&self.block_reader, &meta.part_ptr, self.scan_id)?;
+            if let Some(plan) = shared.get() {
+                if let Some(plan) = plan {
+                    self.prewhere = TwoPhasePrewhere::create(
+                        &self.block_reader,
+                        plan,
+                        &self.read_block_context,
+                        &self.func_ctx,
+                    )?;
+                }
+                self.shared = None;
+            }
+        }
         self.parts = meta.part_ptr.into_iter();
         self.need_data = false;
         Ok(())
@@ -327,23 +355,35 @@ impl ReadDataTransform {
                 }
             }
 
-            // Phase 1 IO only on `GlobalIORuntime`; CPU decode + RF probe runs in `process()`
-            // via `Event::Sync` on `QueryWorkerPool`.
-            if all_true_read_block_context.is_none()
-                && condition.is_none()
-                && let Some(two_phase) = self.two_phase_rf.as_ref()
-                && two_phase.is_eligible(part_info)
-                && self.two_phase_rf_gate.should_probe()
-            {
-                let rf_ctx = two_phase.rf_read_ctx().clone();
-                if let Some(rf_data) = self
-                    .read_with_recheck(part_info, rf_ctx.read_base_only(part_info))
-                    .await?
+            if all_true_read_block_context.is_none() && condition.is_none() {
+                let probe = if let Some(rf) = self.two_phase_rf.as_ref()
+                    && rf.is_eligible(part_info)
+                    && self.two_phase_rf_gate.should_probe()
                 {
-                    self.phase = TwoPhaseStage::EvalPhase1 { part, rf_data };
-                    return Ok(());
+                    Some((rf.rf_read_ctx(), false))
+                } else if let Some(plan) = &self.prewhere
+                    && self.runtime_scan_filters.is_empty()
+                    && self.context.get_runtime_filters(self.scan_id).is_empty()
+                    && plan.eligible(part_info)
+                {
+                    Some((&plan.first, true))
+                } else {
+                    None
+                };
+                if let Some((ctx, prewhere)) = probe {
+                    if let Some(data) = self
+                        .read_with_recheck(part_info, ctx.read_base_only(part_info))
+                        .await?
+                    {
+                        self.phase = TwoPhaseStage::EvalPhase1 {
+                            part,
+                            data,
+                            prewhere,
+                        };
+                        return Ok(());
+                    }
+                    continue;
                 }
-                continue;
             }
 
             let read_block_context =
@@ -412,7 +452,11 @@ impl Processor for ReadDataTransform {
         if self.input.has_data() {
             let data = self.input.pull_data().unwrap()?;
             self.input_data = Some(data);
-            return Ok(Event::Async);
+            return Ok(if self.shared.is_some() {
+                Event::Sync
+            } else {
+                Event::Async
+            });
         }
 
         if self.input.is_finished() {
@@ -425,19 +469,53 @@ impl Processor for ReadDataTransform {
     }
 
     fn process(&mut self) -> Result<()> {
+        if let Some(input) = self.input_data.take() {
+            return self.consume(input);
+        }
         match std::mem::replace(&mut self.phase, TwoPhaseStage::Idle) {
-            TwoPhaseStage::EvalPhase1 { part, rf_data } => {
+            TwoPhaseStage::EvalPhase1 {
+                part,
+                data,
+                prewhere,
+            } => {
                 let part_info = FuseBlockPartInfo::from_part(&part)?;
+                if prewhere {
+                    let output = self.prewhere.as_mut().unwrap().evaluate(part_info, &data)?;
+                    if output
+                        .selection
+                        .as_ref()
+                        .is_some_and(|mask| mask.true_count() == 0)
+                    {
+                        // Deliver the empty selection for condition caching and scan accounting.
+                        let mut source = ParquetDataSource::skipped(None);
+                        source.io_skipped = false;
+                        source.early = Some(output);
+                        self.output_data = Some(DataBlock::empty_with_meta(
+                            DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(
+                                source,
+                            )]),
+                        ));
+                    } else {
+                        self.phase = TwoPhaseStage::ReadPhase2 {
+                            part,
+                            first: FirstRead::Prewhere(output),
+                        };
+                    }
+                    return Ok(());
+                }
                 let two_phase = self.two_phase_rf.as_mut().ok_or_else(|| {
                     ErrorCode::Internal("AsyncReadDataTransform missing two_phase_rf plan")
                 })?;
                 if two_phase.eval_phase1(
                     part_info,
-                    &rf_data,
+                    &data,
                     &self.func_ctx,
                     &self.two_phase_rf_gate,
                 )? {
-                    self.phase = TwoPhaseStage::ReadPhase2 { part, rf_data };
+                    self.phase = TwoPhaseStage::ReadPhase2 {
+                        part,
+                        first: FirstRead::Runtime(data),
+                    };
                 }
                 Ok(())
             }
@@ -451,23 +529,24 @@ impl Processor for ReadDataTransform {
     }
 
     async fn async_process(&mut self) -> Result<()> {
-        if let TwoPhaseStage::ReadPhase2 { part, rf_data } =
+        if let TwoPhaseStage::ReadPhase2 { part, first } =
             std::mem::replace(&mut self.phase, TwoPhaseStage::Idle)
         {
             let part_info = FuseBlockPartInfo::from_part(&part)?;
-            let remain_ctx = self
-                .two_phase_rf
-                .as_ref()
-                .ok_or_else(|| {
-                    ErrorCode::Internal("AsyncReadDataTransform missing two_phase_rf plan")
-                })?
-                .remain_read_ctx()
-                .clone();
+            let remain_ctx = match &first {
+                FirstRead::Runtime(_) => self.two_phase_rf.as_ref().unwrap().remain_read_ctx(),
+                FirstRead::Prewhere(_) => &self.prewhere.as_ref().unwrap().rest,
+            };
             if let Some(mut source) = self
                 .read_with_recheck(part_info, remain_ctx.read_data(part.clone()))
                 .await?
             {
-                source.data = BlockReadResult::merge(vec![rf_data, source.data]);
+                match first {
+                    FirstRead::Runtime(data) => {
+                        source.data = BlockReadResult::merge(vec![data, source.data])
+                    }
+                    FirstRead::Prewhere(early) => source.early = Some(early),
+                }
                 self.output_data = Some(DataBlock::empty_with_meta(DataSourceWithMeta::create(
                     vec![part],
                     vec![BlockSource::Parquet(source)],

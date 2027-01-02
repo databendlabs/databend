@@ -214,7 +214,7 @@ async fn test_internal_column() -> anyhow::Result<()> {
         table.build_prune_pipeline(ctx.clone(), &data_source_plan, &mut dummy_pipeline, 0)?
     {
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-        let rx = fuse_table.pruned_result_receiver.lock().clone().unwrap();
+        let (rx, _) = fuse_table.pruned_result_receiver.lock().clone().unwrap();
         prune_pipeline.set_max_threads(1);
         let settings = ExecutorSettings::try_create(ctx.clone())?;
         let executor = QueryPipelineExecutor::create(prune_pipeline, settings)?;
@@ -266,7 +266,7 @@ async fn test_internal_column() -> anyhow::Result<()> {
         table.build_prune_pipeline(ctx.clone(), &data_source_plan, &mut dummy_pipeline, 0)?
     {
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-        let rx = fuse_table.pruned_result_receiver.lock().clone().unwrap();
+        let (rx, _) = fuse_table.pruned_result_receiver.lock().clone().unwrap();
         prune_pipeline.set_max_threads(1);
         let settings = ExecutorSettings::try_create(ctx.clone())?;
         let executor = QueryPipelineExecutor::create(prune_pipeline, settings)?;
