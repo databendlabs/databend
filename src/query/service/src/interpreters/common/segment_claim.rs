@@ -126,6 +126,34 @@ impl SegmentClaimCoordinator {
         }
     }
 
+    /// Claims all of `segments`, with as many claims as they need, or none of them.
+    /// `None` when another maintenance job holds one of them.
+    pub(crate) async fn try_claim_all(
+        &self,
+        ctx: Arc<QueryContext>,
+        table_id: u64,
+        segments: Vec<String>,
+    ) -> Result<Option<Vec<Arc<LockGuard>>>> {
+        let mut guards = Vec::new();
+        for chunk in segments.chunks(MAX_SEGMENT_LOCATIONS_PER_CLAIM) {
+            match self
+                .try_claim(ctx.clone(), table_id, chunk.to_vec())
+                .await?
+            {
+                SegmentClaimAttempt::Acquired(guard) => guards.extend(guard),
+                SegmentClaimAttempt::Contended => {
+                    if !guards.is_empty() {
+                        // The next plan must not skip the segments claimed here.
+                        drop(guards);
+                        self.wait_released(ctx.as_ref(), table_id).await;
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(guards))
+    }
+
     pub(crate) async fn wait_released(&self, ctx: &QueryContext, table_id: u64) {
         if self.is_enabled() {
             CoordinationManager::instance()

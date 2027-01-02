@@ -33,6 +33,12 @@ DROP TABLE IF EXISTS t_tuple_stats;
 statement ok
 DROP TABLE IF EXISTS t_multi_manifest;
 
+statement ok
+DROP TABLE IF EXISTS t_hidden_part;
+
+statement ok
+DROP TABLE IF EXISTS t_ctas_hidden;
+
 # ============================================================================
 # 1. Single-block wide partition fanout (> MAX_CONCURRENT_PARTITION_WRITERS = 8)
 #    + NULL partition key + empty INSERT (0 snapshots) + aborted INSERT (0 snapshots)
@@ -223,6 +229,215 @@ SELECT count(*) FROM t_multi_manifest WHERE id > 99999;
 ----
 0
 
+# ============================================================================
+# 4. Hidden v2 Partition DDL (year, month, day, bucket, truncate) + CTAS +
+#    Decimal / IN / NOT IN / BETWEEN / prefix LIKE pushdown + Prewhere + TopK
+# ============================================================================
+
+statement error
+CREATE TABLE t_bad_part (id BIGINT, score DOUBLE) PARTITION BY (score);
+
+statement error
+CREATE TABLE t_bad_part (id BIGINT) PARTITION BY (bucket(0, id));
+
+statement ok
+CREATE TABLE t_hidden_part (
+    id BIGINT,
+    dt DATE,
+    ts TIMESTAMP,
+    region VARCHAR,
+    amt DECIMAL(18, 2)
+) PARTITION BY (year(dt), day(ts), bucket(4, id), truncate(2, region));
+
+statement ok
+INSERT INTO t_hidden_part
+SELECT
+    number::BIGINT AS id,
+    if(number < 8, '2025-06-10'::DATE, '2026-03-15'::DATE) AS dt,
+    if(number % 2 = 0, '2026-03-15 08:30:00'::TIMESTAMP, '2026-03-16 14:45:00'::TIMESTAMP) AS ts,
+    CASE number % 4
+        WHEN 0 THEN 'BR-SP'
+        WHEN 1 THEN 'BR-RJ'
+        WHEN 2 THEN 'AR-BA'
+        ELSE 'CL-RM'
+    END AS region,
+    ((number + 1) * 25)::DECIMAL(18, 2) AS amt
+FROM numbers(16);
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_hidden_part');
+----
+1
+
+query IIR
+SELECT count(*), sum(id), sum(amt) FROM t_hidden_part;
+----
+16 120 3400.00
+
+query ITR
+SELECT id, region, amt
+FROM t_hidden_part
+WHERE dt = '2026-03-15'
+  AND region LIKE 'BR%'
+  AND id IN (8, 9, 12, 15)
+  AND amt BETWEEN 200.00 AND 350.00
+ORDER BY id;
+----
+8 BR-SP 225.00
+9 BR-RJ 250.00
+12 BR-SP 325.00
+
+query I
+SELECT count(*) FROM t_hidden_part WHERE region NOT IN ('AR-BA', 'CL-RM');
+----
+8
+
+query IR
+SELECT id, amt FROM t_hidden_part ORDER BY id DESC LIMIT 3;
+----
+15 400.00
+14 375.00
+13 350.00
+
+statement ok
+CREATE TABLE t_ctas_hidden PARTITION BY (month(dt), bucket(4, id)) AS
+SELECT id, dt, region, amt FROM t_hidden_part WHERE dt = '2026-03-15';
+
+query III
+SELECT count(*), min(id), max(id) FROM t_ctas_hidden;
+----
+8 8 15
+
+# ============================================================================
+# 5. Schema Evolution (ALTER TABLE ADD / RENAME / DROP COLUMN) +
+#    INSERT OVERWRITE + TRUNCATE TABLE + v2 RowDelta (DELETE / UPDATE / MERGE)
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS t_dml_evolve;
+
+statement ok
+DROP TABLE IF EXISTS t_dml_src;
+
+statement ok
+CREATE TABLE t_dml_evolve (
+    id BIGINT,
+    region VARCHAR,
+    amt BIGINT,
+    obsolete INT
+) PARTITION BY (region);
+
+statement ok
+INSERT INTO t_dml_evolve VALUES
+    (1, 'BR', 100, 1),
+    (2, 'BR', 200, 2),
+    (3, 'BR', 300, 3),
+    (4, 'AR', 400, 4),
+    (5, 'AR', 500, 5);
+
+statement error
+ALTER TABLE t_dml_evolve DROP COLUMN region;
+
+statement error
+ALTER TABLE t_dml_evolve ADD COLUMN bad_nn INT NOT NULL;
+
+statement ok
+ALTER TABLE t_dml_evolve ADD COLUMN note VARCHAR AFTER region;
+
+statement ok
+ALTER TABLE t_dml_evolve RENAME COLUMN amt TO amount;
+
+statement ok
+ALTER TABLE t_dml_evolve DROP COLUMN obsolete;
+
+statement ok
+INSERT INTO t_dml_evolve VALUES (6, 'BR', 'new', 600);
+
+query ITTI rowsort
+SELECT id, region, note, amount FROM t_dml_evolve;
+----
+1 BR NULL 100
+2 BR NULL 200
+3 BR NULL 300
+4 AR NULL 400
+5 AR NULL 500
+6 BR new 600
+
+# Chained Merge-on-Read DELETE + UPDATE + MERGE INTO
+query I
+DELETE FROM t_dml_evolve WHERE id = 1;
+----
+1
+
+query I
+DELETE FROM t_dml_evolve WHERE id = 3;
+----
+1
+
+query I
+UPDATE t_dml_evolve SET region = 'MX', amount = amount + 50, note = 'moved' WHERE id = 2;
+----
+1
+
+statement ok
+CREATE TABLE t_dml_src (id BIGINT, region VARCHAR, amount BIGINT, op VARCHAR);
+
+statement ok
+INSERT INTO t_dml_src VALUES
+    (4, 'AR', 0, 'DEL'),
+    (5, 'AR', 555, 'UPD'),
+    (7, 'CL', 700, 'INS');
+
+query III
+MERGE INTO t_dml_evolve t
+USING t_dml_src s
+ON t.id = s.id
+WHEN MATCHED AND s.op = 'DEL' THEN DELETE
+WHEN MATCHED THEN UPDATE SET amount = s.amount, note = 'merged'
+WHEN NOT MATCHED THEN INSERT (id, region, amount) VALUES (s.id, s.region, s.amount);
+----
+1 1 1
+
+query ITTI rowsort
+SELECT id, region, note, amount FROM t_dml_evolve;
+----
+2 MX moved 250
+5 AR merged 555
+6 BR new 600
+7 CL NULL 700
+
+# Duplicate source rows updating the same target row must fail with MultipleSourceRowsMatched
+statement error 1135
+MERGE INTO t_dml_evolve t
+USING (SELECT 5::BIGINT AS id, 1::BIGINT AS amount UNION ALL SELECT 5::BIGINT, 2::BIGINT) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET amount = s.amount;
+
+# INSERT OVERWRITE replaces all live data and delete files atomically
+statement ok
+INSERT OVERWRITE INTO t_dml_evolve VALUES (10, 'BR', 'ow', 1000), (20, 'AR', 'ow', 2000);
+
+query ITTI rowsort
+SELECT id, region, note, amount FROM t_dml_evolve;
+----
+10 BR ow 1000
+20 AR ow 2000
+
+# TRUNCATE TABLE clears table to 0 rows
+statement ok
+TRUNCATE TABLE t_dml_evolve;
+
+query I
+SELECT count(*) FROM t_dml_evolve;
+----
+0
+
+statement ok
+DROP TABLE t_dml_evolve;
+
+statement ok
+DROP TABLE t_dml_src;
+
 # Cleanup
 statement ok
 DROP TABLE t_fanout_24;
@@ -235,6 +450,12 @@ DROP TABLE t_tuple_stats;
 
 statement ok
 DROP TABLE t_multi_manifest;
+
+statement ok
+DROP TABLE t_hidden_part;
+
+statement ok
+DROP TABLE t_ctas_hidden;
 
 statement ok
 DROP DATABASE db_write_stats;

@@ -39,6 +39,7 @@ use crate::physical_plans::DeriveHandle;
 use crate::physical_plans::ExchangeSink;
 use crate::physical_plans::FusePrune;
 use crate::physical_plans::IPhysicalPlan;
+use crate::physical_plans::IcebergCompactSource;
 use crate::physical_plans::MutationSource;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanCast;
@@ -412,6 +413,9 @@ impl PlanFragment {
                     assert!(self.partitions.is_none());
                     self.partitions = Some(v.parts.clone());
                 } else if let Some(v) = RefreshSource::from_physical_plan(plan) {
+                    assert!(self.partitions.is_none());
+                    self.partitions = Some(v.parts.clone());
+                } else if let Some(v) = IcebergCompactSource::from_physical_plan(plan) {
                     assert!(self.partitions.is_none());
                     self.partitions = Some(v.parts.clone());
                 }
@@ -832,6 +836,12 @@ impl DeriveHandle for CompactSourceDeriveHandle {
             return Ok(PhysicalPlan::new(RefreshSource {
                 parts: self.partitions.clone(),
                 ..refresh_source.clone()
+            }));
+        }
+        if let Some(iceberg_compact_source) = IcebergCompactSource::from_physical_plan(v) {
+            return Ok(PhysicalPlan::new(IcebergCompactSource {
+                parts: self.partitions.clone(),
+                ..iceberg_compact_source.clone()
             }));
         }
         Err(children)

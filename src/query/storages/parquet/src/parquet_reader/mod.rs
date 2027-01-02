@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod chunk_cache;
 mod predicate;
 mod read_policy;
 pub(crate) mod reader;
 pub mod row_group;
+pub(crate) mod row_pos;
 mod topk;
 pub(crate) mod utils;
 
@@ -25,7 +27,12 @@ pub use reader::ParquetFileReader;
 pub use reader::ParquetReaderBuilder;
 pub use reader::ParquetWholeFileReader;
 pub use reader::RowGroupReader;
+pub use reader::decode_deletion_vector_v1_blob;
+pub use reader::encode_deletion_vector_v1_blob;
 pub use row_group::InMemoryRowGroup;
 pub use row_group::RowGroupCore;
 pub use row_group::cached_range_full_read;
+pub use utils::BatchReadPlan;
 pub use utils::DataBlockIterator;
+pub use utils::compute_output_read_plan;
+pub use utils::transform_record_batch;

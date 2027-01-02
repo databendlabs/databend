@@ -62,7 +62,6 @@ impl Interpreter for CreateViewInterpreter {
         Box::pin(async move {
             let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
             let tenant = self.ctx.get_tenant();
-            let table_function = catalog.list_table_functions();
             let mut options = BTreeMap::new();
             let mut planner = Planner::new(self.ctx.clone()).with_definition_scope(
                 DefinitionScope::in_namespace(
@@ -83,20 +82,27 @@ impl Interpreter for CreateViewInterpreter {
                         )?;
                     }
                     for table in metadata.tables() {
+                        if table.table().is_stage_table() {
+                            continue;
+                        }
+                        let table_catalog = self.ctx.get_catalog(table.catalog()).await?;
                         let database_name = table.database();
                         let table_name = table.name();
-                        if !catalog
+                        if table_catalog.exists_table_function(table_name)
+                            || catalog.exists_table_function(table_name)
+                        {
+                            continue;
+                        }
+                        if !table_catalog
                             .exists_table(&tenant, database_name, table_name)
                             .await?
-                            && !table_function.contains(&table_name.to_string())
-                            && !table.table().is_stage_table()
                         {
                             return Err(databend_common_exception::ErrorCode::UnknownTable(
                                 format!(
                                     "VIEW QUERY: table `{}`.`{}` not exists in catalog '{}'",
                                     database_name,
                                     table_name,
-                                    catalog.name()
+                                    table_catalog.name()
                                 ),
                             ));
                         }

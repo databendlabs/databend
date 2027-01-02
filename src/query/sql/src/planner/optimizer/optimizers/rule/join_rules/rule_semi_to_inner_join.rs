@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-use databend_common_expression::types::DataType;
+use databend_common_expression::conversion::classify_conversion;
 
 use crate::ScalarExpr;
 use crate::Symbol;
@@ -63,7 +63,7 @@ impl Rule for RuleSemiToInnerJoin {
             return Ok(());
         }
 
-        if join.equi_conditions.is_empty() {
+        if join.equi_conditions.is_empty() || join.has_null_equi_condition() {
             return Ok(());
         }
 
@@ -88,15 +88,17 @@ impl Rule for RuleSemiToInnerJoin {
             s_expr.child(0)?
         };
 
-        // If group by keys are all condition keys and not nullable
-        // we can rewrite semi join to inner join
-        // inner join will ignore null values but semi join will keep them
-        // this happens in Q38
+        // When every `GROUP BY` key of the aggregated subquery side is matched by a standard
+        // (`!is_null_equal`) equality condition via a lossless injective key expression, the
+        // subquery outputs at most one non-null row per distinct key tuple and standard `=`
+        // never matches `NULL` even on nullable columns (such as Iceberg or nullable FUSE tables).
+        // Rewriting `SEMI -> INNER` is therefore exact and unlocks full DPhyp join reordering
+        // and runtime filter propagation (e.g. TPC-H Q18 `IN (SELECT ... GROUP BY ... HAVING ...)`).
         let mut has_group_by_keys = false;
         let mut can_rewrite = true;
-        visit_group_by_keys(child, &mut |key, data_type| {
+        visit_group_by_keys(child, &mut |key| {
             has_group_by_keys = true;
-            if !build_join_key_cols.contains(&key) || data_type.is_nullable_or_null() {
+            if !build_join_key_cols.contains(&key) {
                 can_rewrite = false;
             }
         })?;
@@ -122,7 +124,7 @@ impl Rule for RuleSemiToInnerJoin {
     }
 }
 
-fn visit_group_by_keys(child: &SExpr, visitor: &mut impl FnMut(Symbol, &DataType)) -> Result<()> {
+fn visit_group_by_keys(child: &SExpr, visitor: &mut impl FnMut(Symbol)) -> Result<()> {
     match child.plan() {
         RelOperator::EvalScalar(_)
         | RelOperator::Filter(_)
@@ -132,7 +134,7 @@ fn visit_group_by_keys(child: &SExpr, visitor: &mut impl FnMut(Symbol, &DataType
         }
         RelOperator::Aggregate(agg) => {
             for item in agg.group_items.iter() {
-                visitor(item.index, item.scalar.data_type().as_ref());
+                visitor(item.index);
             }
         }
         RelOperator::Sort(_)
@@ -161,7 +163,13 @@ fn visit_group_by_keys(child: &SExpr, visitor: &mut impl FnMut(Symbol, &DataType
 fn join_key_column(condition: &ScalarExpr) -> Option<Symbol> {
     match condition {
         ScalarExpr::BoundColumnRef(c) => Some(c.column.index),
-        ScalarExpr::CastExpr(expr) if !expr.is_try => join_key_column(&expr.argument),
+        ScalarExpr::CastExpr(expr)
+            if !expr.is_try
+                && classify_conversion(&expr.argument.data_type(), &expr.target_type)
+                    .is_lossless_injective() =>
+        {
+            join_key_column(&expr.argument)
+        }
         _ => None,
     }
 }
@@ -169,5 +177,108 @@ fn join_key_column(condition: &ScalarExpr) -> Option<Symbol> {
 impl Default for RuleSemiToInnerJoin {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::*;
+    use crate::ColumnBindingBuilder;
+    use crate::Visibility;
+    use crate::plans::Aggregate;
+    use crate::plans::BoundColumnRef;
+    use crate::plans::CastExpr;
+    use crate::plans::DummyTableScan;
+    use crate::plans::JoinEquiCondition;
+    use crate::plans::ScalarItem;
+
+    fn col_ref(name: &str, idx: usize, ty: DataType) -> ScalarExpr {
+        ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                name.to_string(),
+                Symbol::new(idx),
+                Box::new(ty),
+                Visibility::Visible,
+            )
+            .build(),
+        })
+    }
+
+    #[test]
+    fn test_nullable_grouped_semi_join_rewrites_to_inner_and_guards_lossy_casts() -> Result<()> {
+        let nullable_i64 = DataType::Nullable(Box::new(DataType::Number(NumberDataType::Int64)));
+        let probe = Arc::new(SExpr::create_leaf(DummyTableScan::new()));
+        let agg = SExpr::create_unary(
+            Aggregate {
+                group_items: vec![ScalarItem {
+                    scalar: col_ref("k_sub", 2, nullable_i64.clone()),
+                    index: Symbol::new(2),
+                }],
+                ..Default::default()
+            },
+            Arc::new(SExpr::create_leaf(DummyTableScan::new())),
+        );
+
+        let semi = SExpr::create_binary(
+            Join {
+                join_type: JoinType::LeftSemi,
+                equi_conditions: vec![JoinEquiCondition {
+                    left: col_ref("k_probe", 1, nullable_i64.clone()),
+                    right: col_ref("k_sub", 2, nullable_i64.clone()),
+                    is_null_equal: false,
+                }],
+                ..Default::default()
+            },
+            probe.clone(),
+            Arc::new(agg),
+        );
+
+        let rule = RuleSemiToInnerJoin::new();
+        let mut state = TransformResult::new();
+        rule.apply(&semi, &mut state)?;
+        assert_eq!(state.results().len(), 1);
+        let RelOperator::Join(rewritten) = state.results()[0].plan() else {
+            panic!("expected Join");
+        };
+        assert_eq!(rewritten.join_type, JoinType::Inner);
+
+        // Lossy `String -> Int64` cast on a `String` group-by key must NOT rewrite (`'01'` vs `'1'`).
+        let agg_str = SExpr::create_unary(
+            Aggregate {
+                group_items: vec![ScalarItem {
+                    scalar: col_ref("s_sub", 3, DataType::String),
+                    index: Symbol::new(3),
+                }],
+                ..Default::default()
+            },
+            Arc::new(SExpr::create_leaf(DummyTableScan::new())),
+        );
+        let lossy_semi = SExpr::create_binary(
+            Join {
+                join_type: JoinType::LeftSemi,
+                equi_conditions: vec![JoinEquiCondition {
+                    left: col_ref("k_probe", 1, DataType::Number(NumberDataType::Int64)),
+                    right: ScalarExpr::CastExpr(CastExpr {
+                        span: None,
+                        is_try: false,
+                        argument: Box::new(col_ref("s_sub", 3, DataType::String)),
+                        target_type: Box::new(DataType::Number(NumberDataType::Int64)),
+                    }),
+                    is_null_equal: false,
+                }],
+                ..Default::default()
+            },
+            probe,
+            Arc::new(agg_str),
+        );
+        let mut lossy_state = TransformResult::new();
+        rule.apply(&lossy_semi, &mut lossy_state)?;
+        assert!(lossy_state.results().is_empty());
+
+        Ok(())
     }
 }

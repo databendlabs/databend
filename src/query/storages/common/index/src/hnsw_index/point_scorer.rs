@@ -123,8 +123,8 @@ impl RawScorer<'_> {
 pub struct FilteredScorer<'a> {
     raw_scorer: &'a RawScorer<'a>,
     /// One bit per row marks the points the search may return. `None` allows
-    /// every point. Rejected points are neither scored nor expanded, so callers
-    /// bypass the graph when few points pass.
+    /// every point. Only ACORN and sweeping expand rejected points, see
+    /// `SearchAlgorithm`.
     filter_context: Option<&'a Bitmap>,
     points_buffer: Vec<ScoredPointOffset>,
 }
@@ -136,6 +136,16 @@ impl<'a> FilteredScorer<'a> {
             filter_context,
             points_buffer: Vec::new(),
         }
+    }
+
+    /// The filter, `None` when every point passes.
+    pub fn filter(&self) -> Option<&'a Bitmap> {
+        self.filter_context
+    }
+
+    /// A scorer of the same query that passes every point.
+    pub fn unfiltered(&self) -> FilteredScorer<'a> {
+        FilteredScorer::new(self.raw_scorer, None)
     }
 
     /// Return true if vector satisfies current search context for given point:

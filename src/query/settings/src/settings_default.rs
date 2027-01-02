@@ -1654,6 +1654,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
+                ("enable_vector_block_pruning", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Skips the blocks far from the query in a vector TopN on the vector cluster key, by their centroid and radius. Approximate: turn off to search every block.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("vector_index_build_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(10000),
                     desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",

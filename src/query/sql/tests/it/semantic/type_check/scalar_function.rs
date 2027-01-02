@@ -1,4 +1,87 @@
+use databend_common_catalog::table_context::TableContextSettings;
+use databend_common_sql::optimizer::OptimizerContext;
+use databend_common_sql::optimizer::optimize;
+use databend_common_sql::plans::Plan;
+
 use super::*;
+use crate::framework::LiteTableContext;
+
+/// Internal parity while `preserve_column` families still exist (see `check_binary_overload_conflicts`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_column_sensitive_return_type_after_refresh() -> Result<()> {
+    init_testing_globals();
+    let mut context = test_bind_context(ExprContext::Unknown);
+    let byte = DataType::Number(NumberDataType::UInt8).wrap_nullable();
+    add_test_column(&mut context, 7, "idx", byte);
+    add_test_column(&mut context, 8, "v", DataType::Variant);
+    add_test_column(
+        &mut context,
+        9,
+        "amount",
+        DataType::Decimal(databend_common_expression::types::DecimalSize::new_unchecked(15, 2)),
+    );
+    for sql in [
+        "subtract(parse_json('7'), idx)",
+        "minus(v, idx)",
+        "minus(parse_json('7'), to_nullable(to_uint8(number)))",
+        "array_get(NULL, idx)",
+        "array_contains([to_uint8(1)], amount)",
+    ] {
+        let adapter = TestTypeCheckAdapter::new(Settings::create(Tenant::new_literal("default")));
+        let (expr, ty) = resolve_type_check_sql(sql, adapter, &mut context)?;
+        assert_eq!(expr.as_expr()?.data_type(), &ty, "{sql}");
+        if sql == "array_get(NULL, idx)" {
+            assert_eq!(ty, DataType::Null);
+            continue;
+        }
+        let ScalarExpr::FunctionCall(mut call) = expr else {
+            panic!("expected a call: {sql}")
+        };
+        call.refresh_return_type()?;
+        assert_eq!(*call.return_type, ty, "{sql}");
+    }
+    Ok(())
+}
+
+/// Optimizer rewrites must keep the plan type-consistent with binding, whichever overload was chosen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_column_sensitive_overload_survives_optimizer_rewrites() -> Result<()> {
+    init_testing_globals();
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql(
+        "CREATE TABLE t(v VARIANT NOT NULL, i UInt8 NULL, d DECIMAL(15, 2) NOT NULL)",
+    )
+    .await?;
+    ctx.get_settings()
+        .set_setting("grouping_sets_to_union".to_string(), "1".to_string())?;
+
+    for sql in [
+        "SELECT v - i FROM (SELECT parse_json('[10, 20]') AS v, i FROM (SELECT i FROM t LIMIT 2))",
+        "SELECT array_get(a, (SELECT i FROM t LIMIT 1)) FROM (SELECT NULL AS a FROM (SELECT i FROM t LIMIT 2))",
+        "SELECT array_contains(arr, d) FROM (SELECT [to_uint8(1)] AS arr, d FROM (SELECT d FROM t LIMIT 2))",
+        "SELECT v - i FROM (SELECT parse_json('[10, 20]') AS v, i FROM t LIMIT 2) GROUP BY GROUPING SETS ((v, i), (i))",
+        "SELECT i FROM (SELECT to_nullable(to_uint8(d)) AS i FROM t) WHERE SUBTRACT(parse_json('7'), i) = 6",
+        "SELECT v - i FROM t WHERE v = parse_json('[10, 20]') AND (v - i) = parse_json('[10]')",
+    ] {
+        let raw = ctx.bind_sql(sql).await?;
+        let Plan::Query { metadata, .. } = &raw else {
+            unreachable!()
+        };
+        let opt_ctx =
+            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                .with_settings(&ctx.get_settings())?;
+        let planned = optimize(opt_ctx, raw.clone()).await?;
+        assert_eq!(raw.schema(), planned.schema(), "{sql}");
+        let Plan::Query {
+            s_expr, metadata, ..
+        } = &planned
+        else {
+            unreachable!()
+        };
+        s_expr.planned()?.expr().validate_types(metadata)?;
+    }
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_type_check_scalar_function_rules() -> Result<()> {

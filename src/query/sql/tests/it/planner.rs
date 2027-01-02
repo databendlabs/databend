@@ -798,3 +798,54 @@ async fn paimon_catalog_invalid_metastore() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn iceberg_create_table_hidden_partition_transforms() -> Result<()> {
+    let fixture = LiteTableContext::create().await?;
+    fixture.register_iceberg_catalog("ice_ctl");
+    let sql = "CREATE TABLE ice_ctl.default.t_ice (
+        id BIGINT,
+        dt DATE,
+        ts_m TIMESTAMP,
+        ts_d TIMESTAMP,
+        ts_h TIMESTAMP,
+        region VARCHAR,
+        code VARCHAR
+    ) PARTITION BY (
+        year(dt),
+        DATE_TRUNC(MONTH, ts_m),
+        EXTRACT(DAY FROM ts_d),
+        hours(ts_h),
+        bucket(16, id),
+        truncate(4, region),
+        code
+    )";
+    let plan = plan_sql(&fixture, sql).await?;
+    let Plan::CreateTable(plan) = plan else {
+        panic!("expected CreateTable")
+    };
+    assert_eq!(
+        plan.table_partition,
+        Some(vec![
+            "year(dt)".to_string(),
+            "month(ts_m)".to_string(),
+            "day(ts_d)".to_string(),
+            "hour(ts_h)".to_string(),
+            "bucket(16, id)".to_string(),
+            "truncate(4, region)".to_string(),
+            "code".to_string(),
+        ])
+    );
+
+    for bad_sql in [
+        "CREATE TABLE ice_ctl.default.t_bad (id BIGINT) PARTITION BY (bucket(0, id))",
+        "CREATE TABLE ice_ctl.default.t_bad (s VARCHAR) PARTITION BY (truncate(0, s))",
+        "CREATE TABLE ice_ctl.default.t_bad (id BIGINT) PARTITION BY (id + 1)",
+    ] {
+        assert!(
+            plan_sql(&fixture, bad_sql).await.is_err(),
+            "expected `{bad_sql}` to fail"
+        );
+    }
+    Ok(())
+}
