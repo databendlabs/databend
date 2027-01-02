@@ -546,8 +546,8 @@ impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder
                 _marker: PhantomData,
             })
         };
-        let primary_eval = (self.spec.nullable.is_none() || !B::FOR_FACTORY).then(&make_eval);
-        let nullable_eval = self.spec.nullable.is_some().then(&make_eval);
+        let primary_eval = (self.spec.nullable.is_none() || !B::FOR_FACTORY).then(make_eval);
+        let nullable_eval = self.spec.nullable.is_some().then(make_eval);
         self.spec.finish(primary_eval, nullable_eval)
     }
 }
