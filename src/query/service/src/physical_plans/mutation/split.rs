@@ -15,12 +15,12 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_catalog::row_fetch::BlockIdPartitionExchange;
 use databend_common_exception::Result;
 use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Pipe;
 use databend_common_sql::IndexType;
-use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
 use databend_common_storages_fuse::operations::MutationSplitProcessor;
 
 use crate::physical_plans::format::MutationSplitFormatter;

@@ -175,4 +175,45 @@ DELETE FROM iceberg.test.t_row_groups WHERE k % 100 = 7 OR k BETWEEN 300 AND 399
 
 print("Table iceberg.test.t_row_groups created with row groups and position deletes")
 
+# Schema evolution (rename, type promotion, add top-level/nested columns, drop column),
+# partition spec evolution, and merge-on-read position delete across historical + new files.
+spark.sql("DROP TABLE IF EXISTS iceberg.test.t_evolved")
+spark.sql("""
+CREATE TABLE iceberg.test.t_evolved (
+  old_id INT,
+  old_name STRING,
+  amt DECIMAL(10, 2),
+  info STRUCT<tier: INT>,
+  legacy_tag STRING
+)
+USING iceberg
+TBLPROPERTIES (
+  'format-version'='2',
+  'write.delete.mode'='merge-on-read'
+);
+""")
+spark.sql("""
+INSERT INTO iceberg.test.t_evolved VALUES
+  (1, 'n1', CAST(10.50 AS DECIMAL(10, 2)), named_struct('tier', 1), 'old1'),
+  (2, CAST(NULL AS STRING), CAST(20.25 AS DECIMAL(10, 2)), named_struct('tier', 2), 'old2'),
+  (3, 'n3', CAST(NULL AS DECIMAL(10, 2)), CAST(NULL AS STRUCT<tier: INT>), 'old3'),
+  (4, 'n4', CAST(40.00 AS DECIMAL(10, 2)), named_struct('tier', 4), 'old4')
+""")
+spark.sql("DELETE FROM iceberg.test.t_evolved WHERE old_id = 4")
+spark.sql("ALTER TABLE iceberg.test.t_evolved RENAME COLUMN old_id TO id")
+spark.sql("ALTER TABLE iceberg.test.t_evolved RENAME COLUMN old_name TO cur_name")
+spark.sql("ALTER TABLE iceberg.test.t_evolved ALTER COLUMN id TYPE BIGINT")
+spark.sql("ALTER TABLE iceberg.test.t_evolved ALTER COLUMN amt TYPE DECIMAL(18, 2)")
+spark.sql("ALTER TABLE iceberg.test.t_evolved ADD COLUMNS (region STRING, extra STRUCT<k: INT, v: STRING>)")
+spark.sql("ALTER TABLE iceberg.test.t_evolved ADD COLUMN info.note STRING")
+spark.sql("ALTER TABLE iceberg.test.t_evolved DROP COLUMN legacy_tag")
+spark.sql("ALTER TABLE iceberg.test.t_evolved ADD PARTITION FIELD region")
+spark.sql("""
+INSERT INTO iceberg.test.t_evolved VALUES
+  (5, 'n5', CAST(50.75 AS DECIMAL(18, 2)), named_struct('tier', 5, 'note', 'p5'), 'BR', named_struct('k', 50, 'v', 'x5')),
+  (6, 'n6', CAST(60.00 AS DECIMAL(18, 2)), named_struct('tier', 6, 'note', CAST(NULL AS STRING)), 'AR', CAST(NULL AS STRUCT<k: INT, v: STRING>))
+""")
+
+print("Table iceberg.test.t_evolved created with schema/partition evolution and position deletes")
+
 spark.stop()

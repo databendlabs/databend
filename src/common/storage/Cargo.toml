@@ -27,7 +27,6 @@ dashmap = { workspace = true }
 futures = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }
-iceberg = { workspace = true }
 log = { workspace = true }
 lru = { workspace = true }
 opendal = { workspace = true }

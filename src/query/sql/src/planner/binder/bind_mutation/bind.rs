@@ -27,6 +27,7 @@ use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FieldIndex;
+use databend_common_expression::ICEBERG_ROW_ID_COLUMN_ID;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::SharedLockGuard;
@@ -180,6 +181,9 @@ impl Binder {
             ttl.validate(table.get_table_info())?;
         }
         let table_schema = table.schema();
+        let has_matched_update = matched_clauses
+            .iter()
+            .any(|c| matches!(c.operation, MatchOperation::Update { .. }));
 
         let mut bind_result = expression
             .bind_input(
@@ -189,6 +193,7 @@ impl Binder {
                 &target_table_identifier,
                 table_schema.clone(),
                 expected_ttl.is_some() || self.maintains_stored_data,
+                has_matched_update,
             )
             .await?;
         let target_table_index = bind_result.target_table_index;
@@ -251,6 +256,7 @@ impl Binder {
             table.clone(),
             &target_table_identifier,
             bind_result,
+            has_matched_update,
         )?;
         let MutationExpressionBindResult {
             mut input,
@@ -648,6 +654,15 @@ impl Binder {
                     update_stream_columns,
                 );
                 required_columns.insert(target_table_row_id_index);
+                if matched_evaluators.iter().any(|ev| ev.update.is_some())
+                    && table.preserves_iceberg_row_id_on_update()
+                    && let Some(iceberg_row_id_sym) = self
+                        .metadata
+                        .read()
+                        .internal_column_index(target_table_index, ICEBERG_ROW_ID_COLUMN_ID)
+                {
+                    required_columns.insert(iceberg_row_id_sym);
+                }
                 for (&(tbl_idx, _), &col_sym) in &bind_context.bound_internal_columns {
                     if tbl_idx == target_table_index {
                         required_columns.insert(col_sym);

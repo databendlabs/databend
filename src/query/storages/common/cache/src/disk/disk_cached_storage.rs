@@ -107,6 +107,17 @@ impl DiskCachedStorage {
         }
     }
 
+    /// Versioned disk cache key for `path` (or `range` of it), tagged with `version` (`ETag`,
+    /// `MD5`, or `dedup_key`) so overwritten objects at the same path and size never hit stale
+    /// cached entries.
+    pub fn versioned_key(&self, path: &str, version: &str, range: Option<Range<u64>>) -> DiskKey {
+        let path = self.object_path(path);
+        match range {
+            Some(range) => DiskKey::versioned_range(path, version, range),
+            None => DiskKey::versioned_whole(path, version),
+        }
+    }
+
     /// Drops what the disk cache holds of the objects at `paths`, after they were rewritten in
     /// place or deleted (see `DiskCache::evict_object`). Paths of fuse tables are never reused
     /// otherwise; the memory caches of the decoded values are evicted by their own handles.
@@ -176,6 +187,32 @@ impl DiskCachedStorage {
         fill: CacheFill,
     ) -> Result<Bytes> {
         let key = self.key(path, range.clone());
+        self.read_with_key(kind, path, key, range, fill).await
+    }
+
+    /// Reads `path` (or `range` of it) under a versioned disk-cache identity (`version`, such as
+    /// `ETag`, `MD5`, or `dedup_key`), preventing stale hits when mutable stage objects are
+    /// overwritten at the same path and size.
+    pub async fn read_versioned(
+        &self,
+        kind: CacheKind,
+        path: &str,
+        version: &str,
+        range: Option<Range<u64>>,
+        fill: CacheFill,
+    ) -> Result<Bytes> {
+        let key = self.versioned_key(path, version, range.clone());
+        self.read_with_key(kind, path, key, range, fill).await
+    }
+
+    async fn read_with_key(
+        &self,
+        kind: CacheKind,
+        path: &str,
+        key: DiskKey,
+        range: Option<Range<u64>>,
+        fill: CacheFill,
+    ) -> Result<Bytes> {
         let Some(disk) = self.disk_for(kind, fill) else {
             return self.read_storage(path, range).await;
         };

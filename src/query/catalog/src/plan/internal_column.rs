@@ -32,6 +32,8 @@ use databend_common_expression::FILE_PATH_COLUMN_ID;
 use databend_common_expression::FILE_ROW_NUMBER_COLUMN_ID;
 use databend_common_expression::FILENAME_COLUMN_ID;
 use databend_common_expression::FromData;
+use databend_common_expression::ICEBERG_ROW_ID_COLUMN_ID;
+use databend_common_expression::LAST_UPDATED_SEQ_NUM_COLUMN_ID;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ID_COLUMN_ID;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
@@ -50,6 +52,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataType;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::Float32Type;
+use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
@@ -127,6 +130,12 @@ pub struct InternalColumnMeta {
     pub matched_scores: Option<Vec<F32>>,
     /// The vector scores of the output rows, in order.
     pub vector_scores: Option<Vec<F32>>,
+    /// Iceberg v3 row-lineage `_iceberg_row_id` values (`Nullable(Int64)`).
+    #[serde(default)]
+    pub iceberg_row_ids: Option<Vec<Option<i64>>>,
+    /// Iceberg v3 row-lineage `_last_updated_sequence_number` values (`Nullable(Int64)`).
+    #[serde(default)]
+    pub last_updated_sequence_numbers: Option<Vec<Option<i64>>>,
 }
 
 #[typetag::serde(name = "internal_column_meta")]
@@ -145,6 +154,23 @@ impl InternalColumnMeta {
         InternalColumnMeta::downcast_ref_from(info).ok_or_else(|| {
             ErrorCode::Internal("Cannot downcast from BlockMetaInfo to InternalColumnMeta.")
         })
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum RowIdKind {
+    Update,
+    Delete,
+}
+
+#[typetag::serde(name = "row_id_kind")]
+impl BlockMetaInfo for RowIdKind {
+    fn equals(&self, info: &Box<dyn BlockMetaInfo>) -> bool {
+        RowIdKind::downcast_ref_from(info).is_some_and(|other| self == other)
+    }
+
+    fn clone_self(&self) -> Box<dyn BlockMetaInfo> {
+        Box::new(self.clone())
     }
 }
 
@@ -175,6 +201,8 @@ pub enum InternalColumnType {
 
     // Keep new variants at the end to preserve serialized enum ordering.
     ChangeRowId,
+    IcebergRowId,
+    LastUpdatedSequenceNumber,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -219,6 +247,9 @@ impl InternalColumn {
             InternalColumnType::FileLastModified => {
                 TableDataType::Nullable(Box::new(TableDataType::Timestamp))
             }
+            InternalColumnType::IcebergRowId | InternalColumnType::LastUpdatedSequenceNumber => {
+                TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int64)))
+            }
         }
     }
 
@@ -249,6 +280,8 @@ impl InternalColumn {
             InternalColumnType::FileBasename => FILE_BASENAME_COLUMN_ID,
             InternalColumnType::FileContentKey => FILE_CONTENT_KEY_COLUMN_ID,
             InternalColumnType::FileLastModified => FILE_LAST_MODIFIED_COLUMN_ID,
+            InternalColumnType::IcebergRowId => ICEBERG_ROW_ID_COLUMN_ID,
+            InternalColumnType::LastUpdatedSequenceNumber => LAST_UPDATED_SEQ_NUM_COLUMN_ID,
         }
     }
 
@@ -393,6 +426,14 @@ impl InternalColumn {
                     })?;
                 Float32Type::from_data(scores.clone()).into()
             }
+            InternalColumnType::IcebergRowId => {
+                nullable_int64_entry(meta.iceberg_row_ids.as_deref(), num_rows, "_iceberg_row_id")?
+            }
+            InternalColumnType::LastUpdatedSequenceNumber => nullable_int64_entry(
+                meta.last_updated_sequence_numbers.as_deref(),
+                num_rows,
+                "_last_updated_sequence_number",
+            )?,
             InternalColumnType::FileName
             | InternalColumnType::FileRowNumber
             | InternalColumnType::FilePath
@@ -421,4 +462,28 @@ fn base_row_id_components(
         None => Box::new(0..num_rows as u64),
     };
     Ok((uuid, offsets))
+}
+
+fn nullable_int64_entry(
+    values: Option<&[Option<i64>]>,
+    num_rows: usize,
+    column_name: &str,
+) -> Result<BlockEntry> {
+    let data_type = DataType::Nullable(Box::new(DataType::Number(NumberDataType::Int64)));
+    match values {
+        Some(vals) => {
+            if vals.len() != num_rows {
+                return Err(ErrorCode::Internal(format!(
+                    "{column_name} values length ({}) does not match block rows ({num_rows})",
+                    vals.len()
+                )));
+            }
+            Ok(Int64Type::from_opt_data(vals.iter().copied()).into())
+        }
+        None => Ok(BlockEntry::new_const_column(
+            data_type,
+            Scalar::Null,
+            num_rows,
+        )),
+    }
 }

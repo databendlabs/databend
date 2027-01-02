@@ -19,6 +19,7 @@ mod connection;
 mod data_mask;
 pub mod database;
 mod dynamic_table;
+mod iceberg;
 pub(crate) mod index;
 mod index_spec;
 pub(crate) mod materialized_view;

@@ -354,11 +354,18 @@ pub(super) async fn query_logical_pipeline(
         .add(SimplifyOuterJoinOptimizer)
         // Pull up and infer filter.
         .add(PullUpFilterOptimizer::new(opt_ctx.clone()))
-        // Common subexpression elimination optimization
-        // TODO(Sky): Currently uses heuristic approach, will be integrated into Cascades optimizer in the future.
+        // Common subexpression elimination optimization:
+        // - When `enable_cse_optimizer` is explicitly configured (`0` or `1`), honor it strictly.
+        // - By default, run adaptive multi-aggregate CSE (`>= 3` filtered aggregate consumers on
+        //   the same relation across FUSE and external tables such as Iceberg/Parquet).
         .add_if(
-            settings.get_enable_cse_optimizer()?,
-            CommonSubexpressionOptimizer::new(opt_ctx.clone()),
+            settings.get_enable_cse_optimizer()?
+                || !settings.is_explicitly_configured("enable_cse_optimizer"),
+            if settings.get_enable_cse_optimizer()? {
+                CommonSubexpressionOptimizer::new(opt_ctx.clone())
+            } else {
+                CommonSubexpressionOptimizer::adaptive(opt_ctx.clone())
+            },
         )
         // Run default rewrite rules. Only an outer Plan::Query supplies authoritative result
         // columns; internal mutation/query fragments leave them unset.
