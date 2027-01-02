@@ -151,7 +151,18 @@ pub fn wrap_copy_into_table_write_route(
         copy_plan
     };
 
-    if enable_distributed && (!needs_write_route || distributed) {
+    // Whenever `needs_write_route` introduces a cluster-wide `GlobalShuffle` on a multi-node
+    // cluster, every advertised shuffle destination must run the `DistributedInsertSelect`
+    // writer fragment and gather commit metas back to the coordinator via an outer `Merge`
+    // (even when `enable_distributed_copy_into = 0`); a single-node cluster has no self flight
+    // edge and omits the outer `Merge`. Unrouted plans retain the outer `Merge` iff
+    // `enable_distributed` is active.
+    let needs_outer_merge = if needs_write_route {
+        multi_node
+    } else {
+        enable_distributed
+    };
+    if needs_outer_merge {
         root = PhysicalPlan::new(Exchange {
             input: root,
             kind: FragmentKind::Merge,

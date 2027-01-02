@@ -29,6 +29,7 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_cache::kinds::bloom;
+use databend_storages_common_cache::kinds::column;
 use databend_storages_common_cache::kinds::segment;
 use databend_storages_common_cache::kinds::spatial;
 use databend_storages_common_cache::kinds::table;
@@ -339,8 +340,10 @@ mod thrift_file_meta_read {
     }
 
     /// `read_thrift_file_metadata` through the disk cache: the tail and the footer of the file
-    /// are its units, under `kind`. When no disk cache serves `kind` and `len_hint` fits within
-    /// `SMALL_OBJECT_INLINE_BYTES`, reads `0..file_size` once into `StorageChunkCache` so
+    /// are its units, under `kind`. When no disk cache serves either `kind` or `column::Data`
+    /// and `kind` belongs to a Parquet file whose subsequent column reads go through
+    /// `StorageChunkCache` (`virtual_column::Meta` or `column::Data`), a `len_hint` within
+    /// `SMALL_OBJECT_INLINE_BYTES` reads `0..file_size` once into `StorageChunkCache` so
     /// subsequent column sub-range reads hit RAM with zero extra storage GETs.
     #[async_backtrace::framed]
     pub async fn read_cached_thrift_file_metadata(
@@ -350,7 +353,11 @@ mod thrift_file_meta_read {
         len_hint: Option<u64>,
         fill: CacheFill,
     ) -> Result<ParquetMetaData> {
+        let reuses_chunk_cache = (kind == CacheKind::of::<virtual_column::Meta>()
+            || kind == CacheKind::of::<column::Data>())
+            && !storage.uses_disk(CacheKind::of::<column::Data>(), fill);
         if let Some(file_size) = len_hint
+            && reuses_chunk_cache
             && (HEADER_SIZE + FOOTER_SIZE
                 ..=databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES)
                 .contains(&file_size)
@@ -465,7 +472,6 @@ mod tests {
     use arrow_schema::DataType as ArrowDataType;
     use arrow_schema::Field as ArrowField;
     use arrow_schema::Schema as ArrowSchema;
-    use databend_storages_common_cache::kinds::column;
     use databend_storages_common_io::ReadSettings;
     use opendal::raw::Access;
     use opendal::raw::Layer;
@@ -589,10 +595,11 @@ mod tests {
         let q2 = CountingLayer::default();
         let storage_q2 = DiskCachedStorage::with_disk(base_op.clone().layer(q2.clone()), None);
 
-        let kind = CacheKind::of::<column::Data>();
+        let meta_kind = CacheKind::of::<virtual_column::Meta>();
+        let col_kind = CacheKind::of::<column::Data>();
         let meta = thrift_file_meta_read::read_cached_thrift_file_metadata(
             &storage_q1,
-            kind,
+            meta_kind,
             "vb_v2.parquet",
             Some(file_size),
             CacheFill::ReadWrite,
@@ -616,7 +623,7 @@ mod tests {
         // out of the cached whole-object entry with 0 extra storage GET/HEAD requests.
         let read = storage_q2
             .read_units(
-                kind,
+                col_kind,
                 "vb_v2.parquet",
                 &units,
                 CacheFill::ReadWrite,
@@ -633,8 +640,10 @@ mod tests {
         assert_eq!(q2.stats.load(Ordering::SeqCst), 0);
         assert_eq!(q2.reads.load(Ordering::SeqCst), 0);
 
-        // When the chunk cache is disabled (or fill does not write), sidecars > 64 KiB must
-        // stick to the 64 KiB tail footer read instead of prefetching and discarding the whole object.
+        // When the chunk cache is disabled (or fill does not write), or when `kind` belongs to an
+        // index whose subsequent reads do not consult `StorageChunkCache` (e.g. `bloom::IndexMeta`
+        // when `parquet_fast_read_bytes` selected footer/range I/O), files > 64 KiB must stick to
+        // the <= 64 KiB tail footer read instead of prefetching the whole object.
         let large_batch = RecordBatch::try_new(batch.schema(), vec![
             Arc::new(Int64Array::from_iter_values(0..4096)),
             Arc::new(StringArray::from_iter_values(
@@ -662,6 +671,31 @@ mod tests {
         assert!(large_size <= databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES);
         std::fs::write(dir.path().join("vb_large.parquet"), &large_sidecar).unwrap();
 
+        let q_bloom = CountingLayer::default();
+        let enabled_cache = Arc::new(
+            databend_storages_common_cache::StorageChunkCache::with_capacity(16 * 1024 * 1024),
+        );
+        let storage_bloom = DiskCachedStorage::with_caches(
+            base_op.clone().layer(q_bloom.clone()),
+            None,
+            enabled_cache,
+        );
+        let _ = thrift_file_meta_read::read_cached_thrift_file_metadata(
+            &storage_bloom,
+            CacheKind::of::<bloom::IndexMeta>(),
+            "vb_large.parquet",
+            Some(large_size),
+            CacheFill::ReadWrite,
+        )
+        .await?;
+        assert_eq!(q_bloom.stats.load(Ordering::SeqCst), 0);
+        assert_eq!(q_bloom.reads.load(Ordering::SeqCst), 1);
+        assert!(
+            q_bloom.read_bytes.load(Ordering::SeqCst) <= 64 * 1024,
+            "bloom footer read prefetched whole {} B index instead of <=64 KiB footer",
+            q_bloom.read_bytes.load(Ordering::SeqCst)
+        );
+
         let q_disabled = CountingLayer::default();
         let disabled_cache =
             Arc::new(databend_storages_common_cache::StorageChunkCache::with_capacity(0));
@@ -669,7 +703,7 @@ mod tests {
             DiskCachedStorage::with_caches(base_op.layer(q_disabled.clone()), None, disabled_cache);
         let _ = thrift_file_meta_read::read_cached_thrift_file_metadata(
             &storage_disabled,
-            kind,
+            meta_kind,
             "vb_large.parquet",
             Some(large_size),
             CacheFill::ReadWrite,

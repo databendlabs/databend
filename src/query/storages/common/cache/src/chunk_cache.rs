@@ -388,13 +388,13 @@ impl StorageChunkCache {
 
     fn update_limits(&self, mutate: impl FnOnce(&mut ChunkCacheLimits)) {
         let _unlimited = LimitMemGuard::enter_unlimited();
-        let effective = {
-            let mut limits = self.limits.lock();
-            mutate(&mut limits);
-            let effective = limits.effective_cap();
-            self.total_cap.store(effective, Ordering::Relaxed);
-            effective
-        };
+        // Hold `self.limits` across both `total_cap` publication and per-shard resizing so
+        // concurrent resize calls cannot interleave and leave shard capacities larger than the
+        // latest effective limit (`self.limits` is never acquired while holding a shard lock).
+        let mut limits = self.limits.lock();
+        mutate(&mut limits);
+        let effective = limits.effective_cap();
+        self.total_cap.store(effective, Ordering::Relaxed);
         let per_shard = Self::per_shard_cap(effective);
         let mut freed_total = 0usize;
         for shard in &self.shards {
@@ -1242,5 +1242,48 @@ mod tests {
             &payload[tail_start as usize..(tail_start + 64) as usize]
         );
         assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn test_concurrent_limit_resizes_keep_shard_caps_consistent() {
+        let large = 1024 * 1024 * 1024; // 1 GiB
+        let small = 16 * 1024 * 1024; // 16 MiB
+        let cache = Arc::new(StorageChunkCache::with_limits(large, large, true));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        std::thread::scope(|s| {
+            for worker in 0..4usize {
+                let cache = cache.clone();
+                let barrier = barrier.clone();
+                s.spawn(move || {
+                    barrier.wait();
+                    for step in 0..128usize {
+                        let cap = if (worker + step) % 2 == 0 {
+                            large
+                        } else {
+                            small
+                        };
+                        if worker % 2 == 0 {
+                            cache.set_pool_capacity(cap);
+                        } else {
+                            cache.set_column_data_capacity(cap);
+                        }
+                    }
+                });
+            }
+        });
+
+        let expected_per_shard = StorageChunkCache::per_shard_cap(cache.capacity_bytes());
+        for shard in &cache.shards {
+            assert_eq!(shard.lock().cap_bytes, expected_per_shard);
+        }
+
+        // Force a final shrink to `small` and verify shard caps match `per_shard_cap(small)`.
+        cache.set_pool_capacity(small);
+        assert_eq!(cache.capacity_bytes(), small);
+        let small_per_shard = StorageChunkCache::per_shard_cap(small);
+        for shard in &cache.shards {
+            assert_eq!(shard.lock().cap_bytes, small_per_shard);
+        }
     }
 }

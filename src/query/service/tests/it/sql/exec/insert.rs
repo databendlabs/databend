@@ -305,6 +305,52 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
         Some(FragmentKind::Merge)
     );
 
+    // Even with `enable_distributed_copy_into = 0` (`enable_distributed = false`) on a
+    // multi-node cluster (`multi_node = true`), fixed-bucket PK Paimon introduces a
+    // cluster-wide `GlobalShuffle` and must retain the outer `Merge` so writer fragments
+    // run on every advertised shuffle destination.
+    let mut pk_copy_local_on_cluster =
+        databend_query::interpreters::wrap_copy_into_table_write_route(
+            make_paimon_copy(&pk_table),
+            pk_table.clone(),
+            false,
+            true,
+        )?;
+    pk_copy_local_on_cluster.adjust_plan_id(&mut 0);
+    assert!(format_plan(&pk_copy_local_on_cluster).contains("TableWriteRoute"));
+    assert_eq!(
+        Exchange::from_physical_plan(&pk_copy_local_on_cluster).map(|e| e.kind.clone()),
+        Some(FragmentKind::Merge)
+    );
+    let fixture = TestFixture::setup().await?;
+    let cluster_ctx = fixture
+        .new_query_ctx_with_cluster(
+            databend_query::test_kits::ClusterDescriptor::new()
+                .with_node("node1", "")
+                .with_node("node2", ""),
+        )
+        .await?;
+    let mut actions =
+        databend_query::schedulers::QueryFragmentsActions::create(cluster_ctx.clone());
+    for fragment in databend_query::schedulers::Fragmenter::try_create(cluster_ctx.clone())?
+        .build_fragment(&pk_copy_local_on_cluster)?
+    {
+        fragment.get_actions(cluster_ctx.clone(), &mut actions)?;
+    }
+    let query_fragments = actions.get_query_fragments()?;
+    for node_id in ["node1", "node2"] {
+        let node_frags = query_fragments
+            .get(node_id)
+            .unwrap_or_else(|| panic!("node {node_id} missing scheduled fragments"));
+        assert!(
+            node_frags
+                .fragments
+                .iter()
+                .any(|f| format!("{:?}", f.physical_plan).contains("DistributedInsertSelect")),
+            "node {node_id} must host a DistributedInsertSelect writer fragment for GlobalShuffle"
+        );
+    }
+
     let pk_copy_single = databend_query::interpreters::wrap_copy_into_table_write_route(
         make_paimon_copy(&pk_table),
         pk_table,
