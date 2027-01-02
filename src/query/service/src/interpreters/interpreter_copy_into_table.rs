@@ -25,6 +25,7 @@ use databend_common_ast::ast::CopySchemaEvolutionOptions;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::StageTableInfo;
+use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_compress::CompressAlgorithm;
 use databend_common_compress::DecompressDecoder;
@@ -53,11 +54,11 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
+use databend_common_sql::plans::CopyIntoTableMode;
 use databend_common_storage::StageFileInfo;
 use databend_common_storage::init_stage_operator;
 use databend_common_storage::parquet::infer_schema_with_extension;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_paimon::PaimonTable;
 use databend_common_storages_parquet::read_metas_in_parallel_for_copy;
 use databend_query_storage_stage_support::StageTable;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -67,14 +68,18 @@ use itertools::Itertools;
 use log::debug;
 use log::info;
 
+use crate::clusters::ClusterHelper;
 use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
 use crate::interpreters::SelectInterpreter;
 use crate::interpreters::common::build_update_stream_reqs;
 use crate::interpreters::common::requires_local_write;
+use crate::interpreters::interpreter_insert::needs_table_write_route;
+use crate::interpreters::interpreter_insert::wrap_table_write_distribution;
 use crate::interpreters::interpreter_table_create::is_valid_column;
 use crate::physical_plans::CopyIntoTable;
 use crate::physical_plans::CopyIntoTableSource;
+use crate::physical_plans::DistributedInsertSelect;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanMeta;
@@ -84,6 +89,7 @@ use crate::pipelines::PipelineBuilder;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
+use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
@@ -101,6 +107,67 @@ const NDJSON_SCHEMA_EVOLUTION_AUTO_TOTAL_RECORDS: usize = 10000;
 const NDJSON_SCHEMA_EVOLUTION_SAMPLE_BYTES_PER_FILE: usize = 32 * 1024 * 1024;
 const NDJSON_SCHEMA_EVOLUTION_COMPRESSED_READ_CHUNK_BYTES: usize = 1024 * 1024;
 const NDJSON_SCHEMA_EVOLUTION_JSON_MAX_DEPTH: usize = 1;
+
+/// Wraps a [`CopyIntoTable`] physical node with [`TableWriteRoute`] + `GlobalShuffle` +
+/// [`DistributedInsertSelect`] (`input_prepared = true`) on distributed multi-node `COPY INTO`
+/// whenever the destination table requires partition or bucket write routing (FUSE
+/// `WRITE_DISTRIBUTION_MODE='hash'`, partitioned Iceberg, and fixed-bucket PK Paimon) and
+/// `SORTED_BY_CLUSTER_KEY` is not active. When `enable_distributed` is disabled (or on a
+/// single-node cluster), `COPY INTO` stays strictly coordinator-local and relies on
+/// `PipelineBuilder::build_table_write_layout` for intra-node partition/bucket lane routing.
+pub fn wrap_copy_into_table_write_route(
+    mut copy_node: CopyIntoTable,
+    to_table: Arc<dyn Table>,
+    enable_distributed: bool,
+    multi_node: bool,
+) -> Result<PhysicalPlan> {
+    let distributed = enable_distributed && multi_node;
+    let needs_write_route = distributed
+        && matches!(
+            copy_node.write_mode,
+            CopyIntoTableMode::Copy | CopyIntoTableMode::Insert { .. }
+        )
+        && copy_node.stage_table_info.file_sort_keys.is_none()
+        && needs_table_write_route(to_table.as_ref(), true);
+
+    copy_node.prepare_only = needs_write_route;
+    let table_info = copy_node.table_info.clone();
+    let table_meta_timestamps = copy_node.table_meta_timestamps;
+    let copy_plan = PhysicalPlan::new(copy_node);
+
+    let mut root = if needs_write_route {
+        let routed = wrap_table_write_distribution(copy_plan, to_table, true)?;
+        let prepared_schema = Arc::new(DataSchema::from(
+            &table_info.schema().remove_virtual_computed_fields(),
+        ));
+        PhysicalPlan::new(DistributedInsertSelect {
+            input: routed,
+            table_info,
+            select_schema: prepared_schema.clone(),
+            select_column_bindings: Vec::new(),
+            insert_schema: prepared_schema,
+            cast_needed: false,
+            input_prepared: true,
+            table_meta_timestamps,
+            meta: PhysicalPlanMeta::new("DistributedInsertSelect"),
+        })
+    } else {
+        copy_plan
+    };
+
+    if enable_distributed {
+        root = PhysicalPlan::new(Exchange {
+            input: root,
+            kind: FragmentKind::Merge,
+            keys: Vec::new(),
+            allow_adjust_parallelism: true,
+            ignore_exchange: false,
+            meta: PhysicalPlanMeta::new("Exchange"),
+        });
+    }
+
+    Ok(root)
+}
 
 #[derive(Clone, Copy)]
 struct NdJsonSchemaEvolutionOptions {
@@ -316,7 +383,8 @@ impl CopyIntoTableInterpreter {
             required_values_schema = required_source_schema.clone();
         }
 
-        let mut root = PhysicalPlan::new(CopyIntoTable {
+        let to_table = self.ctx.build_table_by_table_info(&table_info, None)?;
+        let copy_node = CopyIntoTable {
             required_values_schema,
             values_consts: plan.values_consts.clone(),
             required_source_schema,
@@ -327,20 +395,13 @@ impl CopyIntoTableInterpreter {
             project_columns,
             source,
             is_transform: plan.is_transform,
+            prepare_only: false,
             table_meta_timestamps,
             meta: PhysicalPlanMeta::new("CopyIntoTable"),
-        });
-
-        if enable_distributed {
-            root = PhysicalPlan::new(Exchange {
-                input: root,
-                kind: FragmentKind::Merge,
-                keys: Vec::new(),
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            });
-        }
+        };
+        let multi_node = self.ctx.get_cluster().get_nodes().len() > 1;
+        let mut root =
+            wrap_copy_into_table_write_route(copy_node, to_table, enable_distributed, multi_node)?;
 
         let mut next_plan_id = 0;
         root.adjust_plan_id(&mut next_plan_id);
@@ -998,18 +1059,6 @@ impl Interpreter for CopyIntoTableInterpreter {
             );
 
             to_table.check_mutable()?;
-
-            // INSERT routes the rows of a fixed-bucket primary-key Paimon table so that each
-            // bucket is written by one lane; COPY appends without that route, and the commit
-            // would reject the buckets written by several lanes after writing data files.
-            if let Ok(paimon) = PaimonTable::try_from_table(to_table.as_ref())
-                && paimon.is_fixed_bucket_primary_key()
-            {
-                return Err(ErrorCode::TableEngineNotSupported(format!(
-                    "COPY INTO is not supported for the Paimon primary-key table {}.{} with fixed buckets, use INSERT INTO ... SELECT instead",
-                    plan.database_name, plan.table_name
-                )));
-            }
 
             if self.plan.no_file_to_copy {
                 self.ctx.attach_query_lineage(None);

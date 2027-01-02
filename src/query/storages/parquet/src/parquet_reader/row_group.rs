@@ -40,7 +40,6 @@ use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 use parquet::file::serialized_reader::SerializedPageReader;
 
-use crate::parquet_reader::chunk_cache::ParquetChunkCache;
 use crate::read_settings::ReadSettings;
 
 /// An in-memory column chunk.
@@ -198,23 +197,16 @@ pub async fn get_ranges(
     }
 
     let span = max_end.saturating_sub(min_start);
-    let io_settings = if span <= read_settings.parquet_fast_read_bytes {
-        IoReadSettings {
-            max_gap_size: read_settings.max_gap_size.max(span),
-            max_range_size: read_settings.max_range_size.max(span),
-            parquet_fast_read_bytes: read_settings.parquet_fast_read_bytes,
-        }
-    } else {
-        IoReadSettings {
-            max_gap_size: read_settings.max_gap_size,
-            max_range_size: read_settings.max_range_size,
-            parquet_fast_read_bytes: read_settings.parquet_fast_read_bytes,
-        }
-    };
+    let io_settings = IoReadSettings {
+        max_gap_size: read_settings.max_gap_size,
+        max_range_size: read_settings.max_range_size,
+        parquet_fast_read_bytes: read_settings.parquet_fast_read_bytes,
+    }
+    .with_fast_span(span);
 
     // `enable_cache` is off for stage tables, COPY included, and spill files: they stay off
-    // the disk cache so rewritten stage objects are never served stale. Iceberg, Hive, and
-    // result cache reads turn it on and cache per column/page unit.
+    // the disk and chunk caches so rewritten stage objects are never served stale. Iceberg,
+    // Hive, and result cache reads turn it on and cache per column/page unit.
     let fill = if read_settings.enable_cache {
         CacheFill::ReadWrite
     } else {
@@ -222,25 +214,6 @@ pub async fn get_ranges(
     };
     let storage = DiskCachedStorage::new(op.clone());
     let kind = CacheKind::of::<column::Data>();
-    if read_settings.enable_cache
-        && !storage.uses_disk(kind, fill)
-        && ParquetChunkCache::is_cacheable_operator(op)
-    {
-        let (resolved, merged) = ParquetChunkCache::global()
-            .read_units_cached(op, location, &units, &io_settings)
-            .await?;
-        let mut result = vec![Bytes::new(); ranges.len()];
-        for (id, _) in &units {
-            let data = resolved.get(id).cloned().ok_or_else(|| {
-                ErrorCode::Internal(format!(
-                    "parquet range unit {id} of {location} was not read"
-                ))
-            })?;
-            result[*id as usize] = data;
-        }
-        return Ok((result, merged));
-    }
-
     let read = storage
         .read_units(kind, location, &units, fill, &io_settings)
         .await?;

@@ -65,6 +65,7 @@ pub use read::VirtualColumnReader;
 pub use read::VirtualParquetSchemaCache;
 pub use read::build_columns_meta;
 pub use read::cut_page;
+pub use read::load_virtual_column_file_meta;
 pub use read::read_segment_stats;
 pub use read::snapshot_history;
 pub use segments::SegmentsIO;

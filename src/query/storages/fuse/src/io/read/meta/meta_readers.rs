@@ -29,6 +29,7 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_cache::kinds::bloom;
+use databend_storages_common_cache::kinds::column;
 use databend_storages_common_cache::kinds::segment;
 use databend_storages_common_cache::kinds::spatial;
 use databend_storages_common_cache::kinds::table;
@@ -245,9 +246,13 @@ macro_rules! index_meta_reader {
 
             #[async_backtrace::framed]
             async fn read(&self, key: &IndexMetaKey, ctx: &CachePolicy) -> Result<Arc<$ty>> {
-                let $meta = self
-                    .read_footer(CacheKind::of::<$kind>(), key, ctx.disk)
-                    .await?;
+                let kind = CacheKind::of::<$kind>();
+                let fill = if self.storage.uses_disk(kind, ctx.disk) {
+                    ctx.disk
+                } else {
+                    ctx.disk.at_most(ctx.memory)
+                };
+                let $meta = self.read_footer(kind, key, fill).await?;
                 Ok(Arc::new($decode))
             }
         }
@@ -335,7 +340,11 @@ mod thrift_file_meta_read {
     }
 
     /// `read_thrift_file_metadata` through the disk cache: the tail and the footer of the file
-    /// are its units, under `kind`.
+    /// are its units, under `kind`. When no disk cache serves either `kind` or `column::Data`
+    /// and `kind` belongs to a Parquet file whose subsequent column reads go through
+    /// `StorageChunkCache` (`virtual_column::Meta` or `column::Data`), a `len_hint` within
+    /// `SMALL_OBJECT_INLINE_BYTES` reads `0..file_size` once into `StorageChunkCache` so
+    /// subsequent column sub-range reads hit RAM with zero extra storage GETs.
     #[async_backtrace::framed]
     pub async fn read_cached_thrift_file_metadata(
         storage: &DiskCachedStorage,
@@ -344,10 +353,49 @@ mod thrift_file_meta_read {
         len_hint: Option<u64>,
         fill: CacheFill,
     ) -> Result<ParquetMetaData> {
+        let reuses_chunk_cache = (kind == CacheKind::of::<virtual_column::Meta>()
+            || kind == CacheKind::of::<column::Data>())
+            && !storage.uses_disk(CacheKind::of::<column::Data>(), fill);
+        if let Some(file_size) = len_hint
+            && reuses_chunk_cache
+            && (HEADER_SIZE + FOOTER_SIZE
+                ..=databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES)
+                .contains(&file_size)
+            && !storage.uses_disk(kind, fill)
+            && storage.caches_chunks(fill)
+        {
+            let buffer = storage
+                .read_small_whole(kind, path, file_size, fill)
+                .await?;
+            return decode_footer_from_whole_bytes(&buffer, file_size);
+        }
         read_footer(storage.operator(), path, len_hint, |range| async move {
             storage.read(kind, path, Some(range), fill).await
         })
         .await
+    }
+
+    fn decode_footer_from_whole_bytes(buffer: &[u8], file_size: u64) -> Result<ParquetMetaData> {
+        if (buffer.len() as u64) < HEADER_SIZE + FOOTER_SIZE {
+            return Err(ErrorCode::ParquetFileInvalid(
+                "A parquet file must contain a header and footer with at least 12 bytes",
+            ));
+        }
+        if buffer[buffer.len() - 4..] != PARQUET_MAGIC {
+            return Err(ErrorCode::ParquetFileInvalid(
+                "Invalid Parquet file. Corrupt footer",
+            ));
+        }
+        let metadata_len: u64 = metadata_len(buffer, buffer.len()).try_into()?;
+        let footer_len = FOOTER_SIZE + metadata_len;
+        if footer_len > file_size || (footer_len as usize) > buffer.len() {
+            return Err(ErrorCode::ParquetFileInvalid(
+                "The footer size must be smaller or equal to the file's size",
+            ));
+        }
+        let remaining = buffer.len() - footer_len as usize;
+        ParquetMetaDataReader::decode_metadata(&buffer[remaining..])
+            .map_err(|err| ErrorCode::ParquetFileInvalid(err.to_string()))
     }
 
     async fn read_footer<'a, F, Fut>(
@@ -410,5 +458,264 @@ mod thrift_file_meta_read {
             ParquetMetaDataReader::decode_metadata(&buffer)
                 .map_err(|err| ErrorCode::ParquetFileInvalid(err.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_schema::DataType as ArrowDataType;
+    use arrow_schema::Field as ArrowField;
+    use arrow_schema::Schema as ArrowSchema;
+    use databend_storages_common_io::ReadSettings;
+    use opendal::raw::Access;
+    use opendal::raw::Layer;
+    use opendal::raw::LayeredAccess;
+    use opendal::raw::OpList;
+    use opendal::raw::OpRead;
+    use opendal::raw::OpStat;
+    use opendal::raw::OpWrite;
+    use opendal::raw::RpDelete;
+    use opendal::raw::RpList;
+    use opendal::raw::RpRead;
+    use opendal::raw::RpStat;
+    use opendal::raw::RpWrite;
+    use opendal::services::Fs;
+    use parquet::arrow::ArrowWriter;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct CountingLayer {
+        reads: Arc<AtomicUsize>,
+        read_bytes: Arc<AtomicUsize>,
+        stats: Arc<AtomicUsize>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CountingAccessor<A> {
+        inner: A,
+        reads: Arc<AtomicUsize>,
+        read_bytes: Arc<AtomicUsize>,
+        stats: Arc<AtomicUsize>,
+    }
+
+    impl<A: Access> Layer<A> for CountingLayer {
+        type LayeredAccess = CountingAccessor<A>;
+
+        fn layer(&self, inner: A) -> Self::LayeredAccess {
+            CountingAccessor {
+                inner,
+                reads: self.reads.clone(),
+                read_bytes: self.read_bytes.clone(),
+                stats: self.stats.clone(),
+            }
+        }
+    }
+
+    impl<A: Access> LayeredAccess for CountingAccessor<A> {
+        type Inner = A;
+        type Reader = A::Reader;
+        type Writer = A::Writer;
+        type Lister = A::Lister;
+        type Deleter = A::Deleter;
+
+        fn inner(&self) -> &Self::Inner {
+            &self.inner
+        }
+
+        async fn read(&self, path: &str, args: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(sz) = args.range().size() {
+                self.read_bytes.fetch_add(sz as usize, Ordering::SeqCst);
+            }
+            self.inner.read(path, args).await
+        }
+
+        async fn stat(&self, path: &str, args: OpStat) -> opendal::Result<RpStat> {
+            self.stats.fetch_add(1, Ordering::SeqCst);
+            self.inner.stat(path, args).await
+        }
+
+        async fn write(
+            &self,
+            path: &str,
+            args: OpWrite,
+        ) -> opendal::Result<(RpWrite, Self::Writer)> {
+            self.inner.write(path, args).await
+        }
+
+        async fn list(&self, path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
+            self.inner.list(path, args).await
+        }
+
+        async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
+            self.inner.delete().await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_small_sidecar_footer_and_column_slices_share_one_get_across_layered_ops()
+    -> Result<()> {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("uid", ArrowDataType::Int64, false),
+            ArrowField::new("region", ArrowDataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(Int64Array::from_iter_values(0..128)),
+            Arc::new(StringArray::from_iter_values(
+                (0..128).map(|i| if i % 2 == 0 { "us-east" } else { "eu-west" }),
+            )),
+        ])
+        .unwrap();
+        let mut parquet_bytes = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut parquet_bytes, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let file_size = parquet_bytes.len() as u64;
+        assert!(file_size <= databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vb_v2.parquet"), &parquet_bytes).unwrap();
+        let base_op = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap()
+            .finish();
+
+        // Simulate two separate SQL queries wrapping `base_op` in distinct per-query layers.
+        let q1 = CountingLayer::default();
+        let storage_q1 = DiskCachedStorage::with_disk(base_op.clone().layer(q1.clone()), None);
+
+        let q2 = CountingLayer::default();
+        let storage_q2 = DiskCachedStorage::with_disk(base_op.clone().layer(q2.clone()), None);
+
+        let meta_kind = CacheKind::of::<virtual_column::Meta>();
+        let col_kind = CacheKind::of::<column::Data>();
+        let meta = thrift_file_meta_read::read_cached_thrift_file_metadata(
+            &storage_q1,
+            meta_kind,
+            "vb_v2.parquet",
+            Some(file_size),
+            CacheFill::ReadWrite,
+        )
+        .await?;
+        assert_eq!(q1.stats.load(Ordering::SeqCst), 0, "expected 0 HEAD calls");
+        assert_eq!(q1.reads.load(Ordering::SeqCst), 1, "expected 1 whole GET");
+
+        let rg = &meta.row_groups()[0];
+        let units: Vec<(u32, std::ops::Range<u64>)> = rg
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let (off, len) = col.byte_range();
+                (idx as u32, off..(off + len))
+            })
+            .collect();
+
+        // Query 2 uses a fresh layered `Operator` wrapper and slices column chunks directly
+        // out of the cached whole-object entry with 0 extra storage GET/HEAD requests.
+        let read = storage_q2
+            .read_units(
+                col_kind,
+                "vb_v2.parquet",
+                &units,
+                CacheFill::ReadWrite,
+                &ReadSettings::default(),
+            )
+            .await?;
+        assert_eq!(read.cached.len(), 2);
+        for (id, range) in &units {
+            assert_eq!(
+                read.unit(*id).unwrap().as_ref(),
+                &parquet_bytes[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(q2.stats.load(Ordering::SeqCst), 0);
+        assert_eq!(q2.reads.load(Ordering::SeqCst), 0);
+
+        // When the chunk cache is disabled (or fill does not write), or when `kind` belongs to an
+        // index whose subsequent reads do not consult `StorageChunkCache` (e.g. `bloom::IndexMeta`
+        // when `parquet_fast_read_bytes` selected footer/range I/O), files > 64 KiB must stick to
+        // the <= 64 KiB tail footer read instead of prefetching the whole object.
+        let large_batch = RecordBatch::try_new(batch.schema(), vec![
+            Arc::new(Int64Array::from_iter_values(0..4096)),
+            Arc::new(StringArray::from_iter_values(
+                (0..4096).map(|i| format!("payload_{i:024}")),
+            )),
+        ])
+        .unwrap();
+        let mut large_sidecar = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(
+                &mut large_sidecar,
+                large_batch.schema(),
+                Some(
+                    parquet::file::properties::WriterProperties::builder()
+                        .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+                        .build(),
+                ),
+            )
+            .unwrap();
+            writer.write(&large_batch).unwrap();
+            writer.close().unwrap();
+        }
+        let large_size = large_sidecar.len() as u64;
+        assert!(large_size > 64 * 1024);
+        assert!(large_size <= databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES);
+        std::fs::write(dir.path().join("vb_large.parquet"), &large_sidecar).unwrap();
+
+        let q_bloom = CountingLayer::default();
+        let enabled_cache = Arc::new(
+            databend_storages_common_cache::StorageChunkCache::with_capacity(16 * 1024 * 1024),
+        );
+        let storage_bloom = DiskCachedStorage::with_caches(
+            base_op.clone().layer(q_bloom.clone()),
+            None,
+            enabled_cache,
+        );
+        let _ = thrift_file_meta_read::read_cached_thrift_file_metadata(
+            &storage_bloom,
+            CacheKind::of::<bloom::IndexMeta>(),
+            "vb_large.parquet",
+            Some(large_size),
+            CacheFill::ReadWrite,
+        )
+        .await?;
+        assert_eq!(q_bloom.stats.load(Ordering::SeqCst), 0);
+        assert_eq!(q_bloom.reads.load(Ordering::SeqCst), 1);
+        assert!(
+            q_bloom.read_bytes.load(Ordering::SeqCst) <= 64 * 1024,
+            "bloom footer read prefetched whole {} B index instead of <=64 KiB footer",
+            q_bloom.read_bytes.load(Ordering::SeqCst)
+        );
+
+        let q_disabled = CountingLayer::default();
+        let disabled_cache =
+            Arc::new(databend_storages_common_cache::StorageChunkCache::with_capacity(0));
+        let storage_disabled =
+            DiskCachedStorage::with_caches(base_op.layer(q_disabled.clone()), None, disabled_cache);
+        let _ = thrift_file_meta_read::read_cached_thrift_file_metadata(
+            &storage_disabled,
+            meta_kind,
+            "vb_large.parquet",
+            Some(large_size),
+            CacheFill::ReadWrite,
+        )
+        .await?;
+        assert_eq!(q_disabled.stats.load(Ordering::SeqCst), 0);
+        assert_eq!(q_disabled.reads.load(Ordering::SeqCst), 1);
+        assert!(
+            q_disabled.read_bytes.load(Ordering::SeqCst) <= 64 * 1024,
+            "disabled chunk cache prefetched whole {} B sidecar instead of <=64 KiB footer",
+            q_disabled.read_bytes.load(Ordering::SeqCst)
+        );
+        Ok(())
     }
 }

@@ -27,6 +27,7 @@ crossbeam-channel = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 log = { workspace = true }
+lru = { workspace = true }
 opendal = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true }

@@ -39,6 +39,7 @@ pub use range_read::ChunkedRangeReader;
 pub use range_read::MergeRangeReader;
 pub use range_read::OperatorRangeReader;
 pub use range_read::RangeReader;
+pub use read_settings::BOUNDED_FAST_SPAN_MAX_BYTES;
 pub use read_settings::ReadSettings;
 
 #[cfg(test)]

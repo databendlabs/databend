@@ -154,6 +154,7 @@ impl VirtualColumnPruner {
         let Ok(virtual_meta) = load_virtual_column_file_meta(
             self.dal.clone(),
             &virtual_block_meta.virtual_location.0,
+            Some(virtual_block_meta.virtual_column_size),
             self.cache_policy,
         )
         .await

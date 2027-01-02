@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::sync::Arc;
 
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
@@ -23,6 +25,7 @@ use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_storages_factory::StorageTable;
+use databend_common_storages_fuse::TransformFuseWriteRoute;
 use databend_common_storages_iceberg::TransformIcebergWriteRoute;
 use databend_common_storages_paimon::TransformPaimonWriteRoute;
 
@@ -122,16 +125,24 @@ impl IPhysicalPlan for TableWriteRoute {
             .build_table_by_table_info(&self.table_info, None)?;
 
         match StorageTable::from_table(table.as_ref()) {
+            StorageTable::Fuse(fuse_table) => {
+                let ctx: Arc<dyn TableContext> = builder.ctx.clone();
+                let input_schema = self.input.output_schema()?;
+                let router = TransformFuseWriteRoute::try_create(ctx, fuse_table, input_schema)?;
+                builder
+                    .main_pipeline
+                    .try_add_transformer(move || Ok(router.clone()))?;
+            }
             StorageTable::Iceberg(iceberg_table) => {
-                let inner = iceberg_table.iceberg_table().clone();
-                let for_compaction = self.for_compaction;
-                builder.main_pipeline.try_add_transformer(move || {
-                    if for_compaction {
-                        TransformIcebergWriteRoute::try_create_for_compaction(&inner)
-                    } else {
-                        TransformIcebergWriteRoute::try_create(&inner)
-                    }
-                })?;
+                let inner = iceberg_table.iceberg_table();
+                let router = if self.for_compaction {
+                    TransformIcebergWriteRoute::try_create_for_compaction(inner)?
+                } else {
+                    TransformIcebergWriteRoute::try_create(inner)?
+                };
+                builder
+                    .main_pipeline
+                    .try_add_transformer(move || Ok(router.clone()))?;
             }
             StorageTable::Paimon(paimon_table) => {
                 let schema = paimon_table.paimon_schema().clone();
@@ -139,7 +150,7 @@ impl IPhysicalPlan for TableWriteRoute {
                     .main_pipeline
                     .try_add_transformer(move || TransformPaimonWriteRoute::try_create(&schema))?;
             }
-            StorageTable::Fuse(_) | StorageTable::Other(_) => {
+            StorageTable::Other(_) => {
                 return Err(ErrorCode::UnsupportedEngineParams(format!(
                     "TableWriteRoute is not supported for engine {}",
                     self.table_info.meta.engine

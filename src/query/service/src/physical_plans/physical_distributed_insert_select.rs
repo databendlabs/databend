@@ -24,6 +24,7 @@ use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::blocks::TransformCastSchema;
 use databend_common_sql::ColumnBinding;
 use databend_common_sql::evaluator::BlockOperator;
+use databend_common_storages_factory::StorageTable;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -144,11 +145,18 @@ impl IPhysicalPlan for DistributedInsertSelect {
                 source_schema.clone(),
             )?;
         }
-        PipelineBuilder::build_table_write_layout(
-            builder.ctx.clone(),
-            &mut builder.main_pipeline,
-            table.clone(),
-        )?;
+        if !self.input_prepared
+            || matches!(
+                StorageTable::from_table(table.as_ref()),
+                StorageTable::Fuse(_)
+            )
+        {
+            PipelineBuilder::build_table_write_layout(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table.clone(),
+            )?;
+        }
 
         table.append_data(
             builder.ctx.clone(),

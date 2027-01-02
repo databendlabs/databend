@@ -111,19 +111,20 @@ where
     }
 }
 
-/// Loads vector index meta data
-/// read data from cache, or populate cache items if possible
+/// Loads virtual column sidecar file metadata, using `len_hint` when known so footer reads
+/// never issue an extra remote `HEAD`/`stat` round-trip.
 #[fastrace::trace]
 pub async fn load_virtual_column_file_meta(
     dal: Operator,
     path: &str,
+    len_hint: Option<u64>,
     policy: CachePolicy,
 ) -> Result<Arc<VirtualColumnFileMeta>> {
     let cache = FuseCaches::instance()
         .index_metas
         .virtual_column
         .with_policy(policy);
-    let key = (path.to_owned(), None);
+    let key = (path.to_owned(), len_hint);
     async move {
         let reader = IndexMetaReader::<VirtualColumnFileMeta>::new(dal);
         let meta = cache.get(&reader, key).await?;

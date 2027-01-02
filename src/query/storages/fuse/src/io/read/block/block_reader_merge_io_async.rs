@@ -182,14 +182,22 @@ impl BlockReadContext {
             }
         }
 
-        let units = DiskCachedStorage::new(self.operator().clone())
-            .read_units(
-                CacheKind::of::<column::Data>(),
-                location,
-                &ranges,
-                self.policy().disk,
-                settings,
-            )
+        let storage = DiskCachedStorage::new(self.operator().clone());
+        let kind = CacheKind::of::<column::Data>();
+        let fill = if storage.uses_disk(kind, self.policy().disk) {
+            self.policy().disk
+        } else if column_array_cache.is_enabled() {
+            // Decoded columns already fill `memory_cache_table_data` (`Pool::Data`); keep
+            // `SingleFlight` / RAM lookup without storing duplicate compressed chunks.
+            self.policy()
+                .disk
+                .at_most(self.policy().memory)
+                .at_most(databend_storages_common_cache::CacheFill::ReadOnly)
+        } else {
+            self.policy().disk.at_most(self.policy().memory)
+        };
+        let units = storage
+            .read_units(kind, location, &ranges, fill, settings)
             .await
             .map_err(|err| self.file_owner.missing_file_error("Block file", err))?;
         let remote: Vec<_> = ranges

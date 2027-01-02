@@ -49,7 +49,8 @@ use databend_common_pipeline_transforms::sorts::SortedBlockIterator;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_pipeline_transforms::sorts::sort_merge;
 use databend_common_sql::evaluator::BlockOperator;
-use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_factory::StorageTable;
+use databend_common_storages_paimon::TransformPaimonWriteRoute;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use parking_lot::RwLock;
 
@@ -698,13 +699,38 @@ impl PipelineBuilder {
         table: &dyn Table,
         input_schema: DataSchema,
     ) -> Result<()> {
-        if table.engine() != "FUSE" {
-            return Ok(());
-        }
-        let fuse_table = FuseTable::try_from_table(table)?;
-        if !fuse_table.use_hash_write_distribution() {
-            return Ok(());
-        }
+        let fuse_table = match StorageTable::from_table(table) {
+            StorageTable::Fuse(fuse_table) if fuse_table.use_hash_write_distribution() => {
+                fuse_table
+            }
+            StorageTable::Paimon(paimon_table) if paimon_table.is_fixed_bucket_primary_key() => {
+                let num_input_columns = input_schema.num_fields();
+                let schema = paimon_table.paimon_schema().clone();
+                if num_input_columns != schema.fields().len() {
+                    return Ok(());
+                }
+                let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
+                let func_ctx = ctx.get_function_context()?;
+                pipeline
+                    .try_add_transformer(move || TransformPaimonWriteRoute::try_create(&schema))?;
+                pipeline.exchange(
+                    max_threads,
+                    Arc::new(PartitionKeyExchange::new(vec![num_input_columns], 0, 1)),
+                )?;
+                let projection = (0..num_input_columns).collect::<Vec<_>>();
+                pipeline.add_transformer(|| {
+                    CompoundBlockOperator::new(
+                        vec![BlockOperator::Project {
+                            projection: projection.clone(),
+                        }],
+                        func_ctx.clone(),
+                        num_input_columns + 1,
+                    )
+                });
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
 
         let num_input_columns = input_schema.num_fields();
         // Share the key evaluation and sort order with the serialize stage so the
@@ -927,9 +953,6 @@ impl PipelineBuilder {
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
         Self::fill_and_reorder_columns(ctx.clone(), main_pipeline, table.clone(), source_schema)?;
-        // This layout is local to each writer. Distributed COPY does not yet route
-        // partition keys across nodes, so one partition may retain a tail block
-        // from each worker.
         Self::build_table_write_layout(ctx.clone(), main_pipeline, table.clone())?;
 
         table.append_data(ctx, main_pipeline, table_meta_timestamps)?;

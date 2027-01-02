@@ -35,6 +35,7 @@ use databend_common_exception::Result;
 use databend_common_expression::TableSchema;
 use databend_common_functions::local_fn;
 use databend_storages_common_cache::CacheManager;
+use databend_storages_common_cache::StorageChunkCache;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::future::try_join_all;
@@ -69,7 +70,6 @@ use crate::ParquetFileReader;
 use crate::meta::read_metadata_async_cached;
 use crate::meta::read_parquet_footer_uncached;
 use crate::parquet_part::DeleteTask;
-use crate::parquet_reader::chunk_cache::ParquetChunkCache;
 use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::predicate::build_predicate;
 use crate::read_schema::ParquetReadSchema;
@@ -334,8 +334,8 @@ impl RowGroupReader {
                 let data_file_path = data_file_path.as_str();
                 async move {
                     let (op, path) = reader.op_registry.get_operator_path(&delete.path)?;
-                    let scoped_key = if ParquetChunkCache::is_cacheable_operator(&op) {
-                        format!("{}:{path}", ParquetChunkCache::storage_id(&op))
+                    let scoped_key = if StorageChunkCache::is_cacheable_operator(&op) {
+                        format!("{}:{path}", StorageChunkCache::storage_id(&op))
                     } else {
                         let addr = Arc::as_ptr(&op.clone().into_inner()) as *const () as usize;
                         format!("mem@{addr:x}:{path}")

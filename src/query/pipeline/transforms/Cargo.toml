@@ -27,6 +27,7 @@ fastrace = { workspace = true }
 jsonb = { workspace = true }
 log = { workspace = true }
 match-template = { workspace = true }
+parking_lot = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 typetag = { workspace = true }

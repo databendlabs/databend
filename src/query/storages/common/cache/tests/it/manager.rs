@@ -21,6 +21,7 @@ use databend_common_config::DiskCacheInnerConfig;
 use databend_common_config::DiskCacheKeyReloadPolicy;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchema;
+use databend_storages_common_cache::CacheDef;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::CacheRow;
@@ -570,9 +571,59 @@ fn test_legacy_capacity_by_name() -> Result<()> {
     for unknown in ["no_such_cache", "memory_cache_block_meta", "table_snapshot"] {
         assert!(manager.set_cache_capacity(unknown, 1).is_err(), "{unknown}");
     }
-    // Pools exist only in the shared backend.
+    // Pools exist only in the shared backend, and failed pool/all adjustments on the legacy
+    // backend must leave `chunk_cache` capacity and resident entries untouched.
+    let dir = tempfile::TempDir::new().unwrap();
+    let op =
+        opendal::Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap()
+            .finish();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        op.write("legacy_keep.bin", vec![9_u8; 2048]).await.unwrap();
+        let bytes = manager
+            .chunk_cache()
+            .read_small_file(
+                &op,
+                "legacy_keep.bin",
+                2048,
+                databend_storages_common_cache::CacheFill::ReadWrite,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 2048);
+        op.delete("legacy_keep.bin").await.unwrap();
+    });
+    let cap_before = manager.chunk_cache().capacity_bytes();
+    let resident_before = manager.chunk_cache().resident_bytes();
+    assert!(cap_before > 0);
+    assert_eq!(resident_before, 2048);
+
     assert!(manager.set_cache_capacity("pool:meta", 1).is_err());
+    assert!(manager.set_cache_capacity("pool:data", 0).is_err());
+    assert!(manager.set_cache_capacity("pool:data", 4096).is_err());
     assert!(manager.set_cache_capacity("all", 0).is_err());
+    assert!(
+        manager
+            .set_cache_capacity_default("memory_cache_column_data")
+            .is_err()
+    );
+
+    assert!(manager.chunk_cache().is_enabled());
+    assert_eq!(manager.chunk_cache().capacity_bytes(), cap_before);
+    assert_eq!(manager.chunk_cache().resident_bytes(), resident_before);
+    let hit = rt
+        .block_on(manager.chunk_cache().read_small_file(
+            &op,
+            "legacy_keep.bin",
+            2048,
+            databend_storages_common_cache::CacheFill::ReadOnly,
+        ))
+        .unwrap();
+    assert_eq!(hit.as_ref(), &[9_u8; 2048]);
     Ok(())
 }
 
@@ -797,4 +848,187 @@ async fn test_restart_reloads_only_with_fuzzy() {
     assert!(disk.get(kind, &key).await.is_none());
     wait_for(|| std::fs::read_dir(&tenant).unwrap().count() == 1);
     assert!(tenant.join("v2").is_dir());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_chunk_cache_follows_set_cache_capacity_and_pressure_reclaim() -> Result<()> {
+    use databend_storages_common_cache::CacheFill;
+    use databend_storages_common_cache::DiskCachedStorage;
+    use databend_storages_common_io::ReadSettings;
+    use opendal::Operator;
+    use opendal::services::Fs;
+
+    let storage_dir = TempDir::new().unwrap();
+    std::fs::write(storage_dir.path().join("b.parquet"), vec![7u8; 4096]).unwrap();
+    let op = Operator::new(Fs::default().root(storage_dir.path().to_str().unwrap()))
+        .unwrap()
+        .finish();
+
+    let manager = manager(&shared_config(), false);
+    let chunk_cache = manager.chunk_cache();
+    assert!(chunk_cache.is_enabled());
+    let storage = DiskCachedStorage::with_caches(op, None, chunk_cache.clone());
+    let kind = CacheKind::of::<column::Data>();
+    let settings = ReadSettings::default();
+
+    // Cold read populates `chunk_cache`; `shrink_for_pressure` reclaims its unpinned bytes.
+    let _ = storage
+        .read_units(
+            kind,
+            "b.parquet",
+            &[(0, 0..1024)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert_eq!(chunk_cache.resident_bytes(), 1024);
+    let report = manager.shrink_for_pressure(&|| false);
+    assert_eq!(report.freed, 1024);
+    assert_eq!(chunk_cache.resident_bytes(), 0);
+
+    // `set_cache_capacity('memory_cache_table_data', 0)` and `('all', 0)` purge and disable
+    // the chunk cache, and `'default'` restores admission.
+    let _ = storage
+        .read_units(
+            kind,
+            "b.parquet",
+            &[(0, 0..1024)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert_eq!(chunk_cache.resident_bytes(), 1024);
+    manager.set_cache_capacity(column::Array::NAME, 0)?;
+    assert!(!chunk_cache.is_enabled());
+    assert_eq!(chunk_cache.resident_bytes(), 0);
+
+    let disabled_read = storage
+        .read_units(
+            kind,
+            "b.parquet",
+            &[(0, 0..1024)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert!(disabled_read.cached.is_empty());
+    assert_eq!(chunk_cache.resident_bytes(), 0);
+
+    manager.set_cache_capacity_arg(column::Array::NAME, "default")?;
+    assert!(chunk_cache.is_enabled());
+
+    // Independent pool and kind limits: disabling `memory_cache_column_data` must stay honored
+    // across `pool:data` resizes, and disabling `pool:data` (or `all`) must stay honored across
+    // kind resizes until both constraints allow admission.
+    manager.set_cache_capacity(column::Data::NAME, 0)?;
+    assert!(!chunk_cache.is_enabled());
+    manager.set_cache_capacity("pool:data", 8192)?;
+    assert!(!chunk_cache.is_enabled());
+
+    manager.set_cache_capacity(column::Data::NAME, 4096)?;
+    assert_eq!(chunk_cache.capacity_bytes(), 4096);
+    manager.set_cache_capacity("pool:data", 2048)?;
+    assert_eq!(chunk_cache.capacity_bytes(), 2048);
+
+    manager.set_cache_capacity("pool:data", 0)?;
+    assert!(!chunk_cache.is_enabled());
+    manager.set_cache_capacity(column::Data::NAME, 16384)?;
+    assert!(!chunk_cache.is_enabled());
+
+    manager.set_cache_capacity("pool:data", 8192)?;
+    assert_eq!(chunk_cache.capacity_bytes(), 8192);
+    manager.set_cache_capacity("all", 0)?;
+    assert!(!chunk_cache.is_enabled());
+    manager.set_cache_capacity_arg(column::Data::NAME, "default")?;
+    assert!(!chunk_cache.is_enabled());
+    Ok(())
+}
+
+#[test]
+fn test_concurrent_manager_capacity_updates_keep_stores_consistent() -> Result<()> {
+    let config = CacheConfig {
+        data_max_ratio: 10,
+        kind_max_bytes: [(column::Data::NAME.to_string(), 32 * 1024 * 1024)].into(),
+        ..shared_config()
+    };
+    let manager = Arc::new(CacheManager::try_new(
+        &config,
+        &(640 * 1024 * 1024),
+        "test",
+        false,
+    )?);
+
+    let assert_consistent = |mgr: &CacheManager| {
+        let pool_cap = row(mgr, "__pool:data")
+            .and_then(|r| r.capacity)
+            .map_or(0usize, |c| c as usize);
+        let col_cap = if pool_cap == 0 {
+            0usize
+        } else {
+            match row(mgr, column::Data::NAME) {
+                None => 0usize,
+                Some(r) => r.capacity.map_or(usize::MAX, |c| c as usize),
+            }
+        };
+        let table_data_enabled = pool_cap > 0 && row(mgr, column::Array::NAME).is_some();
+        let expected_effective = if table_data_enabled {
+            pool_cap.min(col_cap)
+        } else {
+            0
+        };
+        let chunk_cache = mgr.chunk_cache();
+        assert_eq!(
+            chunk_cache.capacity_bytes(),
+            expected_effective,
+            "SharedStore vs StorageChunkCache mismatch: pool_cap={pool_cap}, col_cap={col_cap}, table_data_enabled={table_data_enabled}"
+        );
+        let shards = chunk_cache.shard_capacities();
+        let expected_shard = if expected_effective == 0 {
+            0
+        } else {
+            expected_effective.div_ceil(shards.len()).max(1)
+        };
+        assert!(
+            shards.iter().all(|&c| c == expected_shard),
+            "shard capacities {:?} != expected {}",
+            shards,
+            expected_shard
+        );
+    };
+
+    for round in 0..32usize {
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|s| {
+            for worker in 0..4usize {
+                let mgr = manager.clone();
+                let barrier = barrier.clone();
+                s.spawn(move || {
+                    barrier.wait();
+                    for step in 0..16usize {
+                        match (worker + step + round) % 6 {
+                            0 => mgr
+                                .set_cache_capacity("pool:data", 64 * 1024 * 1024)
+                                .unwrap(),
+                            1 => mgr.set_cache_capacity("pool:data", 0).unwrap(),
+                            2 => mgr
+                                .set_cache_capacity(column::Data::NAME, 16 * 1024 * 1024)
+                                .unwrap(),
+                            3 => mgr.set_cache_capacity(column::Data::NAME, 0).unwrap(),
+                            4 => mgr.set_cache_capacity_default(column::Data::NAME).unwrap(),
+                            _ => {
+                                if step % 2 == 0 {
+                                    mgr.set_cache_capacity(column::Array::NAME, 0).unwrap();
+                                } else {
+                                    mgr.set_cache_capacity_default(column::Array::NAME).unwrap();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_consistent(&manager);
+    }
+
+    Ok(())
 }

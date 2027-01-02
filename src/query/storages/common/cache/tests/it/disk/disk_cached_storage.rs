@@ -1005,3 +1005,98 @@ async fn test_evict_objects_drops_the_units() {
     let without = DiskCachedStorage::with_disk(storage.operator().clone(), None);
     without.evict_objects(&[PATH.to_string()]).await.unwrap();
 }
+
+/// Without a disk cache, cacheable operators serve `column::Data` `read_units` and
+/// `read_small_whole` through `StorageChunkCache` and drop cached entries on `evict_objects`.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_units_without_disk_uses_chunk_cache_and_evicts() {
+    let dir = TempDir::new().unwrap();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let op = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
+        .unwrap()
+        .finish()
+        .layer(CountingLayer(reads.clone()));
+    op.write(PATH, object()).await.unwrap();
+
+    let storage = DiskCachedStorage::with_disk(op.clone(), None);
+    let units = [(0u32, 0..100u64), (1, 200..350)];
+    let settings = ReadSettings {
+        max_gap_size: 1_000,
+        max_range_size: 10_000,
+        parquet_fast_read_bytes: 10_000,
+    };
+
+    // Cold miss fetches from storage once (`cached` empty, `fetched` holds both units).
+    let cold = storage
+        .read_units(data(), PATH, &units, CacheFill::ReadWrite, &settings)
+        .await
+        .unwrap();
+    assert!(cold.cached.is_empty());
+    assert_eq!(cold.unit(0), Some(object().slice(0..100)));
+    assert_eq!(cold.unit(1), Some(object().slice(200..350)));
+    assert_eq!(reads_of(&reads), 1);
+
+    // Warm read hits `StorageChunkCache` (`cached.len() == 2`, 0 extra storage reads).
+    for fill in [CacheFill::ReadWrite, CacheFill::ReadOnly] {
+        let warm = storage
+            .read_units(data(), PATH, &units, fill, &settings)
+            .await
+            .unwrap();
+        assert_eq!(warm.cached.len(), 2);
+        assert_eq!(warm.unit(0), Some(object().slice(0..100)));
+        assert_eq!(warm.unit(1), Some(object().slice(200..350)));
+        assert_eq!(reads_of(&reads), 1);
+    }
+
+    // `read_small_whole` caches the full small object so unseen sub-ranges hit RAM too.
+    let whole = storage
+        .read_small_whole(data(), PATH, 3_000, CacheFill::ReadWrite)
+        .await
+        .unwrap();
+    assert_eq!(whole, object());
+    assert_eq!(reads_of(&reads), 2);
+
+    let unseen_sub = storage
+        .read_units(
+            data(),
+            PATH,
+            &[(9, 1_500..2_000)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unseen_sub.cached.len(), 1);
+    assert_eq!(unseen_sub.unit(9), Some(object().slice(1_500..2_000)));
+    assert_eq!(reads_of(&reads), 2);
+
+    // `Bypass` ignores the chunk cache, and `evict_objects` invalidates cached entries.
+    let bypassed = storage
+        .read_units(
+            data(),
+            PATH,
+            &[(9, 1_500..2_000)],
+            CacheFill::Bypass,
+            &settings,
+        )
+        .await
+        .unwrap();
+    assert!(bypassed.cached.is_empty());
+    assert_eq!(reads_of(&reads), 3);
+
+    op.write(PATH, Bytes::from(vec![9u8; 3_000])).await.unwrap();
+    storage.evict_objects(&[PATH.to_string()]).await.unwrap();
+    let refreshed = storage
+        .read_units(
+            data(),
+            PATH,
+            &[(9, 1_500..2_000)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await
+        .unwrap();
+    assert!(refreshed.cached.is_empty());
+    assert_eq!(refreshed.unit(9), Some(Bytes::from(vec![9u8; 500])));
+    assert_eq!(reads_of(&reads), 4);
+}

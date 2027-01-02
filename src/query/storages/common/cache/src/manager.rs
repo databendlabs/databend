@@ -35,6 +35,7 @@ use crate::KindLimit;
 use crate::MemCache;
 use crate::Pool;
 use crate::SingleFlight;
+use crate::StorageChunkCache;
 use crate::Unit;
 use crate::backend::KindEvents;
 use crate::backend::KindStore;
@@ -73,11 +74,17 @@ pub struct CacheRow {
     pub events: Option<KindEvents>,
 }
 
-/// The process-wide caches: the memory backend chosen by `cache.shared_memory_enabled`, and the
-/// disk cache below the readers. Hands out a typed memory cache per registered kind.
+/// The process-wide caches: the memory backend chosen by `cache.shared_memory_enabled`, the
+/// compressed byte-range chunk cache (`StorageChunkCache`) when no disk cache serves `column::Data`,
+/// and the disk cache below the readers. Hands out a typed memory cache per registered kind.
 pub struct CacheManager {
     store: Arc<dyn KindStore>,
     disk: Option<Arc<DiskCache>>,
+    chunk_cache: Arc<StorageChunkCache>,
+    /// Serializes runtime memory-capacity management updates across `store` and `chunk_cache`
+    /// so concurrent `set_cache_capacity` / `set_cache_capacity_default` calls never leave the
+    /// two components in divergent states. Never acquired on cache read/write data paths.
+    capacity_lock: parking_lot::Mutex<()>,
     /// In-flight loads of each kind sharing loads, by kind index: every handle of a kind shares
     /// them, so concurrent misses on one key load once even through handles made per call.
     flights: Box<[OnceLock<Arc<dyn Any + Send + Sync>>]>,
@@ -124,13 +131,71 @@ impl CacheManager {
         } else {
             Arc::new(LegacyStore::from_config(config, *max_server_memory_usage))
         };
-        Ok(CacheManager::new(store, disk))
+        Ok(CacheManager::with_chunk_cache(
+            store,
+            disk,
+            Self::build_chunk_cache(config, *max_server_memory_usage),
+        ))
+    }
+
+    /// Builds the unpinned compressed byte-range cache (`StorageChunkCache`) with independent
+    /// pool and kind constraints:
+    /// - `column_data_cap` follows `kind_max_bytes["memory_cache_column_data"]` (`0` disables,
+    ///   `> 0` caps bytes, `usize::MAX` when unset so pool budget governs);
+    /// - `table_data_enabled` follows `kind_max_bytes["memory_cache_table_data"] != Some(0)`;
+    /// - `pool_cap` aligns with `Pool::Data` when `cache.data_max_ratio > 0`, and otherwise
+    ///   (`data_max_ratio == 0`, which `#21099` defaulted to `0` so `SharedStore` does not
+    ///   reserve pinned RAM for *deserialized* Arrow arrays) enables an unpinned compressed chunk
+    ///   budget (`<= max_server_memory_usage / 12`, capped at `4 GiB`) reclaimed first under
+    ///   pressure via [`Self::shrink_for_pressure`].
+    fn build_chunk_cache(
+        config: &CacheConfig,
+        max_server_memory_usage: u64,
+    ) -> Arc<StorageChunkCache> {
+        let column_data_cap = config
+            .kind_max_bytes
+            .get(crate::kinds::column::Data::NAME)
+            .map_or(usize::MAX, |&bytes| {
+                usize::try_from(bytes).unwrap_or(usize::MAX)
+            });
+        let table_data_enabled =
+            config.kind_max_bytes.get(crate::kinds::column::Array::NAME) != Some(&0);
+        let pool_cap = if config.shared_memory_enabled
+            && config.data_max_ratio > 0
+            && max_server_memory_usage > 0
+        {
+            (max_server_memory_usage as u128 * config.data_max_ratio as u128 / 100)
+                .min(usize::MAX as u128) as usize
+        } else {
+            StorageChunkCache::default_capacity_for(max_server_memory_usage)
+        };
+        Arc::new(StorageChunkCache::with_limits(
+            pool_cap,
+            column_data_cap,
+            table_data_enabled,
+        ))
     }
 
     pub fn new(store: Arc<dyn KindStore>, disk: Option<Arc<DiskCache>>) -> Self {
+        Self::with_chunk_cache(
+            store,
+            disk,
+            Arc::new(StorageChunkCache::with_capacity(
+                StorageChunkCache::default_capacity_for(0),
+            )),
+        )
+    }
+
+    pub fn with_chunk_cache(
+        store: Arc<dyn KindStore>,
+        disk: Option<Arc<DiskCache>>,
+        chunk_cache: Arc<StorageChunkCache>,
+    ) -> Self {
         CacheManager {
             store,
             disk,
+            chunk_cache,
+            capacity_lock: parking_lot::Mutex::new(()),
             flights: CacheKind::all().map(|_| OnceLock::new()).collect(),
             counters: CacheKind::all().map(|_| OnceLock::new()).collect(),
         }
@@ -149,6 +214,11 @@ impl CacheManager {
     /// The disk cache of the node, if `cache.data_cache_storage` is `disk` and the build is EE.
     pub fn disk(&self) -> Option<Arc<DiskCache>> {
         self.disk.clone()
+    }
+
+    /// The compressed byte-range chunk cache managed by this [`CacheManager`].
+    pub fn chunk_cache(&self) -> Arc<StorageChunkCache> {
+        self.chunk_cache.clone()
     }
 
     fn flight<T: CachedItem>(&self, kind: CacheKind) -> Arc<SingleFlight<CacheRef<T>>> {
@@ -172,7 +242,14 @@ impl CacheManager {
     /// manager for the shared backend. It runs on an allocating thread that may hold any lock,
     /// so it neither logs nor blocks on cache shard locks.
     pub fn shrink_for_pressure(&self, relieved: &dyn Fn() -> bool) -> ShrinkReport {
-        self.store.shrink_for_pressure(relieved)
+        let mut report = self.chunk_cache.shrink_for_pressure(relieved);
+        if !relieved() {
+            let store_report = self.store.shrink_for_pressure(relieved);
+            report.freed += store_report.freed;
+            report.evicted += store_report.evicted;
+            report.batches += store_report.batches;
+        }
+        report
     }
 
     /// Totals of the reclaims under memory pressure; `None` with the legacy backend.
@@ -309,6 +386,7 @@ impl CacheManager {
     /// name (`memory_cache_*` or `cache_*`). The legacy backend reads the capacity in the
     /// kind's legacy unit, items or bytes; the shared backend reads bytes. 0 turns a kind off.
     pub fn set_cache_capacity(&self, name: &str, capacity: u64) -> Result<()> {
+        let _guard = self.capacity_lock.lock();
         let capacity = usize::try_from(capacity)
             .map_err(|_| ErrorCode::BadArguments("cache capacity exceeds this platform"))?;
         if name == "all" {
@@ -317,17 +395,28 @@ impl CacheManager {
                     "capacity of 'all' can only be set to 0",
                 ));
             }
-            return Pool::ALL
+            Pool::ALL
                 .iter()
-                .try_for_each(|pool| self.store.set_pool_cap(*pool, 0));
+                .try_for_each(|pool| self.store.set_pool_cap(*pool, 0))?;
+            self.chunk_cache.set_pool_capacity(0);
+            return Ok(());
         }
         if let Some(pool) = name.strip_prefix(POOL_PREFIX) {
             let pool = Pool::from_name(pool)
                 .ok_or_else(|| ErrorCode::BadArguments(format!("unknown cache pool '{pool}'")))?;
-            return self.store.set_pool_cap(pool, capacity);
+            self.store.set_pool_cap(pool, capacity)?;
+            if pool == Pool::Data {
+                self.chunk_cache.set_pool_capacity(capacity);
+            }
+            return Ok(());
         }
-        self.store
-            .set_kind_limit(adjustable_kind(name)?, KindLimit::bytes(capacity));
+        let kind = adjustable_kind(name)?;
+        self.store.set_kind_limit(kind, KindLimit::bytes(capacity));
+        if kind == CacheKind::of::<crate::kinds::column::Data>() {
+            self.chunk_cache.set_column_data_capacity(capacity);
+        } else if kind == CacheKind::of::<crate::kinds::column::Array>() {
+            self.chunk_cache.set_table_data_enabled(capacity > 0);
+        }
         Ok(())
     }
 
@@ -387,11 +476,17 @@ impl CacheManager {
     /// `CacheDef::SHARED_DEFAULT` or `cache.kind_max_bytes`. Shared backend only: the legacy
     /// backend has no pools to bound a kind without a capacity.
     pub fn set_cache_capacity_default(&self, name: &str) -> Result<()> {
+        let _guard = self.capacity_lock.lock();
         let kind = adjustable_kind(name)?;
         let limit = self.store.default_limit(kind).ok_or_else(|| {
             ErrorCode::Unimplemented("capacity 'default' requires the shared cache backend")
         })?;
         self.store.set_kind_limit(kind, limit);
+        if kind == CacheKind::of::<crate::kinds::column::Data>() {
+            self.chunk_cache.restore_default_column_data_capacity();
+        } else if kind == CacheKind::of::<crate::kinds::column::Array>() {
+            self.chunk_cache.restore_default_table_data_enabled();
+        }
         Ok(())
     }
 }
