@@ -21,6 +21,7 @@ use databend_common_config::DiskCacheInnerConfig;
 use databend_common_config::DiskCacheKeyReloadPolicy;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchema;
+use databend_storages_common_cache::CacheDef;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::CacheRow;
@@ -851,7 +852,6 @@ async fn test_restart_reloads_only_with_fuzzy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_chunk_cache_follows_set_cache_capacity_and_pressure_reclaim() -> Result<()> {
-    use databend_storages_common_cache::CacheDef;
     use databend_storages_common_cache::CacheFill;
     use databend_storages_common_cache::DiskCachedStorage;
     use databend_storages_common_io::ReadSettings;
@@ -941,5 +941,94 @@ async fn test_chunk_cache_follows_set_cache_capacity_and_pressure_reclaim() -> R
     assert!(!chunk_cache.is_enabled());
     manager.set_cache_capacity_arg(column::Data::NAME, "default")?;
     assert!(!chunk_cache.is_enabled());
+    Ok(())
+}
+
+#[test]
+fn test_concurrent_manager_capacity_updates_keep_stores_consistent() -> Result<()> {
+    let config = CacheConfig {
+        data_max_ratio: 10,
+        kind_max_bytes: [(column::Data::NAME.to_string(), 32 * 1024 * 1024)].into(),
+        ..shared_config()
+    };
+    let manager = Arc::new(CacheManager::try_new(
+        &config,
+        &(640 * 1024 * 1024),
+        "test",
+        false,
+    )?);
+
+    let assert_consistent = |mgr: &CacheManager| {
+        let pool_cap = row(mgr, "__pool:data")
+            .and_then(|r| r.capacity)
+            .map_or(0usize, |c| c as usize);
+        let col_cap = if pool_cap == 0 {
+            0usize
+        } else {
+            match row(mgr, column::Data::NAME) {
+                None => 0usize,
+                Some(r) => r.capacity.map_or(usize::MAX, |c| c as usize),
+            }
+        };
+        let table_data_enabled = pool_cap > 0 && row(mgr, column::Array::NAME).is_some();
+        let expected_effective = if table_data_enabled {
+            pool_cap.min(col_cap)
+        } else {
+            0
+        };
+        let chunk_cache = mgr.chunk_cache();
+        assert_eq!(
+            chunk_cache.capacity_bytes(),
+            expected_effective,
+            "SharedStore vs StorageChunkCache mismatch: pool_cap={pool_cap}, col_cap={col_cap}, table_data_enabled={table_data_enabled}"
+        );
+        let shards = chunk_cache.shard_capacities();
+        let expected_shard = if expected_effective == 0 {
+            0
+        } else {
+            expected_effective.div_ceil(shards.len()).max(1)
+        };
+        assert!(
+            shards.iter().all(|&c| c == expected_shard),
+            "shard capacities {:?} != expected {}",
+            shards,
+            expected_shard
+        );
+    };
+
+    for round in 0..32usize {
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|s| {
+            for worker in 0..4usize {
+                let mgr = manager.clone();
+                let barrier = barrier.clone();
+                s.spawn(move || {
+                    barrier.wait();
+                    for step in 0..16usize {
+                        match (worker + step + round) % 6 {
+                            0 => mgr
+                                .set_cache_capacity("pool:data", 64 * 1024 * 1024)
+                                .unwrap(),
+                            1 => mgr.set_cache_capacity("pool:data", 0).unwrap(),
+                            2 => mgr
+                                .set_cache_capacity(column::Data::NAME, 16 * 1024 * 1024)
+                                .unwrap(),
+                            3 => mgr.set_cache_capacity(column::Data::NAME, 0).unwrap(),
+                            4 => mgr.set_cache_capacity_default(column::Data::NAME).unwrap(),
+                            _ => {
+                                if step % 2 == 0 {
+                                    mgr.set_cache_capacity(column::Array::NAME, 0).unwrap();
+                                } else {
+                                    mgr.set_cache_capacity_default(column::Array::NAME).unwrap();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_consistent(&manager);
+    }
+
     Ok(())
 }

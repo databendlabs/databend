@@ -62,5 +62,13 @@ echo "snapshot_delta=$((after - before))"
 sql "SELECT total_record_count FROM paimon_fs.regression.\"write_pk_part_b2\$snapshots\";"
 sql "SELECT \`partition\`, record_count FROM paimon_fs.regression.\"write_pk_part_b2\$partitions\" ORDER BY \`partition\`;"
 
+echo "===== COPY into a fixed-bucket primary-key table (enable_distributed_copy_into = 0) ====="
+before=$(snapshots write_pk_part_b8)
+sql "SET enable_distributed_copy_into = 0; COPY INTO paimon_fs.regression.write_pk_part_b8 FROM (SELECT \$1, \$2, \$1 % 5 FROM @paimon_cluster_copy) FILE_FORMAT = (TYPE = CSV) FORCE = TRUE" | wc -l | sed 's/ //g'
+after=$(snapshots write_pk_part_b8)
+echo "snapshot_delta=$((after - before))"
+sql "SELECT total_record_count FROM paimon_fs.regression.\"write_pk_part_b8\$snapshots\";"
+sql "SELECT \`partition\`, record_count FROM paimon_fs.regression.\"write_pk_part_b8\$partitions\" ORDER BY \`partition\`;"
+
 sql "DROP STAGE paimon_cluster_copy" >/dev/null
 aws_s3 rm --recursive "${url}"

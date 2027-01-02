@@ -376,6 +376,11 @@ impl StorageChunkCache {
         self.total_resident.load(Ordering::Relaxed)
     }
 
+    /// Returns the applied per-shard capacity limit for every shard.
+    pub fn shard_capacities(&self) -> Vec<usize> {
+        self.shards.iter().map(|s| s.lock().cap_bytes).collect()
+    }
+
     fn apply_resident_delta(&self, delta: isize) {
         if delta > 0 {
             self.total_resident
@@ -831,23 +836,19 @@ impl StorageChunkCache {
                 .await?;
                 let write_cache = fill.writes() && self.is_enabled();
                 let mut any_admitted = false;
-                let mut all_whole_chunks = true;
                 for (id, _) in &misses {
-                    let (chunk_idx, chunk_range) =
+                    let (_, chunk_range) =
                         raw_fetched.columns_chunk_offsets.get(id).ok_or_else(|| {
                             ErrorCode::Internal(format!(
                                 "storage range unit {id} of {normalized} was not read"
                             ))
                         })?;
-                    let chunk = raw_fetched.owner_memory.get_chunk(*chunk_idx, normalized)?;
-                    if chunk_range.start != 0 || chunk_range.end != chunk.len() {
-                        all_whole_chunks = false;
-                    }
                     if write_cache && self.can_admit_len(chunk_range.len()) {
                         any_admitted = true;
+                        break;
                     }
                 }
-                if !any_admitted && all_whole_chunks {
+                if !any_admitted {
                     return Ok(raw_fetched);
                 }
 

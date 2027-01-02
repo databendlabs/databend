@@ -38,6 +38,7 @@ use databend_query::physical_plans::PhysicalPlanCast;
 use databend_query::physical_plans::PhysicalPlanMeta;
 use databend_query::physical_plans::TableWritePrepare;
 use databend_query::physical_plans::TableWriteRoute;
+use databend_query::sessions::TableContextProgress;
 use databend_query::sessions::TableContextSettings;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
@@ -293,22 +294,56 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
             table_meta_timestamps: TableMetaTimestamps::new(None, Duration::hours(1)),
         }
     };
-    let pk_copy_cluster = databend_query::interpreters::wrap_copy_into_table_write_route(
+    let mut pk_copy_cluster = databend_query::interpreters::wrap_copy_into_table_write_route(
         make_paimon_copy(&pk_table),
         pk_table.clone(),
         true,
         true,
     )?;
+    pk_copy_cluster.adjust_plan_id(&mut 0);
     assert!(format_plan(&pk_copy_cluster).contains("TableWriteRoute"));
     assert_eq!(
         Exchange::from_physical_plan(&pk_copy_cluster).map(|e| e.kind.clone()),
         Some(FragmentKind::Merge)
     );
 
-    // Even with `enable_distributed_copy_into = 0` (`enable_distributed = false`) on a
-    // multi-node cluster (`multi_node = true`), fixed-bucket PK Paimon introduces a
-    // cluster-wide `GlobalShuffle` and must retain the outer `Merge` so writer fragments
-    // run on every advertised shuffle destination.
+    let fixture = TestFixture::setup().await?;
+    let cluster_ctx = fixture
+        .new_query_ctx_with_cluster(
+            databend_query::test_kits::ClusterDescriptor::new()
+                .with_node("node1", "")
+                .with_node("node2", "")
+                .with_local_id("node1"),
+        )
+        .await?;
+
+    // With `enable_distributed_copy_into = 1` on a 2-node cluster, every advertised
+    // `GlobalShuffle` destination (`node1` and `node2`) hosts a `DistributedInsertSelect` writer.
+    let mut dist_actions =
+        databend_query::schedulers::QueryFragmentsActions::create(cluster_ctx.clone());
+    for fragment in databend_query::schedulers::Fragmenter::try_create(cluster_ctx.clone())?
+        .build_fragment(&pk_copy_cluster)?
+    {
+        fragment.get_actions(cluster_ctx.clone(), &mut dist_actions)?;
+    }
+    let dist_fragments = dist_actions.get_query_fragments()?;
+    for node_id in ["node1", "node2"] {
+        let node_frags = dist_fragments
+            .get(node_id)
+            .unwrap_or_else(|| panic!("node {node_id} missing scheduled fragments"));
+        assert!(
+            node_frags
+                .fragments
+                .iter()
+                .any(|f| format!("{:?}", f.physical_plan).contains("DistributedInsertSelect")),
+            "node {node_id} must host a DistributedInsertSelect writer fragment"
+        );
+    }
+
+    // With `enable_distributed_copy_into = 0` (`enable_distributed = false`) on a 2-node cluster,
+    // `COPY INTO` must stay genuinely coordinator-local (no cross-node `GlobalShuffle` or `Merge`,
+    // and zero fragments scheduled on `node2`), while `PipelineBuilder::build_table_write_layout`
+    // routes each fixed bucket deterministically to one local writer lane across `max_threads`.
     let mut pk_copy_local_on_cluster =
         databend_query::interpreters::wrap_copy_into_table_write_route(
             make_paimon_copy(&pk_table),
@@ -317,47 +352,93 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
             true,
         )?;
     pk_copy_local_on_cluster.adjust_plan_id(&mut 0);
-    assert!(format_plan(&pk_copy_local_on_cluster).contains("TableWriteRoute"));
-    assert_eq!(
-        Exchange::from_physical_plan(&pk_copy_local_on_cluster).map(|e| e.kind.clone()),
-        Some(FragmentKind::Merge)
-    );
-    let fixture = TestFixture::setup().await?;
-    let cluster_ctx = fixture
-        .new_query_ctx_with_cluster(
-            databend_query::test_kits::ClusterDescriptor::new()
-                .with_node("node1", "")
-                .with_node("node2", ""),
-        )
-        .await?;
-    let mut actions =
+    assert!(!format_plan(&pk_copy_local_on_cluster).contains("TableWriteRoute"));
+    assert!(Exchange::from_physical_plan(&pk_copy_local_on_cluster).is_none());
+    let mut local_actions =
         databend_query::schedulers::QueryFragmentsActions::create(cluster_ctx.clone());
     for fragment in databend_query::schedulers::Fragmenter::try_create(cluster_ctx.clone())?
         .build_fragment(&pk_copy_local_on_cluster)?
     {
-        fragment.get_actions(cluster_ctx.clone(), &mut actions)?;
+        fragment.get_actions(cluster_ctx.clone(), &mut local_actions)?;
     }
-    let query_fragments = actions.get_query_fragments()?;
-    for node_id in ["node1", "node2"] {
-        let node_frags = query_fragments
-            .get(node_id)
-            .unwrap_or_else(|| panic!("node {node_id} missing scheduled fragments"));
-        assert!(
-            node_frags
-                .fragments
-                .iter()
-                .any(|f| format!("{:?}", f.physical_plan).contains("DistributedInsertSelect")),
-            "node {node_id} must host a DistributedInsertSelect writer fragment for GlobalShuffle"
-        );
-    }
+    let local_fragments = local_actions.get_query_fragments()?;
+    assert!(local_fragments.contains_key("node1"));
+    assert!(
+        !local_fragments.contains_key("node2"),
+        "enable_distributed_copy_into = 0 must not schedule remote fragments on node2"
+    );
+
+    // Execute the multi-lane coordinator-local append+commit pipeline (`max_threads = 4`)
+    // against `pk_table` with overlapping `(part, id)` keys across all 4 source lanes to verify
+    // deterministic single-lane-per-bucket ownership and single-snapshot commit.
+    cluster_ctx.get_settings().set_max_threads(4)?;
+    let mut build_res = databend_query::pipelines::PipelineBuildResult::create();
+    let pk_stored_schema = std::sync::Arc::new(databend_common_expression::DataSchema::from(
+        &pk_table.schema().remove_virtual_computed_fields(),
+    ));
+    let source_lanes: Vec<Vec<Vec<Scalar>>> = (0..4)
+        .map(|lane| {
+            (0..32)
+                .map(|i| {
+                    let id = i * 4 + lane;
+                    let part = id % 2;
+                    vec![
+                        Scalar::Number(NumberScalar::Int32(part)),
+                        Scalar::Number(NumberScalar::Int32(id)),
+                        Scalar::String(format!("lane{lane}_{i}")),
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+    let lane_iter = std::sync::Mutex::new(source_lanes.into_iter());
+    let scan_progress = cluster_ctx.get_scan_progress();
+    let src_schema = pk_stored_schema.clone();
+    build_res.main_pipeline.add_source(
+        |output| {
+            let rows = lane_iter.lock().unwrap().next().unwrap();
+            let inner = databend_query::pipelines::ValueSource::new(rows, src_schema.clone());
+            databend_common_pipeline::sources::SyncSourcer::create(
+                scan_progress.clone(),
+                output,
+                inner,
+            )
+        },
+        4,
+    )?;
+    databend_query::pipelines::PipelineBuilder::build_append2table_with_commit_pipeline(
+        cluster_ctx.clone(),
+        &mut build_res.main_pipeline,
+        pk_table.clone(),
+        pk_stored_schema,
+        None,
+        Vec::new(),
+        false,
+        TableMetaTimestamps::new(None, Duration::hours(1)),
+    )?;
+    execute_pipeline(cluster_ctx, build_res).await?;
+    let refreshed_pk = filesystem_catalog(&warehouse.warehouse)
+        .get_table(&pk_id)
+        .await
+        .expect("reload committed pk table");
+    let snapshots = paimon::SnapshotManager::new(
+        refreshed_pk.file_io().clone(),
+        refreshed_pk.location().to_string(),
+    )
+    .list_all()
+    .await
+    .expect("list committed snapshots");
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].id(), 1);
+    assert_eq!(snapshots[0].total_record_count(), Some(128));
 
     let pk_copy_single = databend_query::interpreters::wrap_copy_into_table_write_route(
         make_paimon_copy(&pk_table),
         pk_table,
-        true,
+        false,
         false,
     )?;
-    assert!(format_plan(&pk_copy_single).contains("TableWriteRoute"));
+    assert!(!format_plan(&pk_copy_single).contains("TableWriteRoute"));
     assert!(Exchange::from_physical_plan(&pk_copy_single).is_none());
 
     let append_copy = databend_query::interpreters::wrap_copy_into_table_write_route(

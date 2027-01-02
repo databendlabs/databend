@@ -81,6 +81,10 @@ pub struct CacheManager {
     store: Arc<dyn KindStore>,
     disk: Option<Arc<DiskCache>>,
     chunk_cache: Arc<StorageChunkCache>,
+    /// Serializes runtime memory-capacity management updates across `store` and `chunk_cache`
+    /// so concurrent `set_cache_capacity` / `set_cache_capacity_default` calls never leave the
+    /// two components in divergent states. Never acquired on cache read/write data paths.
+    capacity_lock: parking_lot::Mutex<()>,
     /// In-flight loads of each kind sharing loads, by kind index: every handle of a kind shares
     /// them, so concurrent misses on one key load once even through handles made per call.
     flights: Box<[OnceLock<Arc<dyn Any + Send + Sync>>]>,
@@ -191,6 +195,7 @@ impl CacheManager {
             store,
             disk,
             chunk_cache,
+            capacity_lock: parking_lot::Mutex::new(()),
             flights: CacheKind::all().map(|_| OnceLock::new()).collect(),
             counters: CacheKind::all().map(|_| OnceLock::new()).collect(),
         }
@@ -381,6 +386,7 @@ impl CacheManager {
     /// name (`memory_cache_*` or `cache_*`). The legacy backend reads the capacity in the
     /// kind's legacy unit, items or bytes; the shared backend reads bytes. 0 turns a kind off.
     pub fn set_cache_capacity(&self, name: &str, capacity: u64) -> Result<()> {
+        let _guard = self.capacity_lock.lock();
         let capacity = usize::try_from(capacity)
             .map_err(|_| ErrorCode::BadArguments("cache capacity exceeds this platform"))?;
         if name == "all" {
@@ -470,6 +476,7 @@ impl CacheManager {
     /// `CacheDef::SHARED_DEFAULT` or `cache.kind_max_bytes`. Shared backend only: the legacy
     /// backend has no pools to bound a kind without a capacity.
     pub fn set_cache_capacity_default(&self, name: &str) -> Result<()> {
+        let _guard = self.capacity_lock.lock();
         let kind = adjustable_kind(name)?;
         let limit = self.store.default_limit(kind).ok_or_else(|| {
             ErrorCode::Unimplemented("capacity 'default' requires the shared cache backend")

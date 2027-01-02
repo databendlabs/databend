@@ -15,3 +15,12 @@ snapshot_delta=1
 [2]	1600
 [3]	1600
 [4]	1600
+===== COPY into a fixed-bucket primary-key table (enable_distributed_copy_into = 0) =====
+8
+snapshot_delta=1
+8000
+[0]	1600
+[1]	1600
+[2]	1600
+[3]	1600
+[4]	1600

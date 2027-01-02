@@ -109,10 +109,12 @@ const NDJSON_SCHEMA_EVOLUTION_COMPRESSED_READ_CHUNK_BYTES: usize = 1024 * 1024;
 const NDJSON_SCHEMA_EVOLUTION_JSON_MAX_DEPTH: usize = 1;
 
 /// Wraps a [`CopyIntoTable`] physical node with [`TableWriteRoute`] + `GlobalShuffle` +
-/// [`DistributedInsertSelect`] (`input_prepared = true`) whenever the destination table requires
-/// partition or bucket write routing (distributed FUSE `WRITE_DISTRIBUTION_MODE='hash'`,
-/// distributed partitioned Iceberg, and fixed-bucket PK Paimon) and `SORTED_BY_CLUSTER_KEY` is not
-/// active.
+/// [`DistributedInsertSelect`] (`input_prepared = true`) on distributed multi-node `COPY INTO`
+/// whenever the destination table requires partition or bucket write routing (FUSE
+/// `WRITE_DISTRIBUTION_MODE='hash'`, partitioned Iceberg, and fixed-bucket PK Paimon) and
+/// `SORTED_BY_CLUSTER_KEY` is not active. When `enable_distributed` is disabled (or on a
+/// single-node cluster), `COPY INTO` stays strictly coordinator-local and relies on
+/// `PipelineBuilder::build_table_write_layout` for intra-node partition/bucket lane routing.
 pub fn wrap_copy_into_table_write_route(
     mut copy_node: CopyIntoTable,
     to_table: Arc<dyn Table>,
@@ -120,11 +122,13 @@ pub fn wrap_copy_into_table_write_route(
     multi_node: bool,
 ) -> Result<PhysicalPlan> {
     let distributed = enable_distributed && multi_node;
-    let needs_write_route = matches!(
-        copy_node.write_mode,
-        CopyIntoTableMode::Copy | CopyIntoTableMode::Insert { .. }
-    ) && copy_node.stage_table_info.file_sort_keys.is_none()
-        && needs_table_write_route(to_table.as_ref(), distributed);
+    let needs_write_route = distributed
+        && matches!(
+            copy_node.write_mode,
+            CopyIntoTableMode::Copy | CopyIntoTableMode::Insert { .. }
+        )
+        && copy_node.stage_table_info.file_sort_keys.is_none()
+        && needs_table_write_route(to_table.as_ref(), true);
 
     copy_node.prepare_only = needs_write_route;
     let table_info = copy_node.table_info.clone();
@@ -132,7 +136,7 @@ pub fn wrap_copy_into_table_write_route(
     let copy_plan = PhysicalPlan::new(copy_node);
 
     let mut root = if needs_write_route {
-        let routed = wrap_table_write_distribution(copy_plan, to_table, distributed)?;
+        let routed = wrap_table_write_distribution(copy_plan, to_table, true)?;
         let prepared_schema = Arc::new(DataSchema::from(
             &table_info.schema().remove_virtual_computed_fields(),
         ));
@@ -151,18 +155,7 @@ pub fn wrap_copy_into_table_write_route(
         copy_plan
     };
 
-    // Whenever `needs_write_route` introduces a cluster-wide `GlobalShuffle` on a multi-node
-    // cluster, every advertised shuffle destination must run the `DistributedInsertSelect`
-    // writer fragment and gather commit metas back to the coordinator via an outer `Merge`
-    // (even when `enable_distributed_copy_into = 0`); a single-node cluster has no self flight
-    // edge and omits the outer `Merge`. Unrouted plans retain the outer `Merge` iff
-    // `enable_distributed` is active.
-    let needs_outer_merge = if needs_write_route {
-        multi_node
-    } else {
-        enable_distributed
-    };
-    if needs_outer_merge {
+    if enable_distributed {
         root = PhysicalPlan::new(Exchange {
             input: root,
             kind: FragmentKind::Merge,
