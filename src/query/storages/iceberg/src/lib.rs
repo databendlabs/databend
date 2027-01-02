@@ -12,28 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! This is the Iceberg catalog support for databend.
-//! Iceberg offered support for tables, that meaning the catalog and database data
-//! should be managed by ourselves.
+//! Apache Iceberg storage engine and external catalog integration for Databend.
 
 #![allow(clippy::collapsible_if, clippy::diverging_sub_expression)]
 
-mod append;
-pub(crate) mod cache;
 mod catalog;
-mod credential;
-mod database;
-mod iceberg_inspect;
-mod parquet_schema;
-mod partition;
-mod predicate;
-mod schema;
-mod statistics;
-mod storage_policy;
+mod io;
+mod meta;
+mod read;
+mod system;
 pub mod table;
+mod write;
 
 pub use catalog::ICEBERG_CATALOG;
+pub use catalog::IcebergAddColumnPosition;
 pub use catalog::IcebergMutableCatalog;
 pub use catalog::IcebergMutableCreator;
-pub use iceberg_inspect::IcebergInspectTable;
+pub use meta::append_iceberg_row_id_write_field;
+pub use system::IcebergInspectTable;
+pub use system::IcebergRowLineageTable;
+pub use table::ICEBERG_ENGINE;
 pub use table::IcebergTable;
+pub use write::IcebergAnalyzeColumnSpec;
+pub use write::IcebergCompactionCommitSink;
+pub use write::IcebergCompactionPlan;
+pub use write::IcebergRowDeleteMeta;
+pub use write::IcebergRowDeltaSink;
+pub use write::TransformIcebergRowIdPack;
+pub use write::TransformIcebergWriteRoute;

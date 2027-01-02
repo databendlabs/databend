@@ -36,6 +36,10 @@ pub struct BroadcastRegistry {
 }
 
 impl BroadcastRegistry {
+    pub fn has_broadcasts(&self) -> bool {
+        self.next_id.load(Ordering::Acquire) > 0
+    }
+
     pub fn next_broadcast_id(&self) -> u32 {
         self.next_id.fetch_add(1, Ordering::Acquire)
     }

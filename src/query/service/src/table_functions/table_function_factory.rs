@@ -39,6 +39,7 @@ use databend_common_storages_fuse::table_functions::FuseVirtualColumnSegmentSche
 use databend_common_storages_fuse::table_functions::SetCacheCapacity;
 use databend_common_storages_fuse::table_functions::TableFunctionTemplate;
 use databend_common_storages_iceberg::IcebergInspectTable;
+use databend_common_storages_iceberg::IcebergRowLineageTable;
 use databend_common_storages_stream::stream_backlog_table_func::StreamBacklogTable;
 use databend_common_storages_stream::stream_status_table_func::StreamStatusTable;
 use databend_meta_client::types::MetaId;
@@ -452,6 +453,11 @@ impl TableFunctionFactory {
         creators.insert(
             "iceberg_manifest".to_string(),
             (next_id(), Arc::new(IcebergInspectTable::create)),
+        );
+
+        creators.insert(
+            "iceberg_row_lineage".to_string(),
+            (next_id(), Arc::new(IcebergRowLineageTable::create)),
         );
 
         creators.insert(

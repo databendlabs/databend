@@ -577,8 +577,20 @@ impl Join {
         let right_factor =
             crate::optimizer::cost::row_width::row_width_factor(right_width.row_bytes);
         let left_cardinality = left_stat.cardinality;
+        let nodes = ctx.get_cluster().nodes.len();
         let broadcast_join_threshold = if settings.get_prefer_broadcast_join()? {
-            ctx.get_cluster().nodes.len().saturating_sub(1) as f64
+            let base_threshold = nodes.saturating_sub(1) as f64;
+            let large_equi_build = !self.equi_conditions.is_empty()
+                && (eff_rows > 2_000_000.0
+                    || eff_rows * right_width.row_bytes > 128.0 * 1024.0 * 1024.0);
+            if large_equi_build {
+                // Replicating a multi-million-row or >128 MiB build table onto every node
+                // multiplies hash-table build CPU and RAM by `nodes` instead of sharding it
+                // `1/nodes` via GlobalHash; only prefer broadcast when probe volume dominates.
+                base_threshold.max((nodes.max(2) * 8) as f64)
+            } else {
+                base_threshold
+            }
         } else {
             // Use a very large value to prevent broadcast join.
             1000.0

@@ -1,15 +1,15 @@
 3
 3
->>>> INSERT OVERWRITE INTO iceberg_noop_ddl.t SELECT 9, 'z'
-Error: QueryFailed: [1302]INSERT OVERWRITE is not supported for the table 'iceberg_noop_ddl.t' which uses the 'iceberg' engine
+>>>> ALTER TABLE iceberg_noop_ddl.t ADD COLUMN c int NOT NULL
+Error: QueryFailed: [1132]Iceberg ADD COLUMN `c` requires the new column to be nullable
 <<<<
->>>> TRUNCATE TABLE iceberg_noop_ddl.t
-Error: QueryFailed: [1302]TRUNCATE TABLE is not supported for the table 'iceberg_noop_ddl.t' which uses the 'iceberg' engine
-<<<<
->>>> ALTER TABLE iceberg_noop_ddl.t ADD COLUMN c int
-Error: QueryFailed: [1302]iceberg_noop_ddl.t engine is iceberg that doesn't support alter
+>>>> ALTER TABLE iceberg_noop_ddl.t ADD COLUMN c int DEFAULT 7
+Error: QueryFailed: [1302]Iceberg ADD COLUMN does not support DEFAULT or computed columns
 <<<<
 >>>> ALTER TABLE iceberg_noop_ddl.t DROP COLUMN b
+Error: QueryFailed: [1132]Cannot drop column `b` because it is referenced by Iceberg partition spec 0
+<<<<
+>>>> ALTER TABLE iceberg_noop_ddl.t MODIFY COLUMN a varchar
 Error: QueryFailed: [1302]iceberg_noop_ddl.t engine is iceberg that doesn't support alter
 <<<<
 3

@@ -14,7 +14,6 @@
 
 mod block_pruner;
 mod bloom_pruner;
-mod expr_bloom_filter;
 mod expr_runtime_pruner;
 mod full_deletion_matcher;
 mod fuse_pruner;
@@ -33,7 +32,7 @@ pub use block_pruner::BlockPruner;
 pub use bloom_pruner::BloomIndexFile;
 pub use bloom_pruner::BloomPruner;
 pub use bloom_pruner::BloomPrunerCreator;
-pub use expr_bloom_filter::ExprBloomFilter;
+pub use databend_storages_common_pruner::ExprBloomFilter;
 pub use expr_runtime_pruner::ExprRuntimePruner;
 pub use full_deletion_matcher::FullDeletionMatcher;
 pub use fuse_pruner::FusePruner;

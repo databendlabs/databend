@@ -372,6 +372,10 @@ impl GlobalIORuntime {
         GlobalInstance::get()
     }
 
+    pub fn try_instance() -> Option<Arc<Runtime>> {
+        GlobalInstance::try_get()
+    }
+
     /// Asserts in debug/CI builds that the current thread is not on `GlobalIORuntime`
     /// (including its blocking pool).
     #[inline]

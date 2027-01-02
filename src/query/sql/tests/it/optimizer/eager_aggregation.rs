@@ -526,6 +526,76 @@ GROUP BY ss_store_sk"
     Ok(())
 }
 
+// Derived GROUP BY expressions on the `eager_count` or un-aggregated join side (such as
+// `EXTRACT(YEAR FROM o_orderdate)` in TPC-H Q9) must keep their `EvalScalar` items in scope
+// across every generated candidate (`SingleGroupBy`, `SingleCount`, `SingleDouble`,
+// `DoubleGroupByCount`, and `DoubleSplit`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_eager_aggregation_preserves_derived_group_keys_on_both_sides() -> Result<()> {
+    for (sql, expected_candidates) in [
+        (
+            "SELECT c_mktsegment, o_year, sum(amount)
+FROM (
+    SELECT
+        c_mktsegment,
+        to_year(o_orderdate) AS o_year,
+        l_extendedprice * (1 - l_discount) - c_acctbal AS amount
+    FROM customer, lineitem, orders
+    WHERE c_custkey = l_suppkey AND l_orderkey = o_orderkey
+) t
+GROUP BY c_mktsegment, o_year",
+            3usize,
+        ),
+        (
+            "SELECT flag, o_year, sum(amount), sum(o_totalprice)
+FROM (
+    SELECT
+        lower(c_mktsegment) AS flag,
+        to_year(o_orderdate) AS o_year,
+        l_extendedprice - c_acctbal AS amount,
+        o_totalprice
+    FROM customer, lineitem, orders
+    WHERE c_custkey = l_suppkey AND l_orderkey = o_orderkey
+) t
+GROUP BY flag, o_year",
+            2usize,
+        ),
+    ] {
+        let ctx = LiteTableContext::create().await?;
+        ctx.register_setup_sql(CUSTOMER_TABLE).await?;
+        ctx.register_setup_sql(LINEITEM_TABLE).await?;
+        ctx.register_setup_sql(ORDERS_TABLE).await?;
+        let Plan::Query {
+            s_expr, metadata, ..
+        } = ctx.bind_sql(sql).await?
+        else {
+            unreachable!("test query should bind to Plan::Query")
+        };
+
+        let settings = ctx.get_settings();
+        let opt_ctx =
+            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                .with_settings(&settings)?;
+        let before_expr = optimize_before(opt_ctx, s_expr.logical()?).await?;
+
+        let mut extractor = Extractor {
+            rule: RuleEagerAggregation::new(metadata.clone()),
+            results: TransformResult::new(),
+        };
+        extractor.extract(&before_expr)?;
+        assert_eq!(
+            extractor.results.results().len(),
+            expected_candidates,
+            "{sql}"
+        );
+        for result in extractor.results.results() {
+            result.validate_types(&metadata)?;
+            result.validate_column_scope(&metadata)?;
+        }
+    }
+    Ok(())
+}
+
 const Q0: &str = "SELECT
     l_orderkey,
     sum(l_extendedprice * (1 - l_discount)) AS revenue,

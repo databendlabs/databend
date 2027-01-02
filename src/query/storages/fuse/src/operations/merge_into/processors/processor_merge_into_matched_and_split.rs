@@ -17,10 +17,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub use databend_common_catalog::plan::RowIdKind;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::BlockMetaInfo;
-use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
@@ -39,23 +38,6 @@ use super::direct_update::DirectUpdatePlan;
 use super::direct_update::cast_blk;
 use crate::operations::merge_into::mutator::MatchedOps;
 use crate::operations::merge_into::mutator::MatchedOpsResult;
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub enum RowIdKind {
-    Update,
-    Delete,
-}
-
-#[typetag::serde(name = "row_id_kind")]
-impl BlockMetaInfo for RowIdKind {
-    fn equals(&self, info: &Box<dyn BlockMetaInfo>) -> bool {
-        RowIdKind::downcast_ref_from(info).is_some_and(|other| self == other)
-    }
-
-    fn clone_self(&self) -> Box<dyn BlockMetaInfo> {
-        Box::new(self.clone())
-    }
-}
 
 pub struct MatchedSplitProcessor {
     input_port: Arc<InputPort>,

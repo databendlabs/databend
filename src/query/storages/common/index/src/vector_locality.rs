@@ -303,7 +303,7 @@ fn point(data: &[f32], dimension: usize, row: u32) -> &[f32] {
 }
 
 /// Normalizes a cosine point in place; returns whether it gets a model leaf.
-fn prepare_point(point: &mut [f32], distance: VectorDistanceType) -> bool {
+pub(crate) fn prepare_point(point: &mut [f32], distance: VectorDistanceType) -> bool {
     if !is_layout_point(point, distance) {
         return false;
     }
@@ -315,7 +315,7 @@ fn prepare_point(point: &mut [f32], distance: VectorDistanceType) -> bool {
 
 /// Leaves a zero vector (e.g. the mean of opposite centers) unchanged. Finite f32
 /// values cannot overflow the f64 norm.
-fn normalize_cosine(point: &mut [f32]) {
+pub(crate) fn normalize_cosine(point: &mut [f32]) {
     let norm = point
         .iter()
         .map(|v| f64::from(*v).powi(2))

@@ -26,21 +26,27 @@ use databend_common_expression::ColumnRef;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
+use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_sql::ClusterKeys;
 use databend_common_sql::parse_cluster_keys;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::SegmentInfo;
+use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::VectorColumnStatistics;
 use indexmap::IndexSet;
 use log::debug;
+use tokio::sync::Semaphore;
 
+use crate::FuseStorageFormat;
 use crate::FuseTable;
+use crate::SegmentLocation;
 use crate::io::SegmentsIO;
 use crate::operations::TtlDrop;
 use crate::operations::recluster::base::CandidateScore;
 use crate::operations::recluster::base::ProbedSegment;
+use crate::operations::recluster::base::ProbedTaskWindow;
 use crate::operations::recluster::base::ProbedWindowContext;
 use crate::operations::recluster::base::ReclusterBlock;
 use crate::operations::recluster::base::ReclusterCarry;
@@ -60,6 +66,9 @@ use crate::statistics::vector_cluster_info_from_column;
 pub const VECTOR_LEVEL_NEW: i32 = 0;
 pub const VECTOR_LEVEL_MIXED: i32 = 2;
 const VECTOR_FULL_PASS_NEW_DATA_PERCENT: u64 = 10;
+/// A round over the whole table claims all its segments and decodes all its block metas.
+const MAX_GLOBAL_SEGMENTS: usize = 8192;
+const MAX_GLOBAL_BLOCKS: u64 = 65_536;
 
 /// A block of a table with a vector cluster key, as a vector `RECLUSTER FINAL` sees it at start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +76,7 @@ pub struct VectorReclusterBlock {
     pub location: String,
     pub level: i32,
     pub rows: u64,
+    pub bytes: u64,
 }
 
 /// Execution policy decided at the start of a vector `RECLUSTER FINAL`.
@@ -136,6 +146,7 @@ impl FuseTable {
                         location: block.location.0.clone(),
                         level,
                         rows: block.row_count,
+                        bytes: block.block_size,
                     });
                 }
             }
@@ -569,10 +580,31 @@ pub async fn plan_vector_round(
     else {
         return Ok(None);
     };
+    // Regions of the whole table lead the row order, so they need a leading vector key.
+    let is_global = carry.vector_global
+        && vector_index == 0
+        && limit.is_none()
+        && ttl.is_none()
+        && table.partition_key_count() == 0
+        && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
+        && !is_materialized_view_engine(table.engine())
+        && snapshot.segments.len() <= MAX_GLOBAL_SEGMENTS
+        && snapshot.summary.block_count <= MAX_GLOBAL_BLOCKS;
     let planner = VectorReclusterPlanner::try_create(table, &mut keys, vector_index)?;
     let scanner = ReclusterScanner::try_create(table, ctx, snapshot.as_ref(), mode, keys, true)?
         .with_vector_full_pass(carry.vector_full_pass().cloned())
         .with_ttl(ttl);
+    if is_global {
+        return plan_vector_global(
+            &scanner,
+            table,
+            snapshot,
+            &push_downs,
+            carry,
+            claimed_segments,
+        )
+        .await;
+    }
     scanner
         .plan_task_strategy_round(
             table,
@@ -586,6 +618,87 @@ pub async fn plan_vector_round(
             |wctx, budget| planner.select_window_tasks(wctx, budget),
         )
         .await
+}
+
+/// One task with all blocks of the full pass, so that rows of any two source blocks can
+/// share an output block. `None` when no block of the full pass is left or when any
+/// segment needed by the full pass is currently claimed by another maintenance job.
+async fn plan_vector_global(
+    scanner: &ReclusterScanner,
+    table: &FuseTable,
+    snapshot: Arc<TableSnapshot>,
+    push_downs: &Option<PushDownInfo>,
+    carry: &mut ReclusterCarry,
+    claimed_segments: &HashSet<String>,
+) -> Result<Option<TaskReclusterPlan>> {
+    let max_threads = (scanner.ctx.get_settings().get_max_threads()? as usize).max(1);
+    let locations: Vec<_> = snapshot
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(segment_idx, location)| SegmentLocation {
+            segment_idx,
+            location: location.clone(),
+            snapshot_loc: None,
+        })
+        .collect();
+    let (probed, _) = scanner
+        .prune_and_split_segments(table, push_downs, locations, carry, max_threads)
+        .await?;
+    let segments: Vec<_> = probed
+        .into_iter()
+        .map(|(loc, info)| SelectedReclusterSegment { loc, info })
+        .collect();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    let blocks_by_seg = scanner
+        .gather_blocks(
+            &segments,
+            carry.decode_runtime(max_threads)?,
+            Arc::new(Semaphore::new(max_threads * 2)),
+            can_reuse_vector_stats,
+        )
+        .await?;
+    let task = {
+        let candidates = scanner.candidate_blocks(&blocks_by_seg);
+        let mut groups = scanner.bin_blocks_into_groups(&candidates);
+        // The full pass is one group of a table without partitions.
+        let Some(((group, _), indices)) = groups.pop_first() else {
+            return Ok(None);
+        };
+        // Never run a partial "global" rewrite when another maintenance job holds a
+        // segment needed by the full pass; let the caller back off and retry.
+        if !claimed_segments.is_empty()
+            && indices.iter().any(|idx| {
+                let seg_idx = candidates[*idx].index.segment_idx;
+                claimed_segments.contains(segments[seg_idx].loc.location.0.as_str())
+            })
+        {
+            return Ok(None);
+        }
+        let score = CandidateScore {
+            selected_total_bytes: indices
+                .iter()
+                .map(|idx| candidates[*idx].meta.block_size as usize)
+                .sum(),
+            max_depth: indices.len(),
+            average_depth: indices.len() as f64,
+        };
+        build_task_selection(group, score, &indices, &candidates)
+    };
+    let window = ProbedTaskWindow {
+        segments,
+        blocks_by_seg,
+        tasks: vec![task],
+    };
+    let mut plan = scanner
+        .materialize_multi_window_task_plan(table, snapshot, vec![(window, vec![0])], Vec::new())
+        .await?;
+    for task in &mut plan.tasks {
+        task.vector_global = true;
+    }
+    Ok(Some(plan))
 }
 
 struct VectorReclusterSegment {
@@ -792,6 +905,7 @@ mod tests {
                     location: format!("b{idx}"),
                     level,
                     rows,
+                    bytes: rows,
                 })
                 .collect();
             vector_final_plan(&blocks)

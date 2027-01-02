@@ -90,6 +90,7 @@ fn try_merge_eval_scalars(
             down_items: &down_eval_scalar.items,
             supported: true,
             type_changed: false,
+            shape_changed: false,
         };
         let mut scalar = item.scalar.clone();
         composer.visit(&mut scalar)?;
@@ -131,9 +132,10 @@ struct TrivialComposer<'a> {
     down_items: &'a [ScalarItem],
     supported: bool,
     /// Whether the type of an expression visited since the enclosing call started changed.
-    /// A call's return type depends only on its argument types, so it is resolved again
-    /// only when one of them changed.
     type_changed: bool,
+    /// Whether a column reference became a constant, which can affect binary
+    /// calls constructed without binder casts.
+    shape_changed: bool,
 }
 
 impl VisitorMut<'_> for TrivialComposer<'_> {
@@ -148,10 +150,13 @@ impl VisitorMut<'_> for TrivialComposer<'_> {
                 .find(|item| item.index == column.column.index)
         {
             match &item.scalar {
-                ScalarExpr::BoundColumnRef(_)
-                | ScalarExpr::ConstantExpr(_)
-                | ScalarExpr::TypedConstantExpr(_, _) => {
+                ScalarExpr::BoundColumnRef(_) => {
                     self.type_changed |= expr.data_type() != item.scalar.data_type();
+                    *expr = item.scalar.clone();
+                }
+                ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(_, _) => {
+                    self.type_changed |= expr.data_type() != item.scalar.data_type();
+                    self.shape_changed = true;
                     *expr = item.scalar.clone();
                 }
                 _ => self.supported = false,
@@ -163,15 +168,22 @@ impl VisitorMut<'_> for TrivialComposer<'_> {
 
     fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
         let outer_type_changed = std::mem::take(&mut self.type_changed);
+        let outer_shape_changed = std::mem::take(&mut self.shape_changed);
         for argument in &mut function.arguments {
             self.visit(argument)?;
         }
-        if self.type_changed {
+        let shape_changed = std::mem::take(&mut self.shape_changed);
+        if self.type_changed || (shape_changed && function.arguments.len() == 2) {
             let return_type = function.return_type.clone();
             function.refresh_return_type()?;
+            if function.return_type.remove_nullable() != return_type.remove_nullable() {
+                self.supported = false;
+                return Ok(());
+            }
             self.type_changed = function.return_type != return_type;
         }
         self.type_changed |= outer_type_changed;
+        self.shape_changed = outer_shape_changed || shape_changed;
         Ok(())
     }
 
@@ -436,6 +448,40 @@ mod tests {
         let up = EvalScalar {
             items: vec![ScalarItem {
                 scalar: column(lower_index),
+                index: output_index,
+            }],
+        };
+
+        assert!(try_merge_eval_scalars(&up, &down, &input)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_layers_when_constant_composition_changes_overload_type() -> Result<()> {
+        let idx_index = Symbol::new(0);
+        let variant_index = Symbol::new(1);
+        let output_index = Symbol::new(2);
+        let input = [idx_index].into_iter().collect();
+        let byte = DataType::Number(databend_common_expression::types::NumberDataType::UInt8)
+            .wrap_nullable();
+        let down = EvalScalar {
+            items: vec![ScalarItem {
+                scalar: ScalarExpr::ConstantExpr(ConstantExpr {
+                    span: None,
+                    value: Scalar::default_value(&DataType::Variant),
+                }),
+                index: variant_index,
+            }],
+        };
+        let up = EvalScalar {
+            items: vec![ScalarItem {
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "minus".to_string(), vec![], vec![
+                        typed_column(variant_index, DataType::Variant),
+                        typed_column(idx_index, byte),
+                    ])
+                    .unwrap(),
+                ),
                 index: output_index,
             }],
         };

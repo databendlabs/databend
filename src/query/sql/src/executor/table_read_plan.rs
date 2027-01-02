@@ -41,6 +41,16 @@ pub trait ToReadDataSourcePlan {
         update_stream_columns: bool,
         dry_run: bool,
     ) -> Result<DataSourcePlan>;
+
+    async fn read_plan_with_partitions(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        push_downs: Option<PushDownInfo>,
+        internal_columns: Option<BTreeMap<FieldIndex, InternalColumn>>,
+        update_stream_columns: bool,
+        dry_run: bool,
+        preloaded_partitions: Option<(PartStatistics, Partitions)>,
+    ) -> Result<DataSourcePlan>;
 }
 
 #[async_trait::async_trait]
@@ -49,10 +59,31 @@ impl ToReadDataSourcePlan for dyn Table {
     async fn read_plan(
         &self,
         ctx: Arc<dyn TableContext>,
+        push_downs: Option<PushDownInfo>,
+        internal_columns: Option<BTreeMap<FieldIndex, InternalColumn>>,
+        update_stream_columns: bool,
+        dry_run: bool,
+    ) -> Result<DataSourcePlan> {
+        self.read_plan_with_partitions(
+            ctx,
+            push_downs,
+            internal_columns,
+            update_stream_columns,
+            dry_run,
+            None,
+        )
+        .await
+    }
+
+    #[async_backtrace::framed]
+    async fn read_plan_with_partitions(
+        &self,
+        ctx: Arc<dyn TableContext>,
         mut push_downs: Option<PushDownInfo>,
         internal_columns: Option<BTreeMap<FieldIndex, InternalColumn>>,
         update_stream_columns: bool,
         dry_run: bool,
+        preloaded_partitions: Option<(PartStatistics, Partitions)>,
     ) -> Result<DataSourcePlan> {
         let start = std::time::Instant::now();
 
@@ -63,7 +94,9 @@ impl ToReadDataSourcePlan for dyn Table {
             )?;
         }
 
-        let (statistics, mut parts) = if let Some(PushDownInfo {
+        let (statistics, mut parts) = if let Some(preloaded) = preloaded_partitions {
+            Ok(preloaded)
+        } else if let Some(PushDownInfo {
             filters:
                 Some(Filters {
                     filter:

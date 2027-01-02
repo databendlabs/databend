@@ -12,23 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::ParquetReadOptions;
+use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::TopK;
+use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataSchema;
+use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_storage::OperatorRegistry;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescPtr;
 
 use super::RowGroupReader;
+use super::deletes::DeleteCache;
 use crate::ParquetPruner;
 use crate::ParquetSourceType;
 use crate::parquet_reader::NoPretchPolicyBuilder;
@@ -42,14 +49,15 @@ use crate::parquet_reader::policy::POLICY_TOPK_ONLY;
 use crate::parquet_reader::policy::ReadPolicyBuilder;
 use crate::parquet_reader::policy::default_policy_builders;
 use crate::parquet_reader::predicate::ParquetPredicate;
-use crate::parquet_reader::predicate::build_predicate;
+use crate::parquet_reader::predicate::build_predicate_with_virtual_columns;
 use crate::parquet_reader::topk::BuiltTopK;
 use crate::parquet_reader::topk::build_topk;
 use crate::parquet_reader::utils::BatchReadPlan;
-use crate::parquet_reader::utils::compute_output_read_plan;
+use crate::parquet_reader::utils::compute_output_read_plan_with_virtual_columns;
 use crate::read_schema::ParquetReadSchema;
 use crate::read_schema::ParquetSchemaResolver;
 use crate::read_schema::project_schema;
+use crate::variant::shredding::project_variant_virtual_leaves;
 
 pub struct ParquetReaderBuilder<'a> {
     ctx: Arc<dyn TableContext>,
@@ -64,6 +72,7 @@ pub struct ParquetReaderBuilder<'a> {
 
     push_downs: Option<&'a PushDownInfo>,
     delete_files: Option<Vec<String>>,
+    delete_cache: Option<Arc<DeleteCache>>,
     options: ParquetReadOptions,
     // only for full file reader
     pruner: Option<ParquetPruner>,
@@ -132,6 +141,7 @@ impl<'a> ParquetReaderBuilder<'a> {
             schema_desc_from_arrow_fallback,
             push_downs: None,
             delete_files: None,
+            delete_cache: None,
             options: Default::default(),
             pruner: None,
             topk: None,
@@ -147,6 +157,15 @@ impl<'a> ParquetReaderBuilder<'a> {
         self
     }
 
+    pub fn with_file_non_null_fill_ids(mut self, ids: &[i32]) -> Self {
+        if !ids.is_empty()
+            && let Some(read_schema) = self.read_schema.as_ref()
+        {
+            self.read_schema = Some(read_schema.with_extra_non_null_fill_ids(ids));
+        }
+        self
+    }
+
     pub fn with_push_downs(mut self, push_downs: Option<&'a PushDownInfo>) -> Self {
         self.push_downs = push_downs;
         self
@@ -154,6 +173,11 @@ impl<'a> ParquetReaderBuilder<'a> {
 
     pub fn with_delete_files(mut self, delete_files: Option<Vec<String>>) -> Self {
         self.delete_files = delete_files;
+        self
+    }
+
+    pub(crate) fn with_delete_cache(mut self, delete_cache: Arc<DeleteCache>) -> Self {
+        self.delete_cache = Some(delete_cache);
         self
     }
 
@@ -172,15 +196,95 @@ impl<'a> ParquetReaderBuilder<'a> {
         self
     }
 
+    fn base_output_projection(&self) -> Projection {
+        if let Some(prewhere) = self.push_downs.and_then(|p| p.prewhere.as_ref()) {
+            return prewhere.output_columns.clone();
+        }
+        if let Some(out_cols) = self.push_downs.and_then(|p| p.output_columns.as_ref()) {
+            return out_cols.clone();
+        }
+        let proj = PushDownInfo::projection_of_push_downs(&self.table_schema, self.push_downs);
+        if let Some(vc) = self.push_downs.and_then(|p| p.virtual_column.as_ref())
+            && !vc.ignorable_source_column_ids.is_empty()
+        {
+            return filter_projection_by_column_ids(
+                &proj,
+                &self.table_schema,
+                &vc.ignorable_source_column_ids,
+            );
+        }
+        proj
+    }
+
+    fn split_prewhere_projections(
+        &self,
+        prewhere: &PrewhereInfo,
+    ) -> (
+        Projection,
+        Vec<VirtualColumnField>,
+        Projection,
+        Vec<VirtualColumnField>,
+    ) {
+        let Some(vc_info) = self.push_downs.and_then(|p| p.virtual_column.as_ref()) else {
+            return (
+                prewhere.prewhere_columns.clone(),
+                Vec::new(),
+                prewhere.remain_columns.clone(),
+                Vec::new(),
+            );
+        };
+        let prewhere_vc_ids: HashSet<u32> = prewhere
+            .virtual_column_ids
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let mut prewhere_vc = Vec::new();
+        let mut remain_vc = Vec::new();
+        for f in &vc_info.virtual_column_fields {
+            if prewhere_vc_ids.contains(&f.query_column_id) {
+                prewhere_vc.push(f.clone());
+            } else {
+                remain_vc.push(f.clone());
+            }
+        }
+
+        let base_output_schema = prewhere.output_columns.project_schema(&self.table_schema);
+        // Strip synthetic `add_virtual_source_column` base columns out of `remain_columns`.
+        let base_remain =
+            filter_projection_by_pred(&prewhere.remain_columns, &self.table_schema, |f| {
+                base_output_schema.has_field(f.name())
+                    && !vc_info.ignorable_source_column_ids.contains(&f.column_id())
+            });
+        let base_remain_schema = base_remain.project_schema(&self.table_schema);
+
+        let filter_refs = prewhere.filter.as_expr(&BUILTIN_FUNCTIONS).column_refs();
+        let base_prewhere =
+            filter_projection_by_pred(&prewhere.prewhere_columns, &self.table_schema, |f| {
+                if !vc_info.source_column_ids.contains(&f.column_id()) {
+                    return true;
+                }
+                filter_refs.contains_key(f.name())
+                    || (base_output_schema.has_field(f.name())
+                        && !base_remain_schema.has_field(f.name()))
+            });
+
+        (base_prewhere, prewhere_vc, base_remain, remain_vc)
+    }
+
     fn build_predicate(&mut self) -> Result<()> {
         if self.built_predicate.is_some() {
             return Ok(());
         }
+        let func_ctx = self.ctx.get_function_context()?;
         self.built_predicate = PushDownInfo::prewhere_of_push_downs(self.push_downs)
             .map(|prewhere| {
-                build_predicate(
-                    self.ctx.get_function_context()?,
+                let (base_prewhere, prewhere_vc, _, _) = self.split_prewhere_projections(&prewhere);
+                build_predicate_with_virtual_columns(
+                    func_ctx,
                     &prewhere,
+                    &base_prewhere,
+                    &prewhere_vc,
                     &self.table_schema,
                     &self.schema_desc,
                     self.arrow_schema.as_ref(),
@@ -214,31 +318,52 @@ impl<'a> ParquetReaderBuilder<'a> {
             return Ok(());
         }
 
-        let mut output_projection =
-            PushDownInfo::projection_of_push_downs(&self.table_schema, self.push_downs);
-        let inner_projection = matches!(output_projection, Projection::InnerColumns(_));
+        let output_projection = self.base_output_projection();
+        let inner_projection = matches!(
+            PushDownInfo::projection_of_push_downs(&self.table_schema, self.push_downs),
+            Projection::InnerColumns(_)
+        );
 
-        if let Some(prewhere) = self.push_downs.as_ref().and_then(|p| p.prewhere.as_ref()) {
-            output_projection = prewhere.output_columns.clone();
-            debug_assert_eq!(
-                inner_projection,
-                matches!(output_projection, Projection::InnerColumns(_))
-            );
-        }
-
-        // Build the projection and cache a converter for the exact output schema.
-        // The number of columns in `output_projection` may be less than the number of actual read columns.
-        let (projection, output_leaves) = project_schema(
+        let (_, mut output_leaves) = project_schema(
             &output_projection,
             &self.table_schema,
             &self.schema_desc,
             self.read_schema.as_deref(),
         )?;
-        let output_table_schema = output_projection.project_schema(&self.table_schema);
-        let output_read_plan = Arc::new(compute_output_read_plan(
+        let virtual_fields: &[VirtualColumnField] = self
+            .push_downs
+            .and_then(|p| p.virtual_column.as_ref())
+            .map(|vc| vc.virtual_column_fields.as_slice())
+            .unwrap_or(&[]);
+        if !virtual_fields.is_empty()
+            && let Some(rs) = self.read_schema.as_deref()
+        {
+            output_leaves.extend(project_variant_virtual_leaves(
+                rs,
+                virtual_fields,
+                &self.schema_desc,
+            )?);
+            output_leaves.sort_unstable();
+            output_leaves.dedup();
+        }
+        let projection = ProjectionMask::leaves(&self.schema_desc, output_leaves.iter().copied());
+
+        let base_output_schema = output_projection.project_schema(&self.table_schema);
+        let mut full_output_schema = base_output_schema.clone();
+        for vc in virtual_fields {
+            full_output_schema.add_internal_field(
+                &vc.name,
+                *vc.data_type.clone(),
+                vc.query_column_id,
+            );
+        }
+        let func_ctx = self.ctx.get_function_context()?;
+        let output_read_plan = Arc::new(compute_output_read_plan_with_virtual_columns(
             &self.schema_desc,
             &projection,
-            &output_table_schema,
+            &base_output_schema,
+            virtual_fields,
+            func_ctx,
             inner_projection,
             self.read_schema.as_deref(),
             self.arrow_schema.as_ref(),
@@ -247,7 +372,7 @@ impl<'a> ParquetReaderBuilder<'a> {
         self.built_output = Some((
             projection,
             output_leaves,
-            Arc::new(output_table_schema),
+            Arc::new(full_output_schema),
             output_read_plan,
         ));
 
@@ -349,12 +474,17 @@ impl<'a> ParquetReaderBuilder<'a> {
         let (_, output_leaves, _, _) = self.built_output.as_ref().unwrap();
         let mut read_leaves = output_leaves.clone();
         read_leaves.extend(self.built_predicate.iter().flat_map(|(_, leaves)| leaves));
-        read_leaves.extend(self.built_topk.iter().map(|topk| topk.leaf_id));
+        read_leaves.extend(self.built_topk.iter().filter_map(|topk| topk.leaf_id));
         read_leaves.sort_unstable();
         read_leaves.dedup();
+        let all_read_projection =
+            ProjectionMask::leaves(&self.schema_desc, read_leaves.iter().copied());
 
         Ok(RowGroupReader {
             read_leaves,
+            all_read_projection,
+            filter_rgs_evaluated: std::sync::atomic::AtomicUsize::new(0),
+            filter_rgs_skipped: std::sync::atomic::AtomicUsize::new(0),
             ctx: self.ctx.clone(),
             op_registry: self.op_registry.clone(),
             batch_size,
@@ -366,6 +496,10 @@ impl<'a> ParquetReaderBuilder<'a> {
             policy_builders,
             default_policy,
             table_schema: self.table_schema.clone(),
+            delete_cache: self
+                .delete_cache
+                .clone()
+                .unwrap_or_else(|| DeleteCache::global().clone()),
         })
     }
 
@@ -383,10 +517,21 @@ impl<'a> ParquetReaderBuilder<'a> {
 
     fn create_only_topk_policy_builder(&self) -> Result<Box<dyn ReadPolicyBuilder>> {
         let (_, output_leaves, output_schema, _) = self.built_output.as_ref().unwrap();
+        let base_output_schema = self
+            .base_output_projection()
+            .project_schema(&self.table_schema);
+        let virtual_fields: &[VirtualColumnField] = self
+            .push_downs
+            .and_then(|p| p.virtual_column.as_ref())
+            .map(|vc| vc.virtual_column_fields.as_slice())
+            .unwrap_or(&[]);
         TopkOnlyPolicyBuilder::create(
             &self.schema_desc,
             self.arrow_schema.as_ref(),
             self.built_topk.as_ref().unwrap(),
+            &base_output_schema,
+            virtual_fields,
+            self.ctx.get_function_context()?,
             output_schema,
             output_leaves,
             matches!(
@@ -401,14 +546,48 @@ impl<'a> ParquetReaderBuilder<'a> {
         let (_, output_leaves, output_schema, _) = self.built_output.as_ref().unwrap();
         let predicate = self.built_predicate.as_ref().unwrap();
         let topk = self.built_topk.as_ref();
-        let remain_projection = self
+        let prewhere = self
             .push_downs
             .as_ref()
             .and_then(|p| p.prewhere.as_ref())
-            .map(|p| &p.remain_columns)
             .unwrap();
+        let (_, _, base_remain_projection, remain_vc) = self.split_prewhere_projections(prewhere);
+        let remain_schema = base_remain_projection.project_schema(&self.table_schema);
 
-        let remain_schema = remain_projection.project_schema(&self.table_schema);
+        let has_virtual_columns = self
+            .push_downs
+            .and_then(|p| p.virtual_column.as_ref())
+            .is_some_and(|vc| !vc.virtual_column_fields.is_empty());
+        let explicit_remain_leaves = if has_virtual_columns {
+            let base_remain_without_topk = match topk {
+                Some(t) => {
+                    filter_projection_by_pred(&base_remain_projection, &self.table_schema, |f| {
+                        f.name() != t.field.name()
+                    })
+                }
+                None => base_remain_projection,
+            };
+            let (_, mut leaves) = project_schema(
+                &base_remain_without_topk,
+                &self.table_schema,
+                &self.schema_desc,
+                self.read_schema.as_deref(),
+            )?;
+            if !remain_vc.is_empty()
+                && let Some(rs) = self.read_schema.as_deref()
+            {
+                leaves.extend(project_variant_virtual_leaves(
+                    rs,
+                    &remain_vc,
+                    &self.schema_desc,
+                )?);
+                leaves.sort_unstable();
+                leaves.dedup();
+            }
+            Some(leaves)
+        } else {
+            None
+        };
 
         PredicateAndTopkPolicyBuilder::create(
             &self.schema_desc,
@@ -416,9 +595,46 @@ impl<'a> ParquetReaderBuilder<'a> {
             predicate,
             topk,
             output_leaves,
+            explicit_remain_leaves,
             &remain_schema,
+            &remain_vc,
+            self.ctx.get_function_context()?,
             output_schema,
             self.read_schema.as_deref(),
         )
+    }
+}
+
+fn filter_projection_by_column_ids(
+    proj: &Projection,
+    table_schema: &TableSchema,
+    drop_ids: &HashSet<ColumnId>,
+) -> Projection {
+    filter_projection_by_pred(proj, table_schema, |f| !drop_ids.contains(&f.column_id()))
+}
+
+fn filter_projection_by_pred(
+    proj: &Projection,
+    table_schema: &TableSchema,
+    mut keep: impl FnMut(&databend_common_expression::TableField) -> bool,
+) -> Projection {
+    match proj {
+        Projection::Columns(indices) => Projection::Columns(
+            indices
+                .iter()
+                .copied()
+                .filter(|&idx| keep(table_schema.field(idx)))
+                .collect(),
+        ),
+        Projection::InnerColumns(path_map) => Projection::InnerColumns(
+            path_map
+                .iter()
+                .filter(|(_, path)| {
+                    path.first()
+                        .is_some_and(|&idx| keep(table_schema.field(idx)))
+                })
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+        ),
     }
 }

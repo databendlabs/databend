@@ -36,9 +36,11 @@ use databend_common_sql::RewriteItem;
 use databend_common_sql::plans::AddColumnOption;
 use databend_common_sql::plans::AddTableColumnPlan;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
-use databend_common_storages_iceberg::table::ICEBERG_ENGINE;
+use databend_common_storages_iceberg::IcebergAddColumnPosition;
+use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -94,9 +96,15 @@ impl Interpreter for AddTableColumnInterpreter {
             // fails if another statement changed the table meanwhile, and is not tried again.
             let tbl = self.ctx.get_table(catalog_name, db_name, tbl_name).await?;
             let existing_rows = self.existing_rows(&mut binder, tbl.as_ref())?;
-            // Only writing the existing rows needs the table lock: it keeps compactions and
-            // other mutations from rewriting the same blocks meanwhile.
-            let lock = if existing_rows.writes_rows() {
+            // Only writing the existing rows on FUSE needs the table lock: it keeps compactions and
+            // other mutations from rewriting the same blocks meanwhile. Iceberg ADD COLUMN (including
+            // v3 `initial-default` / `write-default`) commits atomically via catalog metadata without
+            // rewriting existing Parquet files.
+            let lock = if existing_rows.writes_rows()
+                && !matches!(
+                    StorageTable::from_table(tbl.as_ref()),
+                    StorageTable::Iceberg(_)
+                ) {
                 self.ctx
                     .clone()
                     .acquire_table_lock(
@@ -141,6 +149,42 @@ impl ExistingRows {
 }
 
 impl AddTableColumnInterpreter {
+    async fn add_iceberg_column(
+        &self,
+        iceberg_table: &IcebergTable,
+        binder: &mut DefaultExprBinder,
+        existing_rows: &ExistingRows,
+    ) -> Result<PipelineBuildResult> {
+        if self.plan.field.computed_expr().is_some()
+            || self.plan.is_autoincrement
+            || self.plan.is_nextval
+            || matches!(existing_rows, ExistingRows::PerRow)
+        {
+            return Err(ErrorCode::TableEngineNotSupported(
+                "Iceberg ADD COLUMN does not support DEFAULT or computed columns".to_string(),
+            ));
+        }
+        let default_scalar = match &self.plan.bound_default {
+            Some(expr) => binder.statement_constant_value(expr, &self.plan.field)?,
+            None => None,
+        };
+        is_valid_column(self.plan.field.name())?;
+        let pos = match &self.plan.option {
+            AddColumnOption::First => IcebergAddColumnPosition::First,
+            AddColumnOption::After(name) => IcebergAddColumnPosition::After(name.clone()),
+            AddColumnOption::End => IcebergAddColumnPosition::End,
+        };
+        iceberg_table
+            .add_column(
+                &self.plan.field,
+                default_scalar.as_ref(),
+                pos,
+                self.plan.if_not_exists,
+            )
+            .await?;
+        Ok(PipelineBuildResult::create())
+    }
+
     fn existing_rows(
         &self,
         binder: &mut DefaultExprBinder,
@@ -148,7 +192,7 @@ impl AddTableColumnInterpreter {
     ) -> Result<ExistingRows> {
         let field = &self.plan.field;
         if matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))) {
-            let on_read = FuseTable::try_from_table(tbl).is_ok()
+            let on_read = matches!(StorageTable::from_table(tbl), StorageTable::Fuse(_))
                 && FuseTable::computes_stored_on_read(tbl.get_table_info())?;
             return Ok(match on_read {
                 true => ExistingRows::ComputeOnRead,
@@ -183,12 +227,34 @@ impl AddTableColumnInterpreter {
         // check mutability
         tbl.check_mutable()?;
 
+        match StorageTable::from_table(tbl.as_ref()) {
+            StorageTable::Iceberg(iceberg_table) => {
+                return self
+                    .add_iceberg_column(iceberg_table, binder, existing_rows)
+                    .await;
+            }
+            StorageTable::Paimon(_) => {
+                return Err(ErrorCode::TableEngineNotSupported(format!(
+                    "{}.{} engine is {} that doesn't support alter",
+                    self.plan.database,
+                    self.plan.table,
+                    tbl.engine()
+                )));
+            }
+            StorageTable::Other(_) if catalog.is_external() => {
+                return Err(ErrorCode::TableEngineNotSupported(format!(
+                    "{}.{} engine is {} that doesn't support alter",
+                    self.plan.database,
+                    self.plan.table,
+                    tbl.engine()
+                )));
+            }
+            StorageTable::Fuse(_) | StorageTable::Other(_) => {}
+        }
+
         let mut table_info = tbl.get_table_info().clone();
         let engine = table_info.engine();
-        if matches!(
-            engine.to_uppercase().as_str(),
-            VIEW_ENGINE | STREAM_ENGINE | ICEBERG_ENGINE
-        ) {
+        if matches!(engine.to_uppercase().as_str(), VIEW_ENGINE | STREAM_ENGINE) {
             return Err(ErrorCode::TableEngineNotSupported(format!(
                 "{}.{} engine is {} that doesn't support alter",
                 self.plan.database, self.plan.table, engine

@@ -281,10 +281,10 @@ EXPLAIN ALTER TABLE t_vector RECLUSTER FINAL
 CommitSink
 └── Recluster
     ├── table: db_explain_recluster.t_vector, cluster_key: (emb)
-    ├── mode: vector
+    ├── mode: vector_global
     ├── execution: local (tasks: 1)
     ├── input_blocks: 2, rows: 4, commit: [removed_segments: 2, retained_blocks: 0]
-    ├── pipeline: [ParquetRead -> CentroidAssignSort -> BlockSerialize]
+    ├── pipeline: [ParquetRead -> RegionScatter -> RegionMerge -> BlockSerialize]
     └── features: [virtual_column: false, ttl_filter: false]
 
 statement ok

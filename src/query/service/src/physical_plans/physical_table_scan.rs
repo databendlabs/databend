@@ -368,13 +368,21 @@ impl TableScan {
     }
 }
 
+pub(crate) struct PreparedTableScan {
+    pub(crate) scan: databend_common_sql::plans::Scan,
+    pub(crate) name_mapping: BTreeMap<String, String>,
+    pub(crate) project_internal_columns: BTreeMap<FieldIndex, InternalColumn>,
+    pub(crate) table: Arc<dyn databend_common_catalog::table::Table>,
+    pub(crate) push_downs: PushDownInfo,
+}
+
 impl PhysicalPlanBuilder {
-    pub async fn build_table_scan(
-        &mut self,
+    pub(crate) fn prepare_table_scan(
+        &self,
         scan: &databend_common_sql::plans::Scan,
-        required: ColumnSet,
-        stat_info: PlanStatsInfo,
-    ) -> Result<PhysicalPlan> {
+        required: &ColumnSet,
+        allow_lazy_mutation: bool,
+    ) -> Result<PreparedTableScan> {
         // 1. Prune unused Columns.
         // Some table may not have any column,
         // e.g. `system.sync_crash_me`
@@ -418,7 +426,7 @@ impl PhysicalPlanBuilder {
                     .supported_lazy_materialize()
             };
 
-            if scan.is_lazy_table && supported_lazy_materialize {
+            if allow_lazy_mutation && scan.is_lazy_table && supported_lazy_materialize {
                 let lazy_columns = columns.difference(&used).cloned().collect();
                 let mut metadata = self.metadata.write();
                 metadata.set_table_lazy_columns(scan.table_index, lazy_columns);
@@ -439,7 +447,7 @@ impl PhysicalPlanBuilder {
             scan.prune_columns(used, prewhere)
         };
 
-        // 2. Build physical plan.
+        // 2. Build physical plan projection & pushdown descriptors.
         let mut has_inner_column = false;
         let mut name_mapping = BTreeMap::new();
         let mut project_internal_columns: BTreeMap<FieldIndex, InternalColumn> = BTreeMap::new();
@@ -493,10 +501,6 @@ impl PhysicalPlanBuilder {
         let table_entry = metadata.table(scan.table_index);
         let table = table_entry.table();
 
-        if !table.result_can_be_cached() {
-            self.ctx.result_cache_state().set_cacheable(false);
-        }
-
         let mut table_schema = table.schema_with_stream();
         if !project_internal_columns.is_empty() {
             let mut schema = table_schema.as_ref().clone();
@@ -516,6 +520,34 @@ impl PhysicalPlanBuilder {
             project_virtual_columns,
             has_inner_column,
         )?;
+
+        Ok(PreparedTableScan {
+            scan,
+            name_mapping,
+            project_internal_columns,
+            table,
+            push_downs,
+        })
+    }
+
+    pub async fn build_table_scan(
+        &mut self,
+        scan: &databend_common_sql::plans::Scan,
+        required: ColumnSet,
+        stat_info: PlanStatsInfo,
+    ) -> Result<PhysicalPlan> {
+        let PreparedTableScan {
+            scan,
+            name_mapping,
+            project_internal_columns,
+            table,
+            push_downs,
+        } = self.prepare_table_scan(scan, &required, true)?;
+        let metadata = self.metadata.read().clone();
+
+        if !table.result_can_be_cached() {
+            self.ctx.result_cache_state().set_cacheable(false);
+        }
 
         // Generate secure cache key extra for Row Access Policy predicates.
         // Constant-fold so session-dependent functions (e.g. GETVARIABLE)
@@ -551,8 +583,12 @@ impl PhysicalPlanBuilder {
                 .add_cache_key_extra(format!("secure:{}", hash));
         }
 
+        let preloaded = match self.take_prefetched_scan(scan.scan_id, &scan.columns) {
+            Some(res) => Some(res?),
+            None => None,
+        };
         let mut source = table
-            .read_plan(
+            .read_plan_with_partitions(
                 self.ctx.clone(),
                 Some(push_downs),
                 if project_internal_columns.is_empty() {
@@ -562,6 +598,7 @@ impl PhysicalPlanBuilder {
                 },
                 scan.update_stream_columns,
                 self.dry_run,
+                preloaded,
             )
             .await?;
         if let Some(ref sample) = scan.sample

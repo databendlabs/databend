@@ -1,0 +1,109 @@
+# End-to-end Iceberg v2 Schema Evolution, Partition Spec Evolution, and Delete Files.
+
+statement ok
+DROP CATALOG IF EXISTS ctl_evolved;
+
+statement ok
+CREATE CATALOG ctl_evolved TYPE=ICEBERG CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:9002'
+);
+
+# 1. Equality deletes on a dropped column (`drop_col = 'rm'`) and an int->bigint promoted
+#    column (`score = 30`), plus a newly added optional `tag` column.
+query I
+SELECT count(*) FROM ctl_evolved.test.test_equality_deletes_evolved;
+----
+2
+
+query II
+SELECT count(score), count(tag) FROM ctl_evolved.test.test_equality_deletes_evolved;
+----
+2 0
+
+query IIT
+SELECT id, score, tag FROM ctl_evolved.test.test_equality_deletes_evolved ORDER BY id;
+----
+2 20 NULL
+4 40 NULL
+
+query T
+SELECT tag FROM ctl_evolved.test.test_equality_deletes_evolved;
+----
+NULL
+NULL
+
+# 2. Spark-evolved table `t_evolved`: rename, int->bigint, decimal(10,2)->decimal(18,2),
+#    added top-level column (`region`), added nested struct child (`info.note`),
+#    added top-level struct (`extra`), dropped column (`legacy_tag`), partition spec evolution,
+#    and position delete (`id = 4` deleted).
+query I
+SELECT count(*) FROM ctl_evolved.test.t_evolved;
+----
+5
+
+query III
+SELECT count(cur_name), count(amt), count(region) FROM ctl_evolved.test.t_evolved;
+----
+4 4 2
+
+query ITTTITIT
+SELECT
+    id,
+    cur_name,
+    amt::VARCHAR,
+    region,
+    info['tier'],
+    info['note'],
+    extra['k'],
+    extra['v']
+FROM ctl_evolved.test.t_evolved
+ORDER BY id;
+----
+1 n1 10.50 NULL 1 NULL NULL NULL
+2 NULL 20.25 NULL 2 NULL NULL NULL
+3 n3 NULL NULL NULL NULL NULL NULL
+5 n5 50.75 BR 5 p5 50 x5
+6 n6 60.00 AR 6 NULL NULL NULL
+
+# Projecting ONLY the added optional column on mixed historical/new files
+query T
+SELECT region FROM ctl_evolved.test.t_evolved ORDER BY region NULLS FIRST;
+----
+NULL
+NULL
+NULL
+AR
+BR
+
+# Filtering & TopK on added optional column
+query I
+SELECT id FROM ctl_evolved.test.t_evolved WHERE region IS NULL ORDER BY id;
+----
+1
+2
+3
+
+query I
+SELECT id FROM ctl_evolved.test.t_evolved WHERE region = 'BR';
+----
+5
+
+query IT
+SELECT id, region FROM ctl_evolved.test.t_evolved ORDER BY region DESC NULLS LAST LIMIT 2;
+----
+5 BR
+6 AR
+
+query IT
+SELECT id, region FROM ctl_evolved.test.t_evolved ORDER BY region ASC NULLS FIRST, id ASC LIMIT 3;
+----
+1 NULL
+2 NULL
+3 NULL
+
+statement ok
+DROP CATALOG ctl_evolved;

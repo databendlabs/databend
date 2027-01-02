@@ -59,6 +59,8 @@ pub struct ReplayUdf {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReplayTable {
     pub statistics: Option<TableStatistics>,
+    #[serde(default)]
+    pub num_rows_is_estimate: bool,
     pub fields: Vec<TableField>,
     #[serde(default)]
     pub row_access_policy: Option<ReplayRowAccessPolicy>,
@@ -101,6 +103,7 @@ pub struct ReplayTableSpec {
     pub table: String,
     pub fields: Vec<TableField>,
     pub table_stats: Option<TableStatistics>,
+    pub num_rows_is_estimate: bool,
     pub column_stats: HashMap<String, BasicColumnStatistics>,
     pub histograms: HashMap<String, Histogram>,
     pub row_access_policy: Option<ReplayRowAccessPolicy>,
@@ -176,6 +179,7 @@ impl ReplayInput {
                     table: mapping.table.clone(),
                     fields,
                     table_stats: table.statistics,
+                    num_rows_is_estimate: table.num_rows_is_estimate,
                     column_stats,
                     histograms,
                     row_access_policy: table.row_access_policy.clone(),

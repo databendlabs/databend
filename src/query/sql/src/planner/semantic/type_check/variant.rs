@@ -53,9 +53,6 @@ use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
 use crate::plans::ScalarExpr;
 
-// Keep this local to avoid introducing a dependency from common-sql to common-storages-fuse.
-const FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN: &str = "enable_virtual_column";
-
 impl<'a> CoreExprArena<'a> {
     pub(super) fn lower_map_access_expr(
         &mut self,
@@ -579,12 +576,7 @@ where A: super::TypeCheckAdapter
                     _ => return None,
                 };
 
-            if !metadata
-                .table(table_index)
-                .table()
-                .get_table_info()
-                .get_option(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN, false)
-            {
+            if !metadata.table(table_index).table().support_virtual_column() {
                 return None;
             }
 

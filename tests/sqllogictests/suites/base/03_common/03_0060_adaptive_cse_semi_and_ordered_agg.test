@@ -1,0 +1,152 @@
+statement ok
+DROP TABLE IF EXISTS t_cse_fact;
+
+statement ok
+DROP TABLE IF EXISTS t_semi_orders;
+
+statement ok
+DROP TABLE IF EXISTS t_semi_items;
+
+statement ok
+DROP TABLE IF EXISTS t_ordered_agg;
+
+statement ok
+CREATE TABLE t_cse_fact (
+    id BIGINT NULL,
+    bucket INT NULL,
+    price BIGINT NULL
+);
+
+statement ok
+INSERT INTO t_cse_fact VALUES
+    (1, 1, 10),
+    (2, 1, 20),
+    (3, 2, 30),
+    (4, 2, 40),
+    (5, 3, 50),
+    (6, 4, 60),
+    (7, NULL, 70),
+    (NULL, 1, NULL);
+
+# Out-of-the-box adaptive multi-aggregate CSE (4 filtered aggregate subqueries on the same table)
+query IIII
+SELECT
+    b1.s1,
+    b2.s2,
+    b3.s3,
+    b4.s4
+FROM
+    (SELECT sum(price) AS s1 FROM t_cse_fact WHERE bucket = 1) b1,
+    (SELECT sum(price) AS s2 FROM t_cse_fact WHERE bucket = 2) b2,
+    (SELECT sum(price) AS s3 FROM t_cse_fact WHERE bucket = 3) b3,
+    (SELECT count(*) AS s4 FROM t_cse_fact WHERE bucket IS NULL) b4;
+----
+30 70 50 1
+
+# Explicit `enable_cse_optimizer = 0` override and `UNSET` preserve exact results
+statement ok
+SET enable_cse_optimizer = 0;
+
+query III
+SELECT
+    (SELECT count(*) FROM t_cse_fact WHERE bucket = 1),
+    (SELECT count(*) FROM t_cse_fact WHERE bucket = 2),
+    (SELECT count(*) FROM t_cse_fact WHERE bucket = 3);
+----
+3 2 1
+
+statement ok
+UNSET enable_cse_optimizer;
+
+# Nullable grouped `IN (SELECT k FROM ... GROUP BY k HAVING ...)` -> `INNER` join reordering
+# Must never match NULL keys and must never duplicate probe rows.
+statement ok
+CREATE TABLE t_semi_orders (
+    o_key BIGINT NULL,
+    c_name VARCHAR NULL
+);
+
+statement ok
+CREATE TABLE t_semi_items (
+    l_key BIGINT NULL,
+    qty BIGINT NULL
+);
+
+statement ok
+INSERT INTO t_semi_orders VALUES
+    (100, 'alice'),
+    (200, 'bob'),
+    (300, 'carol'),
+    (NULL, 'null_order');
+
+statement ok
+INSERT INTO t_semi_items VALUES
+    (100, 180),
+    (100, 150),
+    (200, 90),
+    (200, 80),
+    (300, 400),
+    (NULL, 500),
+    (NULL, 600);
+
+query ITI
+SELECT o.o_key, o.c_name, sum(l.qty)
+FROM t_semi_orders o, t_semi_items l
+WHERE o.o_key IN (
+    SELECT l_key FROM t_semi_items GROUP BY l_key HAVING sum(qty) > 300
+)
+  AND o.o_key = l.l_key
+GROUP BY o.o_key, o.c_name
+ORDER BY o.o_key;
+----
+100 alice 330
+300 carol 400
+
+# Ordered disjoint key-range streaming partial aggregation across multiple blocks + NULL keys
+statement ok
+SET max_block_size = 10000;
+
+statement ok
+CREATE TABLE t_ordered_agg (
+    k BIGINT NULL,
+    v BIGINT NOT NULL
+) CLUSTER BY (k);
+
+statement ok
+INSERT INTO t_ordered_agg
+SELECT if(number % 25000 = 0, NULL, intdiv(number, 2)::BIGINT), 1
+FROM numbers(90000);
+
+query III
+SELECT count(*), sum(cnt), max(cnt)
+FROM (
+    SELECT k, sum(v) AS cnt
+    FROM t_ordered_agg
+    GROUP BY k
+);
+----
+45001 90000 4
+
+# Selective pruned multi-table join (exercises concurrent scan prefetch & cluster local-collapse)
+query II
+SELECT count(*), sum(a.v + o.qty)
+FROM t_ordered_agg a
+JOIN t_semi_items o ON a.k = o.l_key
+WHERE a.k BETWEEN 90 AND 310;
+----
+10 1810
+
+statement ok
+UNSET max_block_size;
+
+statement ok
+DROP TABLE t_ordered_agg;
+
+statement ok
+DROP TABLE t_semi_items;
+
+statement ok
+DROP TABLE t_semi_orders;
+
+statement ok
+DROP TABLE t_cse_fact;

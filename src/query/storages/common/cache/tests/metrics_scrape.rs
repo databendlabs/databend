@@ -33,8 +33,8 @@ use databend_storages_common_cache::kinds::column;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::DescriptorEncoder;
 
-/// Reclaims cache memory while the registry is locked for a scrape, as an allocation made under
-/// that lock would under memory pressure.
+/// Reclaims cache memory during a scrape, as an allocation made by a collector would under
+/// memory pressure.
 #[derive(Debug)]
 struct ReclaimDuringScrape {
     freed: Arc<AtomicUsize>,
@@ -59,11 +59,10 @@ fn scrape() -> String {
         .expect("the metrics scrape hangs")
 }
 
-/// Neither the cache metrics collector nor a reclaim may touch a metric while the registry is
-/// locked: the first use of one registers it, which takes the registry lock again. Reading hit
-/// counts in the collector once hung every scrape, and logins with it.
+/// A scrape that reads the cache and reclaims its memory must not hang, although the first use of
+/// a metric registers it. It once hung every scrape, and logins with it.
 #[test]
-fn test_scrape_and_reclaim_under_the_registry_lock() {
+fn test_scrape_and_reclaim() {
     // Production mode: the scrape runs on another thread, as it does in the server.
     GlobalInstance::init_production();
     let config = CacheConfig {

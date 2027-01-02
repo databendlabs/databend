@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_exception::Result;
 use databend_common_expression::TopKSorter;
@@ -29,8 +30,12 @@ use crate::parquet_reader::policy::ReadPolicyImpl;
 use crate::parquet_reader::reader::DeleteFilter;
 use crate::parquet_reader::reader::ReadTurn;
 use crate::parquet_reader::reader::RowGroupRead;
+use crate::parquet_reader::row_pos::RowPositionCursor;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_settings::ReadSettings;
+use crate::row_lineage::FileRowLineageDescriptor;
+use crate::row_lineage::RowGroupLineageCursor;
+use crate::runtime_filter::ParquetRuntimeFilter;
 
 /// The compressed bytes a source fetches ahead of the row group it decodes. The next row group
 /// is always fetched ahead, whatever its size.
@@ -41,7 +46,11 @@ pub(crate) struct RowGroupTask {
     pub reader: Arc<RowGroupReader>,
     pub part: ParquetRowGroupPart,
     pub deletes: Option<DeleteFilter>,
+    pub runtime_filter: Option<Arc<ParquetRuntimeFilter>>,
     pub file_meta: ParquetFileMeta,
+    pub inline_bytes: Option<Bytes>,
+    pub row_id_file_index: Option<u32>,
+    pub row_lineage: Option<Arc<FileRowLineageDescriptor>>,
 }
 
 /// The row groups of the files opened by the sources of a scan. Any source reads them, so the
@@ -121,6 +130,9 @@ pub(crate) struct FetchedRowGroup {
     pub location: String,
     pub start_row: u64,
     pub file_meta: ParquetFileMeta,
+    pub row_id_file_index: Option<u32>,
+    pub row_pos_cursor: Option<RowPositionCursor>,
+    pub lineage_cursor: Option<RowGroupLineageCursor>,
 }
 
 /// Fetches the row groups a source takes from the queue ahead of decoding them. Tasks spawned on
@@ -145,6 +157,8 @@ struct PrefetchRead {
     location: String,
     start_row: u64,
     file_meta: ParquetFileMeta,
+    row_id_file_index: Option<u32>,
+    has_row_lineage: bool,
 }
 
 /// Aborts the fetch when it is dropped, as a dropped [`JoinHandle`] would detach it.
@@ -217,14 +231,18 @@ impl RowGroupPrefetcher {
         let Some((index, read)) = self.fetched.take() else {
             return Ok(None);
         };
-        let policy = match read.advance(&mut self.topk_sorter)? {
+        let keep_selection =
+            self.reads[index].row_id_file_index.is_some() || self.reads[index].has_row_lineage;
+        let output = match read.advance(&mut self.topk_sorter, keep_selection)? {
             ReadTurn::Fetch(read) => {
                 let slot = &mut self.reads[index];
                 slot.is_output = read.is_output();
                 slot.fetch = FetchTask::spawn(read);
                 return Ok(None);
             }
-            ReadTurn::Output(policy) => Some(policy),
+            ReadTurn::Output(policy, selection, lineage_cursor) => {
+                Some((policy, selection, lineage_cursor))
+            }
             ReadTurn::Skip => None,
         };
         let Some(read) = self.reads.remove(index) else {
@@ -233,11 +251,19 @@ impl RowGroupPrefetcher {
         self.prefetch_bytes -= read.bytes;
         // Keep fetching while the caller decodes.
         self.fill()?;
-        Ok(policy.map(|policy| FetchedRowGroup {
-            policy,
-            location: read.location,
-            start_row: read.start_row,
-            file_meta: read.file_meta,
+        Ok(output.map(|(policy, selection, lineage_cursor)| {
+            let need_pos_cursor = read.row_id_file_index.is_some() || lineage_cursor.is_some();
+            let row_pos_cursor =
+                need_pos_cursor.then(|| RowPositionCursor::new(read.start_row, selection));
+            FetchedRowGroup {
+                policy,
+                location: read.location,
+                start_row: read.start_row,
+                file_meta: read.file_meta,
+                row_id_file_index: read.row_id_file_index,
+                row_pos_cursor,
+                lineage_cursor,
+            }
         }))
     }
 
@@ -260,11 +286,23 @@ impl RowGroupPrefetcher {
                 reader,
                 part,
                 deletes,
+                runtime_filter,
                 file_meta,
+                inline_bytes,
+                row_id_file_index,
+                row_lineage,
             } = task;
+            let has_row_lineage = row_lineage.is_some();
             let (location, start_row) = (part.location.clone(), part.start_row);
-            let Some(read) =
-                reader.start_read(&self.read_settings, part, &self.topk_sorter, deletes)?
+            let Some(read) = reader.start_read(
+                &self.read_settings,
+                part,
+                &self.topk_sorter,
+                deletes,
+                runtime_filter,
+                inline_bytes,
+                row_lineage,
+            )?
             else {
                 continue;
             };
@@ -276,6 +314,8 @@ impl RowGroupPrefetcher {
                 location,
                 start_row,
                 file_meta,
+                row_id_file_index,
+                has_row_lineage,
             });
         }
         Ok(())

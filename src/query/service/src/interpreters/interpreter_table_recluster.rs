@@ -54,6 +54,7 @@ use databend_common_storages_fuse::operations::ReclusterRoundPlan;
 use databend_common_storages_fuse::operations::TtlDrop;
 use databend_common_storages_fuse::operations::VectorFinalPlan;
 use databend_common_storages_fuse::operations::VectorReclusterBlock;
+use databend_common_storages_fuse::operations::fits_vector_global;
 use databend_common_storages_fuse::operations::is_auto_vacuum_enabled;
 use databend_common_storages_fuse::operations::vector_final_plan;
 use databend_common_storages_fuse::segment_zone_map::RefreshOutcome;
@@ -70,7 +71,6 @@ use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::MaintenanceTtl;
 use crate::interpreters::common::check_maintenance_target;
 use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
-use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::segment_claim::sleep_claim_backoff;
 use crate::interpreters::common::table_maintenance::verify_pinned_table;
@@ -373,6 +373,10 @@ impl ReclusterTableInterpreter {
                 Ok(Some(blocks)) => {
                     let plan = vector_final_plan(&blocks);
                     if plan == VectorFinalPlan::FullPass {
+                        let ctx: Arc<dyn TableContext> = self.ctx.clone();
+                        if fits_vector_global(&ctx, &blocks)? {
+                            carry.enable_vector_global();
+                        }
                         let blocks: HashSet<String> =
                             blocks.into_iter().map(|block| block.location).collect();
                         info!(
@@ -609,7 +613,7 @@ impl ReclusterTableInterpreter {
         let claims =
             SegmentClaimCoordinator::new(&self.ctx, self.allow_segment_claims, tbl.is_temp())?;
         let mut claim_retries = 0;
-        let (round_plan, claim_guard, round_ttl) = loop {
+        let (round_plan, claim_guards, round_ttl) = loop {
             check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
             if tbl.cluster_key_meta().is_none() {
                 return Err(ErrorCode::UnclusteredTable(format!(
@@ -640,7 +644,7 @@ impl ReclusterTableInterpreter {
                             tbl.as_ref(),
                             push_downs,
                             *limit,
-                            &mut ReclusterCarry::default(),
+                            &mut carry.clone_for_probe(),
                             &HashSet::new(),
                             round_ttl.map(|ttl| ttl.drop.clone()),
                         )
@@ -673,12 +677,11 @@ impl ReclusterTableInterpreter {
                 }
                 return Ok(ReclusterRoundOutcome::NoParts);
             };
-            match claims
-                .try_claim(self.ctx.clone(), tbl.get_id(), segments)
-                .await?
-            {
-                SegmentClaimAttempt::Acquired(claim) => break (round_plan, claim, round_ttl),
-                SegmentClaimAttempt::Contended => {}
+            let guards = claims
+                .try_claim_all(self.ctx.clone(), tbl.get_id(), segments)
+                .await?;
+            if let Some(guards) = guards {
+                break (round_plan, guards, round_ttl);
             }
 
             if claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
@@ -733,7 +736,7 @@ impl ReclusterTableInterpreter {
             match build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await {
                 Ok(res) => res,
                 Err(err) => {
-                    drop(claim_guard);
+                    drop(claim_guards);
                     let will_retry =
                         is_index_merge_schema_mismatch_retry(
                             &err,
@@ -752,7 +755,9 @@ impl ReclusterTableInterpreter {
                     return Err(err);
                 }
             };
-        build_res.main_pipeline.add_lock_guard(claim_guard);
+        for guard in claim_guards {
+            build_res.main_pipeline.add_lock_guard(Some(guard));
+        }
         {
             let ctx = self.ctx.clone();
             let catalog = self.plan.catalog.clone();

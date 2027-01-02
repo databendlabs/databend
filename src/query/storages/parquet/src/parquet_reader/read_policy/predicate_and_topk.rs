@@ -16,11 +16,13 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TopKSorter;
 use parquet::arrow::FieldLevels;
@@ -45,7 +47,7 @@ use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::parquet_reader::topk::BuiltTopK;
 use crate::parquet_reader::topk::ParquetTopK;
 use crate::parquet_reader::utils::BatchReadPlan;
-use crate::parquet_reader::utils::compute_output_read_plan;
+use crate::parquet_reader::utils::compute_output_read_plan_with_virtual_columns;
 use crate::parquet_reader::utils::transform_record_batch;
 use crate::read_schema::ParquetReadSchema;
 
@@ -77,7 +79,10 @@ impl PredicateAndTopkPolicyBuilder {
         predicate: &(Arc<ParquetPredicate>, Vec<usize>),
         topk: Option<&BuiltTopK>,
         output_leaves: &[usize],
+        explicit_remain_leaves: Option<Vec<usize>>,
         remain_schema: &TableSchema,
+        remain_virtual_fields: &[VirtualColumnField],
+        func_ctx: FunctionContext,
         output_schema: &TableSchema,
         read_schema: Option<&ParquetReadSchema>,
     ) -> Result<Box<dyn ReadPolicyBuilder>> {
@@ -86,17 +91,20 @@ impl PredicateAndTopkPolicyBuilder {
 
         // Compute projections to read columns for each stage (prefetch and remain).
         let mut prefetch_leaves = predicate_leaves.iter().cloned().collect::<HashSet<_>>();
-        if let Some(topk) = topk {
-            prefetch_leaves.insert(topk.leaf_id);
+        if let Some(leaf_id) = topk.and_then(|t| t.leaf_id) {
+            prefetch_leaves.insert(leaf_id);
         }
-        // Remove prefetch columns
-        // TODO(parquet): reuse inner columns of a nested type.
-        // It's a bit complicated now. We just keep all output leaves if it's inner projection.
-        let remain_leaves = output_leaves
-            .iter()
-            .cloned()
-            .filter(|i| inner_projection || !prefetch_leaves.contains(i))
-            .collect::<Vec<_>>();
+        // Remove prefetch columns (unless explicit_remain_leaves was precomputed for
+        // storage-level virtual columns, where shared Variant metadata leaves in RAM
+        // must remain in `remain_projection` for `VariantArray` struct reconstruction).
+        let remain_leaves = match explicit_remain_leaves {
+            Some(leaves) => leaves,
+            None => output_leaves
+                .iter()
+                .cloned()
+                .filter(|i| inner_projection || !prefetch_leaves.contains(i))
+                .collect::<Vec<_>>(),
+        };
         let remain_projection = ProjectionMask::leaves(schema_desc, remain_leaves);
         let filter_projection = ProjectionMask::leaves(schema_desc, prefetch_leaves);
 
@@ -136,18 +144,29 @@ impl PredicateAndTopkPolicyBuilder {
             remain_projection.clone(),
             arrow_schema.map(|s| &s.fields),
         )?;
-        let remain_schema = TableSchema::new(remain_fields);
-        let remain_read_plan = Arc::new(compute_output_read_plan(
+        let base_remain_schema = TableSchema::new(remain_fields);
+        let remain_read_plan = Arc::new(compute_output_read_plan_with_virtual_columns(
             schema_desc,
             &remain_projection,
-            &remain_schema,
+            &base_remain_schema,
+            remain_virtual_fields,
+            func_ctx,
             inner_projection,
             read_schema,
             arrow_schema,
         )?);
 
-        let remain_data_schema = Arc::new(DataSchema::from(&remain_schema));
-        let mut src_schema = remain_schema;
+        let mut remain_full_schema = base_remain_schema;
+        for vc in remain_virtual_fields {
+            remain_full_schema.add_internal_field(
+                &vc.name,
+                *vc.data_type.clone(),
+                vc.query_column_id,
+            );
+        }
+
+        let remain_data_schema = Arc::new(DataSchema::from(&remain_full_schema));
+        let mut src_schema = remain_full_schema;
         src_schema.fields.extend(output_prefetched_field);
 
         let src_schema = Arc::new(DataSchema::from(&src_schema));

@@ -15,11 +15,13 @@
 use databend_common_ast::Range;
 use databend_common_ast::Span;
 use databend_common_exception::Result;
+use databend_common_expression::Cast;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::Expr;
 use databend_common_expression::FromData;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::FunctionID;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::eval_function;
@@ -29,6 +31,7 @@ use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::VectorDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local::LocalFunction;
 use databend_common_functions::local::resolve_local_functions;
@@ -123,6 +126,116 @@ fn assert_checks_as_check_function(function: &LocalFunction, params: &[Scalar], 
             check_outcome(checked),
             "{name}({params:?}){types:?} at {span:?}"
         );
+    }
+}
+
+/// Parity with `check_function` for the temporary `preserve_column` debt in
+/// `check_binary_overload_conflicts`; remove entries as those overloads are fixed.
+#[test]
+fn test_binary_overload_preferences() {
+    let index = DataType::Number(NumberDataType::UInt8).wrap_nullable();
+    let decimal = DataType::Decimal(DecimalSize::new_unchecked(15, 2));
+    let array = DataType::Array(Box::new(DataType::Number(NumberDataType::UInt8)));
+    for (function, left, right) in [
+        (local_fn!("minus"), DataType::Variant, index.clone()),
+        (local_fn!("array_contains"), array, decimal.clone()),
+        (local_fn!("get"), DataType::Null, index),
+    ] {
+        let family = BUILTIN_FUNCTIONS.family(function.name());
+        let first = family
+            .resolve(None, &[], [&left, &right].into_iter())
+            .unwrap();
+        let bind = |a, b| {
+            let args = vec![a, b];
+            assert_as_check_function(function, args.clone());
+            let Expr::FunctionCall(call) = function.call(args).unwrap() else {
+                panic!()
+            };
+            call
+        };
+        let both = bind(column(0, &left), column(1, &right));
+        assert_eq!(*both.id, first.id);
+        assert_eq!(both.return_type, first.signature.return_type);
+        assert_eq!(*bind(constant(&left), constant(&right)).id, first.id);
+        let mixed = bind(constant(&left), column(1, &right));
+        assert_ne!(*mixed.id, first.id, "{}", function.name());
+        assert_eq!(mixed.args[1], column(1, &right));
+        for name in [family.name(), function.name()] {
+            let upper = name.to_ascii_uppercase();
+            let args = vec![constant(&left), column(1, &right)];
+            let named =
+                check_function(None, &upper, &[], args.clone(), &BUILTIN_FUNCTIONS).unwrap();
+            assert_eq!(*named.as_function_call().unwrap().id, *mixed.id);
+            assert_eq!(named.data_type(), &mixed.return_type);
+            assert_eq!(
+                LocalFunction::new(function.name()).call(args).unwrap(),
+                named
+            );
+        }
+        let cast = Expr::Cast(Cast {
+            span: None,
+            is_try: false,
+            expr: Box::new(column(1, &right)),
+            dest_type: right.clone(),
+        });
+        assert_eq!(*bind(constant(&left), cast).id, first.id);
+        match family.name() {
+            "minus" => {
+                assert_eq!(both.return_type, DataType::Variant.wrap_nullable());
+                assert_eq!(
+                    mixed.return_type,
+                    DataType::Number(NumberDataType::Int16).wrap_nullable()
+                );
+            }
+            "contains" => {
+                assert_eq!(
+                    both.args[1].data_type(),
+                    &DataType::Number(NumberDataType::Float64)
+                );
+                assert_eq!(mixed.generics, std::slice::from_ref(&decimal));
+                assert_eq!(mixed.return_type, DataType::Boolean);
+            }
+            "get" => assert_eq!(mixed.return_type, DataType::Null),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn test_distance_factory_requires_vector_operand() {
+    let null = DataType::Null;
+    let vector = DataType::Vector(VectorDataType::Float32(3));
+    let result = DataType::Number(NumberDataType::Float32).wrap_nullable();
+    for function in [
+        local_fn!("cosine_distance"),
+        local_fn!("inner_product"),
+        local_fn!("l1_distance"),
+        local_fn!("l2_distance"),
+    ] {
+        let candidates = BUILTIN_FUNCTIONS
+            .family(function.name())
+            .candidates(&[], [&null, &null].into_iter());
+        assert!(
+            candidates
+                .iter()
+                .all(|c| matches!(c.0, FunctionID::Builtin { .. }))
+        );
+        for args in [vec![constant(&null), column(1, &null)], vec![
+            column(0, &null),
+            constant(&null),
+        ]] {
+            assert_as_check_function(function, args.clone());
+            let checked = function.call(args).unwrap();
+            assert_eq!(checked.data_type(), &result);
+        }
+        for types in [[&vector, &null], [&null, &vector]] {
+            let resolved = BUILTIN_FUNCTIONS
+                .family(function.name())
+                .resolve(None, &[], types.into_iter())
+                .unwrap();
+            assert!(matches!(resolved.id, FunctionID::Factory { .. }));
+            assert_eq!(resolved.signature.return_type, result);
+        }
     }
 }
 
