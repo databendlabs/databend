@@ -19,6 +19,8 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use chrono::DateTime;
+use chrono::Utc;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -36,6 +38,14 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 use crate::sessions::QueryContextShared;
+
+/// A name-only authentication role follows normal RBAC. A bound role must also
+/// match the original instance whenever its grants are resolved.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuthRole {
+    pub name: String,
+    pub expected_created_on: Option<DateTime<Utc>>,
+}
 
 pub struct SessionContext {
     abort: AtomicBool,
@@ -57,7 +67,7 @@ pub struct SessionContext {
     /// it takes the user's default role.
     current_role: RwLock<Option<RoleInfo>>,
     /// When a user comes from an external authenticator, the session is usually mapped to a single role.
-    auth_role: RwLock<Option<String>>,
+    auth_role: RwLock<Option<AuthRole>>,
     /// To SET SECONDARY ROLES ALL, the session will have all the roles take effect. On the other hand,
     /// SET SECONDARY ROLES NONE will disable all the roles except the current role.
     /// By default, the SECONDARY ROLES is ALL, which is None here. There are a few cases that the SECONDARY
@@ -167,7 +177,7 @@ impl SessionContext {
         *lock = role
     }
 
-    pub fn get_auth_role(&self) -> Option<String> {
+    pub fn get_auth_role(&self) -> Option<AuthRole> {
         let lock = self.auth_role.read();
         lock.clone()
     }
@@ -186,7 +196,7 @@ impl SessionContext {
         lock.clone()
     }
 
-    pub fn set_auth_role(&self, role: Option<String>) {
+    pub fn set_auth_role(&self, role: Option<AuthRole>) {
         let mut lock = self.auth_role.write();
         *lock = role
     }

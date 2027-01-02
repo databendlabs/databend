@@ -29,6 +29,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_settings::Settings;
+use databend_common_users::RoleCacheManager;
 use databend_meta_client::types::NodeInfo;
 use log::debug;
 use petgraph::Graph;
@@ -40,8 +41,10 @@ use serde::Serialize;
 use crate::clusters::ClusterHelper;
 use crate::clusters::FlightParams;
 use crate::servers::flight::v1::actions::INIT_QUERY_ENV;
+use crate::sessions::AuthRole;
 use crate::sessions::QueryContext;
 use crate::sessions::SessionManager;
+use crate::sessions::SessionPrivilegeManager;
 use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextQueryIdentity;
@@ -177,6 +180,20 @@ pub struct QueryEnv {
     /// statements bypass the disk cache (`TableContextCachePolicy`).
     #[serde(default)]
     pub cache_policy: CachePolicy,
+    /// The roles the coordinator session authorizes with. Workers restore them so the
+    /// privilege checks of fragments, like those of `read_file` and `nextval`, see the
+    /// same effective roles.
+    pub session_roles: SessionRoles,
+}
+
+/// The role state of a session, see `SessionPrivilegeManager::get_all_effective_roles`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionRoles {
+    pub current_role: Option<String>,
+    /// The role granted by an external authenticator or bound caller, which limits the available roles.
+    pub auth_role: Option<AuthRole>,
+    /// `None` is `SET SECONDARY ROLES ALL`, `Some([])` is `SET SECONDARY ROLES NONE`.
+    pub secondary_roles: Option<Vec<String>>,
 }
 
 impl QueryEnv {
@@ -203,12 +220,41 @@ impl QueryEnv {
         let session = session_manager.register_session(session_manager.create_with_settings(
             SessionType::FlightRPC,
             self.settings.clone(),
-            Some(self.user.clone()),
+            None,
         )?)?;
 
         if let Some(workload_group) = &self.workload_group {
             session.set_current_workload_group(workload_group.clone());
         }
+
+        // Restore the coordinator's roles so workers do not authorize with the user's
+        // default role and all secondary roles. A role created on the coordinator may
+        // not yet be in this worker's role cache, so reload once before failing rather
+        // than falling back to PUBLIC.
+        let roles = &self.session_roles;
+        session
+            .privilege_mgr()
+            .set_authed_user(self.user.clone(), roles.auth_role.clone())
+            .await?;
+        if let Some(role) = &roles.current_role
+            && session
+                .get_current_role()
+                .as_ref()
+                .map(|current| current.name.as_str())
+                != Some(role.as_str())
+        {
+            if let Err(err) = session.set_current_role_checked(role).await {
+                if err.code() == ErrorCode::INVALID_ROLE {
+                    RoleCacheManager::instance()
+                        .force_reload(&session.get_current_tenant())
+                        .await?;
+                    session.set_current_role_checked(role).await?;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        session.set_secondary_roles_unchecked(roles.secondary_roles.clone());
 
         let query_ctx = session.create_query_context_with_cluster(
             Arc::new(Cluster {

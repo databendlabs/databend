@@ -33,10 +33,12 @@ use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
+use databend_common_users::role_util::find_all_related_roles;
 use log::debug;
 
 use crate::ee_features::ResourcesManagement;
 use crate::meta_service_error;
+use crate::sessions::AuthRole;
 use crate::sessions::SessionContext;
 
 /// SessionPrivilegeManager handles all the things related to privieges in a session. On validating a privilege,
@@ -57,11 +59,11 @@ pub trait SessionPrivilegeManager {
 
     fn get_current_role(&self) -> Option<RoleInfo>;
 
-    fn get_auth_role(&self) -> Option<String>;
+    fn get_auth_role(&self) -> Option<AuthRole>;
 
     fn get_secondary_roles(&self) -> Option<Vec<String>>;
 
-    async fn set_authed_user(&self, user: UserInfo, auth_role: Option<String>) -> Result<()>;
+    async fn set_authed_user(&self, user: UserInfo, auth_role: Option<AuthRole>) -> Result<()>;
 
     /// Replaces the authenticated user with `user`, a newer copy of the same user.
     async fn reload_authed_user(&self, user: UserInfo) -> Result<()>;
@@ -120,27 +122,36 @@ impl<'a> SessionPrivilegeManagerImpl<'a> {
         &self,
         names: Vec<String>,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        // Sorted by name, see `get_all_available_roles`.
         let roles = self.get_all_available_roles().await?;
-        Ok(names.into_iter().partition(|name| {
+        Ok(Self::partition_available_roles(&roles, names))
+    }
+
+    fn partition_available_roles(
+        roles: &[RoleInfo],
+        names: Vec<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        // Sorted by name, see `get_all_available_roles`.
+        names.into_iter().partition(|name| {
             roles
                 .binary_search_by(|r| r.name.as_str().cmp(name))
                 .is_ok()
-        }))
+        })
     }
 
     #[async_backtrace::framed]
     async fn ensure_current_role(&self) -> Result<()> {
-        let tenant = self.session_ctx.get_current_tenant();
-        let public_role = RoleCacheManager::instance()
-            .find_role(&tenant, BUILTIN_ROLE_PUBLIC)
-            .await?
-            .unwrap_or_else(|| RoleInfo::new(BUILTIN_ROLE_PUBLIC, None));
+        let available = self.get_all_available_roles().await?;
+        self.select_current_role(&available);
+        Ok(())
+    }
 
+    // Only an unavailable selection can fall back to PUBLIC. Failure to resolve
+    // the authenticated root must propagate before we select a current role.
+    fn select_current_role(&self, available: &[RoleInfo]) -> String {
         // if CURRENT ROLE is not set, take current session's AUTH ROLE
         let mut current_role_name = self.get_current_role().map(|r| r.name);
         if current_role_name.is_none() {
-            current_role_name = self.session_ctx.get_auth_role();
+            current_role_name = self.session_ctx.get_auth_role().map(|role| role.name);
         }
 
         // if CURRENT ROLE and AUTH ROLE are not set, take current user's DEFAULT ROLE
@@ -156,19 +167,15 @@ impl<'a> SessionPrivilegeManagerImpl<'a> {
         let current_role_name =
             current_role_name.unwrap_or_else(|| BUILTIN_ROLE_PUBLIC.to_string());
 
-        // I can not use the CURRENT ROLE, reset to PUBLIC role
-        let role = self
-            .validate_available_role(&current_role_name)
-            .await
-            .or_else(|e| {
-                if e.code() == ErrorCode::INVALID_ROLE {
-                    Ok(public_role)
-                } else {
-                    Err(e)
-                }
-            })?;
+        let role = available
+            .iter()
+            .find(|r| r.name == current_role_name)
+            .or_else(|| available.iter().find(|r| r.name == BUILTIN_ROLE_PUBLIC))
+            .cloned()
+            .unwrap_or_else(|| RoleInfo::new(BUILTIN_ROLE_PUBLIC, None));
+        let name = role.name.clone();
         self.session_ctx.set_current_role(Some(role));
-        Ok(())
+        name
     }
 }
 
@@ -179,7 +186,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
     // granted by external authenticator, it will overwrite the current user's granted roles, and
     // becomes the CURRENT ROLE if not set session.role in the HTTP query.
     #[async_backtrace::framed]
-    async fn set_authed_user(&self, user: UserInfo, auth_role: Option<String>) -> Result<()> {
+    async fn set_authed_user(&self, user: UserInfo, auth_role: Option<AuthRole>) -> Result<()> {
         self.session_ctx.set_current_user(user);
         self.session_ctx.set_auth_role(auth_role);
         self.ensure_current_role().await?;
@@ -246,37 +253,40 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
     fn get_current_role(&self) -> Option<RoleInfo> {
         self.session_ctx.get_current_role()
     }
-    fn get_auth_role(&self) -> Option<String> {
+    fn get_auth_role(&self) -> Option<AuthRole> {
         self.session_ctx.get_auth_role()
     }
 
     #[async_backtrace::framed]
     async fn get_all_effective_roles(&self) -> Result<Vec<RoleInfo>> {
-        let secondary_roles = self.session_ctx.get_secondary_roles();
+        let available = self.get_all_available_roles().await?;
+        let current = self.select_current_role(&available);
+        let Some(secondary_roles) = self.session_ctx.get_secondary_roles() else {
+            // SET SECONDARY ROLES ALL, return all the available roles
+            return Ok(available);
+        };
 
-        // SET SECONDARY ROLES ALL, return all the available roles
-        if secondary_roles.is_none() {
-            let available_roles = self.get_all_available_roles().await?;
-            return Ok(available_roles);
+        // Expand a restricted selection only within the validated available closure.
+        // A second lookup by name could observe a different generation of the cache.
+        // The current role is always included in the effective roles.
+        if self
+            .get_auth_role()
+            .is_some_and(|auth| auth.name == current)
+        {
+            return Ok(available);
         }
-
-        // the current role is always included in the effective roles.
-        self.ensure_current_role().await?;
-        let mut role_names = self
-            .get_current_role()
-            .map(|r| vec![r.name])
-            .unwrap_or_default();
+        let mut role_names = vec![current];
 
         // if secondary_roles is set to be Some([]), only return the current role and its related roles.
         // if the secondary_roles is set to be non-empty, return both current_role and the secondary_roles
         // and their related roles.
-        let secondary_roles = secondary_roles.unwrap_or_default();
         if !secondary_roles.is_empty() {
             // The list may come from the client (HTTP session state) or predate a revoke, so
             // only the roles still available to the session take effect. HTTP requests and,
             // before each query, MySQL sessions reload the user whose grants the available
             // roles start from: see `Session::reload_authed_user`.
-            let (available, unavailable) = self.split_available_roles(secondary_roles).await?;
+            let (selected, unavailable) =
+                Self::partition_available_roles(&available, secondary_roles);
             if !unavailable.is_empty() {
                 debug!(
                     "Ignored secondary roles not available to the session: user: {}, roles: {}",
@@ -286,14 +296,11 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
                     unavailable.join(","),
                 );
             }
-            role_names.extend(available);
+            role_names.extend(selected);
         }
 
-        // find their related roles as the final effective roles
-        let role_cache = RoleCacheManager::instance();
-        let tenant = self.session_ctx.get_current_tenant();
-        let effective_roles = role_cache.find_related_roles(&tenant, &role_names).await?;
-        Ok(effective_roles)
+        let roles: HashMap<_, _> = available.into_iter().map(|r| (r.name.clone(), r)).collect();
+        Ok(find_all_related_roles(&roles, &role_names))
     }
 
     async fn set_current_warehouse(&self, warehouse: Option<String>) -> Result<()> {
@@ -337,8 +344,9 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
     // On executing SET ROLE, the role have to be one of the available roles.
     #[async_backtrace::framed]
     async fn get_all_available_roles(&self) -> Result<Vec<RoleInfo>> {
-        let roles = match self.session_ctx.get_auth_role() {
-            Some(auth_role) => vec![auth_role],
+        let auth = self.get_auth_role();
+        let roles = match &auth {
+            Some(role) => vec![role.name.clone()],
             None => {
                 let current_user = self.get_current_user()?;
                 // Not the current role: it was available when set, but may have been revoked
@@ -348,9 +356,32 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
         };
 
         let tenant = self.session_ctx.get_current_tenant();
-        let mut related_roles = RoleCacheManager::instance()
-            .find_related_roles(&tenant, &roles)
-            .await?;
+        let role_cache = RoleCacheManager::instance();
+        let mut related_roles = role_cache.find_related_roles(&tenant, &roles).await?;
+        // Check the root in the exact result used for authorization, including
+        // when find_related_roles reloaded the tenant on a cache miss. On a
+        // remote worker whose cache has not yet polled a newly created role,
+        // reload once before rejecting.
+        if let Some(AuthRole {
+            name,
+            expected_created_on: Some(expected),
+        }) = auth
+        {
+            let matches_bound = |roles: &[RoleInfo]| {
+                roles
+                    .iter()
+                    .any(|r| r.name == name && r.created_on == expected)
+            };
+            if !matches_bound(&related_roles) {
+                role_cache.force_reload(&tenant).await?;
+                related_roles = role_cache.find_related_roles(&tenant, &roles).await?;
+                if !matches_bound(&related_roles) {
+                    return Err(ErrorCode::InvalidRole(format!(
+                        "Authenticated role '{name}' no longer matches its bound instance"
+                    )));
+                }
+            }
+        }
         related_roles.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(related_roles)
     }
@@ -369,8 +400,8 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
         }
 
         // 2. check the user's roles' privilege set
-        self.ensure_current_role().await?;
         let effective_roles = if check_current_role_only {
+            self.ensure_current_role().await?;
             if let Some(role) = self.get_current_role() {
                 vec![role]
             } else {
@@ -402,6 +433,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
             .unwrap_or_else(|| BUILTIN_ROLE_ACCOUNT_ADMIN.to_string());
 
         let effective_roles = if check_current_role_only {
+            self.ensure_current_role().await?;
             if let Some(role) = self.get_current_role() {
                 vec![role]
             } else {
