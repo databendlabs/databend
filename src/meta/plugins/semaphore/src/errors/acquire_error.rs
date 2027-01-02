@@ -24,7 +24,9 @@ pub enum AcquireError {
     /// The connection to meta-service was lost during acquisition.
     ///
     /// This can occur due to network issues, meta-service unavailability,
-    /// or gRPC connection failures. The operation can typically be retried.
+    /// or gRPC connection failures, while the permit entry is being inserted.
+    /// Once the entry is inserted, a lost watch does not fail the acquisition:
+    /// the acquirer watches again. The operation can typically be retried.
     #[error("AcquireError: {0}")]
     ConnectionClosed(#[from] ConnectionClosed),
 
