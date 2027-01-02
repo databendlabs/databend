@@ -23,6 +23,8 @@ use databend_common_expression::ProjectedBlock;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
+use databend_common_expression::aggregate::DenseGroupPlaces;
+use databend_common_expression::aggregate::MAX_DENSE_GROUPS;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::BuilderExt;
@@ -247,6 +249,11 @@ impl AggregateEval for CountEval {
         }
 
         let validity = Self::argument_validity(input.columns, input.validity);
+        if validity.is_none()
+            && let Some(dense) = input.states.dense()
+        {
+            return count_dense_groups(input.states, dense);
+        }
         input
             .states
             .for_each_state::<CountState>(validity.as_ref(), |state| {
@@ -272,6 +279,9 @@ impl AggregateEval for CountEval {
     fn accumulate_row_count_keys(&self, input: AccumulateRowCountKeysInput<'_>) -> Result<()> {
         if self.has_argument {
             return Err(ErrorCode::BadArguments("count(expr) expects column input"));
+        }
+        if let Some(dense) = input.states.dense() {
+            return count_dense_groups(input.states, dense);
         }
         input.states.for_each_state::<CountState>(None, |state| {
             state.count += 1;
@@ -366,6 +376,38 @@ where T: ValueType
     ) -> Result<()> {
         merge_serialized_field::<CountState, UInt64Type>(input, |state, count| state.count += count)
     }
+}
+
+fn count_dense_groups(states: AggregateStateSet<'_>, dense: DenseGroupPlaces<'_>) -> Result<()> {
+    let (places, offset) = states.typed_places::<CountState>()?;
+    match dense {
+        DenseGroupPlaces::Single(place) => {
+            place.next(offset).get::<CountState>().count += places.len() as u64;
+        }
+        DenseGroupPlaces::Indexed {
+            group_places,
+            group_ids,
+        } => {
+            let num_groups = group_places.len();
+            let mut counts = [0u64; MAX_DENSE_GROUPS * 4];
+            let (chunks, rem) = group_ids.as_chunks::<4>();
+            for c in chunks {
+                counts[(c[0] as usize) << 2] += 1;
+                counts[((c[1] as usize) << 2) | 1] += 1;
+                counts[((c[2] as usize) << 2) | 2] += 1;
+                counts[((c[3] as usize) << 2) | 3] += 1;
+            }
+            for &g in rem {
+                counts[(g as usize) << 2] += 1;
+            }
+            for (g, place) in group_places.iter().enumerate().take(num_groups) {
+                let b = g << 2;
+                let total = counts[b] + counts[b + 1] + counts[b + 2] + counts[b + 3];
+                place.next(offset).get::<CountState>().count += total;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn serialize_counts(states: AggregateStateSet<'_>, builder: &mut ColumnBuilder) -> Result<()> {

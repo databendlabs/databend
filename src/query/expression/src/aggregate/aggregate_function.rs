@@ -463,9 +463,24 @@ impl AggregateStateDescription {
     }
 }
 
+/// Compact representation of a batch whose rows map to at most `MAX_DENSE_GROUPS`
+/// distinct group state addresses, all of which appear at least once in the batch.
+#[derive(Clone, Copy)]
+pub enum DenseGroupPlaces<'a> {
+    /// Every row in the batch maps to this single group state address.
+    Single(StateAddr),
+    /// Each row `i` maps to `group_places[group_ids[i] as usize]`.
+    /// All entries in `group_places` are distinct and appear at least once in `group_ids`.
+    Indexed {
+        group_places: &'a [StateAddr],
+        group_ids: &'a [u8],
+    },
+}
+
 pub struct AggregateStateSet<'a> {
     places: &'a [StateAddr],
     loc: &'a [AggrStateLoc],
+    dense: Option<DenseGroupPlaces<'a>>,
 }
 
 #[inline(always)]
@@ -515,7 +530,30 @@ fn try_for_each_selected_item<T>(
 
 impl<'a> AggregateStateSet<'a> {
     pub fn new(places: &'a [StateAddr], loc: &'a [AggrStateLoc]) -> Self {
-        Self { places, loc }
+        Self {
+            places,
+            loc,
+            dense: None,
+        }
+    }
+
+    pub fn new_with_dense(
+        places: &'a [StateAddr],
+        loc: &'a [AggrStateLoc],
+        dense: Option<DenseGroupPlaces<'a>>,
+    ) -> Self {
+        Self { places, loc, dense }
+    }
+
+    pub fn dense(&self) -> Option<DenseGroupPlaces<'a>> {
+        self.dense
+    }
+
+    /// Returns the raw state addresses and the resolved offset of a single-field custom state.
+    pub fn typed_places<T>(&self) -> Result<(&'a [StateAddr], usize)>
+    where T: Send + 'static {
+        let offset = self.typed_state_offset()?;
+        Ok((self.places, offset))
     }
 
     pub fn len(&self) -> usize {
@@ -665,6 +703,21 @@ impl<'a> AggregateStateSet<'a> {
     /// Marks the trailing boolean flag for states selected by `selection`.
     pub fn mark_last_flag(&self, selection: Option<&Bitmap>) -> Result<()> {
         let offset = self.last_flag_offset()?;
+        if selection.is_none()
+            && let Some(dense) = self.dense
+        {
+            match dense {
+                DenseGroupPlaces::Single(place) => {
+                    *place.next(offset).get::<u8>() = 1;
+                }
+                DenseGroupPlaces::Indexed { group_places, .. } => {
+                    for place in group_places {
+                        *place.next(offset).get::<u8>() = 1;
+                    }
+                }
+            }
+            return Ok(());
+        }
         try_for_each_selected_item(self.places.iter(), selection, |place| {
             *place.next(offset).get::<u8>() = 1;
             Ok(())
@@ -730,11 +783,11 @@ impl<'a> AggregateStateSet<'a> {
     }
 
     pub fn without_first_loc(&self) -> AggregateStateSet<'a> {
-        AggregateStateSet::new(self.places, &self.loc[1..])
+        AggregateStateSet::new_with_dense(self.places, &self.loc[1..], self.dense)
     }
 
     pub fn without_last_loc(&self) -> AggregateStateSet<'a> {
-        AggregateStateSet::new(self.places, &self.loc[..self.loc.len() - 1])
+        AggregateStateSet::new_with_dense(self.places, &self.loc[..self.loc.len() - 1], self.dense)
     }
 
     pub fn with_places<'b>(&'b self, places: &'b [StateAddr]) -> AggregateStateSet<'b> {

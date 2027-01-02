@@ -25,6 +25,8 @@ use databend_common_expression::RemoteExpr;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_sql::BaseTableColumn;
+use databend_common_sql::ColumnEntry;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
@@ -38,7 +40,9 @@ use databend_common_sql::plans::AggregateMode;
 use databend_common_sql::plans::ConstantTableScan;
 use databend_common_sql::plans::GroupingSets;
 use databend_common_sql::plans::PhysicalAggregate;
+use databend_common_sql::plans::PhysicalRelOperator;
 use databend_common_sql::plans::ScalarItem;
+use databend_common_storages_fuse::FuseTable;
 
 use super::AggregateExpand;
 use super::AggregatePartial;
@@ -46,6 +50,7 @@ use super::EvalScalar;
 use super::Exchange;
 use super::ExchangeSource;
 use super::PhysicalPlanCast;
+use super::TableScan;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::format::AggregateFinalFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -57,8 +62,14 @@ use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::physical_plans::physical_plan_builder::PhysicalPlanBuilder;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::aggregator::AggregateInjector;
+use crate::pipelines::processors::transforms::aggregator::DenseSumHint;
+use crate::pipelines::processors::transforms::aggregator::DenseSumPlan;
 use crate::pipelines::processors::transforms::aggregator::FinalSingleStateAggregator;
+use crate::pipelines::processors::transforms::aggregator::HavingBound;
+use crate::pipelines::processors::transforms::aggregator::build_dense_sum_pipeline;
 use crate::pipelines::processors::transforms::aggregator::build_final_aggregates;
+use crate::pipelines::processors::transforms::aggregator::dense_sum_memory_budget;
+use crate::pipelines::processors::transforms::aggregator::scalar_to_exact_i128;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct AggregateFinal {
@@ -82,6 +93,11 @@ pub struct AggregateFinal {
     /// output the groups aggregated so far instead of spilling them when it runs out of
     /// memory. See [`AggregateFinal::allow_duplicate_groups`].
     pub allow_duplicate_groups: bool,
+
+    /// Exact column-range summary from a direct FUSE `TableScan` child (optionally tightened
+    /// with an enclosing `HAVING` bound) for direct-address dense sum execution on one node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dense_sum_hint: Option<DenseSumHint>,
 }
 
 #[typetag::serde]
@@ -149,6 +165,7 @@ impl IPhysicalPlan for AggregateFinal {
             global_shuffled: self.global_shuffled,
             top_n: self.top_n.clone(),
             allow_duplicate_groups: self.allow_duplicate_groups,
+            dense_sum_hint: self.dense_sum_hint,
         })
     }
 
@@ -158,6 +175,11 @@ impl IPhysicalPlan for AggregateFinal {
             && let Some(count_distinct) = super::CountDistinct::try_create(self)
         {
             return count_distinct.build_pipeline(builder);
+        }
+
+        if let Some((scan_plan, dense_plan)) = self.try_create_dense_sum_plan(builder)? {
+            scan_plan.build_pipeline(builder)?;
+            return build_dense_sum_pipeline(&mut builder.main_pipeline, dense_plan);
         }
 
         let max_block_rows = builder.settings.get_max_block_size()? as usize;
@@ -230,6 +252,94 @@ impl IPhysicalPlan for AggregateFinal {
 }
 
 impl AggregateFinal {
+    /// Checks whether this local `AggregateFinal -> AggregatePartial -> TableScan` qualifies
+    /// for direct-address dense sum execution and returns the scan plan and dense sum plan.
+    fn try_create_dense_sum_plan(
+        &self,
+        builder: &PipelineBuilder,
+    ) -> Result<Option<(PhysicalPlan, DenseSumPlan)>> {
+        let Some(hint) = &self.dense_sum_hint else {
+            return Ok(None);
+        };
+        if self.global_shuffled
+            || self.allow_duplicate_groups
+            || self.top_n.is_some()
+            || self.input.is_distributed_plan()
+            || builder.settings.get_force_aggregate_data_spill()?
+        {
+            return Ok(None);
+        }
+        let Some(partial) = AggregatePartial::from_physical_plan(&self.input) else {
+            return Ok(None);
+        };
+        if partial.rank_limit.is_some()
+            || !TableScan::check_physical_plan(&partial.input)
+            || self.group_by.len() != 1
+            || self.agg_funcs.len() != 1
+            || partial.group_by != self.group_by
+            || partial.agg_funcs.len() != 1
+        {
+            return Ok(None);
+        }
+        let agg = &self.agg_funcs[0];
+        if !is_plain_sum(agg) {
+            return Ok(None);
+        }
+        let schema = partial.input.output_schema()?;
+        let Ok(key_index) = schema.index_of(&self.group_by[0].to_string()) else {
+            return Ok(None);
+        };
+        let Ok(arg_index) = schema.index_of(&agg.arg_indices[0].to_string()) else {
+            return Ok(None);
+        };
+        let key_type = schema.field(key_index).data_type();
+        let arg_type = schema.field(arg_index).data_type();
+
+        let max_threads = builder.settings.get_max_threads()?.max(1) as usize;
+        let max_block_rows = builder.settings.get_max_block_size()?.max(1) as usize;
+        let memory_budget = dense_sum_memory_budget(&builder.settings)?;
+
+        let Some(plan) = DenseSumPlan::try_create(
+            key_index,
+            arg_index,
+            key_type,
+            arg_type,
+            agg.sig.return_type.clone(),
+            hint,
+            memory_budget,
+            max_threads,
+            max_block_rows,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some((partial.input.clone(), plan)))
+    }
+
+    /// Tightens `dense_sum_hint.having` from an enclosing `Filter` whose direct child is this
+    /// `AggregateFinal`. Returns the updated `PhysicalPlan` if attached, or `input` unchanged.
+    pub(super) fn attach_having_predicates(
+        input: PhysicalPlan,
+        predicates: &[RemoteExpr],
+    ) -> PhysicalPlan {
+        let Some(agg_final) = AggregateFinal::from_physical_plan(&input) else {
+            return input;
+        };
+        let Some(mut hint) = agg_final.dense_sum_hint else {
+            return input;
+        };
+        let Some(agg) = agg_final.agg_funcs.first() else {
+            return input;
+        };
+        let bound = HavingBound::from_predicates(predicates, 0, &agg.sig.return_type);
+        if bound.is_unbounded() {
+            return input;
+        }
+        hint.having.intersect(bound);
+        let mut updated = agg_final.clone();
+        updated.dense_sum_hint = Some(hint);
+        PhysicalPlan::new(updated)
+    }
+
     /// Let the final aggregate at the root of `plan`, below any row-wise operators and
     /// exchanges, output a group more than once rather than spill when it runs out of memory,
     /// see `AggregatorParams::allow_duplicate_groups`.
@@ -434,6 +544,32 @@ impl PhysicalPlanBuilder {
                     build_aggregate_function(&agg.aggregate_functions, &before_group_by_schema)?;
 
                 let top_n = rank_limit.filter(|_| agg.grouping_sets.is_none());
+                let is_non_distinct_single_sum = agg.grouping_sets.is_none()
+                    && !agg.from_distinct
+                    && group_items.len() == 1
+                    && agg_funcs.len() == 1
+                    && is_plain_sum(&agg_funcs[0])
+                    && matches!(
+                        agg.aggregate_functions.first().map(|item| &item.scalar),
+                        Some(ScalarExpr::AggregateFunction(af)) if !af.distinct
+                    );
+                let dense_sum_hint = if !global_shuffled
+                    && !input.is_distributed_plan()
+                    && top_n.is_none()
+                    && partial.rank_limit.is_none()
+                    && is_non_distinct_single_sum
+                {
+                    self.collect_dense_sum_hint(
+                        s_expr,
+                        partial,
+                        group_items[0],
+                        agg_funcs[0].arg_indices[0],
+                        &before_group_by_schema,
+                    )
+                    .await
+                } else {
+                    None
+                };
                 PhysicalPlan::new(AggregateFinal {
                     input,
                     agg_funcs,
@@ -445,6 +581,7 @@ impl PhysicalPlanBuilder {
                     global_shuffled,
                     top_n,
                     allow_duplicate_groups: false,
+                    dense_sum_hint,
                 })
             }
         };
@@ -464,6 +601,134 @@ impl PhysicalPlanBuilder {
         }
         Ok(result)
     }
+
+    async fn collect_dense_sum_hint(
+        &self,
+        final_expr: &PExpr,
+        partial: &AggregatePartial,
+        key_sym: Symbol,
+        arg_sym: Symbol,
+        before_group_by_schema: &DataSchemaRef,
+    ) -> Option<DenseSumHint> {
+        let table_scan = TableScan::from_physical_plan(&partial.input)?;
+        let partial_expr = final_expr.child(0).ok()?;
+        if !matches!(partial_expr.plan(), PhysicalRelOperator::Aggregate(_)) {
+            return None;
+        }
+        let scan_expr = partial_expr.child(0).ok()?;
+        let PhysicalRelOperator::Scan(scan) = scan_expr.plan() else {
+            return None;
+        };
+        if scan.change_type.is_some() || scan.update_stream_columns {
+            return None;
+        }
+
+        let (table, key_col_name, arg_col_name) = {
+            let meta = self.metadata.read();
+            let ColumnEntry::BaseTableColumn(BaseTableColumn {
+                table_index: k_tbl,
+                column_name: k_name,
+                path_indices: None,
+                ..
+            }) = meta.column(key_sym)
+            else {
+                return None;
+            };
+            let ColumnEntry::BaseTableColumn(BaseTableColumn {
+                table_index: a_tbl,
+                column_name: a_name,
+                path_indices: None,
+                ..
+            }) = meta.column(arg_sym)
+            else {
+                return None;
+            };
+            if *k_tbl != scan.table_index || *a_tbl != scan.table_index {
+                return None;
+            }
+            (
+                meta.table(scan.table_index).table(),
+                k_name.clone(),
+                a_name.clone(),
+            )
+        };
+
+        let fuse_table = FuseTable::try_from_table(table.as_ref()).ok()?;
+        let snapshot = fuse_table.read_table_snapshot().await.ok()??;
+        let table_schema = table.schema();
+        let key_field = table_schema.field_with_name(&key_col_name).ok()?;
+        let arg_field = table_schema.field_with_name(&arg_col_name).ok()?;
+        if key_field.computed_expr().is_some() || arg_field.computed_expr().is_some() {
+            return None;
+        }
+
+        let key_stat = snapshot.summary.col_stats.get(&key_field.column_id())?;
+        let arg_stat = snapshot.summary.col_stats.get(&arg_field.column_id())?;
+        if key_stat.null_count != 0 || arg_stat.null_count != 0 {
+            return None;
+        }
+
+        let key_dt = before_group_by_schema
+            .field_with_name(&key_sym.to_string())
+            .ok()?
+            .data_type();
+        let arg_dt = before_group_by_schema
+            .field_with_name(&arg_sym.to_string())
+            .ok()?
+            .data_type();
+
+        let key_min = scalar_to_exact_i128(&key_stat.min, key_dt)?;
+        let key_max = scalar_to_exact_i128(&key_stat.max, key_dt)?;
+        let arg_min = scalar_to_exact_i128(&arg_stat.min, arg_dt)?;
+        let arg_max = scalar_to_exact_i128(&arg_stat.max, arg_dt)?;
+
+        let max_rows = if table_scan.source.statistics.read_rows > 0 {
+            (table_scan.source.statistics.read_rows as u64).min(snapshot.summary.row_count)
+        } else {
+            snapshot.summary.row_count
+        };
+        let mut estimated_rows = max_rows;
+        if let Some(pd) = &table_scan.source.push_downs {
+            if let Some(limit) = pd.limit {
+                estimated_rows = estimated_rows.min(limit as u64);
+            }
+            if pd.filters.is_some()
+                && let Some(stat) = &table_scan.stat_info
+                && stat.estimated_rows.is_finite()
+                && stat.estimated_rows >= 0.0
+            {
+                estimated_rows = estimated_rows.min(stat.estimated_rows.round() as u64);
+            }
+        }
+
+        let estimated_groups = scan
+            .statistics
+            .column_stats
+            .get(&key_sym)
+            .and_then(|opt| opt.as_ref())
+            .and_then(|stat| stat.basic.ndv().expected)
+            .map(|ndv| ndv.round().max(0.0) as u64);
+
+        Some(DenseSumHint {
+            key_min,
+            key_max,
+            arg_min,
+            arg_max,
+            max_rows,
+            estimated_rows,
+            estimated_groups,
+            having: HavingBound::unbounded(),
+        })
+    }
+}
+
+fn is_plain_sum(func: &AggregateFunctionDesc) -> bool {
+    func.sig.name.eq_ignore_ascii_case("sum")
+        && func.sig.udaf.is_none()
+        && func.sig.params.is_empty()
+        && func.sig.order_by.is_empty()
+        && func.sig.args.len() == 1
+        && func.arg_indices.len() == 1
 }
 
 /// `AggregateExpand` injects NULLs into rolled-up grouping keys, so aggregate

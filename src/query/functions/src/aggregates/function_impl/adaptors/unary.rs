@@ -52,6 +52,22 @@ where
         })
     }
 
+    fn add_keys(
+        states: AggregateStateSet<'_>,
+        values: ColumnView<I>,
+        validity: Option<&Bitmap>,
+        function_info: &Self::FunctionInfo,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        with_column_view_iter!(I, &values, |values| {
+            states.try_for_each_state_value::<Self, _>(values, validity, |state, value| {
+                state.add(value, function_info)
+            })
+        })
+    }
+
     fn merge(&mut self, rhs: &Self) -> Result<()>;
 
     fn merge_owned(&mut self, rhs: &mut Self) -> Result<()> {
@@ -350,13 +366,7 @@ where
         .downcast::<I>()
         .unwrap();
 
-        with_column_view_iter!(I, &values, |values| {
-            input.states.try_for_each_state_value::<S, _>(
-                values,
-                validity.as_ref(),
-                |state, value| state.add(value, &self.function_info),
-            )
-        })
+        S::add_keys(input.states, values, validity.as_ref(), &self.function_info)
     }
 
     fn accumulate_row(&self, input: UnaryAccumulateRowInput<'_>) -> Result<()> {
