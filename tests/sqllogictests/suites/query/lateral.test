@@ -616,5 +616,153 @@ select o.id, o.j['a']::int a, t.c from lateral_vc_outer o left join lateral (sel
 statement ok
 drop table lateral_vc_outer
 
+# A lateral table function on the right side of a join honors the join type and the condition.
+statement ok
+create or replace table lateral_srf(id int, j json null, a array(int null) null)
+
+statement ok
+insert into lateral_srf values (1, '[10,20]', [10, 20]), (2, '[]', []), (3, '[30]', [30]), (4, NULL, NULL)
+
+query II
+select o.id, f.value::int v from lateral_srf o join lateral flatten(input => o.j) f order by o.id, v
+----
+1 10
+1 20
+3 30
+
+query II
+select o.id, f.value::int v from lateral_srf o join lateral flatten(input => o.j) f on true order by o.id, v
+----
+1 10
+1 20
+3 30
+
+query II
+select o.id, f.value::int v from lateral_srf o join lateral flatten(input => o.j) f on f.value::int > 15 order by o.id, v
+----
+1 20
+3 30
+
+query II
+select o.id, f.value::int v from lateral_srf o join lateral flatten(input => o.j) f on f.value::int > 15 and o.id < 3 order by o.id, v
+----
+1 20
+
+query II
+select o.id, f.value::int v from lateral_srf o join lateral flatten(input => o.j) f on false
+----
+
+query II
+select o.id, u.value from lateral_srf o join lateral unnest(o.a) u on u.value > o.id * 10 order by o.id, u.value
+----
+1 20
+
+query IIIT
+select o.id, f.value::int v, f.index, f.this::string from lateral_srf o left join lateral flatten(input => o.j) f on true order by o.id, v
+----
+1 10 0 [10,20]
+1 20 1 [10,20]
+2 NULL NULL NULL
+3 30 0 [30]
+4 NULL NULL NULL
+
+# A constant condition that is always true is the same as ON TRUE.
+query I
+select count(*) from lateral_srf o left join lateral flatten(input => o.j) f on 1 = 1
+----
+5
+
+query II
+select o.id, u.value from lateral_srf o left join lateral unnest(o.a) u on true order by o.id, u.value
+----
+1 10
+1 20
+2 NULL
+3 30
+4 NULL
+
+query ITT
+select o.id, e.key, e.value::string from (values (1, '{"k":1}'), (2, '{}')) o(id, j) left join lateral json_each(parse_json(o.j)) e on true order by o.id
+----
+1 k 1
+2 NULL NULL
+
+query II
+select o.id, g.generate_series from (values (1, 2), (2, 0)) o(id, n) left join lateral generate_series(1, o.n) g on true order by 1, 2
+----
+1 1
+1 2
+2 NULL
+
+# WHERE is applied after the rows without elements are kept.
+query I
+select o.id from lateral_srf o left join lateral flatten(input => o.j) f on true where f.value is null order by o.id
+----
+2
+4
+
+query II
+select o.id, f.value::int v from lateral_srf o left join lateral flatten(input => o.j) f on true where o.id > 1 order by o.id
+----
+2 NULL
+3 30
+4 NULL
+
+# Lateral table functions can be chained, a kept row is expanded further.
+query III
+select o.id, f.value::int v, u.value from lateral_srf o left join lateral flatten(input => o.j) f on true left join lateral unnest(o.a) u on true order by o.id, v, u.value
+----
+1 10 10
+1 10 20
+1 20 10
+1 20 20
+2 NULL NULL
+3 30 30
+4 NULL NULL
+
+# The rows without elements are also kept inside a correlated subquery.
+query II
+select o.id, t.c from lateral_srf o, lateral (select count(*) c from (select 1) d left join lateral unnest(o.a) u on true) t order by o.id
+----
+1 2
+2 1
+3 1
+4 1
+
+query II
+select o.id, s.v from lateral_srf o left join lateral (select f.value::int v from flatten(input => o.j) f) s on s.v > 15 order by o.id
+----
+1 20
+2 NULL
+3 30
+4 NULL
+
+statement error only supports ON TRUE
+select * from lateral_srf o left join lateral flatten(input => o.j) f on f.value::int > 15
+
+statement error only supports ON TRUE
+select * from lateral_srf o left join lateral flatten(input => o.j) f on false
+
+statement error can only be the right side of an INNER, CROSS or LEFT join
+select * from lateral_srf o right join lateral flatten(input => o.j) f on true
+
+statement error can only be the right side of an INNER, CROSS or LEFT join
+select * from lateral_srf o full join lateral flatten(input => o.j) f on true
+
+statement error USING and NATURAL are not supported
+select * from lateral_srf o join lateral unnest(o.a) u(id) using (id)
+
+statement error USING and NATURAL are not supported
+select * from lateral_srf o natural join lateral unnest(o.a) u(id)
+
+statement error outer join should contain join conditions
+select * from lateral_srf o left join lateral flatten(input => o.j) f
+
+statement error cross join should not contain join conditions
+select * from lateral_srf o cross join lateral flatten(input => o.j) f on true
+
+statement ok
+drop table lateral_srf
+
 statement ok
 drop database test_lateral

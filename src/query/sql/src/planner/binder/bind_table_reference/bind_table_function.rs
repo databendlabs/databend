@@ -61,6 +61,7 @@ use crate::plans::CastExpr;
 use crate::plans::EvalScalar;
 use crate::plans::FunctionCall;
 use crate::plans::Plan;
+use crate::plans::ProjectSet;
 use crate::plans::RelOperator;
 use crate::plans::ScalarItem;
 
@@ -500,12 +501,14 @@ impl Binder {
         Ok((srf_expr, bind_context.clone()))
     }
 
-    /// Bind a lateral table function.
+    /// Bind a lateral table function. With `outer`, the rows of `child` for which the function
+    /// returns nothing are kept.
     pub(crate) fn bind_lateral_table_function(
         &mut self,
         parent_context: &mut BindContext,
         child: SExpr,
         table_ref: &TableReference,
+        outer: bool,
     ) -> Result<(SExpr, BindContext)> {
         match table_ref {
             TableReference::TableFunction {
@@ -553,10 +556,12 @@ impl Binder {
                         self.normalize_select_list(&ast_pool, &mut bind_context, &select_list)?;
                     // analyze Set-returning functions.
                     self.analyze_project_set_select(&mut bind_context, &mut select_list)?;
-                    // bind Set-returning functions.
-                    let srf_expr = self.bind_project_set(&mut bind_context, child, false)?;
-                    // clear Set-returning functions, avoid duplicate bind.
-                    bind_context.srf_info = Default::default();
+                    // Take the Set-returning functions, avoid duplicate bind.
+                    let srf_info = std::mem::take(&mut bind_context.srf_info);
+                    let srf_expr = child.build_unary(ProjectSet {
+                        srfs: srf_info.srfs.into_iter().map(|srf| srf.item).collect(),
+                        outer,
+                    });
 
                     if let Some(item) = select_list.items.pop() {
                         let srf_result = item.scalar;

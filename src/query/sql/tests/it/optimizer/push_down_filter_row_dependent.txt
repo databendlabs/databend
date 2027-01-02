@@ -123,7 +123,7 @@ EvalScalar
 ├── scalars: [t.k (#0) AS (#0), get(1)(unnest(array(running_difference(t.v (#1)))) (#2)) AS (#3)]
 └── Filter
     ├── filters: [eq(t.k (#0), 1)]
-    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(25..56), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(32..55), func_name: "array", params: [], arguments: [FunctionCall(FunctionCall { span: Some(33..54), func_name: "running_difference", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(52..53), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "v", column_name_lower: None, index: 1, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } })] })] })] }), index: 2 }] })
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(25..56), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(32..55), func_name: "array", params: [], arguments: [FunctionCall(FunctionCall { span: Some(33..54), func_name: "running_difference", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(52..53), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "v", column_name_lower: None, index: 1, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } })] })] })] }), index: 2 }], outer: false })
         └── Scan
             ├── table: default.t (#0)
             ├── filters: []
@@ -137,7 +137,7 @@ sql: SELECT * FROM (SELECT k, unnest([v]) AS d FROM t) s WHERE k = 1
 optimized_plan:
 EvalScalar
 ├── scalars: [t.k (#0) AS (#0), get(1)(unnest(array(t.v (#1))) (#2)) AS (#3)]
-└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(25..36), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(32..35), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(33..34), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "v", column_name_lower: None, index: 1, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } })] })] }), index: 2 }] })
+└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(25..36), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(32..35), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(33..34), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "v", column_name_lower: None, index: 1, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } })] })] }), index: 2 }], outer: false })
     └── Scan
         ├── table: default.t (#0)
         ├── filters: [eq(t.k (#0), 1)]

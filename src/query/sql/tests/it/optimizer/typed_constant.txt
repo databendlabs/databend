@@ -206,7 +206,7 @@ EvalScalar
     │           ├── scalars: [unnest(CAST([1, 2] AS ARRAY(Int32) NULL)) (#4) AS (#4)]
     │           └── EvalScalar
     │               ├── scalars: [get(1)(unnest([1, 2]) (#3)) AS (#4)]
-    │               └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(60..104), func_name: "unnest", params: [], arguments: [TypedConstantExpr(ConstantExpr { span: Some(72..78), value: Array(Int32([1, 2])) }, Nullable(Array(Number(Int32))))] }), index: 3 }] })
+    │               └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(60..104), func_name: "unnest", params: [], arguments: [TypedConstantExpr(ConstantExpr { span: Some(72..78), value: Array(Int32([1, 2])) }, Nullable(Array(Number(Int32))))] }), index: 3 }], outer: false })
     │                   └── DummyTableScan(DummyTableScan { source_table_indexes: [] })
     └── Scan
         ├── table: default.typed_constant_left (#0)

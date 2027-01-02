@@ -20,6 +20,7 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::JoinCondition;
 use databend_common_ast::ast::JoinOperator;
+use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::split_conjunctions_expr;
 use databend_common_ast::ast::split_equivalent_predicate_expr;
 use databend_common_catalog::table_context::TableContext;
@@ -43,6 +44,7 @@ use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::operator::FlattenInfo;
 use crate::optimizer::optimizers::operator::SubqueryDecorrelatorOptimizer;
+use crate::optimizer::optimizers::rule::is_true;
 use crate::planner::binder::Binder;
 use crate::planner::binder::scalar::ScalarBinder;
 use crate::planner::semantic::NameResolutionContext;
@@ -89,9 +91,7 @@ impl Binder {
             .add_hash_join_build_cache(cache_column_bindings, cache_column_indexes);
 
         if join.right.is_lateral_table_function() {
-            let (result_expr, bind_context) =
-                self.bind_lateral_table_function(&mut left_context, left_child, &join.right)?;
-            return Ok((result_expr, bind_context));
+            return self.bind_lateral_table_function_join(&mut left_context, left_child, join);
         }
         let tables_before_right = self.metadata.read().tables().len();
         let (right_child, mut right_context) = if join.right.is_lateral_subquery() {
@@ -198,6 +198,57 @@ impl Binder {
             .cte_context
             .set_cte_context(right_context.cte_context);
         Ok((s_expr, bind_context))
+    }
+
+    /// Bind `<left> JOIN LATERAL <table function>`. The function is evaluated by a `ProjectSet`
+    /// over the left side rather than by a join, so only the joins it can express are accepted.
+    fn bind_lateral_table_function_join(
+        &mut self,
+        left_context: &mut BindContext,
+        left_child: SExpr,
+        join: &databend_common_ast::ast::Join,
+    ) -> Result<(SExpr, BindContext)> {
+        check_join_condition(&join.op, &join.condition)?;
+
+        let span = match join.right.as_ref() {
+            TableReference::TableFunction { span, .. } => *span,
+            _ => None,
+        };
+        let unsupported =
+            |message: &str| ErrorCode::Unimplemented(message.to_string()).set_span(span);
+        let outer = match (&join.op, &join.condition) {
+            (_, JoinCondition::Using(_) | JoinCondition::Natural) => {
+                return Err(unsupported(
+                    "USING and NATURAL are not supported for a join with a lateral table function, use ON or WHERE instead",
+                ));
+            }
+            (JoinOperator::Inner | JoinOperator::CrossJoin, _) => false,
+            (JoinOperator::LeftOuter, _) => true,
+            _ => {
+                return Err(unsupported(
+                    "A lateral table function can only be the right side of an INNER, CROSS or LEFT join",
+                ));
+            }
+        };
+
+        let (s_expr, mut bind_context) =
+            self.bind_lateral_table_function(left_context, left_child, &join.right, outer)?;
+        let JoinCondition::On(condition) = &join.condition else {
+            return Ok((s_expr, bind_context));
+        };
+
+        // The ON condition of an inner join is equivalent to a filter on the joined rows.
+        let (filtered, predicate) =
+            self.bind_where(&mut bind_context, &[], condition, s_expr.clone())?;
+        if is_true(&predicate) {
+            return Ok((s_expr, bind_context));
+        }
+        if outer {
+            return Err(unsupported(
+                "LEFT JOIN with a lateral table function only supports ON TRUE, wrap the function in a subquery to use other conditions: LEFT JOIN LATERAL (SELECT * FROM <function>) ON <condition>",
+            ));
+        }
+        Ok((filtered, bind_context))
     }
 
     // TODO: unify this function with bind_join
@@ -727,34 +778,38 @@ impl Binder {
     ) -> Result<()> {
         check_duplicate_join_tables(left_column_bindings, right_column_bindings)?;
 
-        match join_op {
-            JoinOperator::LeftOuter | JoinOperator::RightOuter | JoinOperator::FullOuter
-                if join_condition == &JoinCondition::None =>
-            {
-                return Err(ErrorCode::SemanticError(
-                    "outer join should contain join conditions".to_string(),
-                ));
-            }
-            JoinOperator::CrossJoin if join_condition != &JoinCondition::None => {
-                return Err(ErrorCode::SemanticError(
-                    "cross join should not contain join conditions".to_string(),
-                ));
-            }
-            JoinOperator::Asof
-            | JoinOperator::LeftAsof
-            | JoinOperator::RightAsof
-            | JoinOperator::FullAsof
-                if join_condition == &JoinCondition::None =>
-            {
-                return Err(ErrorCode::SemanticError(
-                    "asof join should contain join conditions".to_string(),
-                ));
-            }
-            _ => (),
-        };
-
-        Ok(())
+        check_join_condition(join_op, join_condition)
     }
+}
+
+fn check_join_condition(join_op: &JoinOperator, join_condition: &JoinCondition) -> Result<()> {
+    match join_op {
+        JoinOperator::LeftOuter | JoinOperator::RightOuter | JoinOperator::FullOuter
+            if join_condition == &JoinCondition::None =>
+        {
+            return Err(ErrorCode::SemanticError(
+                "outer join should contain join conditions".to_string(),
+            ));
+        }
+        JoinOperator::CrossJoin if join_condition != &JoinCondition::None => {
+            return Err(ErrorCode::SemanticError(
+                "cross join should not contain join conditions".to_string(),
+            ));
+        }
+        JoinOperator::Asof
+        | JoinOperator::LeftAsof
+        | JoinOperator::RightAsof
+        | JoinOperator::FullAsof
+            if join_condition == &JoinCondition::None =>
+        {
+            return Err(ErrorCode::SemanticError(
+                "asof join should contain join conditions".to_string(),
+            ));
+        }
+        _ => (),
+    };
+
+    Ok(())
 }
 
 // add left and right columns to bind context

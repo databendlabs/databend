@@ -34,6 +34,8 @@ use crate::plans::ScalarItem;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectSet {
     pub srfs: Vec<ScalarItem>,
+    /// Keep an input row for which every function returns nothing, with NULL outputs.
+    pub outer: bool,
 }
 
 impl ProjectSet {
