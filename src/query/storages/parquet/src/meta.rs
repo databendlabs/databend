@@ -32,6 +32,8 @@ use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::Reader;
+use databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES;
+use databend_storages_common_cache::StorageChunkCache;
 use databend_storages_common_cache::kinds;
 use opendal::Operator;
 use parquet::basic::LogicalType;
@@ -41,8 +43,6 @@ use parquet::schema::types::SchemaDescriptor;
 use parquet::schema::types::Type as ParquetType;
 use parquet::schema::types::TypePtr;
 
-use crate::parquet_reader::chunk_cache::ParquetChunkCache;
-use crate::parquet_reader::chunk_cache::SMALL_PARQUET_INLINE_BYTES;
 use crate::statistics::collect_row_group_stats;
 
 pub async fn read_metadata_async_cached(
@@ -57,7 +57,7 @@ pub async fn read_metadata_async_cached(
 }
 
 /// Loads [`ParquetMetaData`] and, when `inline_small_file` is enabled and `file_size` fits within
-/// [`SMALL_PARQUET_INLINE_BYTES`], fetches the whole small file in a single read so column chunks
+/// [`SMALL_OBJECT_INLINE_BYTES`], fetches the whole small file in a single read so column chunks
 /// do not issue a second serial storage round-trip.
 pub async fn read_metadata_and_inline_bytes_cached(
     path: &str,
@@ -82,10 +82,10 @@ pub async fn read_metadata_and_inline_bytes_cached(
     if inline_small_file
         && let Some(size) = file_size
         && size > 0
-        && size <= SMALL_PARQUET_INLINE_BYTES
+        && size <= SMALL_OBJECT_INLINE_BYTES
     {
         let disk = DiskCachedStorage::new(operator.clone());
-        let bytes = if ParquetChunkCache::is_cacheable_operator(operator)
+        let bytes = if StorageChunkCache::is_cacheable_operator(operator)
             && disk.uses_disk(CacheKind::of::<kinds::column::Data>(), CacheFill::ReadWrite)
         {
             disk.read_versioned(
@@ -97,8 +97,8 @@ pub async fn read_metadata_and_inline_bytes_cached(
             )
             .await?
         } else {
-            ParquetChunkCache::global()
-                .read_small_file(operator, path, size, true)
+            StorageChunkCache::global()
+                .read_small_file(operator, path, size, CacheFill::ReadWrite)
                 .await?
         };
         if let Some(hit) = cache.lookup(&location) {
@@ -745,7 +745,7 @@ impl Reader for ParquetMetaReader {
             }
         };
         let disk = DiskCachedStorage::new(self.operator.clone());
-        if ParquetChunkCache::is_cacheable_operator(&self.operator)
+        if StorageChunkCache::is_cacheable_operator(&self.operator)
             && disk.uses_disk(
                 CacheKind::of::<kinds::parquet::Meta>(),
                 CacheFill::ReadWrite,

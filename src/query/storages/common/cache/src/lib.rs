@@ -27,6 +27,7 @@
 
 mod accessor;
 pub mod backend;
+mod chunk_cache;
 pub mod disk;
 mod handle;
 pub mod kinds;
@@ -43,6 +44,8 @@ mod temp_dir;
 pub use accessor::CacheAccessor;
 pub use backend::KindLimit;
 pub use backend::Unit;
+pub use chunk_cache::SMALL_OBJECT_INLINE_BYTES;
+pub use chunk_cache::StorageChunkCache;
 pub use databend_common_catalog::cache_policy::CacheFill;
 pub use databend_common_catalog::cache_policy::CachePolicy;
 pub use databend_common_catalog::plan::PartStatistics;

@@ -41,6 +41,8 @@ use crate::CacheKind;
 use crate::CacheManager;
 use crate::DiskCache;
 use crate::DiskKey;
+use crate::SMALL_OBJECT_INLINE_BYTES;
+use crate::StorageChunkCache;
 
 /// Object storage behind the disk cache of the node. Cheap to clone.
 #[derive(Clone)]
@@ -126,6 +128,7 @@ impl DiskCachedStorage {
     /// same reason it is not held to the caller's memory limit: a failed allocation would leave
     /// cached copies of deleted objects readable.
     pub async fn evict_objects(&self, paths: &[String]) -> Result<()> {
+        StorageChunkCache::global().evict_objects(&self.op, paths);
         let Some(disk) = self.disk.clone() else {
             return Ok(());
         };
@@ -242,9 +245,29 @@ impl DiskCachedStorage {
         Ok(buffer.to_bytes())
     }
 
+    /// Reads an entire small immutable object (`0..file_size`, `<= SMALL_OBJECT_INLINE_BYTES`),
+    /// caching it on disk when `uses_disk(kind, fill)` is active, or in [`StorageChunkCache`]
+    /// otherwise so both footer decoding and subsequent column sub-range reads share 1 GET.
+    pub async fn read_small_whole(
+        &self,
+        kind: CacheKind,
+        path: &str,
+        file_size: u64,
+        fill: CacheFill,
+    ) -> Result<Bytes> {
+        debug_assert!(file_size <= SMALL_OBJECT_INLINE_BYTES);
+        if self.uses_disk(kind, fill) {
+            return self.read(kind, path, Some(0..file_size), fill).await;
+        }
+        StorageChunkCache::global()
+            .read_small_file(&self.op, path, file_size, fill)
+            .await
+    }
+
     /// The units of `path` given by `units`, each a range taken from the object's metadata.
-    /// Units on disk are returned in `cached`; the others are read from storage with merge IO,
-    /// returned in `fetched`, and queued to disk unit by unit.
+    /// Units on disk (or in [`StorageChunkCache`] when no disk cache serves `column::Data`) are
+    /// returned in `cached`; the others are read from storage with merge IO, returned in `fetched`,
+    /// and populated into cache unit by unit.
     pub async fn read_units(
         &self,
         kind: CacheKind,
@@ -254,6 +277,14 @@ impl DiskCachedStorage {
         settings: &ReadSettings,
     ) -> Result<UnitsRead> {
         let Some(disk) = self.disk_for(kind, fill) else {
+            if kind == CacheKind::of::<crate::kinds::column::Data>()
+                && fill.reads()
+                && StorageChunkCache::is_cacheable_operator(&self.op)
+            {
+                return StorageChunkCache::global()
+                    .read_units(&self.op, path, units, fill, settings)
+                    .await;
+            }
             let fetched =
                 MergeIOReader::merge_io_read(settings, self.op.clone(), path, units).await?;
             return Ok(UnitsRead {

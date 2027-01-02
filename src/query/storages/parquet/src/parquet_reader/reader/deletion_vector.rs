@@ -30,12 +30,11 @@ use databend_storages_common_cache::CacheFill;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::DiskCachedStorage;
+use databend_storages_common_cache::StorageChunkCache;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::ReadSettings as IoReadSettings;
 use opendal::Operator;
 use roaring::RoaringTreemap;
-
-use crate::parquet_reader::chunk_cache::ParquetChunkCache;
 
 /// 4-byte magic header (`D1 D3 39 64`) of an Apache Iceberg `deletion-vector-v1` Puffin blob.
 pub const DELETION_VECTOR_V1_MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
@@ -141,7 +140,7 @@ pub(crate) async fn read_deletion_vector_blob(
             ))
         })?;
     let bytes = if GlobalInstance::try_get::<Arc<CacheManager>>().is_some()
-        && ParquetChunkCache::is_cacheable_operator(&op)
+        && StorageChunkCache::is_cacheable_operator(&op)
     {
         let storage = DiskCachedStorage::new(op);
         let units = [(0u32, content_offset..end_offset)];

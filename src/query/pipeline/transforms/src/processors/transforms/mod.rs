@@ -15,6 +15,7 @@
 pub mod blocks;
 pub mod columns;
 pub mod filters;
+mod partition_route;
 pub mod sorts;
 mod transform;
 mod transform_accumulating;
@@ -29,6 +30,12 @@ mod transform_ordered_compact_builder;
 mod transform_pipeline_helper;
 pub mod window;
 
+pub use partition_route::HotPartitionTracker;
+pub use partition_route::MAX_CLUSTER_ROUTE_FANOUT;
+pub use partition_route::MAX_FANOUT_RAMP_BYTES;
+pub use partition_route::MIN_FANOUT_RAMP_BYTES;
+pub use partition_route::append_salted_route_key_column;
+pub use partition_route::scatter_by_partition_hashes;
 pub use transform::*;
 pub use transform_accumulating::*;
 pub use transform_accumulating_async::*;

@@ -245,9 +245,13 @@ macro_rules! index_meta_reader {
 
             #[async_backtrace::framed]
             async fn read(&self, key: &IndexMetaKey, ctx: &CachePolicy) -> Result<Arc<$ty>> {
-                let $meta = self
-                    .read_footer(CacheKind::of::<$kind>(), key, ctx.disk)
-                    .await?;
+                let kind = CacheKind::of::<$kind>();
+                let fill = if self.storage.uses_disk(kind, ctx.disk) {
+                    ctx.disk
+                } else {
+                    ctx.disk.at_most(ctx.memory)
+                };
+                let $meta = self.read_footer(kind, key, fill).await?;
                 Ok(Arc::new($decode))
             }
         }
@@ -335,7 +339,9 @@ mod thrift_file_meta_read {
     }
 
     /// `read_thrift_file_metadata` through the disk cache: the tail and the footer of the file
-    /// are its units, under `kind`.
+    /// are its units, under `kind`. When no disk cache serves `kind` and `len_hint` fits within
+    /// `SMALL_OBJECT_INLINE_BYTES`, reads `0..file_size` once into `StorageChunkCache` so
+    /// subsequent column sub-range reads hit RAM with zero extra storage GETs.
     #[async_backtrace::framed]
     pub async fn read_cached_thrift_file_metadata(
         storage: &DiskCachedStorage,
@@ -344,10 +350,44 @@ mod thrift_file_meta_read {
         len_hint: Option<u64>,
         fill: CacheFill,
     ) -> Result<ParquetMetaData> {
+        if let Some(file_size) = len_hint
+            && (HEADER_SIZE + FOOTER_SIZE
+                ..=databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES)
+                .contains(&file_size)
+            && !storage.uses_disk(kind, fill)
+        {
+            let buffer = storage
+                .read_small_whole(kind, path, file_size, fill)
+                .await?;
+            return decode_footer_from_whole_bytes(&buffer, file_size);
+        }
         read_footer(storage.operator(), path, len_hint, |range| async move {
             storage.read(kind, path, Some(range), fill).await
         })
         .await
+    }
+
+    fn decode_footer_from_whole_bytes(buffer: &[u8], file_size: u64) -> Result<ParquetMetaData> {
+        if (buffer.len() as u64) < HEADER_SIZE + FOOTER_SIZE {
+            return Err(ErrorCode::ParquetFileInvalid(
+                "A parquet file must contain a header and footer with at least 12 bytes",
+            ));
+        }
+        if buffer[buffer.len() - 4..] != PARQUET_MAGIC {
+            return Err(ErrorCode::ParquetFileInvalid(
+                "Invalid Parquet file. Corrupt footer",
+            ));
+        }
+        let metadata_len: u64 = metadata_len(buffer, buffer.len()).try_into()?;
+        let footer_len = FOOTER_SIZE + metadata_len;
+        if footer_len > file_size || (footer_len as usize) > buffer.len() {
+            return Err(ErrorCode::ParquetFileInvalid(
+                "The footer size must be smaller or equal to the file's size",
+            ));
+        }
+        let remaining = buffer.len() - footer_len as usize;
+        ParquetMetaDataReader::decode_metadata(&buffer[remaining..])
+            .map_err(|err| ErrorCode::ParquetFileInvalid(err.to_string()))
     }
 
     async fn read_footer<'a, F, Fut>(

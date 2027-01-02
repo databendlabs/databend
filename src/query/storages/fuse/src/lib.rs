@@ -85,6 +85,7 @@ pub use fuse_type::FuseTableType;
 pub use fuse_type::segment_format_from_location;
 pub use fuse_type::unsupported_storage_format_error;
 pub use io::BlockReadResult;
+pub use operations::TransformFuseWriteRoute;
 pub use pruning::SegmentLocation;
 pub use retry::commit_with_backoff;
 mod sessions {

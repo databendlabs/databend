@@ -227,14 +227,16 @@ impl VirtualColumnReader {
             schema.add_internal_field(&slot_id.0.to_string(), data_type, slot_id.0);
         }
 
-        let units = DiskCachedStorage::new(self.dal.clone())
-            .read_units(
-                CacheKind::of::<column::Data>(),
-                virtual_loc,
-                &ranges,
-                self.policy.disk,
-                read_settings,
-            )
+        let storage = DiskCachedStorage::new(self.dal.clone());
+        let kind = CacheKind::of::<column::Data>();
+        let fill = if storage.uses_disk(kind, self.policy.disk) {
+            self.policy.disk
+        } else {
+            self.policy.disk.at_most(self.policy.memory)
+        };
+        let effective_settings = read_settings.with_bounded_fast_span(&ranges);
+        let units = storage
+            .read_units(kind, virtual_loc, &ranges, fill, &effective_settings)
             .await;
         let block_read_res = match units {
             Ok(units) => {

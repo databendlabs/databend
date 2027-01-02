@@ -182,14 +182,16 @@ impl BlockReadContext {
             }
         }
 
-        let units = DiskCachedStorage::new(self.operator().clone())
-            .read_units(
-                CacheKind::of::<column::Data>(),
-                location,
-                &ranges,
-                self.policy().disk,
-                settings,
-            )
+        let storage = DiskCachedStorage::new(self.operator().clone());
+        let kind = CacheKind::of::<column::Data>();
+        let fill = if storage.uses_disk(kind, self.policy().disk) {
+            self.policy().disk
+        } else {
+            self.policy().disk.at_most(self.policy().memory)
+        };
+        let effective_settings = settings.with_bounded_fast_span(&ranges);
+        let units = storage
+            .read_units(kind, location, &ranges, fill, &effective_settings)
             .await
             .map_err(|err| self.file_owner.missing_file_error("Block file", err))?;
         let remote: Vec<_> = ranges

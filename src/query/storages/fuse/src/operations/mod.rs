@@ -42,6 +42,7 @@ mod ttl_drop;
 mod util;
 mod vacuum;
 mod virtual_column;
+mod write_route;
 
 pub use analyze::AnalyzeHistogramInfo;
 pub use analyze::AnalyzeOptions;
@@ -85,3 +86,4 @@ pub use virtual_column::VirtualColumnVacuumResult;
 pub use virtual_column::cleanup_vacuum_virtual_column_files;
 pub use virtual_column::do_vacuum_virtual_column;
 pub use virtual_column::virtual_column_source_fields;
+pub use write_route::TransformFuseWriteRoute;

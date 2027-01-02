@@ -137,9 +137,12 @@ impl FuseVirtualColumnParquetMeta {
                         continue;
                     };
                     let virtual_location = virtual_block_meta.virtual_location.0;
+                    let len_hint = (virtual_block_meta.virtual_column_size > 0)
+                        .then_some(virtual_block_meta.virtual_column_size);
                     let virtual_meta = match load_virtual_column_file_meta(
                         tbl.operator.clone(),
                         &virtual_location,
+                        len_hint,
                         ctx.cache_policy(),
                     )
                     .await

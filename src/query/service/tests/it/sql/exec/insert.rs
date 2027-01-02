@@ -522,6 +522,116 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fuse_write_route_plan_and_transform() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use databend_common_catalog::table::Table;
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::UInt64Type;
+    use databend_common_pipeline_transforms::processors::Transform;
+    use databend_common_storages_fuse::FuseTable;
+    use databend_common_storages_fuse::TransformFuseWriteRoute;
+    use databend_query::sessions::TableContextTableAccess;
+
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    for (name, ddl) in [
+        (
+            "fuse_hash_part",
+            "PARTITION BY (id % 4) CLUSTER BY (id) WRITE_DISTRIBUTION_MODE='hash'",
+        ),
+        (
+            "fuse_none_part",
+            "PARTITION BY (id % 4) WRITE_DISTRIBUTION_MODE='none'",
+        ),
+        ("fuse_default_part", "PARTITION BY (id % 4)"),
+        ("fuse_unpart", ""),
+    ] {
+        let ctx = fixture.new_query_ctx().await?;
+        execute_command(
+            ctx,
+            &format!("CREATE TABLE {db}.{name}(id UINT64, v UINT64) {ddl}"),
+        )
+        .await?;
+    }
+
+    let load = |name: &'static str| {
+        let fixture = &fixture;
+        let db = db.clone();
+        async move {
+            let ctx = fixture.new_query_ctx().await?;
+            ctx.get_table("default", &db, name).await
+        }
+    };
+    let hash_tbl = load("fuse_hash_part").await?;
+    let none_tbl = load("fuse_none_part").await?;
+    let default_tbl = load("fuse_default_part").await?;
+    let unpart_tbl = load("fuse_unpart").await?;
+
+    for (tbl, multi_node, expect_route) in [
+        (hash_tbl.clone(), true, true),
+        (hash_tbl.clone(), false, false),
+        (none_tbl, true, false),
+        (default_tbl, true, false),
+        (unpart_tbl, true, false),
+    ] {
+        let (select, bindings) = dummy_select_plan(2);
+        let schema = select.output_schema()?;
+        let input = if multi_node {
+            wrap_with_merge_exchange(select)
+        } else {
+            select
+        };
+        let plan = build_insert_select_physical_plan(
+            input,
+            schema.clone(),
+            bindings,
+            schema,
+            tbl,
+            false,
+            false,
+            TableMetaTimestamps::new(None, Duration::hours(1)),
+            multi_node,
+        )?;
+        if expect_route {
+            assert_pk_write_route_shape(&plan);
+        } else {
+            let text = format_plan(&plan);
+            assert!(
+                !text.contains("TableWriteRoute"),
+                "unexpected TableWriteRoute:\n{text}"
+            );
+        }
+    }
+
+    // Verify TransformFuseWriteRoute preserves input columns and routes equal partitions
+    // to identical 8-byte route keys below the hot-partition ramp threshold.
+    let ctx = fixture.new_query_ctx().await?;
+    let table_ctx: Arc<dyn databend_common_catalog::table_context::TableContext> = ctx;
+    let fuse_table = FuseTable::try_from_table(hash_tbl.as_ref())?;
+    let prepared_schema = Arc::new(databend_common_expression::DataSchema::from(
+        &fuse_table.schema().remove_virtual_computed_fields(),
+    ));
+    let mut router = TransformFuseWriteRoute::try_create(table_ctx, fuse_table, prepared_schema)?;
+    let block = DataBlock::new_from_columns(vec![
+        UInt64Type::from_opt_data(vec![Some(1), Some(2), Some(5), Some(6)]),
+        UInt64Type::from_opt_data(vec![Some(10), Some(20), Some(50), Some(60)]),
+    ]);
+    let routed = router.transform(block)?;
+    assert_eq!(routed.num_columns(), 3);
+    assert_eq!(routed.num_rows(), 4);
+    let route_col = routed.get_by_offset(2);
+    // 1 % 4 == 5 % 4, and 2 % 4 == 6 % 4, while 1 % 4 != 2 % 4.
+    assert_eq!(route_col.index(0), route_col.index(2));
+    assert_eq!(route_col.index(1), route_col.index(3));
+    assert_ne!(route_col.index(0), route_col.index(1));
+
+    Ok(())
+}
+
 #[test]
 fn test_fuse_insert_select_resize() -> anyhow::Result<()> {
     // Table-function binding uses block_in_place. Runtime workers need the same

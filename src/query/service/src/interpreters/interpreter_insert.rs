@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::Duration;
@@ -33,7 +32,6 @@ use databend_common_expression::RemoteExpr;
 use databend_common_expression::SendableDataBlockStream;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::UInt64Type;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::Constraint;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_pipeline::sources::AsyncSourcer;
@@ -43,7 +41,6 @@ use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::columns::TransformAddConstColumns;
 use databend_common_sql::ColumnBinding;
 use databend_common_sql::ColumnBindingBuilder;
-use databend_common_sql::MetadataRef;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Symbol;
 use databend_common_sql::Visibility;
@@ -55,7 +52,6 @@ use databend_common_sql::plans::InsertInputSource;
 use databend_common_sql::plans::InsertValue;
 use databend_common_sql::plans::Plan;
 use databend_common_storages_factory::StorageTable;
-use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformConstraintVerify;
 #[cfg(feature = "storage-stage")]
 use databend_query_storage_stage_support::build_streaming_load_pipeline;
@@ -72,7 +68,6 @@ use crate::interpreters::common::requires_local_write;
 use crate::physical_plans::AggregateFinal;
 use crate::physical_plans::ConstantTableScan;
 use crate::physical_plans::DistributedInsertSelect;
-use crate::physical_plans::EvalScalar;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::IPhysicalPlan;
 use crate::physical_plans::PhysicalPlan;
@@ -97,9 +92,10 @@ use crate::stream::DataBlockStream;
 
 fn needs_table_write_route(table: &dyn Table, distributed: bool) -> bool {
     match StorageTable::from_table(table) {
-        StorageTable::Fuse(_) | StorageTable::Other(_) => false,
+        StorageTable::Fuse(fuse) => distributed && fuse.use_hash_write_distribution(),
         StorageTable::Iceberg(iceberg) => distributed && iceberg.is_partitioned(),
         StorageTable::Paimon(paimon) => paimon.is_fixed_bucket_primary_key(),
+        StorageTable::Other(_) => false,
     }
 }
 
@@ -332,74 +328,6 @@ impl InsertInterpreter {
         let cast_needed = select_schema.as_ref() != &DataSchema::from(output_schema.as_ref());
         Ok(cast_needed)
     }
-
-    fn build_hash_distributed_input(
-        &self,
-        input: PhysicalPlan,
-        table: &Arc<dyn Table>,
-        select_schema: &DataSchemaRef,
-        insert_schema: &DataSchemaRef,
-        select_column_bindings: &[ColumnBinding],
-        metadata: &MetadataRef,
-        cast_needed: bool,
-    ) -> Result<(PhysicalPlan, bool)> {
-        if table.engine() != "FUSE" {
-            return Ok((input, false));
-        }
-        let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-        if !fuse_table.use_hash_write_distribution() {
-            return Ok((input, false));
-        }
-
-        let partition_keys = fuse_table.linear_partition_keys(self.ctx.clone());
-        if partition_keys.is_empty() {
-            return Ok((input, false));
-        }
-        let input = prepare_table_write_input(
-            input,
-            table,
-            select_schema.clone(),
-            select_column_bindings.to_vec(),
-            insert_schema.clone(),
-            cast_needed,
-        );
-        let input_schema = input.output_schema()?;
-        let mut partition_exprs = Vec::with_capacity(partition_keys.len());
-        for partition_key in partition_keys {
-            let expr = partition_key.as_expr(&BUILTIN_FUNCTIONS);
-            partition_exprs.push(expr.project_column_ref(|name| input_schema.index_of(name))?);
-        }
-
-        let input_columns = input_schema.num_fields();
-        let mut eval_exprs = Vec::with_capacity(partition_exprs.len());
-        let mut hash_keys = Vec::with_capacity(partition_exprs.len());
-        for (index, expr) in partition_exprs.into_iter().enumerate() {
-            let data_type = expr.data_type().clone();
-            let display_name = format!("partition_key_{index}");
-            let symbol = metadata
-                .write()
-                .add_derived_column(display_name.clone(), data_type.clone());
-            eval_exprs.push((expr.as_remote_expr(), symbol));
-            hash_keys.push(RemoteExpr::ColumnRef {
-                span: None,
-                id: input_columns + index,
-                data_type,
-                display_name,
-            });
-        }
-
-        let projections: BTreeSet<_> = (0..input_columns + eval_exprs.len()).collect();
-        let eval = PhysicalPlan::new(EvalScalar::create(input, eval_exprs, projections, None));
-        let exchange = PhysicalPlan::new(Exchange {
-            meta: PhysicalPlanMeta::new("Exchange"),
-            input: eval,
-            kind: FragmentKind::GlobalShuffle,
-            keys: hash_keys,
-            ignore_exchange: false,
-            allow_adjust_parallelism: true,
-        });
-        Ok((exchange, true))
-    }
 }
 
 #[async_trait::async_trait]
@@ -600,34 +528,6 @@ impl Interpreter for InsertInterpreter {
                     let cast_needed = self.check_schema_cast(plan)?;
                     let distributed = self.ctx.get_cluster().get_nodes().len() > 1
                         && !requires_local_write(table1.get_table_info());
-                    let (select_plan, input_prepared) = if distributed {
-                        if table1.support_distributed_insert()
-                            && let Some(exchange) = Exchange::from_physical_plan(&select_plan)
-                        {
-                            let (input, input_prepared) = self.build_hash_distributed_input(
-                                exchange.input.clone(),
-                                &table1,
-                                &select_schema,
-                                &insert_schema,
-                                &select_column_bindings,
-                                metadata,
-                                cast_needed,
-                            )?;
-                            (exchange.derive(vec![input]), input_prepared)
-                        } else {
-                            self.build_hash_distributed_input(
-                                select_plan,
-                                &table1,
-                                &select_schema,
-                                &insert_schema,
-                                &select_column_bindings,
-                                metadata,
-                                cast_needed,
-                            )?
-                        }
-                    } else {
-                        (select_plan, false)
-                    };
                     let mut insert_select_plan = build_insert_select_physical_plan(
                         select_plan,
                         select_schema,
@@ -635,7 +535,7 @@ impl Interpreter for InsertInterpreter {
                         insert_schema,
                         table1,
                         cast_needed,
-                        input_prepared,
+                        false,
                         table_meta_timestamps,
                         distributed,
                     )?;
