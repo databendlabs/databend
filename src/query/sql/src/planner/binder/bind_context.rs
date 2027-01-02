@@ -40,11 +40,9 @@ use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::VIRTUAL_COLUMN_ID_START;
 use databend_common_expression::infer_schema_type;
-use databend_common_meta_app::principal::UserDefinedFunction;
 use enum_as_inner::EnumAsInner;
 use indexmap::IndexMap;
 use jsonb::keypath::OwnedKeyPaths;
-use parking_lot::RwLock;
 use smallvec::SmallVec;
 
 use super::AggregateInfo;
@@ -65,6 +63,7 @@ use crate::binder::select_clauses::SelectItemId;
 use crate::binder::window::WindowInfo;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
+use crate::planner::semantic::UdfCache;
 use crate::plans::ScalarExpr;
 
 /// SELECT items that a name may resolve to by alias.
@@ -202,9 +201,9 @@ pub(crate) enum VisibleAliases {
     },
 }
 
-/// Where the value of a SELECT item that a resolved name refers to comes
-/// from, by the position of the item. The name is resolved before; the item
-/// is not looked up by name.
+/// The bound expression for a resolved SELECT alias, by item position.
+/// Binding an alias this way does not guarantee that its expression is
+/// evaluated once and shared across references.
 #[derive(Clone, Copy)]
 pub(crate) enum ItemValues<'a> {
     /// The items as bound, by position.
@@ -619,10 +618,8 @@ pub struct BindContext {
     /// True if there is udf server in current context, need rewrite.
     pub have_udf_server: bool,
 
-    /// Query-local UDF/UDAF definition cache.
-    /// We assume the same normalized function name resolves to the same definition
-    /// during a single query binding.
-    pub udf_cache: Arc<RwLock<HashMap<String, Option<UserDefinedFunction>>>>,
+    /// Query-local UDF definitions and their aggregate facts.
+    pub udf_cache: Arc<UdfCache>,
 
     pub inverted_index_map: Box<IndexMap<IndexType, InvertedIndexInfo>>,
 
@@ -784,7 +781,7 @@ impl BindContext {
             have_async_func: false,
             have_udf_script: false,
             have_udf_server: false,
-            udf_cache: Arc::new(RwLock::new(HashMap::new())),
+            udf_cache: Arc::default(),
             inverted_index_map: Box::default(),
             vector_index_map: Box::default(),
             allow_virtual_column: false,

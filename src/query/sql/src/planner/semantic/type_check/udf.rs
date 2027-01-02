@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,9 +24,6 @@ use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FileLocation;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
 use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::LambdaArgument;
-use databend_common_ast::ast::Query;
-use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UriLocation;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
@@ -52,8 +47,6 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::convert_to_type_name;
-use databend_common_functions::GENERAL_LAMBDA_FUNCTIONS;
 use databend_common_functions::is_builtin_function;
 use databend_common_meta_app::principal::LambdaUDF;
 use databend_common_meta_app::principal::ScalarUDF;
@@ -68,35 +61,27 @@ use databend_common_storage::init_stage_operator;
 use databend_common_storage::presign_stage_object;
 use databend_common_users::UserApiProvider;
 use itertools::Itertools;
-use parking_lot::RwLock;
 use serde_json::json;
 use serde_json::to_string;
 use unicase::Ascii;
 
-use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::CoreUdfCallArgs;
 use super::FullTypeCheckAdapter;
 use super::TypeChecker;
-use super::UdafNames;
 use super::UdfAdapter;
+use super::definition::DefinitionKind;
+use super::definition::DefinitionSignature;
 use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
-use crate::BindContext;
-use crate::ColumnBindingBuilder;
 use crate::DefinitionScope;
-use crate::Metadata;
-use crate::NameResolutionContext;
-use crate::Symbol;
-use crate::Visibility;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::binder::wrap_cast;
 use crate::planner::expression::UDFValidator;
 use crate::planner::semantic::normalize_identifier;
-use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::ScalarExpr;
 use crate::plans::UDAFCall;
@@ -106,8 +91,6 @@ use crate::plans::UDFLambdaCall;
 use crate::plans::UDFLanguage;
 use crate::plans::UDFScriptCode;
 use crate::plans::UDFType;
-use crate::plans::VisitorMut;
-use crate::plans::walk_expr_mut;
 
 #[derive(Debug, Clone)]
 struct UdfAsset {
@@ -149,7 +132,6 @@ impl<'a> CoreExprArena<'a> {
             span,
             name: &func.name,
             args,
-            ast_args: &func.args,
             has_window: func.window.is_some(),
             filter: func.filter.as_deref(),
         })))
@@ -723,19 +705,6 @@ enum UdfResolveResult {
     Expr(Box<(ScalarExpr, DataType)>),
     RuntimeServerExpr(Box<(ScalarExpr, DataType)>),
     RuntimeScriptExpr(Box<(ScalarExpr, DataType)>),
-    LambdaDefinition {
-        span: Span,
-        func_name: String,
-        definition: String,
-        parameters: Vec<(String, DataType, ScalarExpr)>,
-    },
-    ScalarDefinition {
-        span: Span,
-        func_name: String,
-        definition: String,
-        parameters: Vec<(String, DataType, ScalarExpr)>,
-        return_type: DataType,
-    },
 }
 
 impl<'a, A> TypeChecker<'a, A>
@@ -747,7 +716,6 @@ where A: super::TypeCheckAdapter
         span: Span,
         name: &Identifier,
         args: &CoreUdfCallArgs,
-        ast_args: &[Expr],
         has_window: bool,
         filter: Option<&Expr>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
@@ -786,14 +754,17 @@ where A: super::TypeCheckAdapter
             .set_span(span));
         }
 
-        let aggregating_body = self.aggregating_sql_udf_body(&udf)?;
-        if (aggregating_body.is_some() || udf.definition.is_aggregate())
-            && let Some(kind) = self.scope.definition_kind()
+        let sql_udf = matches!(
+            &udf.definition,
+            UDFDefinition::LambdaUDF(_) | UDFDefinition::ScalarUDF(_)
+        );
+        if sql_udf {
+            return self.resolve_sql_udf(arena, span, &udf_name, udf, args);
+        }
+        if udf.definition.is_aggregate()
+            && let Some(kind) = self.scope.row_definition()
         {
             return Err(aggregate_in_definition(kind).set_span(span));
-        }
-        if let Some(body) = aggregating_body {
-            return self.resolve_aggregating_sql_udf(span, udf, body, arena, ast_args);
         }
 
         let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
@@ -833,140 +804,7 @@ where A: super::TypeCheckAdapter
                 self.adapter.set_result_cache_uncacheable();
                 Ok(expr)
             }
-            UdfResolveResult::LambdaDefinition {
-                span,
-                func_name,
-                definition,
-                parameters,
-            } => self.resolve_udf_definition(span, func_name, &definition, parameters, None),
-            UdfResolveResult::ScalarDefinition {
-                span,
-                func_name,
-                definition,
-                parameters,
-                return_type,
-            } => self.resolve_udf_definition(
-                span,
-                func_name,
-                &definition,
-                parameters,
-                Some(return_type),
-            ),
         }
-    }
-
-    /// The body of `udf` if it is a SQL UDF that aggregates, see
-    /// [`sql_udf_aggregates`].
-    fn aggregating_sql_udf_body(&mut self, udf: &UserDefinedFunction) -> Result<Option<Expr>> {
-        let dialect = self.adapter.sql_dialect()?;
-        let Some(body) = sql_udf_body(udf, dialect)? else {
-            return Ok(None);
-        };
-        let name_resolution_ctx = self.object_names();
-        let aggregates = sql_udf_aggregates(
-            &body,
-            name_resolution_ctx,
-            dialect,
-            &mut |name| self.resolve_udf_from_cache(name),
-            0,
-        )?;
-        Ok(aggregates.then_some(body))
-    }
-
-    /// Resolve a call of a SQL UDF that aggregates by expanding its body, with
-    /// the arguments as written in place of the parameters, where the call
-    /// is. A body bound on its own, with the arguments bound before, could not
-    /// tell an argument of an aggregate function in it, evaluated before the
-    /// aggregate, from one outside, evaluated after it. An argument used more
-    /// than once is bound once for each use.
-    fn resolve_aggregating_sql_udf(
-        &mut self,
-        span: Span,
-        udf: UserDefinedFunction,
-        body: Expr,
-        arena: &CoreExprArena<'_>,
-        args: &[Expr],
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let (parameters, return_type): (Vec<(String, Option<TypeName>)>, _) = match &udf.definition
-        {
-            UDFDefinition::LambdaUDF(LambdaUDF { parameters, .. }) => (
-                parameters.iter().map(|name| (name.clone(), None)).collect(),
-                None,
-            ),
-            UDFDefinition::ScalarUDF(ScalarUDF {
-                arg_types,
-                return_type,
-                ..
-            }) => (
-                arg_types
-                    .iter()
-                    .map(|(name, data_type)| {
-                        let data_type = table_type_to_data_type(data_type);
-                        (name.clone(), Some(convert_to_type_name(&data_type)))
-                    })
-                    .collect(),
-                Some(convert_to_type_name(&table_type_to_data_type(return_type))),
-            ),
-            _ => unreachable!("only SQL UDFs have a body"),
-        };
-        if parameters.len() != args.len() {
-            return Err(ErrorCode::SyntaxException(format!(
-                "Require {} parameters, but got: {}",
-                parameters.len(),
-                args.len()
-            ))
-            .set_span(span));
-        }
-        let arguments = parameters
-            .into_iter()
-            .zip(args)
-            .map(|((name, target_type), arg)| {
-                let arg = arena.substitute_script_var_refs(arg)?;
-                let arg = match target_type {
-                    Some(target_type) => Expr::Cast {
-                        span: arg.span(),
-                        expr: Box::new(arg),
-                        target_type,
-                        pg_style: false,
-                    },
-                    None => arg,
-                };
-                Ok((name, arg))
-            })
-            .collect::<Result<HashMap<_, _>>>()?;
-        let mut expr = body;
-        expr.walk_mut(&mut SqlUdfParameterSubstitution {
-            arguments: &arguments,
-            name_resolution_ctx: self.object_names(),
-            lambda_params: Vec::new(),
-            subquery_depth: 0,
-            lenient: false,
-        })?;
-        if let Some(target_type) = return_type {
-            expr = Expr::Cast {
-                span,
-                expr: Box::new(expr),
-                target_type,
-                pg_style: false,
-            };
-        }
-
-        // The expanded body is bound on its own, see `SqlUdfParameterSubstitution`.
-        let ast_pool = AstPool::new();
-        let mut arena = self.core_expr_arena(&ast_pool);
-        let root = arena.lower_ast_expr(&expr)?;
-        if !self.lambda_params.is_empty() {
-            arena.reject_lambda_body_nodes(0)?;
-        }
-        self.resolve_names_here(&mut arena, root);
-        let deref!((scalar, data_type)) = self.resolve_checked_core(&arena, root)?;
-        let scalar = UDFLambdaCall {
-            span,
-            func_name: udf.name,
-            scalar: Box::new(scalar),
-        }
-        .into();
-        Ok(Box::new((scalar, data_type)))
     }
 
     pub(super) fn resolve_udf_from_cache(
@@ -975,137 +813,107 @@ where A: super::TypeCheckAdapter
     ) -> Result<Option<UserDefinedFunction>> {
         // A shared binding cache must not grant a capability the adapter lacks.
         let adapter = self.adapter.udf_adapter()?;
-        if let Some(udf) = self.bind_context.udf_cache.read().get(udf_name).cloned() {
-            return Ok(udf);
-        }
-
-        let udf = adapter.load_definition(udf_name)?;
         self.bind_context
             .udf_cache
-            .write()
-            .insert(udf_name.to_string(), udf.clone());
-        Ok(udf)
+            .get_or_load(udf_name, &mut |name| adapter.load_definition(name))
     }
 
-    fn resolve_udf_definition(
+    /// SQL UDFs share one definition scope. A reference to an argument
+    /// selects its value at the phase where the body uses it.
+    fn resolve_sql_udf(
         &mut self,
+        arena: &CoreExprArena<'_>,
         span: Span,
-        func_name: String,
-        definition: &str,
-        parameters: Vec<(String, DataType, ScalarExpr)>,
-        return_type: Option<DataType>,
+        udf_name: &str,
+        udf: UserDefinedFunction,
+        args: &CoreUdfCallArgs,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        // TODO: UDF definitions are not validated thoroughly before expansion.
-        // Recursive or mutually recursive UDFs can recurse during type checking and
-        // overflow the stack; other unchecked definition risks may exist as well.
-        let sql_tokens = tokenize_sql(definition)?;
-        let expr = parse_expr(&sql_tokens, self.adapter.sql_dialect()?)?;
-
-        let mut bind_context = BindContext::new();
-        let mut metadata = Metadata::default();
-        let mut replacements = HashMap::new();
-        for (name, data_type, scalar) in parameters {
-            let column_index = metadata.add_derived_column(name.clone(), data_type.clone());
-            bind_context.add_column_binding(
-                ColumnBindingBuilder::new(
-                    name,
-                    column_index,
-                    Box::new(data_type),
-                    Visibility::Visible,
-                )
-                .build(),
-            );
-            replacements.insert(column_index, scalar);
-        }
-
-        let name_resolution_ctx = NameResolutionContext {
-            deny_column_reference: false,
-            ..self.object_names().clone()
-        };
-        let mut type_checker = TypeChecker::try_create_with_adapter(
-            &mut bind_context,
-            self.adapter.clone(),
-            &name_resolution_ctx,
-            RwLock::new(metadata).into(),
-            &[],
-        )?;
-        // The body is bound with a metadata of its own, which the query never
-        // sees, so the tables and columns of a subquery in it would be unknown
-        // to the plan. A subquery written in the body is rejected, and an IN
-        // list is kept rather than turned into one. A UDF called in the body is
-        // checked when it is bound.
-        type_checker.binding_udf_body = true;
-        let ast_pool = AstPool::new();
-        let mut arena = type_checker.core_expr_arena(&ast_pool);
-        let root = arena.lower_ast_expr(&expr)?;
-        if arena.contains_subquery(root) {
-            return Err(ErrorCode::SemanticError(format!(
-                "subqueries are not supported in the body of SQL UDF `{func_name}`"
+        let (params, text, return_type): (Vec<(String, Option<DataType>)>, _, _) =
+            match udf.definition {
+                UDFDefinition::LambdaUDF(LambdaUDF {
+                    parameters,
+                    definition,
+                }) => (
+                    parameters.into_iter().map(|name| (name, None)).collect(),
+                    definition,
+                    None,
+                ),
+                UDFDefinition::ScalarUDF(ScalarUDF {
+                    arg_types,
+                    definition,
+                    return_type,
+                }) => (
+                    arg_types
+                        .into_iter()
+                        .map(|(name, ty)| (name, Some(table_type_to_data_type(&ty))))
+                        .collect(),
+                    definition,
+                    Some(table_type_to_data_type(&return_type)),
+                ),
+                _ => unreachable!("only SQL UDFs have a body"),
+            };
+        if params.len() != args.len() {
+            return Err(ErrorCode::SyntaxException(format!(
+                "Require {} parameters, but got: {}",
+                params.len(),
+                args.len(),
             ))
             .set_span(span));
         }
-        // The body of a UDF called in a lambda body is a part of that body,
-        // which must compile into the expression evaluated per element. The
-        // nodes it cannot hold are rejected as in the lambda body, and an
-        // empty frame of parameters tells the type checker of the UDF that it
-        // binds a lambda body, with none of the parameters in scope: an IN
-        // list is kept, an aggregate function is rejected, and the SQL UDFs
-        // that the body calls are checked in turn.
+        if self.sql_udf_depth >= MAX_SQL_UDF_DEPTH {
+            return Err(ErrorCode::SemanticError(format!(
+                "SQL UDF nesting exceeds the maximum depth of {MAX_SQL_UDF_DEPTH} at `{}`, the UDFs may call each other recursively", udf.name,
+            )).set_span(span));
+        }
+        let body = parse_sql_udf_body(&text, self.dialect)?;
+        let signature = DefinitionSignature::new(
+            DefinitionKind::SqlUdf,
+            params.iter().map(|(name, _)| name.clone()).collect(),
+            self.object_names().clone(),
+        );
+        let definition = self.lower_definition(arena.ast_pool(), &body, signature)?;
         if !self.lambda_params.is_empty() {
-            arena.reject_lambda_body_nodes(0)?;
-            type_checker.lambda_params.push(Vec::new());
+            definition.reject_lambda_body_nodes()?;
         }
-        type_checker.resolve_names_here(&mut arena, root);
-        let deref!((scalar, data_type)) = type_checker.resolve_checked_core(&arena, root)?;
-
-        // The definition body is resolved with its own `BindContext`, so any runtime
-        // rewrite requirement discovered there (script/server UDF calls, async
-        // functions) is recorded on the inner context. Propagate it to the caller,
-        // otherwise `rewrite_udf` / async function rewrite is skipped and the nested
-        // call leaks into the plan as an unresolved dummy column reference.
-        self.bind_context.have_udf_script |= bind_context.have_udf_script;
-        self.bind_context.have_udf_server |= bind_context.have_udf_server;
-        self.bind_context.have_async_func |= bind_context.have_async_func;
-
-        let (scalar, data_type) = if let Some(return_type) = return_type {
-            let expr = CastExpr {
-                span,
-                is_try: false,
-                argument: Box::new(scalar),
-                target_type: Box::new(return_type.clone()),
-            };
-            (expr.into(), return_type)
-        } else {
-            (scalar, data_type)
+        // Only an aggregate in this definition (possibly through another
+        // UDF) can change the phase at which an argument is read.
+        let needs_before = !args.is_empty()
+            && !self.in_aggregate_argument()
+            && definition.aggregates(
+                &self.bind_context.udf_cache,
+                udf_name,
+                self.dialect,
+                &mut |name| self.adapter.udf_adapter()?.load_definition(name),
+            )?;
+        let arguments = params
+            .iter()
+            .zip(args)
+            .map(|((name, target), (_, id))| {
+                let bind = |this: &mut Self| this.resolve_core(arena, *id);
+                let current = self.bind_argument_form(bind);
+                let before = needs_before.then(|| {
+                    self.bind_argument_form(|this| this.as_sql_udf_aggregate_argument(bind))
+                });
+                Ok(self.init_udf_parameter(udf_name, name, target.as_ref(), current, before))
+            })
+            .collect();
+        self.sql_udf_depth += 1;
+        let result = self.apply_definition(&definition, arguments);
+        self.sql_udf_depth -= 1;
+        let deref!((scalar, data_type)) = result?;
+        let (scalar, data_type) = match return_type {
+            Some(ty) => (wrap_cast(&scalar, &ty), ty),
+            None => (scalar, data_type),
         };
-        let mut scalar = UDFLambdaCall {
-            span,
-            func_name,
-            scalar: Box::new(scalar),
-        }
-        .into();
-
-        impl VisitorMut<'_> for HashMap<Symbol, ScalarExpr> {
-            fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
-                if let ScalarExpr::BoundColumnRef(column) = expr {
-                    let Some(replacement) = self.get(&column.column.index) else {
-                        return Err(ErrorCode::SemanticError(format!(
-                            "UDF definition references unresolved column {}",
-                            column.column.column_name
-                        ))
-                        .set_span(column.span));
-                    };
-                    *expr = replacement.clone();
-                    Ok(())
-                } else {
-                    walk_expr_mut(self, expr)
-                }
+        Ok(Box::new((
+            UDFLambdaCall {
+                span,
+                func_name: udf.name,
+                scalar: Box::new(scalar),
             }
-        }
-
-        let mut visitor = replacements;
-        visitor.visit(&mut scalar)?;
-        Ok(Box::new((scalar, data_type)))
+            .into(),
+            data_type,
+        )))
     }
 }
 
@@ -1121,8 +929,8 @@ where A: UdfAdapter
         let name = udf.name;
 
         match udf.definition {
-            UDFDefinition::LambdaUDF(udf_def) => {
-                self.resolve_lambda_udf(span, name, arguments, udf_def)
+            UDFDefinition::LambdaUDF(_) | UDFDefinition::ScalarUDF(_) => {
+                unreachable!("SQL UDFs bind as definitions")
             }
             UDFDefinition::UDFServer(udf_def) => {
                 self.resolve_udf_server(span, name, arguments, udf_def, true)
@@ -1135,9 +943,6 @@ where A: UdfAdapter
             }
             UDFDefinition::UDTF(_) => unreachable!(),
             UDFDefinition::UDTFServer(_) => unreachable!(),
-            UDFDefinition::ScalarUDF(udf_def) => {
-                self.resolve_scalar_udf(span, name, arguments, udf_def)
-            }
         }
     }
 
@@ -1391,230 +1196,18 @@ where A: UdfAdapter
             return_type,
         ))))
     }
-
-    fn resolve_lambda_udf(
-        &mut self,
-        span: Span,
-        func_name: String,
-        arguments: &[UdfArgument],
-        udf_definition: LambdaUDF,
-    ) -> Result<UdfResolveResult> {
-        let parameters = udf_definition.parameters;
-        if parameters.len() != arguments.len() {
-            return Err(ErrorCode::SyntaxException(format!(
-                "Require {} parameters, but got: {}",
-                parameters.len(),
-                arguments.len()
-            ))
-            .set_span(span));
-        }
-        let mut resolved_arguments = Vec::with_capacity(arguments.len());
-        let mut arg_types = Vec::with_capacity(arguments.len());
-        for argument in arguments {
-            resolved_arguments.push(argument.scalar.clone());
-            arg_types.push(argument.data_type.clone());
-        }
-        let parameters = parameters
-            .into_iter()
-            .zip(arg_types)
-            .zip(resolved_arguments)
-            .map(|((name, data_type), scalar)| (name, data_type, scalar))
-            .collect();
-        Ok(UdfResolveResult::LambdaDefinition {
-            span,
-            func_name,
-            definition: udf_definition.definition,
-            parameters,
-        })
-    }
-
-    fn resolve_scalar_udf(
-        &mut self,
-        span: Span,
-        func_name: String,
-        arguments: &[UdfArgument],
-        udf_definition: ScalarUDF,
-    ) -> Result<UdfResolveResult> {
-        let arg_types = udf_definition.arg_types;
-        if arg_types.len() != arguments.len() {
-            return Err(ErrorCode::SyntaxException(format!(
-                "Require {} parameters, but got: {}",
-                arg_types.len(),
-                arguments.len()
-            ))
-            .set_span(span));
-        }
-        let mut parameters = Vec::with_capacity(arg_types.len());
-        for ((arg_name, dest_type), argument) in arg_types.iter().zip(arguments.iter()) {
-            let dest_type = table_type_to_data_type(dest_type);
-            let arg = if argument.data_type != dest_type {
-                wrap_cast(&argument.scalar, &dest_type)
-            } else {
-                argument.scalar.clone()
-            };
-            parameters.push((arg_name.clone(), dest_type, arg));
-        }
-        Ok(UdfResolveResult::ScalarDefinition {
-            span,
-            func_name,
-            definition: udf_definition.definition,
-            parameters,
-            return_type: table_type_to_data_type(&udf_definition.return_type),
-        })
-    }
 }
 
-/// The body of `udf` if it is a SQL UDF, i.e. defined by an expression.
-pub(crate) fn sql_udf_body(udf: &UserDefinedFunction, dialect: Dialect) -> Result<Option<Expr>> {
-    let definition = match &udf.definition {
-        UDFDefinition::LambdaUDF(LambdaUDF { definition, .. })
-        | UDFDefinition::ScalarUDF(ScalarUDF { definition, .. }) => definition,
-        _ => return Ok(None),
-    };
+pub(super) fn parse_sql_udf_body(definition: &str, dialect: Dialect) -> Result<Expr> {
     let tokens = tokenize_sql(definition)?;
-    Ok(Some(parse_expr(&tokens, dialect)?))
+    Ok(parse_expr(&tokens, dialect)?)
 }
 
-/// How deep SQL UDFs may call SQL UDFs. Deeper calls, e.g. of a UDF that
-/// calls itself, are rejected: whether they aggregate is unknown, and
-/// expanding them would overflow first.
-const MAX_SQL_UDF_DEPTH: usize = 16;
-
-/// Whether the body of a SQL UDF calls an aggregate function, as
-/// [`CoreExprArena::contains_grouping_aggregate`] tells, also through the UDFs
-/// it calls. `load` loads a UDF by normalized name. SQL UDFs nested deeper
-/// than [`MAX_SQL_UDF_DEPTH`] are an error.
-pub(crate) fn sql_udf_aggregates(
-    body: &Expr,
-    name_resolution_ctx: &NameResolutionContext,
-    dialect: Dialect,
-    load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
-    depth: usize,
-) -> Result<bool> {
-    let ast_pool = AstPool::new();
-    let mut arena = CoreExprArena::new(&ast_pool, 0, name_resolution_ctx);
-    let root = arena.lower_ast_expr(body)?;
-    let mut aggregating = HashSet::new();
-    for name in arena.udf_call_names(root) {
-        let name = normalize_identifier(name, name_resolution_ctx).name;
-        let Some(udf) = load(&name)? else {
-            continue;
-        };
-        let aggregates = match sql_udf_body(&udf, dialect)? {
-            _ if udf.definition.is_aggregate() => true,
-            Some(_) if depth >= MAX_SQL_UDF_DEPTH => {
-                return Err(ErrorCode::SemanticError(format!(
-                    "SQL UDF nesting exceeds the maximum depth of {MAX_SQL_UDF_DEPTH} at `{name}`, the UDFs may call each other recursively"
-                )));
-            }
-            Some(nested) => {
-                sql_udf_aggregates(&nested, name_resolution_ctx, dialect, load, depth + 1)?
-            }
-            None => false,
-        };
-        if aggregates {
-            aggregating.insert(name);
-        }
-    }
-    Ok(arena.contains_grouping_aggregate(root, &UdafNames {
-        names: &aggregating,
-        name_resolution_ctx,
-    }))
-}
-
-/// Put the arguments of a SQL UDF call in place of its parameters. A name
-/// of a lambda parameter in the body is not a parameter, and outside
-/// subqueries, every other name must be one.
-struct SqlUdfParameterSubstitution<'a> {
-    arguments: &'a HashMap<String, Expr>,
-    name_resolution_ctx: &'a NameResolutionContext,
-    lambda_params: Vec<String>,
-    subquery_depth: usize,
-    /// Leave other names, in an expression that may not be the one bound.
-    lenient: bool,
-}
-
-impl SqlUdfParameterSubstitution<'_> {
-    fn unresolved(&self, span: Span, name: impl std::fmt::Display) -> Result<VisitControl> {
-        if self.subquery_depth > 0 || self.lenient {
-            return Ok(VisitControl::Continue);
-        }
-        Err(ErrorCode::SemanticError(format!(
-            "UDF definition references unresolved column {name}"
-        ))
-        .set_span(span))
-    }
-
-    /// Reject `argument`, of the parameter `parameter`, if it is substituted
-    /// in the body of a lambda whose parameters shadow a name in it: the name
-    /// refers to a column of the caller, but would be bound to the lambda
-    /// parameter, and change the result silently. The ambiguous reading of an
-    /// arrow, which is lenient, is checked in its lambda reading.
-    fn reject_captured_argument(&self, parameter: &str, argument: &Expr) -> Result<()> {
-        if self.lambda_params.is_empty() {
-            return Ok(());
-        }
-        let mut free_names = FreeNames {
-            shadowing: &self.lambda_params,
-            name_resolution_ctx: self.name_resolution_ctx,
-            lambda_params: Vec::new(),
-        };
-        let VisitControl::Break((name, span)) = argument.walk(&mut free_names)? else {
-            return Ok(());
-        };
-        Err(ErrorCode::SemanticError(format!(
-            "the argument of SQL UDF parameter {parameter} refers to {name}, which a lambda parameter of the same name in the body of the UDF shadows; rename the column or the lambda parameter"
-        ))
-        .set_span(span))
-    }
-
-    fn walk_lambda_function(&mut self, func: &mut ASTFunctionCall) -> Result<()> {
-        let mut lambda = func.lambda.take();
-        // The last argument is the ordinary reading of an ambiguous lambda,
-        // which only binds if the function takes no lambda.
-        let ordinary = match &lambda {
-            Some(LambdaArgument::Ambiguous(_)) => func.args.pop(),
-            _ => None,
-        };
-        let mut result = func.walk_mut(self).map(|_| ());
-        if let Some(mut ordinary) = ordinary {
-            if result.is_ok() {
-                let lenient = std::mem::replace(&mut self.lenient, true);
-                result = ordinary.walk_mut(self).map(|_| ());
-                self.lenient = lenient;
-            }
-            func.args.push(ordinary);
-        }
-        if result.is_ok()
-            && let Some(LambdaArgument::Lambda(body) | LambdaArgument::Ambiguous(body)) =
-                &mut lambda
-        {
-            let depth = self.lambda_params.len();
-            self.lambda_params.extend(
-                self.name_resolution_ctx
-                    .normalize_lambda_params(&body.params),
-            );
-            result = body.expr.walk_mut(self).map(|_| ());
-            self.lambda_params.truncate(depth);
-        }
-        func.lambda = lambda;
-        result
-    }
-}
+/// Limit both definition binding and the SELECT's aggregate analysis
+/// when SQL UDFs call each other.
+pub(super) const MAX_SQL_UDF_DEPTH: usize = 16;
 
 impl CoreExprArena<'_> {
-    fn substitute_script_var_refs(&self, arg: &Expr) -> Result<Expr> {
-        if self.script_var_values.is_empty() {
-            return Ok(arg.clone());
-        }
-        substitute_column_refs(arg, &|column| {
-            let value = self
-                .script_var_values
-                .get(&std::ptr::from_ref(column).addr());
-            value.cloned().transpose()
-        })
-    }
-
     /// `expr` with the script variable references it lowers to column references
     /// read as their values, as `:var` is written, if it has any. An object name,
     /// e.g. of a sequence, is no reference.
@@ -1695,146 +1288,12 @@ impl AstVisitorMut for ScriptVarSubstitutions<'_, '_> {
     }
 }
 
-/// Finds the first unqualified name of an expression that is free in it and
-/// one of `shadowing`, outside subqueries, which a lambda body cannot hold.
-struct FreeNames<'a> {
-    shadowing: &'a [String],
-    name_resolution_ctx: &'a NameResolutionContext,
-    /// The parameters of the lambdas of the expression, which bind names in
-    /// their bodies.
-    lambda_params: Vec<Vec<String>>,
-}
-
-impl AstVisitor for FreeNames<'_> {
-    type Error = ErrorCode;
-    type Break = (String, Span);
-
-    fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl<Self::Break>> {
-        if let Expr::ColumnRef {
-            span,
-            column:
-                ColumnRef {
-                    database: None,
-                    table: None,
-                    column: ColumnID::Name(ident),
-                },
-        } = expr
-        {
-            let name = normalize_identifier(ident, self.name_resolution_ctx).name;
-            if self.shadowing.contains(&name)
-                && !self
-                    .lambda_params
-                    .iter()
-                    .flatten()
-                    .any(|param| *param == name)
-            {
-                return Ok(VisitControl::Break((name, *span)));
-            }
-        }
-        Ok(VisitControl::Continue)
-    }
-
-    fn visit_function_call(&mut self, func: &ASTFunctionCall) -> Result<VisitControl<Self::Break>> {
-        // An ambiguous arrow is a lambda, without its ordinary reading, the
-        // last argument, if the function takes one, as `try_lower_lambda`
-        // decides, and that ordinary reading otherwise.
-        let (args, body) = match &func.lambda {
-            None => return Ok(VisitControl::Continue),
-            Some(LambdaArgument::Lambda(body)) => (func.args.as_slice(), Some(body)),
-            Some(LambdaArgument::Ambiguous(body))
-                if GENERAL_LAMBDA_FUNCTIONS.contains(&Ascii::new(func.name.name.as_str())) =>
-            {
-                let args = func.args.split_last().map_or(&[][..], |(_, args)| args);
-                (args, Some(body))
-            }
-            Some(LambdaArgument::Ambiguous(_)) => (func.args.as_slice(), None),
-        };
-        for arg in args {
-            if let VisitControl::Break(found) = arg.walk(self)? {
-                return Ok(VisitControl::Break(found));
-            }
-        }
-        if let Some(body) = body {
-            self.lambda_params.push(
-                self.name_resolution_ctx
-                    .normalize_lambda_params(&body.params),
-            );
-            let result = body.expr.walk(self);
-            self.lambda_params.pop();
-            if let VisitControl::Break(found) = result? {
-                return Ok(VisitControl::Break(found));
-            }
-        }
-        Ok(VisitControl::SkipChildren)
-    }
-
-    fn visit_query(&mut self, _query: &Query) -> Result<VisitControl<Self::Break>> {
-        Ok(VisitControl::SkipChildren)
-    }
-}
-
-impl AstVisitorMut for SqlUdfParameterSubstitution<'_> {
-    type Error = ErrorCode;
-    type Break = ();
-
-    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
-        match expr {
-            Expr::ColumnRef {
-                span,
-                column:
-                    ColumnRef {
-                        database: None,
-                        table: None,
-                        column: ColumnID::Name(ident),
-                    },
-            } => {
-                let name = normalize_identifier(ident, self.name_resolution_ctx).name;
-                if self.lambda_params.contains(&name) {
-                    return Ok(VisitControl::SkipChildren);
-                }
-                // TODO: Substitution precedes name resolution. In an aggregating
-                // body like `sum(x) + (SELECT max(x) FROM u)`, decide whether u.x
-                // shadows the parameter: subquery_depth only exempts unknown names.
-                if let Some(argument) = self.arguments.get(&name) {
-                    if !self.lenient {
-                        self.reject_captured_argument(&name, argument)?;
-                    }
-                    *expr = argument.clone();
-                    return Ok(VisitControl::SkipChildren);
-                }
-                let span = *span;
-                self.unresolved(span, name)
-                    .map(|_| VisitControl::SkipChildren)
-            }
-            Expr::ColumnRef { span, column } => {
-                let (span, name) = (*span, column.to_string());
-                self.unresolved(span, name)
-                    .map(|_| VisitControl::SkipChildren)
-            }
-            Expr::FunctionCall { func, .. } if func.lambda.is_some() => {
-                self.walk_lambda_function(func)?;
-                Ok(VisitControl::SkipChildren)
-            }
-            _ => Ok(VisitControl::Continue),
-        }
-    }
-
-    fn visit_query(&mut self, _query: &mut Query) -> Result<VisitControl> {
-        self.subquery_depth += 1;
-        Ok(VisitControl::Continue)
-    }
-
-    fn leave_query(&mut self, _query: &mut Query) -> Result<()> {
-        self.subquery_depth -= 1;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use databend_common_expression::types::NumberDataType;
 
     use super::*;
+    use crate::AstPool;
 
     fn lambda_udf(name: &str, parameters: &[&str], body: &str) -> UserDefinedFunction {
         UserDefinedFunction::create_lambda_udf(
@@ -1846,15 +1305,13 @@ mod tests {
     }
 
     fn aggregates(body: &str, udfs: &[UserDefinedFunction]) -> Result<bool> {
-        let body = parse_expr(&tokenize_sql(body)?, Dialect::PostgreSQL)?;
-        let mut load = |name: &str| Ok(udfs.iter().find(|udf| udf.name == name).cloned());
-        sql_udf_aggregates(
-            &body,
-            &NameResolutionContext::default(),
-            Dialect::PostgreSQL,
-            &mut load,
-            0,
-        )
+        let pool = AstPool::new();
+        let arena = CoreExprArena::new(&pool, 0, &crate::NameResolutionContext::default());
+        let cache = super::super::UdfCache::default();
+        cache.insert("root".into(), Some(lambda_udf("root", &["x"], body)));
+        cache.aggregates("root", &arena, None, Dialect::PostgreSQL, &mut |name| {
+            Ok(udfs.iter().find(|udf| udf.name == name).cloned())
+        })
     }
 
     #[test]

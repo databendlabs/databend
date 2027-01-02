@@ -133,7 +133,6 @@ async fn run_udf_golden_cases(cases: &[UdfGoldenCase]) -> Result<()> {
         if let Some(udf) = &golden_case.cached_udf {
             bind_context
                 .udf_cache
-                .write()
                 .insert(udf.name.clone(), Some(udf.clone()));
         }
         let aliases = aliases_from_columns(&bind_context, golden_case.aliases);
@@ -276,6 +275,17 @@ async fn test_type_check_udf_behaviors() -> Result<()> {
                 name: "scalar_udf_resolves_definition_and_return_cast",
                 description: "Scalar UDF should resolve its SQL definition and cast to declared return type.",
                 setup_sqls: &[],
+                sql: "scalar_to_string(number::INT)",
+            },
+            adapter: main_adapter.clone(),
+            cached_udf: None,
+            aliases: &[],
+        },
+        UdfGoldenCase {
+            case: SqlTestCase {
+                name: "scalar_udf_rejects_implicit_narrowing",
+                description: "A declared INT parameter cannot implicitly narrow an Int64 column.",
+                setup_sqls: &[],
                 sql: "scalar_to_string(number)",
             },
             adapter: main_adapter.clone(),
@@ -295,8 +305,8 @@ async fn test_type_check_udf_behaviors() -> Result<()> {
         },
         UdfGoldenCase {
             case: SqlTestCase {
-                name: "lambda_udf_definition_registers_parameter_metadata",
-                description: "Lambda UDF parameters should be present in the isolated metadata used while resolving the definition.",
+                name: "lambda_udf_definition_casts_tuple_argument",
+                description: "A Lambda UDF parameter stands for its argument as bound where the UDF is called, here a tuple cast to Variant.",
                 setup_sqls: &[],
                 sql: "variant_probe((number, delta))",
             },
@@ -403,7 +413,6 @@ async fn test_udf_definition_cache_is_used_before_adapter_lookup() -> Result<()>
     let mut bind_context = test_bind_context(ExprContext::Unknown);
     bind_context
         .udf_cache
-        .write()
         .insert("cached_udf".to_string(), Some(cached_udf()));
 
     resolve_type_check_sql("cached_udf(number)", adapter, &mut bind_context)?;
@@ -450,6 +459,26 @@ async fn test_server_udf_requires_config_enablement() -> Result<()> {
 
     assert!(!bind_context.have_udf_server);
     assert!(!result_cache.result_cache_uncacheable());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_nested_scalar_udf_binds_argument_once() -> Result<()> {
+    let identity =
+        UserDefinedFunction::create_lambda_udf("sql_identity", vec!["x".into()], "x", "");
+    let wrapper = scalar_udf(
+        "sql_wrapper",
+        vec![("x".into(), DataType::String)],
+        DataType::String,
+        "sql_identity(x)",
+    );
+    let (adapter, udf_adapter) = adapter_with_udfs([identity, wrapper, script_udf()]);
+    let mut bind_context = test_bind_context(ExprContext::SelectClause);
+
+    resolve_type_check_sql("sql_wrapper(script_udf(text))", adapter, &mut bind_context)?;
+
+    assert_eq!(udf_adapter.code_load_count(), 1);
+    assert_eq!(udf_adapter.stage_load_count(), 1);
     Ok(())
 }
 

@@ -27,8 +27,10 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use super::column_masking_policy;
 use crate::ColumnEntry;
+use crate::binder::AliasLookup;
 use crate::binder::InternalColumnBinding;
 use crate::binder::ItemValues;
+use crate::binder::NameOrder;
 use crate::binder::ResolvedRef;
 use crate::binder::SelectItemId;
 use crate::planner::semantic::normalize_identifier;
@@ -48,7 +50,7 @@ where A: TypeCheckAdapter
         span: Span,
         column_ref: &ColumnRef,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let reference = match arena.resolved_ref(id) {
+        let mut reference = match arena.resolved_ref(id) {
             Some(reference) => reference?.clone(),
             None => {
                 return Err(ErrorCode::Internal(format!(
@@ -56,6 +58,24 @@ where A: TypeCheckAdapter
                 )));
             }
         };
+        // SQL UDF arguments are resolved at the call site before we know
+        // which parameters feed an aggregate. In the pre-aggregate form,
+        // an alias may hide the input column a direct aggregate would read.
+        if self.bind_context.expr_context.name_order() == NameOrder::ColumnsOnly
+            && matches!(reference, ResolvedRef::Items(_))
+            && let ColumnID::Name(name) = &column_ref.column
+        {
+            let names = self.column_names();
+            let name = normalize_identifier(name, names);
+            reference = self.bind_context.resolve_name_in(
+                NameOrder::ColumnsOnly,
+                None,
+                None,
+                &name,
+                AliasLookup::all(&[]),
+                names,
+            )?;
+        }
         let values = self.item_values;
         self.bind_reference(span, column_ref, reference, values)
     }

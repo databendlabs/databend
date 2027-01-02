@@ -42,6 +42,7 @@ use super::CoreExprArena;
 use super::CoreExprId;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::definition::DefinitionKind;
 use super::scalar_fold::BoundScalar;
 use crate::BindContext;
 use crate::ColumnBinding;
@@ -299,7 +300,15 @@ where A: TypeCheckAdapter
         func_name: &str,
         args: &[CoreExprId],
     ) -> Result<BoundScalar> {
-        if active_scope(self.bind_context) {
+        if self.scope.definition_kind() == Some(DefinitionKind::SqlUdf)
+            || self.bind_context.definition_scope.is_udf_query()
+        {
+            return Err(
+                ErrorCode::SemanticError("grouping() is not supported in a SQL UDF body")
+                    .set_span(span),
+            );
+        }
+        if self.scope.definition_kind().is_none() && active_scope(self.bind_context) {
             let positions = self
                 .with_grouping_argument_values(|this| this.grouping_key_positions(arena, args))?;
             let call = self
@@ -383,11 +392,16 @@ where A: TypeCheckAdapter
         self.active_scopes().next().is_some()
     }
 
+    /// A definition's body is not written in the SELECT whose keys these
+    /// are. Its arguments are bound at the call site and can read those keys.
     pub(super) fn try_resolve_grouping_key(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
     ) -> Result<Option<BoundScalar>> {
+        if self.scope.definition_kind().is_some() {
+            return Ok(None);
+        }
         for (position, identities) in self.keyed_scopes() {
             if let Some(bound) = self.grouping_key_output(arena, id, position, &identities)? {
                 return Ok(Some(bound));

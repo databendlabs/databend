@@ -1,0 +1,106 @@
+# Matrix `key_site`: is the complete grouping expression written at the
+# call site (argument) or only in the definition (body)?
+# Each case is labeled `# key_site: <form>, <site>`.
+# Forms: arithmetic, rollup of the same expression, variant access and grouping bits.
+
+statement ok
+CREATE OR REPLACE DATABASE sql_udf_keys
+
+statement ok
+USE sql_udf_keys
+
+statement ok
+CREATE TABLE ab(a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO ab VALUES (1, 3), (1, 4), (2, 5)
+
+statement ok
+CREATE FUNCTION udf_key_plus AS (x, y) -> sum(x) + y
+
+## A complete key is visible to the caller, not assembled inside the body
+
+statement ok
+CREATE FUNCTION udf_key_offset AS (x, y) -> sum(x) + (y + 1)
+
+# key_site: arithmetic, argument
+query I rowsort
+SELECT udf_key_plus(b, a + 1) FROM ab GROUP BY a + 1
+----
+8
+9
+
+# key_site: arithmetic, body
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT udf_key_offset(b, a) FROM ab GROUP BY a + 1
+
+# key_site: rollup, argument
+query II rowsort
+SELECT a + 1, udf_key_plus(b, a + 1) FROM ab GROUP BY ROLLUP(a + 1)
+----
+2 9
+3 8
+NULL NULL
+
+# key_site: rollup, body
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT udf_key_offset(b, a) FROM ab GROUP BY ROLLUP(a + 1)
+
+## A field of a Variant can be a key without grouping the entire object
+
+statement ok
+CREATE TABLE objects(n INT, v VARIANT)
+
+statement ok
+INSERT INTO objects SELECT b, json_object('x', a) FROM ab
+
+statement ok
+CREATE FUNCTION udf_key_field AS (n, v, k) -> sum(n) + v[k]::INT
+
+# key_site: variant, argument
+query I rowsort
+SELECT udf_key_plus(n, v['x']::INT) FROM objects GROUP BY v['x']
+----
+7
+8
+
+# key_site: variant, body
+statement error (?s)1065.*column "v" must appear in the GROUP BY clause
+SELECT udf_key_field(n, v, 'x') FROM objects GROUP BY v['x']
+
+## Grouping bits
+
+statement ok
+CREATE FUNCTION udf_key_bits AS (x) -> grouping(x)
+
+# key_site: grouping, body
+statement error (?s)1065.*grouping\(\) is not supported in a SQL UDF body
+SELECT udf_key_bits(a) FROM ab GROUP BY ROLLUP(a)
+
+# key_site: grouping, argument
+query II rowsort
+SELECT a, udf_key_plus(a, grouping(a)) FROM ab GROUP BY ROLLUP(a)
+----
+1 2
+2 2
+NULL 5
+
+## Cleanup
+
+statement ok
+DROP FUNCTION udf_key_bits
+
+statement ok
+DROP FUNCTION udf_key_field
+
+statement ok
+DROP FUNCTION udf_key_offset
+
+statement ok
+DROP FUNCTION udf_key_plus
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE sql_udf_keys

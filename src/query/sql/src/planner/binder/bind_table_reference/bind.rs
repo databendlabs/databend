@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use databend_common_ast::ast::TableReference;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
 use crate::BindContext;
@@ -27,6 +28,15 @@ impl Binder {
         table_ref: &TableReference,
     ) -> Result<(SExpr, BindContext)> {
         self.debug_assert_definition_scope(bind_context);
+        if self.definition_scope.is_udf_query()
+            && let TableReference::TableFunction { span, .. }
+            | TableReference::Location { span, .. } = table_ref
+        {
+            return Err(ErrorCode::SemanticError(
+                "a SQL UDF body cannot read a table function or stage",
+            )
+            .set_span(*span));
+        }
         let (s_expr, mut bind_context) = match table_ref {
             TableReference::Table {
                 span,

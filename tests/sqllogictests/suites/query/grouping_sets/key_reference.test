@@ -726,7 +726,22 @@ SELECT parse_json('1'), count(*) FROM numbers(1) GROUP BY ROLLUP(parse_json('1')
 1 1
 NULL 1
 
+# A literal in a SQL UDF body does not read the caller's key. An argument
+# written as that key at the call site still reads it.
+statement ok
+CREATE FUNCTION grouping_key_reference_append_x AS (s) -> concat(s, 'x')
+
+# key_reference: constant-key, direct
+query ITT rowsort
+SELECT grouping('x'), grouping_key_reference_append_x('a'), grouping_key_reference_append_x('x') FROM t GROUP BY GROUPING SETS (('x'), ())
+----
+0 ax xx
+1 ax NULL
+
 ## Cleanup
+
+statement ok
+DROP FUNCTION grouping_key_reference_append_x
 
 statement ok
 DROP FUNCTION grouping_key_reference_inc

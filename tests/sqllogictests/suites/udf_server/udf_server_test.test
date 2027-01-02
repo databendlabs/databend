@@ -101,6 +101,18 @@ CREATE OR REPLACE FUNCTION gcd_prefix (INT, INT) RETURNS INT LANGUAGE python HAN
 statement ok
 CREATE OR REPLACE FUNCTION gcd (INT, INT) RETURNS INT LANGUAGE python HANDLER = 'gcd' ADDRESS = 'http://0.0.0.0:8815';
 
+# The body subquery must schedule the captured server call in its own plan.
+statement ok
+CREATE FUNCTION udf_capture_server AS (x) -> (SELECT x)
+
+query I
+SELECT udf_capture_server(gcd(12, 18))
+----
+6
+
+statement ok
+DROP FUNCTION udf_capture_server
+
 statement ok
 CREATE OR REPLACE FUNCTION gcd_error (INT, INT) RETURNS INT LANGUAGE python HANDLER = 'gcd_error' ADDRESS = 'http://0.0.0.0:8815';
 

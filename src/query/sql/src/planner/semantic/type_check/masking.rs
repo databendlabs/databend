@@ -40,6 +40,7 @@ use super::AstPool;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
 use super::definition::DefinitionArgument;
+use super::definition::DefinitionKind;
 use super::definition::DefinitionSignature;
 use super::resolve_names::ImplicitParam;
 use crate::ColumnBinding;
@@ -76,9 +77,9 @@ pub(crate) fn masking_policy_signature(
     params: impl IntoIterator<Item = String>,
 ) -> DefinitionSignature {
     DefinitionSignature::new(
-        "masking policy",
+        DefinitionKind::MaskingPolicy,
         params.into_iter().collect(),
-        &MASKING_POLICY_NAMES,
+        MASKING_POLICY_NAMES.clone(),
     )
 }
 
@@ -285,9 +286,12 @@ where A: TypeCheckAdapter
         let tokens = tokenize_sql(&expr)?;
         let body = parse_expr(&tokens, self.dialect)?;
         let ast_pool = AstPool::new();
-        let signature =
-            DefinitionSignature::new("virtual computed column", Arc::from([]), &COMPUTED_NAMES)
-                .with_implicit_params(self.session_names.clone());
+        let signature = DefinitionSignature::new(
+            DefinitionKind::VirtualComputedColumn,
+            Arc::from([]),
+            COMPUTED_NAMES.clone(),
+        )
+        .with_implicit_params(self.session_names.clone());
         let definition = self.lower_definition(&ast_pool, &body, signature)?;
         expanding.push(column_id);
         let mut arguments = Vec::with_capacity(definition.implicit_params().len());

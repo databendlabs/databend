@@ -1,0 +1,212 @@
+# Matrix `body_source`: what a subquery in a SQL UDF body may read.
+# Each case is labeled `# body_source: <source>, <body>`.
+# Body is scalar or aggregate (a grouped sum outside the subquery).
+# Sources: parameter, local-cte, caller-cte, table, table-function, stage,
+# materialized-cte. The parameter/aggregate case is in phases.test.
+# A subquery written in an argument belongs to the caller instead.
+
+statement ok
+CREATE OR REPLACE DATABASE sql_udf_subqueries
+
+statement ok
+USE sql_udf_subqueries
+
+statement ok
+CREATE TABLE t(a INT NOT NULL)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE ab(a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO ab VALUES (1, 3), (1, 4), (2, 5)
+
+statement ok
+CREATE OR REPLACE TABLE udf_subquery_t(a INT, b INT)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_plus (x INT) RETURNS BIGINT AS $$ (SELECT count(*) FROM udf_subquery_t) + x $$
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_count_plus_outer AS (x) -> udf_count_plus(x)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_exists AS (x) -> EXISTS (SELECT 1 FROM udf_subquery_t WHERE x > 0)
+
+statement ok
+CREATE FUNCTION udf_scope_table AS (x) -> sum(x) + (SELECT count(*) FROM t)
+
+## Capturing a parameter does not require access to the caller's tables
+
+statement ok
+CREATE FUNCTION udf_scope_scalar AS (x) -> (SELECT x + 1)
+
+# body_source: parameter, scalar
+query I rowsort
+SELECT udf_scope_scalar(a) FROM t
+----
+2
+3
+
+# Only the caller reads the table.
+query I
+SELECT udf_scope_scalar((SELECT count(*) FROM t))
+----
+3
+
+# Both the body and its subquery see the declared type, not the INT column.
+statement ok
+CREATE FUNCTION udf_scope_cast(x BIGINT NOT NULL) RETURNS STRING AS $$ concat(typeof(x), '/', (SELECT typeof(x))) $$
+
+query T
+SELECT DISTINCT udf_scope_cast(a) FROM t
+----
+BIGINT/BIGINT
+
+statement ok
+DROP FUNCTION udf_scope_cast
+
+## A local CTE shadows a CTE at the call site
+
+statement ok
+CREATE FUNCTION udf_scope_local(x INT) RETURNS BIGINT AS $$ (WITH c AS (SELECT 1 AS n) SELECT x + n FROM c) $$
+
+statement ok
+CREATE FUNCTION udf_scope_local_sum(x INT) RETURNS BIGINT AS $$ sum(x) + (WITH c AS (SELECT 1 AS n) SELECT n FROM c) $$
+
+# body_source: local-cte, scalar
+query I
+WITH c AS (SELECT 10 AS n) SELECT udf_scope_local(n) FROM c
+----
+11
+
+# body_source: local-cte, aggregate
+query I
+WITH c AS (SELECT 10 AS n) SELECT udf_scope_local_sum(n) FROM c
+----
+11
+
+## A table in the body is not a call-site argument
+
+# body_source: table, scalar
+statement error (?s)1065.*SQL UDF body cannot read a table or view
+SELECT udf_count_plus(a) FROM udf_subquery_t
+
+statement error 1065
+SELECT udf_count_plus_outer(a) FROM udf_subquery_t
+
+statement error 1065
+SELECT udf_exists(a) FROM udf_subquery_t
+
+# body_source: table, aggregate
+statement error (?s)1065.*SQL UDF body cannot read a table or view
+SELECT udf_scope_table(a) FROM ab
+
+# body_source: caller-cte, scalar
+statement error (?s)1065.*SQL UDF body cannot read a table or view
+WITH udf_subquery_t AS (SELECT 1 AS a) SELECT udf_count_plus(a) FROM udf_subquery_t
+
+# body_source: caller-cte, aggregate
+statement error (?s)1065.*SQL UDF body cannot read a table or view
+WITH t AS (SELECT 1 AS a) SELECT udf_scope_table(a) FROM t
+
+## Table functions and materialization are not table-free
+
+statement ok
+CREATE FUNCTION udf_scope_numbers AS (x) -> x + (SELECT count(*) FROM numbers(2))
+
+statement ok
+CREATE FUNCTION udf_scope_numbers_sum AS (x) -> sum(x) + (SELECT count(*) FROM numbers(2))
+
+# body_source: table-function, scalar
+statement error (?s)1065.*SQL UDF body cannot read a table function or stage
+SELECT udf_scope_numbers(1)
+
+# body_source: table-function, aggregate
+statement error (?s)1065.*SQL UDF body cannot read a table function or stage
+SELECT udf_scope_numbers_sum(a) FROM t
+
+statement ok
+CREATE FUNCTION udf_scope_stage(x INT) RETURNS BIGINT AS $$ x + (SELECT count(*) FROM @~/udf_scope) $$
+
+statement ok
+CREATE FUNCTION udf_scope_stage_sum(x INT) RETURNS BIGINT AS $$ sum(x) + (SELECT count(*) FROM @~/udf_scope) $$
+
+# body_source: stage, scalar
+statement error (?s)1065.*SQL UDF body cannot read a table function or stage
+SELECT udf_scope_stage(1)
+
+# body_source: stage, aggregate
+statement error (?s)1065.*SQL UDF body cannot read a table function or stage
+SELECT udf_scope_stage_sum(a) FROM t
+
+statement ok
+CREATE FUNCTION udf_scope_materialized AS (x) -> x + (WITH c AS MATERIALIZED (SELECT 1) SELECT count(*) FROM c)
+
+statement ok
+CREATE FUNCTION udf_scope_materialized_sum AS (x) -> sum(x) + (WITH c AS MATERIALIZED (SELECT 1) SELECT count(*) FROM c)
+
+# body_source: materialized-cte, scalar
+statement error (?s)1065.*SQL UDF body cannot materialize a CTE as a table
+SELECT udf_scope_materialized(1)
+
+# body_source: materialized-cte, aggregate
+statement error (?s)1065.*SQL UDF body cannot materialize a CTE as a table
+SELECT udf_scope_materialized_sum(a) FROM t
+
+## A subquery inside a lambda
+
+statement error 1065
+SELECT array_transform([1], y -> udf_exists(y))
+
+## Cleanup
+
+statement ok
+DROP FUNCTION udf_scope_materialized_sum
+
+statement ok
+DROP FUNCTION udf_scope_materialized
+
+statement ok
+DROP FUNCTION udf_scope_stage_sum
+
+statement ok
+DROP FUNCTION udf_scope_stage
+
+statement ok
+DROP FUNCTION udf_scope_numbers_sum
+
+statement ok
+DROP FUNCTION udf_scope_numbers
+
+statement ok
+DROP FUNCTION udf_scope_local_sum
+
+statement ok
+DROP FUNCTION udf_scope_local
+
+statement ok
+DROP FUNCTION udf_scope_scalar
+
+statement ok
+DROP FUNCTION udf_scope_table
+
+statement ok
+DROP FUNCTION udf_exists
+
+statement ok
+DROP FUNCTION udf_count_plus_outer
+
+statement ok
+DROP FUNCTION udf_count_plus
+
+statement ok
+DROP TABLE udf_subquery_t
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE sql_udf_subqueries

@@ -23,9 +23,14 @@ use databend_common_ast::ast::Pivot;
 use databend_common_ast::ast::PivotValues;
 use databend_common_ast::ast::Query;
 use databend_common_ast::ast::Statement;
+use databend_common_exception::Result;
+use databend_common_expression::types::DataType;
 use databend_storages_common_table_meta::table::stored_query_namespace;
 use derive_visitor::DriveMut;
 use derive_visitor::VisitorMut;
+use parking_lot::Mutex;
+
+use crate::plans::ScalarExpr;
 
 /// How a table name is matched against the CTEs in scope.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +64,7 @@ pub struct DefinitionScope {
     namespace: Option<(String, String)>,
     cte_resolution: CteResolution,
     script_var_refs: Option<ScriptVarRefs>,
+    udf_query: Option<UdfQueryScope>,
 }
 
 /// A bare name `x` or `r.col` that a script marks as a script variable reference.
@@ -84,6 +90,24 @@ impl PartialEq for ScriptVarRefs {
 
 impl Eq for ScriptVarRefs {}
 
+type UdfQueryArg = (String, Result<(ScalarExpr, DataType)>);
+
+/// The bound parameter values visible from a SQL UDF's subqueries.
+#[derive(Clone, Debug)]
+struct UdfQueryScope {
+    args: Arc<[UdfQueryArg]>,
+    used_params: Arc<Mutex<Vec<usize>>>,
+    depth: usize,
+}
+
+impl PartialEq for UdfQueryScope {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.args, &other.args)
+    }
+}
+
+impl Eq for UdfQueryScope {}
+
 impl DefinitionScope {
     /// Ordinary SQL: unqualified tables resolve in the session's catalog and database.
     pub fn session() -> Self {
@@ -103,7 +127,7 @@ impl DefinitionScope {
         DefinitionScope {
             namespace: Some((catalog, database)),
             cte_resolution: CteResolution::UnqualifiedOnly,
-            script_var_refs: None,
+            ..Self::session()
         }
     }
 
@@ -119,9 +143,52 @@ impl DefinitionScope {
             None => DefinitionScope {
                 namespace: None,
                 cte_resolution: CteResolution::IgnoreQualifier,
-                script_var_refs: None,
+                ..Self::session()
             },
         }
+    }
+
+    pub(crate) fn udf_query(args: Vec<UdfQueryArg>, depth: usize) -> Self {
+        Self {
+            udf_query: Some(UdfQueryScope {
+                args: args.into(),
+                used_params: Default::default(),
+                depth,
+            }),
+            ..Self::session()
+        }
+    }
+
+    pub(crate) fn is_udf_query(&self) -> bool {
+        self.udf_query.is_some()
+    }
+
+    pub(crate) fn sql_udf_depth(&self) -> usize {
+        self.udf_query.as_ref().map_or(0, |scope| scope.depth)
+    }
+
+    pub(crate) fn udf_param_position(&self, name: &str) -> Option<usize> {
+        self.udf_query
+            .as_ref()?
+            .args
+            .iter()
+            .position(|(param, _)| param == name)
+    }
+
+    pub(crate) fn udf_param_value(
+        &self,
+        position: usize,
+    ) -> Option<&Result<(ScalarExpr, DataType)>> {
+        let scope = self.udf_query.as_ref()?;
+        let (_, value) = scope.args.get(position)?;
+        scope.used_params.lock().push(position);
+        Some(value)
+    }
+
+    pub(crate) fn udf_parameter_uses(&self) -> Option<&Mutex<Vec<usize>>> {
+        self.udf_query
+            .as_ref()
+            .map(|scope| scope.used_params.as_ref())
     }
 
     /// The catalog and database for unqualified tables, if not the session's.

@@ -66,8 +66,7 @@ mod adapter;
 mod aggregate;
 mod aggregate_facts;
 pub(crate) use aggregate_facts::UdafNames;
-pub(crate) use udf::sql_udf_aggregates;
-pub(crate) use udf::sql_udf_body;
+pub use udf_facts::UdfCache;
 mod async_functions;
 mod column;
 mod core_expr;
@@ -108,6 +107,7 @@ pub(crate) use special_function::is_value_function;
 mod string;
 mod subquery;
 mod udf;
+mod udf_facts;
 mod variant;
 mod vector;
 pub(crate) use vector::is_vector_distance_function;
@@ -148,8 +148,6 @@ pub struct CoreExprArena<'a> {
     /// LIKE and bracket access calls on script variable references, see
     /// `CoreExprArena::lower_script_values`.
     script_var_ref_calls: Vec<CoreExprId>,
-    // Keyed by the original AST column's address, not its span.
-    script_var_values: HashMap<usize, Result<&'a Expr>>,
 }
 
 enum CoreExpr<'a> {
@@ -191,9 +189,6 @@ enum CoreExpr<'a> {
         span: Span,
         name: &'a Identifier,
         args: CoreUdfCallArgs,
-        /// The arguments as written, which a SQL UDF that aggregates is
-        /// expanded with, see `udf.rs`.
-        ast_args: &'a [Expr],
         /// Whether the call has an OVER clause, which no user-defined function
         /// supports.
         has_window: bool,
@@ -610,6 +605,7 @@ pub struct TypeChecker<'a, A> {
     // true if current expr is inside an aggregate function.
     // This is used to check if there is nested aggregate function.
     in_aggregate_function: bool,
+    sql_udf_depth: usize,
 
     // true if current expr is inside a window function.
     // This is used to allow aggregation function in window's aggregate function.
@@ -636,8 +632,6 @@ pub struct TypeChecker<'a, A> {
     >,
     // Whether a persisted table key is being bound, see `set_binding_table_key`.
     binding_table_key: bool,
-    // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
-    binding_udf_body: bool,
     /// What is being bound, a query or the body of a definition, see
     /// `definition::BindingScope`.
     scope: definition::BindingScope,

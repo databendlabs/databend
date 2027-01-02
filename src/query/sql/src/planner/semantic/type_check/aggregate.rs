@@ -40,6 +40,7 @@ use super::CoreOrderByExprs;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
 use crate::binder::ExprContext;
+use crate::binder::GroupingScopeState;
 use crate::plans::AggregateFunction;
 use crate::plans::AggregateFunctionScalarSortDesc;
 use crate::plans::CastExpr;
@@ -249,6 +250,9 @@ where A: TypeCheckAdapter
         order_by: &CoreOrderByExprs,
         in_window_call: bool,
     ) -> Result<(AggregateFunction, DataType)> {
+        if let Some(kind) = self.scope.row_definition() {
+            return Err(super::definition::aggregate_in_definition(kind).set_span(span));
+        }
         let base_func_name = aggregate_base_name(func_name);
         if !order_by.is_empty()
             && !GENERAL_WITHIN_GROUP_FUNCTIONS.contains(&Ascii::new(base_func_name))
@@ -293,13 +297,38 @@ where A: TypeCheckAdapter
     /// set-returning function in `HAVING sum(unnest(...))`.
     pub(super) fn in_aggregate_arguments<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let context = self.bind_context.expr_context;
-        if !context.name_order().prefers_aliases() {
+        if context.name_order().in_aggregate_arguments() == context.name_order() {
             return f(self);
         }
         self.bind_context.expr_context = ExprContext::InAggregateFunction;
         let result = f(self);
         self.bind_context.expr_context = context;
         result
+    }
+
+    /// Run `f`, which binds an expression as an argument of a grouped
+    /// aggregate function written where the expression is, as
+    /// `resolve_aggregate_call` binds the arguments: evaluated before the
+    /// aggregate, where another aggregate function is nested.
+    pub(super) fn as_sql_udf_aggregate_argument<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let in_window = std::mem::replace(&mut self.in_window_function, false);
+        let in_aggregate = std::mem::replace(&mut self.in_aggregate_function, true);
+        let suspended = self.suspend_grouping_key_scope();
+        let result = self.in_aggregate_arguments(f);
+        self.resume_grouping_key_scope(suspended);
+        self.in_aggregate_function = in_aggregate;
+        self.in_window_function = in_window;
+        result
+    }
+
+    /// Whether the arguments of a grouped aggregate function or of a UDAF
+    /// script are being bound, which are evaluated before the aggregate.
+    pub(super) fn in_aggregate_argument(&self) -> bool {
+        (self.in_aggregate_function && !self.in_window_function)
+            || matches!(
+                self.bind_context.grouping_scope_state(),
+                Some(GroupingScopeState::Suspended)
+            )
     }
 
     /// Ordered child traversal only. Keep widening before WITHIN GROUP keys,
@@ -312,8 +341,8 @@ where A: TypeCheckAdapter
         args: &CoreExprArgs,
         order_by: &CoreOrderByExprs,
     ) -> Result<AggregateArguments> {
-        // Lowering rejects those written in a lambda body; this one is in a
-        // SQL UDF that aggregates, expanded in a body.
+        // Lowering rejects those written in a lambda body, also in the body of
+        // a SQL UDF called in one; this one is built while binding.
         if !self.lambda_params.is_empty() {
             return Err(ErrorCode::SemanticError(
                 "aggregate functions can not be used in lambda function".to_string(),

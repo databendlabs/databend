@@ -1,0 +1,236 @@
+# Checklist: arguments and return types of SQL expression functions.
+
+statement ok
+CREATE OR REPLACE DATABASE sql_udf_scalar
+
+statement ok
+USE sql_udf_scalar
+
+## Untyped parameters, NULL and lambda capture
+
+statement ok
+DROP FUNCTION IF EXISTS cal
+
+statement ok
+DROP FUNCTION IF EXISTS notnull
+
+statement ok
+DROP FUNCTION IF EXISTS array_except_fn
+
+statement ok
+CREATE FUNCTION cal AS (a,b,c,d,e) -> a + c * (e / b) - d
+
+statement ok
+CREATE FUNCTION notnull AS (p) -> not(is_null(p))
+
+statement ok
+CREATE FUNCTION array_except_fn AS (x, y) -> array_filter(x, el -> not contains(y, el))
+
+query B
+SELECT notnull(null)
+----
+0
+
+query B
+SELECT notnull('null')
+----
+1
+
+query R
+SELECT cal(1, 2, 3, 4, 6)
+----
+6.0
+
+query T
+SELECT array_except_fn([1,2], [2,3])
+----
+[1]
+
+statement ok
+DROP FUNCTION cal
+
+statement ok
+DROP FUNCTION notnull
+
+statement ok
+DROP FUNCTION array_except_fn
+
+## Declared arguments and return casts
+
+statement ok
+CREATE OR REPLACE FUNCTION reverse_str(s STRING) RETURNS STRING AS $$ REVERSE(s) $$;
+
+statement error (?s)1065.*Cannot implicitly cast argument `s` of SQL UDF `reverse_str`
+SELECT reverse_str(123);
+
+query T
+SELECT reverse_str(123::STRING);
+----
+321
+
+query T
+SELECT reverse_str('hello');
+----
+olleh
+
+query T
+SELECT reverse_str('he' || 'llo');
+----
+olleh
+
+statement ok
+CREATE OR REPLACE FUNCTION str_to_int(s STRING) RETURNS INT32 AS $$ s $$;
+
+statement error
+SELECT str_to_int('hello');
+
+query I
+SELECT str_to_int('10');
+----
+10
+
+statement ok
+CREATE OR REPLACE FUNCTION str_len(s STRING) RETURNS INT AS $$ LENGTH(s) $$;
+
+query I
+SELECT str_len('hello');
+----
+5
+
+query I
+SELECT str_len('he' || 'llo');
+----
+5
+
+statement ok
+CREATE OR REPLACE FUNCTION bool_not(b BOOLEAN) RETURNS BOOLEAN AS $$ NOT b $$;
+
+query B
+SELECT bool_not(TRUE);
+----
+0
+
+query B
+SELECT bool_not(FALSE);
+----
+1
+
+query B
+SELECT bool_not(NULL);
+----
+NULL
+
+query B
+SELECT bool_not(1 = 0);
+----
+1
+
+statement ok
+CREATE OR REPLACE FUNCTION substring_index(str STRING, delim STRING, count INT) RETURNS STRING AS $$ ARRAY_TO_STRING(ARRAY_SLICE(SPLIT(str, delim), 1, count), delim) $$;
+
+statement ok
+CREATE OR REPLACE TABLE str_test ( str VARCHAR NULL ) ENGINE=FUSE;
+
+statement ok
+INSERT INTO str_test VALUES('a-b-c-d');
+
+query T
+SELECT substring_index(str, '-', 2) FROM str_test;
+----
+a-b
+
+statement ok
+DROP FUNCTION substring_index
+
+statement ok
+DROP FUNCTION bool_not
+
+statement ok
+DROP FUNCTION str_len
+
+statement ok
+DROP FUNCTION str_to_int
+
+statement ok
+DROP FUNCTION reverse_str
+
+## Even unused arguments must bind at the call site.
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_constant(x INT) RETURNS INT AS $$ 1 $$
+
+query I
+SELECT udf_constant(42)
+----
+1
+
+statement error (?s)1065.*column missing_arg doesn't exist
+SELECT udf_constant(missing_arg)
+
+# No execution of the body can detect this mismatch: x is never read.
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `udf_constant`
+SELECT udf_constant(42::BIGINT)
+
+statement ok
+DROP FUNCTION udf_constant
+
+## A large IN list can be rewritten to a subquery
+
+statement ok
+CREATE OR REPLACE TABLE udf_subquery_t(a INT, b INT)
+
+statement ok
+INSERT INTO udf_subquery_t VALUES (1, 10), (2, 20), (4, 40)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_in_list AS (x) -> x IN (1, 2, 3)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_not_in_list (x INT) RETURNS BOOLEAN AS $$ x NOT IN (1, 2, 3) $$
+
+query IIBB
+SETTINGS (inlist_to_join_threshold = 2) SELECT a, b, udf_in_list(a), udf_not_in_list(a) FROM udf_subquery_t ORDER BY a
+----
+1 10 1 0
+2 20 1 0
+4 40 0 1
+
+## A lambda can read the argument even when the caller uses the same lambda name
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_add_each AS (x) -> array_transform([1, 2], z -> z + x)
+
+query IT
+SELECT a, udf_add_each(a) FROM udf_subquery_t ORDER BY a
+----
+1 [2,3]
+2 [3,4]
+4 [5,6]
+
+query T
+SELECT array_transform([10, 20], y -> udf_add_each(y))
+----
+[[11,12],[21,22]]
+
+query T
+SELECT array_transform([10, 20], z -> udf_add_each(z))
+----
+[[11,12],[21,22]]
+
+statement ok
+DROP FUNCTION udf_add_each
+
+statement ok
+DROP FUNCTION udf_not_in_list
+
+statement ok
+DROP FUNCTION udf_in_list
+
+statement ok
+DROP TABLE udf_subquery_t
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE sql_udf_scalar

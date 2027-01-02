@@ -1,0 +1,132 @@
+# Matrix `argument_name`: which name does a UDF argument read?
+# Each case is labeled `# argument_name: <use>-<name>, <clause>`.
+# before: consumed by sum. after: consumed outside sum in the same body.
+# collision: the alias also names an input column. alias: no matching input.
+# Clauses: select, having, order-by. Use different column values so reading
+# the wrong name changes the result or fails the grouping check.
+
+statement ok
+CREATE OR REPLACE DATABASE sql_udf_aliases
+
+statement ok
+USE sql_udf_aliases
+
+statement ok
+CREATE TABLE ab(a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO ab VALUES (1, 3), (1, 4), (2, 5)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_alias_sum AS (x) -> sum(x)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_alias_sum_plus AS (x, y) -> sum(x) + y
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_alias_sum_nested AS (x) -> udf_alias_sum(x) + 1
+
+## SELECT prefers input columns but can also use earlier aliases
+
+# argument_name: before-collision, select
+query II rowsort
+SELECT a AS b, udf_alias_sum(b) FROM ab GROUP BY a
+----
+1 7
+2 5
+
+# argument_name: before-alias, select
+query II rowsort
+SELECT a AS k, udf_alias_sum(k) FROM ab GROUP BY a
+----
+1 2
+2 2
+
+# argument_name: after-collision, select
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT a AS b, udf_alias_sum_plus(b, b) FROM ab GROUP BY a
+
+# argument_name: after-alias, select
+query II rowsort
+SELECT a AS k, udf_alias_sum_plus(b, k) FROM ab GROUP BY a
+----
+1 8
+2 7
+
+## HAVING
+
+# argument_name: before-collision, having
+query I
+SELECT b AS a FROM ab GROUP BY b HAVING udf_alias_sum(a) = 2
+----
+5
+
+# argument_name: before-alias, having
+statement error (?s)1065.*column k doesn't exist
+SELECT a AS k FROM ab GROUP BY a HAVING udf_alias_sum(k) > 0
+
+# argument_name: after-collision, having
+query I
+SELECT a AS b FROM ab GROUP BY a HAVING udf_alias_sum_plus(b, b) = 8
+----
+1
+
+# argument_name: after-alias, having
+query I
+SELECT b AS k FROM ab GROUP BY b HAVING udf_alias_sum_plus(a, k) = 7
+----
+5
+
+## ORDER BY
+
+# ORDER BY sees the alias, but an aggregate inside a UDF reads the input
+# column. The two groups have sum(b) = 7, 5 and sum(a) = 2, 2.
+# argument_name: before-collision, order-by
+query I
+SELECT a AS b FROM ab GROUP BY a ORDER BY udf_alias_sum(b), a
+----
+2
+1
+
+# argument_name: before-collision, order-by
+query I
+SELECT a AS b FROM ab GROUP BY a ORDER BY udf_alias_sum_nested(b * 2), a
+----
+2
+1
+
+# The same name supplies the input column to sum and the alias outside it.
+# argument_name: after-collision, order-by
+query I
+SELECT a AS b FROM ab GROUP BY a ORDER BY udf_alias_sum_plus(b, b)
+----
+2
+1
+
+# argument_name: before-alias, order-by
+statement error (?s)1065.*column k doesn't exist
+SELECT a AS k FROM ab GROUP BY a ORDER BY udf_alias_sum(k)
+
+# argument_name: after-alias, order-by
+query I
+SELECT a AS k FROM ab GROUP BY a ORDER BY udf_alias_sum_plus(b, k)
+----
+2
+1
+
+## Cleanup
+
+statement ok
+DROP FUNCTION udf_alias_sum_nested
+
+statement ok
+DROP FUNCTION udf_alias_sum_plus
+
+statement ok
+DROP FUNCTION udf_alias_sum
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE sql_udf_aliases

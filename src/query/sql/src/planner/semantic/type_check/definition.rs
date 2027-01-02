@@ -13,40 +13,52 @@
 // limitations under the License.
 
 //! Definitions: expressions written once with parameters, such as masking
-//! policies, and bound where they are applied with what the parameters stand
-//! for there.
+//! policies and SQL UDFs, and bound where they are applied with what the
+//! parameters stand for there.
 //!
 //! The body of a definition is lowered and its names resolved on their own,
 //! see `CoreExprArena::resolve_definition`: a name in it is a lambda
 //! parameter or a parameter of the definition, `ResolvedRef::Parameter`,
 //! never a name of the query it is applied in. Applying it binds the body
-//! with the values of its parameters, see `TypeChecker::apply_definition`;
-//! nothing of the body is copied or rewritten.
+//! with its bound arguments, see `TypeChecker::apply_definition`, without
+//! substituting argument ASTs into the body.
 //!
 //! A definition is a scalar expression with parameters referred to by
 //! position, applied with input columns as its arguments, which are read as
-//! they are, or with the expressions of virtual computed columns, see
-//! `DefinitionArgument`: masking policies, and the expressions of virtual
-//! computed columns that they read, are the only definitions. It does not
-//! evaluate arbitrary argument expressions, as a SQL UDF call would, nor
-//! cache a definition across applications.
+//! they are, or with values bound before it is applied, see
+//! `DefinitionArgument`: the expressions of virtual computed columns that a
+//! masking policy reads, and the arguments of a SQL UDF call. The definitions
+//! are masking policies, those expressions, and SQL UDFs. SQL UDF arguments
+//! have a form for each evaluation phase; each parameter can use only one
+//! form, see `DefinitionArgument::Phased`. The old AST expansion allowed
+//! `sum(x) + x` by binding the two occurrences in different phases.
+//!
+//! Like SELECT aliases, SQL UDF parameters still stand for expressions, not
+//! for values computed once and shared. Repeated references need not share
+//! the result of a non-deterministic or stateful expression. A value-reference
+//! model would need to define where and how often the value is computed.
+//! A definition is not cached across applications.
 //!
 //! A definition is lowered the same way where it is created and where it is
-//! applied, see `CoreDefinition::lower`: where it is created, it is checked
-//! to read only its parameters, see `CoreDefinition::validate`. A body reads
-//! nothing but its parameters, no table either: a subquery in it is an error
-//! wherever it is lowered, so that a definition stored before it was checked
-//! is not applied.
+//! applied, see `CoreDefinition::lower`: where a masking policy is created,
+//! it is checked to read only its parameters, see `CoreDefinition::validate`.
+//! A SQL UDF subquery has a query scope of its own and captures only the
+//! definition's parameters. It cannot read a catalog table.
 
+use std::fmt;
 use std::sync::Arc;
 
 use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::parser::Dialect;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::aggregate_function::AggregateRegistry;
+use databend_common_expression::type_check::can_auto_cast_to;
 use databend_common_expression::types::DataType;
+use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_meta_app::principal::UserDefinedFunction;
 
 use super::AstPool;
 use super::CoreExpr;
@@ -57,22 +69,55 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use super::resolve_names::ImplicitParam;
 use super::resolve_names::ImplicitParams;
+use crate::BindContext;
 use crate::ColumnBinding;
+use crate::DefinitionScope;
 use crate::NameResolutionContext;
 use crate::binder::ParamId;
 use crate::plans::BoundColumnRef;
+use crate::plans::CastExpr;
 use crate::plans::ScalarExpr;
+use crate::plans::UDFType;
+use crate::plans::Visitor;
+use crate::plans::walk_expr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DefinitionKind {
+    SqlUdf,
+    MaskingPolicy,
+    VirtualComputedColumn,
+}
+
+impl DefinitionKind {
+    /// Row definitions cannot aggregate or contain subqueries, even through a SQL UDF.
+    fn is_row(self) -> bool {
+        match self {
+            Self::SqlUdf => false,
+            Self::MaskingPolicy | Self::VirtualComputedColumn => true,
+        }
+    }
+}
+
+impl fmt::Display for DefinitionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SqlUdf => "SQL UDF",
+            Self::MaskingPolicy => "masking policy",
+            Self::VirtualComputedColumn => "virtual computed column",
+        })
+    }
+}
 
 /// What a definition declares, which its body and every application of it
 /// share: its parameters, by normalized name and in order, and how it
-/// normalizes its names, the rule of its kind, such as
-/// `MASKING_POLICY_NAMES`, never that of the session that applies it.
+/// normalizes its names, the rule of its kind: that of a masking policy,
+/// `MASKING_POLICY_NAMES`, whatever the session that applies it, and that of
+/// the session for a SQL UDF, as where it is called.
 #[derive(Clone)]
 pub(crate) struct DefinitionSignature {
-    /// What kind of definition it is, such as `masking policy`, for errors.
-    kind: &'static str,
+    kind: DefinitionKind,
     params: Arc<[String]>,
-    names: &'static NameResolutionContext,
+    names: NameResolutionContext,
     /// For a compatible definition, how the names of its body that are no
     /// parameter are normalized, which stand for the columns of the table it
     /// is applied to, see `ImplicitParams`.
@@ -80,10 +125,10 @@ pub(crate) struct DefinitionSignature {
 }
 
 impl DefinitionSignature {
-    pub(crate) fn new(
-        kind: &'static str,
+    pub(super) fn new(
+        kind: DefinitionKind,
         params: Arc<[String]>,
-        names: &'static NameResolutionContext,
+        names: NameResolutionContext,
     ) -> Self {
         Self {
             kind,
@@ -110,8 +155,8 @@ impl DefinitionSignature {
         &self.params
     }
 
-    pub(super) fn names(&self) -> &'static NameResolutionContext {
-        self.names
+    pub(super) fn names(&self) -> &NameResolutionContext {
+        &self.names
     }
 }
 
@@ -130,8 +175,9 @@ impl<'a> CoreDefinition<'a> {
     /// Lower `body`, the body of a definition with `signature`, and resolve
     /// its names. `week_start` and `aggregate_function_registry` lower it as
     /// where it is bound; they decide nothing of its names. A body with a
-    /// subquery, which would read tables, or with an aggregate function,
-    /// which a value of each row cannot be, is an error.
+    /// subquery, which would read tables, is an error, and one with an
+    /// aggregate function, which a value of each row cannot be, unless the
+    /// signature allows it.
     pub(crate) fn lower(
         ast_pool: &'a AstPool,
         body: &'a Expr,
@@ -139,7 +185,7 @@ impl<'a> CoreDefinition<'a> {
         week_start: u64,
         aggregate_function_registry: &'static AggregateRegistry,
     ) -> Result<Self> {
-        let names = signature.names;
+        let names = &signature.names;
         let mut arena = CoreExprArena::with_aggregate_function_registry(
             ast_pool,
             week_start,
@@ -147,20 +193,24 @@ impl<'a> CoreDefinition<'a> {
             names,
         );
         let root = arena.lower_ast_expr(body)?;
-        if let Some(span) = arena.nodes.iter().find_map(|node| match node {
-            CoreExpr::Subquery { span, .. } => Some(*span),
-            _ => None,
-        }) {
+        if signature.kind.is_row()
+            && let Some(span) = arena.nodes.iter().find_map(|node| match node {
+                CoreExpr::Subquery { span, .. } => Some(*span),
+                _ => None,
+            })
+        {
             return Err(ErrorCode::SemanticError(format!(
                 "subqueries are not supported in the body of a {}: it reads only its parameters",
                 signature.kind
             ))
             .set_span(span));
         }
-        if let Some(span) = arena.nodes.iter().find_map(|node| match node {
-            CoreExpr::AggregateFunction { span, .. } => Some(*span),
-            _ => None,
-        }) {
+        if signature.kind.is_row()
+            && let Some(span) = arena.nodes.iter().find_map(|node| match node {
+                CoreExpr::AggregateFunction { span, .. } => Some(*span),
+                _ => None,
+            })
+        {
             return Err(aggregate_in_definition(signature.kind).set_span(span));
         }
         let implicit = arena.resolve_definition(
@@ -178,10 +228,26 @@ impl<'a> CoreDefinition<'a> {
         })
     }
 
+    pub(super) fn aggregates(
+        &self,
+        cache: &super::UdfCache,
+        name: &str,
+        dialect: Dialect,
+        load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
+    ) -> Result<bool> {
+        cache.aggregates(name, &self.arena, Some(self.root), dialect, load)
+    }
+
     /// The implicit parameters of a compatible definition, which stand for
     /// the columns of the table it is applied to, after the declared ones.
     pub(crate) fn implicit_params(&self) -> &[ImplicitParam] {
         &self.implicit
+    }
+
+    /// Reject the nodes that a lambda body cannot hold, for a body applied
+    /// in one, see `CoreExprArena::reject_lambda_body_nodes`.
+    pub(super) fn reject_lambda_body_nodes(&self) -> Result<()> {
+        self.arena.reject_lambda_body_nodes(0)
     }
 
     /// Check that the body, of the definition `what`, reads only its
@@ -223,6 +289,8 @@ impl<'a> CoreDefinition<'a> {
 /// scope gives the values of those references.
 pub(super) struct BindingScope {
     pub(super) kind: ScopeKind,
+    /// A row definition's restrictions also apply inside the SQL UDFs it calls.
+    row_definition: Option<DefinitionKind>,
     /// Where the node being bound is written, for the names of the
     /// expressions built while binding it, see `TypeChecker::with_name_env`.
     pub(super) written_at: Option<Arc<NameEnv>>,
@@ -246,39 +314,175 @@ pub(super) struct DefinitionBinding {
     /// What the parameters stand for, not masked again, or the error finding
     /// one, reported where the parameter is bound.
     arguments: Vec<Result<DefinitionArgument>>,
+    parameter_uses: Vec<ParameterUse>,
+}
+
+/// Relative to the call site, which may itself be inside an aggregate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArgumentPhase {
+    Current,
+    BeforeAggregate,
+}
+
+#[derive(Clone, Copy)]
+struct ParameterUse {
+    param: ParamId,
+    phase: ArgumentPhase,
+}
+
+/// One bound form of a SQL UDF argument and the caller's parameters it reads.
+/// Only the selected form contributes those reads to the caller's definition.
+pub(super) struct PhasedArgument {
+    value: Result<Box<(ScalarExpr, DataType)>>,
+    parameter_uses: Vec<ParameterUse>,
 }
 
 /// What a parameter of a definition being applied stands for.
 pub(super) enum DefinitionArgument {
     /// An input column, read as it is.
     Column(ColumnBinding),
-    /// A value no input column has as it is, such as a virtual computed
-    /// column, bound before the definition is applied.
+    /// A value no input column has as it is, bound before the definition is
+    /// applied, such as a virtual computed column or an argument of a SQL UDF
+    /// call.
     Expr(Box<(ScalarExpr, DataType)>),
+    /// A SQL UDF argument bound at the call site. A use in a grouped
+    /// aggregate reads `before`; other uses read `current`. Only an
+    /// aggregating body called outside an aggregate needs both forms.
+    /// Unused arguments must still bind in the caller's current phase.
+    Phased {
+        before: Option<PhasedArgument>,
+        current: PhasedArgument,
+    },
+}
+
+impl DefinitionArgument {
+    fn phased_value(&self, phase: ArgumentPhase) -> Option<&PhasedArgument> {
+        match self {
+            Self::Phased { before, current } => Some(match phase {
+                ArgumentPhase::Current => current,
+                ArgumentPhase::BeforeAggregate => before.as_ref().unwrap_or(current),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl DefinitionBinding {
+    /// The query can correlate on parameters, not on names of the caller.
+    pub(super) fn query_scope(
+        &self,
+        phase: ArgumentPhase,
+        depth: usize,
+    ) -> Result<DefinitionScope> {
+        if self.signature.kind.is_row() {
+            return Err(ErrorCode::Internal("subquery in a row definition"));
+        }
+        let args = self
+            .signature
+            .params
+            .iter()
+            .cloned()
+            .zip(&self.arguments)
+            .map(|(name, arg)| {
+                let value = match arg {
+                    Ok(arg) => arg
+                        .phased_value(phase)
+                        .expect("SQL UDF uses phased arguments")
+                        .value
+                        .clone()
+                        .map(|value| *value),
+                    Err(err) => Err(err.clone()),
+                };
+                (name, value)
+            })
+            .collect();
+        Ok(DefinitionScope::udf_query(args, depth))
+    }
+
+    fn selected_argument_uses(&self) -> Result<Vec<ParameterUse>> {
+        if self.signature.kind != DefinitionKind::SqlUdf {
+            return Ok(Vec::new());
+        }
+        let mut phases = vec![None; self.signature.params.len()];
+        for usage in &self.parameter_uses {
+            let position = usage.param.position();
+            if let Some(previous) = phases[position].replace(usage.phase)
+                && previous != usage.phase
+            {
+                let name = &self.signature.params[position];
+                return Err(ErrorCode::SemanticError(format!(
+                    "SQL UDF parameter `{name}` cannot be used both before and after aggregation"
+                )));
+            }
+        }
+        let mut uses = Vec::new();
+        for (argument, phase) in self.arguments.iter().zip(phases) {
+            let argument = argument
+                .as_ref()
+                .map_err(Clone::clone)?
+                .phased_value(phase.unwrap_or(ArgumentPhase::Current))
+                .expect("SQL UDF uses phased arguments");
+            if phase.is_some() {
+                uses.extend_from_slice(&argument.parameter_uses);
+            } else {
+                // Validate an unused argument without recording a read of
+                // any caller parameters it mentions.
+                argument.value.as_ref().map_err(Clone::clone)?;
+            }
+        }
+        Ok(uses)
+    }
+}
+
+/// A body subquery rewrites its own plan. Captured arguments are already bound,
+/// so their runtime calls won't go through the usual call resolvers here.
+struct CapturedCalls<'a>(&'a mut BindContext);
+
+impl<'a> Visitor<'a> for CapturedCalls<'_> {
+    fn visit(&mut self, expr: &'a ScalarExpr) -> Result<()> {
+        match expr {
+            ScalarExpr::AsyncFunctionCall(_) => self.0.have_async_func = true,
+            ScalarExpr::UDFCall(call) => match &call.udf_type {
+                UDFType::Server(_) => self.0.have_udf_server = true,
+                UDFType::Script(_) | UDFType::ScriptWithExternalAccess(_) => {
+                    self.0.have_udf_script = true;
+                }
+            },
+            ScalarExpr::UDAFCall(_) => self.0.have_udf_script = true,
+            _ => {}
+        }
+        walk_expr(self, expr)
+    }
 }
 
 impl BindingScope {
     pub(super) fn query() -> Self {
         Self {
             kind: ScopeKind::Query,
+            row_definition: None,
             written_at: None,
         }
     }
 
     /// The kind of the definition being applied, such as `masking policy`, if
     /// the scope is the body of one.
-    pub(super) fn definition_kind(&self) -> Option<&'static str> {
+    pub(super) fn definition_kind(&self) -> Option<DefinitionKind> {
         match &self.kind {
             ScopeKind::Definition(binding) => Some(binding.signature.kind),
             ScopeKind::Query => None,
         }
+    }
+
+    /// The enclosing row definition, including when inside a SQL UDF it calls.
+    pub(super) fn row_definition(&self) -> Option<DefinitionKind> {
+        self.row_definition
     }
 }
 
 /// An aggregate in the body of a definition of `kind`, which is evaluated for
 /// each row where it is applied. An aggregating UDF called in the body is
 /// found where the call is bound, see `TypeChecker::resolve_udf_call`.
-pub(super) fn aggregate_in_definition(kind: &str) -> ErrorCode {
+pub(super) fn aggregate_in_definition(kind: DefinitionKind) -> ErrorCode {
     ErrorCode::SemanticError(format!(
         "aggregate functions are not supported in the body of a {kind}: it is evaluated for each row"
     ))
@@ -304,6 +508,120 @@ where A: TypeCheckAdapter
         )
     }
 
+    pub(super) fn argument_phase(&self) -> ArgumentPhase {
+        if self.in_aggregate_argument() {
+            ArgumentPhase::BeforeAggregate
+        } else {
+            ArgumentPhase::Current
+        }
+    }
+
+    /// The declared cast belongs to the definition, not the caller's grouping
+    /// expression. Prepare it once per form for all reads, including subqueries.
+    /// Keep errors on the form: only the selected phase needs to be valid.
+    pub(super) fn init_udf_parameter(
+        &self,
+        udf_name: &str,
+        name: &str,
+        target: Option<&DataType>,
+        current: PhasedArgument,
+        before: Option<PhasedArgument>,
+    ) -> DefinitionArgument {
+        let Some(target) = target else {
+            return DefinitionArgument::Phased { before, current };
+        };
+        let cast = |bound: Box<(ScalarExpr, DataType)>| {
+            if bound.1 == *target {
+                return Ok(bound);
+            }
+            let (scalar, source) = *bound;
+            let span = scalar.span();
+            if !can_auto_cast_to(&source, target, BUILTIN_FUNCTIONS.default_cast_rules(), &[]) {
+                return Err(ErrorCode::SemanticError(format!(
+                    "Cannot implicitly cast argument `{name}` of SQL UDF `{udf_name}` from {source} to {target}"
+                ))
+                .set_span(span));
+            }
+            if let ScalarExpr::ConstantExpr(c) | ScalarExpr::TypedConstantExpr(c, _) = &scalar
+                && let Some(value) = self.cast_constant(span, c.value.clone(), source, target)
+            {
+                return Ok(Self::folded_constant_of_type(span, value, target.clone()).into_pair());
+            }
+            let cast = CastExpr {
+                span,
+                is_try: false,
+                argument: Box::new(scalar),
+                target_type: Box::new(target.clone()),
+            };
+            Ok(Box::new((cast.into(), target.clone())))
+        };
+        let init = |mut arg: PhasedArgument| {
+            arg.value = arg.value.and_then(cast);
+            arg
+        };
+        DefinitionArgument::Phased {
+            before: before.map(init),
+            current: init(current),
+        }
+    }
+
+    /// Keep reads made by this form separate until the callee selects it.
+    pub(super) fn bind_argument_form(
+        &mut self,
+        bind: impl FnOnce(&mut Self) -> Result<Box<(ScalarExpr, DataType)>>,
+    ) -> PhasedArgument {
+        let ScopeKind::Definition(binding) = &mut self.scope.kind else {
+            let scope = self.bind_context.definition_scope.clone();
+            let Some(uses) = scope.udf_parameter_uses() else {
+                return PhasedArgument {
+                    value: bind(self),
+                    parameter_uses: Vec::new(),
+                };
+            };
+            let outer = std::mem::take(&mut *uses.lock());
+            let value = bind(self);
+            let selected = std::mem::replace(&mut *uses.lock(), outer);
+            return PhasedArgument {
+                value,
+                parameter_uses: selected
+                    .into_iter()
+                    .map(|position| ParameterUse {
+                        param: ParamId::new(position),
+                        phase: ArgumentPhase::Current,
+                    })
+                    .collect(),
+            };
+        };
+        let outer = std::mem::take(&mut binding.parameter_uses);
+        let value = bind(self);
+        let ScopeKind::Definition(binding) = &mut self.scope.kind else {
+            unreachable!("binding an argument restores its caller's scope")
+        };
+        let parameter_uses = std::mem::replace(&mut binding.parameter_uses, outer);
+        PhasedArgument {
+            value,
+            parameter_uses,
+        }
+    }
+
+    pub(super) fn record_query_parameter_uses(
+        &mut self,
+        query_scope: &DefinitionScope,
+        phase: ArgumentPhase,
+    ) {
+        if let ScopeKind::Definition(binding) = &mut self.scope.kind {
+            let uses = query_scope
+                .udf_parameter_uses()
+                .expect("SQL UDF subquery scope");
+            binding
+                .parameter_uses
+                .extend(uses.lock().iter().map(|&position| ParameterUse {
+                    param: ParamId::new(position),
+                    phase,
+                }));
+        }
+    }
+
     /// Bind `definition` with its parameters standing for `arguments`, by
     /// position.
     pub(super) fn apply_definition(
@@ -313,18 +631,36 @@ where A: TypeCheckAdapter
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         // The body, and the expressions built while binding it, are in the
         // definition, not where it is applied.
+        let kind = definition.signature.kind;
         let scope = BindingScope {
             kind: ScopeKind::Definition(DefinitionBinding {
                 signature: definition.signature.clone(),
                 implicit: definition.implicit.clone(),
                 arguments,
+                parameter_uses: Vec::new(),
             }),
+            row_definition: self.scope.row_definition.or(kind.is_row().then_some(kind)),
             written_at: None,
         };
         let outer = std::mem::replace(&mut self.scope, scope);
         let result = self.resolve_checked_core(&definition.arena, definition.root);
-        self.scope = outer;
-        result
+        let scope = std::mem::replace(&mut self.scope, outer);
+        let ScopeKind::Definition(binding) = scope.kind else {
+            unreachable!("applying a definition leaves its scope in place")
+        };
+        let uses = binding.selected_argument_uses()?;
+        let result = result?;
+        match &mut self.scope.kind {
+            ScopeKind::Definition(caller) => caller.parameter_uses.extend(uses),
+            ScopeKind::Query => {
+                if let Some(captures) = self.bind_context.definition_scope.udf_parameter_uses() {
+                    captures
+                        .lock()
+                        .extend(uses.into_iter().map(|usage| usage.param.position()));
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Bind `column_ref`, the parameter `param` of the definition being
@@ -335,13 +671,36 @@ where A: TypeCheckAdapter
         column_ref: &ColumnRef,
         param: ParamId,
     ) -> Result<(ScalarExpr, DataType)> {
-        let argument = match &self.scope.kind {
-            ScopeKind::Definition(binding) => binding.arguments.get(param.position()),
-            ScopeKind::Query => None,
+        let phase = self.argument_phase();
+        let (argument, parameter_uses) = match &mut self.scope.kind {
+            ScopeKind::Definition(binding) => (
+                binding.arguments.get(param.position()),
+                &mut binding.parameter_uses,
+            ),
+            ScopeKind::Query => {
+                let value = self
+                    .bind_context
+                    .definition_scope
+                    .udf_param_value(param.position())
+                    .ok_or_else(|| ErrorCode::Internal("SQL UDF subquery parameter is missing"))?
+                    .clone()
+                    .map_err(|err| err.set_span(span))?;
+                CapturedCalls(self.bind_context).visit(&value.0)?;
+                return Ok(value);
+            }
         };
         let column = match argument {
             Some(Ok(DefinitionArgument::Column(column))) => column.clone(),
             Some(Ok(DefinitionArgument::Expr(value))) => return Ok((**value).clone()),
+            Some(Ok(arg @ DefinitionArgument::Phased { .. })) => {
+                let arg = arg.phased_value(phase).unwrap();
+                parameter_uses.push(ParameterUse { param, phase });
+                return arg
+                    .value
+                    .clone()
+                    .map(|value| *value)
+                    .map_err(|err| err.set_span(span));
+            }
             Some(Err(err)) => return Err(err.clone().set_span(span)),
             None => {
                 return Err(ErrorCode::Internal(format!(

@@ -33,8 +33,6 @@ use databend_common_ast::ast::SelectTarget;
 use databend_common_base::runtime::block_on;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_meta_app::principal::UDFDefinition;
-use databend_common_meta_app::principal::UserDefinedFunction;
 use databend_common_users::UserApiProvider;
 
 use super::aggregate::GroupItem;
@@ -55,8 +53,6 @@ use crate::planner::semantic::CoreExprId;
 use crate::planner::semantic::FullTypeCheckAdapter;
 use crate::planner::semantic::UdafNames;
 use crate::planner::semantic::normalize_identifier;
-use crate::planner::semantic::sql_udf_aggregates;
-use crate::planner::semantic::sql_udf_body;
 use crate::plans::ScalarExpr;
 
 /// The clauses of a SELECT after FROM, lowered into one arena, with the
@@ -491,7 +487,7 @@ impl Binder {
             .flat_map(|root| arena.udf_call_names(root))
             .map(|name| normalize_identifier(name, &self.name_resolution_ctx).name)
             .collect();
-        let udaf_names = self.resolve_udaf_names(bind_context, function_names)?;
+        let udaf_names = self.resolve_udaf_names(bind_context, arena, function_names)?;
         let udafs = UdafNames {
             names: &udaf_names,
             name_resolution_ctx: &self.name_resolution_ctx,
@@ -539,18 +535,9 @@ impl Binder {
     /// The names in `udaf_names` of UDAF scripts, loaded into the UDF cache of
     /// `bind_context` by `analyze_select_aggregates`.
     fn udaf_scripts(bind_context: &BindContext, udaf_names: &HashSet<String>) -> HashSet<String> {
-        let cache = bind_context.udf_cache.read();
         udaf_names
             .iter()
-            .filter(|name| {
-                matches!(
-                    cache.get(*name),
-                    Some(Some(UserDefinedFunction {
-                        definition: UDFDefinition::UDAFScript(_),
-                        ..
-                    }))
-                )
-            })
+            .filter(|name| bind_context.udf_cache.is_udaf_script(name))
             .cloned()
             .collect()
     }
@@ -558,35 +545,20 @@ impl Binder {
     fn resolve_udaf_names(
         &self,
         bind_context: &BindContext,
+        arena: &CoreExprArena<'_>,
         function_names: BTreeSet<String>,
     ) -> Result<HashSet<String>> {
         let tenant = self.ctx.get_tenant();
         let provider = UserApiProvider::instance();
-        let mut load = |name: &str| -> Result<Option<UserDefinedFunction>> {
-            if let Some(udf) = bind_context.udf_cache.read().get(name).cloned() {
-                return Ok(udf);
-            }
-            let udf = block_on(provider.get_udf(&tenant, name))?;
-            bind_context
-                .udf_cache
-                .write()
-                .insert(name.to_string(), udf.clone());
-            Ok(udf)
-        };
+        let mut load =
+            |name: &str| block_on(provider.get_udf(&tenant, name)).map_err(ErrorCode::from);
 
         let mut udaf_names = HashSet::new();
         for name in function_names {
-            let Some(udf) = load(&name)? else {
-                continue;
-            };
-            let aggregates = if udf.definition.is_aggregate() {
-                true
-            } else if let Some(body) = sql_udf_body(&udf, self.dialect)? {
-                sql_udf_aggregates(&body, &self.name_resolution_ctx, self.dialect, &mut load, 0)?
-            } else {
-                false
-            };
-            if aggregates {
+            if bind_context
+                .udf_cache
+                .aggregates(&name, arena, None, self.dialect, &mut load)?
+            {
                 udaf_names.insert(name);
             }
         }

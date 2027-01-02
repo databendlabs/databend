@@ -101,7 +101,7 @@ async fn test_persisted_adapter_snapshot_and_cached_udf() -> Result<()> {
     assert!(adapter.default_nulls_first(true).is_err());
 
     let mut bind_context = BindContext::new();
-    bind_context.udf_cache.write().insert(
+    bind_context.udf_cache.insert(
         "cached_udf".into(),
         Some(UserDefinedFunction::create_lambda_udf(
             "cached_udf",

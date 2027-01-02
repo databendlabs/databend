@@ -35,20 +35,27 @@ message: Require 2 parameters, but got: 1
 
 === scalar_udf_resolves_definition_and_return_cast ===
 description: Scalar UDF should resolve its SQL definition and cast to declared return type.
-sql: scalar_to_string(number)
+sql: scalar_to_string(number::INT)
 status: ok
 scalar: scalar_to_string(CAST(CAST(number (#0) AS Int32 NULL) AS String))
 type: String
+
+=== scalar_udf_rejects_implicit_narrowing ===
+description: A declared INT parameter cannot implicitly narrow an Int64 column.
+sql: scalar_to_string(number)
+status: error
+code: 1065
+message: Cannot implicitly cast argument `x` of SQL UDF `scalar_to_string` from Int64 NULL to Int32 NULL
 
 === lambda_udf_definition_ignores_alias_scope ===
 description: Lambda UDF definition should resolve against its own parameters even when call-site aliases use the same names.
 sql: scope_probe(delta, [number])
 status: ok
-scalar: scope_probe(array_transform(delta (#3), array(number (#0)), ["y"] -> x (#0) + y))
+scalar: scope_probe(array_transform(delta (#3), array(number (#0)), ["y"] -> delta (#3) + y))
 type: Array(Int64 NULL)
 
-=== lambda_udf_definition_registers_parameter_metadata ===
-description: Lambda UDF parameters should be present in the isolated metadata used while resolving the definition.
+=== lambda_udf_definition_casts_tuple_argument ===
+description: A Lambda UDF parameter stands for its argument as bound where the UDF is called, here a tuple cast to Variant.
 sql: variant_probe((number, delta))
 status: ok
 scalar: variant_probe(CAST(tuple(number (#0), delta (#3)) AS Variant))

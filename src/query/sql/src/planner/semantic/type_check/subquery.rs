@@ -388,17 +388,34 @@ where A: super::TypeCheckAdapter
                 self.metadata.clone(),
                 subquery,
             )?,
-            // A definition with a subquery does not lower, see
-            // `CoreDefinition::lower`.
-            ScopeKind::Definition(_) => {
-                return Err(ErrorCode::Internal(
-                    "a subquery is bound in the body of a definition",
-                ));
+            ScopeKind::Definition(binding) => {
+                if let Some(kind) = self.scope.row_definition() {
+                    return Err(ErrorCode::SemanticError(format!(
+                        "subqueries are not supported in the body of a {kind}"
+                    ))
+                    .set_span(span));
+                }
+                let mut parent = BindContext::new();
+                parent.binding_depth = self.bind_context.depth();
+                parent.udf_cache = self.bind_context.udf_cache.clone();
+                let phase = self.argument_phase();
+                parent.definition_scope = binding.query_scope(phase, self.sql_udf_depth)?;
+                let result = self.adapter.bind_subquery(
+                    ast_pool,
+                    &parent,
+                    self.column_names(),
+                    self.metadata.clone(),
+                    subquery,
+                );
+                self.record_query_parameter_uses(&parent.definition_scope, phase);
+                result?
             }
         };
-        self.bind_context
-            .cte_context
-            .set_cte_context_and_name(output_context.cte_context);
+        if matches!(self.scope.kind, ScopeKind::Query) {
+            self.bind_context
+                .cte_context
+                .set_cte_context_and_name(output_context.cte_context);
+        }
 
         // IN and = ANY compare row values positionally; other subquery
         // comparisons retain their existing single-column requirement.

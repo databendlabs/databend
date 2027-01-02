@@ -28,6 +28,7 @@ use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
 use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_expression::types::DataType;
+#[cfg(test)]
 use databend_common_functions::aggregates::AGGR_REGISTRY;
 use smallvec::smallvec;
 
@@ -71,6 +72,7 @@ pub(super) fn is_script_var_ref(expr: &Expr) -> bool {
 }
 
 impl<'a> CoreExprArena<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         ast_pool: &'a AstPool,
         week_start: u64,
@@ -116,7 +118,6 @@ impl<'a> CoreExprArena<'a> {
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
             script_var_ref_calls: Vec::new(),
-            script_var_values: HashMap::new(),
         }
     }
 
@@ -809,12 +810,9 @@ where A: TypeCheckAdapter
                 span,
                 name,
                 args,
-                ast_args,
                 has_window,
                 filter,
-            } => self.with_name_env(arena.name_env(id), |checker| {
-                checker.resolve_udf_call(arena, *span, name, args, ast_args, *has_window, *filter)
-            }),
+            } => self.resolve_udf_call(arena, *span, name, args, *has_window, *filter),
             CoreExpr::LambdaFunction {
                 span,
                 func_name,

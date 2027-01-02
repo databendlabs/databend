@@ -1,0 +1,329 @@
+# Matrix `parameter_phase`: where the definition reads its parameters.
+# Each case is labeled `# parameter_phase: <use>, <path>`.
+# - split: two parameters receive the same argument, one per phase.
+# - mixed: one parameter is read both before and after aggregation.
+# Paths: direct, nested SQL call, lambda body, or scalar subquery (subquery).
+# A lambda or subquery in these examples reads the post-aggregate value.
+# Other sections check grouping, window syntax, unused arguments and ROLLUP.
+
+statement ok
+CREATE OR REPLACE DATABASE sql_udf_phases
+
+statement ok
+USE sql_udf_phases
+
+statement ok
+CREATE TABLE t(a INT NOT NULL)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE ab(a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO ab VALUES (1, 3), (1, 4), (2, 5)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_phase_sum AS (x) -> sum(x)
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_phase_sum_plus AS (x, y) -> sum(x) + y
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_phase_sum_typed (x INT) RETURNS BIGINT AS $$ sum(x) $$
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_phase_sum_nested AS (x) -> udf_phase_sum(x) + 1
+
+statement ok
+CREATE OR REPLACE FUNCTION udf_phase_sum_lambda AS (x) -> sum(x) + array_transform([1], x -> x + 1)[1]
+
+## Which calls make the SELECT grouped?
+
+# A SQL UDF whose body aggregates, also through another UDF, makes the
+# calling SELECT grouped. Names in the UDF body bind in its own scope.
+query IIII
+SELECT udf_phase_sum(a), udf_phase_sum_typed(a), udf_phase_sum_nested(a), udf_phase_sum_lambda(a) FROM ab
+----
+4 4 5 6
+
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT b, udf_phase_sum(a) FROM ab
+
+# A window in the definition preserves input rows. A grouped sum under
+# the window, on the other hand, produces one row per group.
+statement ok
+CREATE FUNCTION udf_phase_window AS (x) -> sum(x) OVER ()
+
+statement ok
+CREATE FUNCTION udf_phase_window_sum AS (x) -> sum(sum(x)) OVER ()
+
+query II rowsort
+SELECT b, udf_phase_window(a) FROM ab
+----
+3 4
+4 4
+5 4
+
+query II rowsort
+SELECT a, udf_phase_window_sum(b) FROM ab GROUP BY a
+----
+1 12
+2 12
+
+statement ok
+DROP FUNCTION udf_phase_window_sum
+
+statement ok
+DROP FUNCTION udf_phase_window
+
+# OVER cannot be attached to a SQL UDF call itself.
+statement error (?s)1065.*window syntax is not supported for user-defined functions
+SELECT udf_phase_sum(a) OVER () FROM ab
+
+# Also where an aggregate argument refers to the call by alias.
+statement error (?s)1065.*window syntax is not supported for user-defined functions
+SELECT udf_phase_sum(a) OVER () AS w, sum(w) FROM ab
+
+# An aggregating SQL UDF in HAVING or ORDER BY makes the SELECT aggregate
+# too.
+query I
+SELECT 1 FROM ab HAVING udf_phase_sum(a) = 4
+----
+1
+
+query I
+SELECT count(*) FROM ab ORDER BY udf_phase_sum(a)
+----
+3
+
+## Which inputs must be grouped?
+
+# GROUP BY ALL groups by the projected column, not the input to sum.
+query II rowsort
+SELECT a, udf_phase_sum(b) FROM ab GROUP BY ALL
+----
+1 7
+2 5
+
+query I rowsort
+SELECT udf_phase_sum_plus(a, b) FROM ab GROUP BY b
+----
+4
+5
+7
+
+# The argument outside the aggregate in the body must be a key.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT udf_phase_sum_plus(a, a) FROM ab GROUP BY b
+
+# The same in HAVING and ORDER BY.
+query I
+SELECT b FROM ab GROUP BY b HAVING udf_phase_sum(a) > 1
+----
+5
+
+query II
+SELECT a, count(*) FROM ab GROUP BY a ORDER BY udf_phase_sum(b) DESC
+----
+1 2
+2 1
+
+query I
+SELECT b FROM ab GROUP BY b HAVING udf_phase_sum_plus(a, b) > 6
+----
+5
+
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT b FROM ab GROUP BY b HAVING udf_phase_sum_plus(a, a) > 6
+
+query I
+SELECT a FROM t GROUP BY ROLLUP(a) HAVING udf_phase_sum(a) > 2
+----
+NULL
+
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT udf_phase_sum_plus(a, b) FROM ab GROUP BY a
+
+## Declared arguments are cast before the sum
+
+# Narrowing to INT requires an explicit cast, even when every value fits.
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `udf_phase_sum_typed`
+SELECT udf_phase_sum_typed(b::BIGINT) FROM ab
+
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `udf_phase_sum_typed`
+SELECT udf_phase_sum_typed(b::DECIMAL(8, 2)) FROM ab
+
+statement error (?s)1065.*Cannot implicitly cast argument `x` of SQL UDF `udf_phase_sum_typed`
+SELECT udf_phase_sum_typed(b::STRING) FROM ab
+
+query III
+SELECT udf_phase_sum_typed(b::SMALLINT), udf_phase_sum_typed(b::BIGINT::INT), udf_phase_sum_typed(NULL) FROM ab
+----
+12 12 NULL
+
+query II rowsort
+SELECT a, udf_phase_sum_typed(a) FROM ab GROUP BY ROLLUP(a)
+----
+1 2
+2 2
+NULL 4
+
+# NTILE requires a constant at bind time. Both reads see the widened BIGINT.
+statement ok
+CREATE FUNCTION udf_phase_buckets(n BIGINT NOT NULL) RETURNS BIGINT AS $$ ntile(n) OVER (ORDER BY n) + n $$
+
+query I rowsort
+SELECT udf_phase_buckets(2) FROM ab
+----
+3
+3
+4
+
+statement ok
+DROP FUNCTION udf_phase_buckets
+
+## Unused parameters
+
+# The aggregate reads x before grouping. Unused y must still bind at the call site.
+statement ok
+CREATE FUNCTION grouping_sum_first(x INT, y INT) RETURNS BIGINT AS $$ sum(x) $$
+
+query I rowsort
+SELECT grouping_sum_first(b, a) FROM ab GROUP BY a
+----
+5
+7
+
+statement error (?s)1065.*column missing_arg doesn't exist
+SELECT grouping_sum_first(b, missing_arg) FROM ab GROUP BY a
+
+statement error (?s)1065.*Cannot implicitly cast argument `y` of SQL UDF `grouping_sum_first`
+SELECT grouping_sum_first(b, a::BIGINT) FROM ab GROUP BY a
+
+statement ok
+DROP FUNCTION grouping_sum_first
+
+## One phase per parameter
+
+# Parameters can select different phases, but each parameter uses only one.
+statement ok
+CREATE FUNCTION udf_phase_mix AS (x) -> sum(x) + x
+
+statement ok
+CREATE FUNCTION udf_phase_mix_nested AS (x, y) -> udf_phase_sum_plus(x, y) * 2
+
+statement ok
+CREATE FUNCTION udf_phase_capture AS (x, y) -> sum(x) + array_transform([0], a -> y)[1]
+
+statement ok
+CREATE FUNCTION udf_phase_sub AS (x, y) -> sum(x) + (SELECT y FROM (SELECT 1 AS z))
+
+statement ok
+CREATE FUNCTION udf_phase_pass_twice AS (z) -> udf_phase_sum_plus(z, z)
+
+statement ok
+CREATE FUNCTION udf_phase_lambda_mix AS (x) -> sum(x) + array_transform([0], a -> x)[1]
+
+statement ok
+CREATE FUNCTION udf_phase_sub_mix AS (x) -> sum(x) + (SELECT x FROM (SELECT 1 AS z))
+
+# parameter_phase: mixed, direct
+statement error (?s)1065.*cannot be used both before and after aggregation
+SELECT udf_phase_mix(a) FROM ab GROUP BY a
+
+# parameter_phase: mixed, nested
+statement error (?s)1065.*cannot be used both before and after aggregation
+SELECT udf_phase_pass_twice(a) FROM ab GROUP BY a
+
+# parameter_phase: mixed, lambda
+statement error (?s)1065.*cannot be used both before and after aggregation
+SELECT udf_phase_lambda_mix(a) FROM ab GROUP BY a
+
+# parameter_phase: mixed, subquery
+statement error (?s)1065.*cannot be used both before and after aggregation
+SELECT udf_phase_sub_mix(a) FROM ab GROUP BY a
+
+# parameter_phase: split, direct
+# parameter_phase: split, nested
+# parameter_phase: split, lambda
+query IIII rowsort
+SELECT a, udf_phase_sum_plus(a, a), udf_phase_mix_nested(a, a), udf_phase_capture(a, a) FROM ab GROUP BY ROLLUP(a)
+----
+1 3 6 3
+2 4 8 4
+NULL NULL NULL NULL
+
+# body_source: parameter, aggregate
+# parameter_phase: split, subquery
+query II rowsort
+SELECT a, udf_phase_sub(a, a) FROM ab GROUP BY a
+----
+1 3
+2 4
+
+## Each call binds its own input
+
+query II
+SELECT udf_phase_sum(a), udf_phase_sum(b) FROM ab
+----
+4 12
+
+# A nested scalar UDF already inside an aggregate reads the raw input.
+statement ok
+CREATE FUNCTION udf_phase_inc AS (x) -> x + 1
+
+query II rowsort
+SELECT a, udf_phase_sum(udf_phase_inc(a)) FROM ab GROUP BY ROLLUP(a)
+----
+1 4
+2 3
+NULL 7
+
+statement ok
+DROP FUNCTION udf_phase_inc
+
+## Cleanup
+
+statement ok
+DROP FUNCTION udf_phase_sub_mix
+
+statement ok
+DROP FUNCTION udf_phase_lambda_mix
+
+statement ok
+DROP FUNCTION udf_phase_pass_twice
+
+statement ok
+DROP FUNCTION udf_phase_sub
+
+statement ok
+DROP FUNCTION udf_phase_capture
+
+statement ok
+DROP FUNCTION udf_phase_mix_nested
+
+statement ok
+DROP FUNCTION udf_phase_mix
+
+statement ok
+DROP FUNCTION udf_phase_sum_lambda
+
+statement ok
+DROP FUNCTION udf_phase_sum_nested
+
+statement ok
+DROP FUNCTION udf_phase_sum_typed
+
+statement ok
+DROP FUNCTION udf_phase_sum_plus
+
+statement ok
+DROP FUNCTION udf_phase_sum
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE sql_udf_phases
