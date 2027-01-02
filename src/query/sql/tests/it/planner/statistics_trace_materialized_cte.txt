@@ -27,6 +27,7 @@ Sequence
                 ├── MaterializedCTERef: __materialized_cte_0_high_value output_columns=2
                 └── Join: INNER
                     ├── MaterializedCTERef: __materialized_cte_0_high_value output_columns=2
-                    └── Scan: default.statistics_trace_customers (#2) rows=3 row_access_policy=true
+                    └── Filter
+                        └── Scan: default.statistics_trace_customers (#2) rows=3 row_access_policy=true
 
 

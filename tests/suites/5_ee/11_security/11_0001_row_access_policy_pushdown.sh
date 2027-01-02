@@ -20,8 +20,8 @@ stmt "ALTER TABLE rap_pushdown_test ADD ROW ACCESS POLICY rap_pushdown_policy ON
 comment "test 1: filter pushdown with RAP - user predicate is displayed, secure predicate is hidden"
 echo "EXPLAIN SELECT * FROM rap_pushdown_test WHERE id > 0;" | bendsql_connect_root | grep "push downs:" | grep -v "filters: \[\]" | sed 's/^[[:space:]]*//g'
 
-comment "test 2: limit pushdown with RAP and user WHERE after RAP enters prewhere"
-echo "EXPLAIN SELECT * FROM rap_pushdown_test WHERE id > 0 LIMIT 1;" | bendsql_connect_root | grep "push downs:" | grep -v "limit: NONE" | sed 's/^[[:space:]]*//g'
+comment "test 2: user WHERE stays above the scan with RAP, so limit is not pushed below it"
+echo "EXPLAIN SELECT * FROM rap_pushdown_test WHERE id > 0 LIMIT 1;" | bendsql_connect_root | grep "push downs:" | sed 's/^[[:space:]]*//g'
 
 comment "test 3: verify Filter [SECURE] is skipped when prewhere covers all secure predicates"
 comment "Filter [SECURE] should NOT appear because secure predicates are fully applied by prewhere"
@@ -33,8 +33,8 @@ echo "EXPLAIN SELECT * FROM rap_pushdown_test LIMIT 1;" | bendsql_connect_root |
 comment "test 5: sort (ORDER BY + LIMIT) pushdown with RAP after RAP enters prewhere"
 echo "EXPLAIN SELECT * FROM rap_pushdown_test ORDER BY id LIMIT 1;" | bendsql_connect_root | grep "push downs:" | grep -v "limit: NONE" | sed 's/^[[:space:]]*//g'
 
-comment "test 6: sort + filter pushdown with RAP"
-echo "EXPLAIN SELECT * FROM rap_pushdown_test WHERE id > 0 ORDER BY id LIMIT 1;" | bendsql_connect_root | grep "push downs:" | grep -v "filters: \\[\\]" | grep -v "limit: NONE" | sed 's/^[[:space:]]*//g'
+comment "test 6: sort + filter with RAP - user WHERE stays above the scan, so TopK is not pushed below it"
+echo "EXPLAIN SELECT * FROM rap_pushdown_test WHERE id > 0 ORDER BY id LIMIT 1;" | bendsql_connect_root | grep "push downs:" | grep -v "filters: \\[\\]" | sed 's/^[[:space:]]*//g'
 
 comment "test 7: ORDER BY + LIMIT semantics should apply RAP before TopK result selection"
 query "SELECT id, region FROM rap_pushdown_test ORDER BY id LIMIT 1"
