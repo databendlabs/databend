@@ -1,8 +1,8 @@
-# The restored upgrade switches use their legacy defaults and are global-only.
+# Stage/UDF and Connection checks default to enabled. All switches are global-only.
 query TT
 SELECT name, value FROM system.settings WHERE name IN ('enable_experimental_rbac_check', 'enable_experimental_connection_privilege_check', 'enable_experimental_sequence_privilege_check') ORDER BY name
 ----
-enable_experimental_connection_privilege_check 0
+enable_experimental_connection_privilege_check 1
 enable_experimental_rbac_check 1
 enable_experimental_sequence_privilege_check 0
 
