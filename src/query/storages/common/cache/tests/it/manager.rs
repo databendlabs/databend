@@ -570,9 +570,59 @@ fn test_legacy_capacity_by_name() -> Result<()> {
     for unknown in ["no_such_cache", "memory_cache_block_meta", "table_snapshot"] {
         assert!(manager.set_cache_capacity(unknown, 1).is_err(), "{unknown}");
     }
-    // Pools exist only in the shared backend.
+    // Pools exist only in the shared backend, and failed pool/all adjustments on the legacy
+    // backend must leave `chunk_cache` capacity and resident entries untouched.
+    let dir = tempfile::TempDir::new().unwrap();
+    let op =
+        opendal::Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap()
+            .finish();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        op.write("legacy_keep.bin", vec![9_u8; 2048]).await.unwrap();
+        let bytes = manager
+            .chunk_cache()
+            .read_small_file(
+                &op,
+                "legacy_keep.bin",
+                2048,
+                databend_storages_common_cache::CacheFill::ReadWrite,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 2048);
+        op.delete("legacy_keep.bin").await.unwrap();
+    });
+    let cap_before = manager.chunk_cache().capacity_bytes();
+    let resident_before = manager.chunk_cache().resident_bytes();
+    assert!(cap_before > 0);
+    assert_eq!(resident_before, 2048);
+
     assert!(manager.set_cache_capacity("pool:meta", 1).is_err());
+    assert!(manager.set_cache_capacity("pool:data", 0).is_err());
+    assert!(manager.set_cache_capacity("pool:data", 4096).is_err());
     assert!(manager.set_cache_capacity("all", 0).is_err());
+    assert!(
+        manager
+            .set_cache_capacity_default("memory_cache_column_data")
+            .is_err()
+    );
+
+    assert!(manager.chunk_cache().is_enabled());
+    assert_eq!(manager.chunk_cache().capacity_bytes(), cap_before);
+    assert_eq!(manager.chunk_cache().resident_bytes(), resident_before);
+    let hit = rt
+        .block_on(manager.chunk_cache().read_small_file(
+            &op,
+            "legacy_keep.bin",
+            2048,
+            databend_storages_common_cache::CacheFill::ReadOnly,
+        ))
+        .unwrap();
+    assert_eq!(hit.as_ref(), &[9_u8; 2048]);
     Ok(())
 }
 

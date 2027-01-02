@@ -376,18 +376,20 @@ impl CacheManager {
                     "capacity of 'all' can only be set to 0",
                 ));
             }
-            self.chunk_cache.set_capacity(0);
-            return Pool::ALL
+            Pool::ALL
                 .iter()
-                .try_for_each(|pool| self.store.set_pool_cap(*pool, 0));
+                .try_for_each(|pool| self.store.set_pool_cap(*pool, 0))?;
+            self.chunk_cache.set_capacity(0);
+            return Ok(());
         }
         if let Some(pool) = name.strip_prefix(POOL_PREFIX) {
             let pool = Pool::from_name(pool)
                 .ok_or_else(|| ErrorCode::BadArguments(format!("unknown cache pool '{pool}'")))?;
+            self.store.set_pool_cap(pool, capacity)?;
             if pool == Pool::Data {
                 self.chunk_cache.set_capacity(capacity);
             }
-            return self.store.set_pool_cap(pool, capacity);
+            return Ok(());
         }
         let kind = adjustable_kind(name)?;
         self.store.set_kind_limit(kind, KindLimit::bytes(capacity));

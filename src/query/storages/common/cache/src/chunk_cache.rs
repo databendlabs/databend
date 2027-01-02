@@ -39,7 +39,10 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
+use databend_common_base::runtime::GlobalStatBuffer;
 use databend_common_base::runtime::LimitMemGuard;
+use databend_common_base::runtime::MemStatBuffer;
+use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::ErrorCode;
@@ -101,6 +104,36 @@ fn default_capacity_bytes() -> usize {
     match total_mem {
         Some(mem) => ((mem / 12) as usize).clamp(MIN_CACHE_CAP_BYTES, MAX_CACHE_CAP_BYTES),
         None => FALLBACK_CACHE_CAP_BYTES,
+    }
+}
+
+/// Runs `f` detached from any active per-query `MemStat` so buffers and LRU structures retained
+/// by the cross-query chunk cache are charged only to `GLOBAL_MEM_STAT` (reclaimed under server
+/// memory pressure by [`StorageChunkCache::shrink_for_pressure`]) and never pin or accumulate
+/// against the loading query's `max_memory_usage`.
+///
+/// Flushes any pending positive allocations of the calling query first (when not under
+/// [`LimitMemGuard::enter_unlimited`]) so hard per-query limit violations from prior query
+/// allocations or transient I/O buffers are enforced before switching tracking context.
+fn with_global_cache_mem_stat<R>(f: impl FnOnce() -> R) -> Result<R> {
+    if ThreadTracker::mem_stat().is_none() {
+        return Ok(f());
+    }
+    if !LimitMemGuard::is_unlimited()
+        && let Err(oom) = MemStatBuffer::flush_current::<false>(0)
+    {
+        let _ = GlobalStatBuffer::current().flush::<false>(0);
+        return Err(ErrorCode::MemoryExceedsLimit(format!("{oom:?}")));
+    }
+    let mut payload = ThreadTracker::new_tracking_payload();
+    payload.mem_stat = None;
+    let _tracking = ThreadTracker::tracking(payload);
+    Ok(f())
+}
+
+fn flush_query_deallocations() {
+    if ThreadTracker::mem_stat().is_some() && !LimitMemGuard::is_unlimited() {
+        let _ = MemStatBuffer::flush_current::<false>(0);
     }
 }
 
@@ -393,6 +426,15 @@ impl StorageChunkCache {
         limit_u64.saturating_sub(used) >= required_headroom
     }
 
+    fn can_admit_len(&self, len: usize) -> bool {
+        let total_cap = self.capacity_bytes();
+        total_cap > 0
+            && len > 0
+            && len <= MAX_SINGLE_ENTRY_BYTES
+            && len <= Self::per_shard_cap(total_cap)
+            && Self::has_memory_headroom()
+    }
+
     fn backend_identity(op: &Operator) -> (Arc<AccessorInfo>, Arc<str>) {
         // `AccessDyn::info()` delegates through every `LayeredAccess` (such as per-query
         // `StorageMetricsLayer`) directly to the leaf storage backend's `Arc<AccessorInfo>`.
@@ -495,9 +537,21 @@ impl StorageChunkCache {
         if !self.is_enabled() {
             return;
         }
+        // Long key strings (>= 512-byte allocator threshold) are re-allocated under the global
+        // cache tracking scope so cached keys never retain a finished query's `MemStat`.
+        let key_storage_id = if storage_id.len() >= 256 {
+            Arc::from(storage_id.as_ref())
+        } else {
+            storage_id.clone()
+        };
+        let key_path = if path.len() >= 256 {
+            Arc::from(path.as_ref())
+        } else {
+            path.clone()
+        };
         let key = RangeCacheKey {
-            storage_id: storage_id.clone(),
-            path: path.clone(),
+            storage_id: key_storage_id,
+            path: key_path,
             start,
             end,
         };
@@ -584,18 +638,25 @@ impl StorageChunkCache {
                     return Ok(hit);
                 }
                 let buf = op.read_with(normalized).range(0..file_size).await?;
-                let bytes = buf.to_bytes();
-                if fill.writes() {
-                    self.put_exact_key(
-                        &backend_info,
-                        &storage_id,
-                        &path_arc,
-                        0,
-                        WHOLE_OBJECT_END_SENTINEL,
-                        bytes.clone(),
-                    );
+                let raw = buf.to_bytes();
+                if fill.writes() && self.can_admit_len(raw.len()) {
+                    let cached = with_global_cache_mem_stat(|| {
+                        let copy = Bytes::copy_from_slice(&raw);
+                        self.put_exact_key(
+                            &backend_info,
+                            &storage_id,
+                            &path_arc,
+                            0,
+                            WHOLE_OBJECT_END_SENTINEL,
+                            copy.clone(),
+                        );
+                        copy
+                    })?;
+                    drop(raw);
+                    flush_query_deallocations();
+                    return Ok(cached);
                 }
-                Ok(bytes)
+                Ok(raw)
             })
             .await
     }
@@ -692,11 +753,10 @@ impl StorageChunkCache {
                     &misses,
                 )
                 .await?;
-                if !fill.writes() || !self.is_enabled() {
-                    return Ok(raw_fetched);
-                }
-                if raw_fetched.owner_memory.chunks.len() == 1 && misses.len() == 1 {
-                    let (id, range) = &misses[0];
+                let write_cache = fill.writes() && self.is_enabled();
+                let mut any_admitted = false;
+                let mut all_whole_chunks = true;
+                for (id, _) in &misses {
                     let (chunk_idx, chunk_range) =
                         raw_fetched.columns_chunk_offsets.get(id).ok_or_else(|| {
                             ErrorCode::Internal(format!(
@@ -704,22 +764,17 @@ impl StorageChunkCache {
                             ))
                         })?;
                     let chunk = raw_fetched.owner_memory.get_chunk(*chunk_idx, normalized)?;
-                    let slice = chunk.slice(chunk_range.clone());
-                    // Exact single-unit read has no intervening gap bytes: keep `raw_fetched`
-                    // zero-copy regardless of size, and only admit to RAM when within the single
-                    // entry cap so >64 MiB columns never allocate a second full buffer.
-                    if slice.len() <= MAX_SINGLE_ENTRY_BYTES {
-                        self.put_exact_key(
-                            &backend_info,
-                            &storage_id,
-                            &path_arc,
-                            range.start,
-                            range.end,
-                            slice.to_bytes(),
-                        );
+                    if chunk_range.start != 0 || chunk_range.end != chunk.len() {
+                        all_whole_chunks = false;
                     }
+                    if write_cache && self.can_admit_len(chunk_range.len()) {
+                        any_admitted = true;
+                    }
+                }
+                if !any_admitted && all_whole_chunks {
                     return Ok(raw_fetched);
                 }
+
                 let mut detached_chunks = Vec::with_capacity(misses.len());
                 let mut detached_offsets = HashMap::with_capacity(misses.len());
                 for (unit_idx, (id, range)) in misses.iter().enumerate() {
@@ -730,26 +785,35 @@ impl StorageChunkCache {
                             ))
                         })?;
                     let chunk = raw_fetched.owner_memory.get_chunk(*chunk_idx, normalized)?;
-                    let slice = chunk.slice(chunk_range.clone());
-                    // Copy individual column chunks out of merged multi-chunk buffers once and
-                    // reuse the detached `Bytes` in both the RAM cache and `MergeIOReadResult`
-                    // so skipped gap bytes in `raw_fetched` are dropped immediately after I/O.
-                    let owned = Bytes::from(slice.to_vec());
-                    let unit_len = owned.len();
-                    if unit_len <= MAX_SINGLE_ENTRY_BYTES {
-                        self.put_exact_key(
-                            &backend_info,
-                            &storage_id,
-                            &path_arc,
-                            range.start,
-                            range.end,
-                            owned.clone(),
-                        );
-                    }
-                    detached_chunks.push((unit_idx, Buffer::from(owned)));
+                    let unit_len = chunk_range.len();
+                    let buf = if write_cache && self.can_admit_len(unit_len) {
+                        let slice_bytes = chunk.slice(chunk_range.clone()).to_bytes();
+                        let owned = with_global_cache_mem_stat(|| {
+                            let copy = Bytes::copy_from_slice(&slice_bytes);
+                            self.put_exact_key(
+                                &backend_info,
+                                &storage_id,
+                                &path_arc,
+                                range.start,
+                                range.end,
+                                copy.clone(),
+                            );
+                            copy
+                        })?;
+                        Buffer::from(owned)
+                    } else if chunk_range.start == 0 && chunk_range.end == chunk.len() {
+                        chunk.clone()
+                    } else {
+                        let slice_bytes = chunk.slice(chunk_range.clone()).to_bytes();
+                        Buffer::from(Bytes::copy_from_slice(&slice_bytes))
+                    };
+                    detached_chunks.push((unit_idx, buf));
                     detached_offsets.insert(*id, (unit_idx, 0..unit_len));
                 }
                 drop(raw_fetched);
+                if any_admitted {
+                    flush_query_deallocations();
+                }
                 Ok(MergeIOReadResult::create(
                     OwnerMemory::create(detached_chunks),
                     detached_offsets,
