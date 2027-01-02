@@ -14,6 +14,7 @@
 
 mod analyze;
 mod append;
+mod auto_vacuum;
 mod backoff;
 mod changes;
 mod clone;

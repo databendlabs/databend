@@ -162,9 +162,7 @@ tokio-util = { workspace = true }
 tonic = { workspace = true }
 twox-hash = { workspace = true }
 typetag = { workspace = true }
-url = { workspace = true }
 uuid = { workspace = true }
-walkdir = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]

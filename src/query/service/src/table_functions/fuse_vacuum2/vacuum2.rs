@@ -20,6 +20,7 @@ use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_fuse::FuseTable;
+use databend_enterprise_features::vacuum::VacuumMode;
 use databend_enterprise_features::vacuum::get_vacuum_handler;
 use log::info;
 use log::warn;
@@ -42,7 +43,9 @@ pub(crate) async fn vacuum_table(
 
     table.check_mutable_for_maintenance()?;
     get_vacuum_handler()
-        .do_vacuum2(table, ctx.clone(), respect_flash_back)
+        .do_vacuum2(table, ctx.clone(), VacuumMode::Explicit {
+            respect_flash_back,
+        })
         .await
 }
 
@@ -113,7 +116,11 @@ async fn vacuum_database(
             // Earlier tables may take days to vacuum. Refresh by ID so the
             // snapshot captured by list_tables does not hold back LVT and GC.
             let table = table.refresh(ctx.as_ref()).await?;
-            handler.do_vacuum2(table.as_ref(), ctx.clone(), false).await
+            handler
+                .do_vacuum2(table.as_ref(), ctx.clone(), VacuumMode::Explicit {
+                    respect_flash_back: false,
+                })
+                .await
         }
         .await;
         if let Err(error) = result {
@@ -160,9 +167,11 @@ mod tests {
             &self,
             table: &dyn Table,
             _ctx: Arc<dyn TableContext>,
-            respect_flash_back: bool,
+            mode: VacuumMode,
         ) -> Result<()> {
-            assert!(!respect_flash_back);
+            assert_eq!(mode, VacuumMode::Explicit {
+                respect_flash_back: false
+            });
             let snapshot = FuseTable::try_from_table(table)?.snapshot_loc().unwrap();
             let is_first = {
                 let mut snapshots = self.snapshots.lock().unwrap();

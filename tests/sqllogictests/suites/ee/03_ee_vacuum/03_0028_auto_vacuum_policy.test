@@ -1,0 +1,67 @@
+statement ok
+CREATE OR REPLACE DATABASE auto_vacuum_policy
+
+statement ok
+USE auto_vacuum_policy
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE t (i INT)
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+SET enable_auto_vacuum = 1
+
+statement ok
+SET data_retention_num_snapshots_to_keep = 1
+
+# An authorized session's policy also applies to deferred cleanup.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (2)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM fuse_snapshot('auto_vacuum_policy', 't')
+----
+1
+
+# Table options still win over the authorized session.
+statement ok
+ALTER TABLE t SET OPTIONS (enable_auto_vacuum = 0)
+
+statement ok
+INSERT INTO t VALUES (3)
+
+query I
+SELECT count(*) FROM fuse_snapshot('auto_vacuum_policy', 't')
+----
+2
+
+# The automatic trigger does not control an explicit VACUUM.
+statement ok
+VACUUM TABLE t
+
+query I
+SELECT count(*) FROM fuse_snapshot('auto_vacuum_policy', 't')
+----
+1
+
+query I
+SELECT sum(i) FROM t
+----
+6
+
+statement ok
+UNSET (enable_auto_vacuum, data_retention_num_snapshots_to_keep, enable_compact_after_write)
+
+statement ok
+DROP DATABASE auto_vacuum_policy

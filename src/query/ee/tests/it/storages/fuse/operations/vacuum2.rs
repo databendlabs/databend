@@ -46,6 +46,7 @@ use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::io::snapshot_history;
+use databend_enterprise_features::vacuum::VacuumMode;
 use databend_enterprise_query::storages::fuse::operations::vacuum_table_v2::do_vacuum2;
 use databend_enterprise_query::table_ref::RealTableRefHandler;
 use databend_enterprise_query::test_kits::context::EESetup;
@@ -203,7 +204,10 @@ async fn test_vacuum2_protects_dictionaries_from_refreshed_owner() -> anyhow::Re
                 > try_extract_uuid_v7_timestamp_from_path(&location)?.unwrap()
         );
 
-        do_vacuum2(stale.as_ref(), ctx.clone(), true).await?;
+        do_vacuum2(stale.as_ref(), ctx.clone(), VacuumMode::Explicit {
+            respect_flash_back: true,
+        })
+        .await?;
         let latest = catalog.get_table(&ctx.get_tenant(), &db, name).await?;
         assert_eq!(
             latest.get_table_info().meta.indexes["japanese_idx"].options
@@ -702,7 +706,9 @@ async fn test_vacuum2_respect_flash_back_selects_lvt_snapshot() -> anyhow::Resul
     let selection = fuse_table
         .prepare_snapshot_gc_selection(
             &table_ctx,
-            false,
+            VacuumMode::Explicit {
+                respect_flash_back: false,
+            },
             &LeastVisibleTime::new(lvt_snapshot.timestamp.unwrap()),
         )
         .await?
@@ -714,7 +720,9 @@ async fn test_vacuum2_respect_flash_back_selects_lvt_snapshot() -> anyhow::Resul
     let selection = fuse_table
         .prepare_snapshot_gc_selection(
             &table_ctx,
-            true,
+            VacuumMode::Explicit {
+                respect_flash_back: true,
+            },
             &LeastVisibleTime::new(lvt_snapshot.timestamp.unwrap()),
         )
         .await?
@@ -890,7 +898,9 @@ async fn test_first_clone_invalidates_pre_group_vacuum_after_flashback() -> anyh
     let selection = source
         .prepare_snapshot_gc_selection(
             &(ctx.clone() as Arc<dyn TableContext>),
-            true,
+            VacuumMode::Explicit {
+                respect_flash_back: true,
+            },
             &LeastVisibleTime::unbounded(),
         )
         .await?
@@ -1060,7 +1070,10 @@ async fn test_staged_clone_pins_only_selected_root_during_vacuum() -> anyhow::Re
                 .all(|segment| referenced.contains(segment))
         );
         assert!(fuse.get_operator_ref().exists(&obsolete_this_round).await?);
-        do_vacuum2(current, ctx.clone(), true).await?;
+        do_vacuum2(current, ctx.clone(), VacuumMode::Explicit {
+            respect_flash_back: true,
+        })
+        .await?;
         assert!(
             !fuse.get_operator_ref().exists(&obsolete_this_round).await?,
             "VACUUM must reclaim the obsolete snapshot in round {value}"
@@ -1149,7 +1162,9 @@ async fn test_vacuum2_rejects_published_clone_non_local_head() -> anyhow::Result
         let error = do_vacuum2(
             FuseTable::try_from_table(owner.as_ref())?,
             fixture.new_query_ctx().await?,
-            true,
+            VacuumMode::Explicit {
+                respect_flash_back: true,
+            },
         )
         .await
         .unwrap_err();
@@ -1467,7 +1482,9 @@ async fn test_publication_before_flashback_expires_owner_and_descendant_targets(
     let selection = FuseTable::try_from_table(current_source.as_ref())?
         .prepare_snapshot_gc_selection(
             &(ctx.clone() as Arc<dyn TableContext>),
-            true,
+            VacuumMode::Explicit {
+                respect_flash_back: true,
+            },
             &LeastVisibleTime::unbounded(),
         )
         .await?

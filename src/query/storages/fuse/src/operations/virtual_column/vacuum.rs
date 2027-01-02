@@ -153,7 +153,7 @@ async fn cleanup_unreferenced_virtual_column_v2_files(
         return Ok(0);
     };
 
-    let policy = active_fuse.get_data_retention_policy(ctx.as_ref())?;
+    let policy = active_fuse.get_data_retention_policy(&ctx.get_settings())?;
     let candidates = filter_expired_virtual_column_v2_candidates(
         listed_v2_files,
         policy,
