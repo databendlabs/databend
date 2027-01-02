@@ -2513,7 +2513,7 @@ mod tests {
         use std::time::Duration;
         use std::time::Instant;
 
-        use databend_meta_client::kvapi::Key;
+        use databend_meta_client::kvapi::StructKey;
 
         // 20 consecutive share conflicts exceed the old 20-attempt limit; attempt 21
         // succeeds after cumulative backoff (~6.55s nominal, >= 5.24s with -20% jitter).
@@ -2640,7 +2640,7 @@ mod tests {
         use std::time::Duration;
         use std::time::Instant;
 
-        use databend_meta_client::kvapi::Key;
+        use databend_meta_client::kvapi::StructKey;
 
         let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
         let provider = tenant("provider");
