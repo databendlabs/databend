@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
+use databend_common_catalog::database::TableInfoFilter;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::DummyColumnStatisticsProvider;
 use databend_common_catalog::table::Table;
@@ -29,6 +30,7 @@ use databend_common_expression::infer_table_schema;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt64Type;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::CatalogNameIdent;
 use databend_common_meta_app::schema::TableIdent;
@@ -43,10 +45,13 @@ use databend_common_storages_fuse::TableContext;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use log::warn;
 
-use crate::columns_table::dump_tables;
 use crate::generate_default_catalog_meta;
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
+use crate::util::NameFilter;
+use crate::util::disable_catalog_refresh;
+use crate::util::extract_leveled_strings;
+use crate::visibility::collect_visible_tables;
 
 pub struct StatisticsTable {
     table_info: TableInfo,
@@ -126,7 +131,33 @@ impl StatisticsTable {
         push_downs: Option<PushDownInfo>,
         catalog: &Arc<dyn Catalog>,
     ) -> Result<Vec<TableColumnStatistics>> {
-        let (databases, _) = dump_tables(&ctx, push_downs, catalog).await?;
+        let refresh = ctx.get_settings().get_enable_table_schema_refresh()?;
+        let listing_catalog = if refresh {
+            catalog.clone()
+        } else {
+            disable_catalog_refresh(catalog.clone())?
+        };
+        let func_ctx = ctx.get_function_context()?;
+        let filter_expr = push_downs
+            .as_ref()
+            .and_then(|p| p.filters.as_ref())
+            .map(|f| f.filter.as_expr(&BUILTIN_FUNCTIONS));
+        let (db_names, table_names) = match &filter_expr {
+            Some(expr) => extract_leveled_strings(expr, &["database", "table"], &func_ctx)?,
+            None => (vec![], vec![]),
+        };
+        let name_filter = filter_expr
+            .as_ref()
+            .map(|expr| NameFilter::for_table(expr, &func_ctx));
+        let (databases, _) = collect_visible_tables(
+            &ctx,
+            &listing_catalog,
+            &db_names,
+            &table_names,
+            name_filter,
+            TableInfoFilter::All,
+        )
+        .await?;
         let mut rows: Vec<TableColumnStatistics> = vec![];
         for db in databases {
             for table in db.tables {

@@ -772,7 +772,7 @@ impl SpillableBlock {
             if drop_order_col {
                 data.pop_columns(1);
             }
-            let location = spiller.spill(data)?;
+            let location = spiller.spill(vec![data])?;
             self.location = Some(location);
         }
         Ok(())
@@ -2120,9 +2120,10 @@ mod tests {
     impl SortSpiller for MockSpiller {
         type Reader = DataBlock;
 
-        fn spill(&self, data_block: DataBlock) -> Result<String> {
+        fn spill(&self, blocks: Vec<DataBlock>) -> Result<String> {
             let name = GlobalUniq::unique();
-            self.map.lock().unwrap().insert(name.clone(), data_block);
+            let block = DataBlock::concat(&blocks)?;
+            self.map.lock().unwrap().insert(name.clone(), block);
             Ok(name)
         }
 

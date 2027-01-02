@@ -23,9 +23,9 @@ use crate::binder::JoinPredicate;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
-use crate::optimizer::optimizers::operator::EquivalentConstantsVisitor;
 use crate::optimizer::optimizers::operator::InferFilterOptimizer;
 use crate::optimizer::optimizers::operator::JoinProperty;
+use crate::optimizer::optimizers::operator::rewrite_filter_constants;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
@@ -45,7 +45,6 @@ use crate::plans::Operator;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
-use crate::plans::VisitorMut;
 use crate::plans::as_runtime_filter_predicate;
 
 pub struct RulePushDownFilterJoin {
@@ -191,18 +190,18 @@ fn try_push_down_filter_join(
     let rel_expr = RelExpr::with_s_expr(join_expr);
     let left_prop = rel_expr.derive_relational_prop_child(0)?;
     let right_prop = rel_expr.derive_relational_prop_child(1)?;
-    let mut visitor = EquivalentConstantsVisitor::default();
-
-    for predicate in predicates.iter_mut() {
-        if let JoinPredicate::Both {
-            is_equal_op: true, ..
-        } = JoinPredicate::new(predicate, &left_prop, &right_prop)
-        {
-            // skip join eq conditions
-            visitor.visit(&mut predicate.clone())?;
-        } else {
-            visitor.visit(predicate)?;
-        }
+    // Only inner/cross joins may turn a mixed predicate into a single-side
+    // predicate before classification. Single joins must still detect duplicates.
+    if matches!(join_type, JoinType::Inner | JoinType::Cross) && join.single_to_inner.is_none() {
+        rewrite_filter_constants(&mut predicates, func_ctx, |predicate| {
+            !matches!(
+                JoinPredicate::new(predicate, &left_prop, &right_prop),
+                JoinPredicate::Both {
+                    is_equal_op: true,
+                    ..
+                }
+            )
+        });
     }
     // A join converted from a single join still reports an error when the single side has
     // several matches for a row. A filter on that side could remove matches and hide the
@@ -394,6 +393,20 @@ fn try_push_down_filter_join(
     if !all_push_down.is_empty() {
         left_push_down.extend(all_push_down.clone());
         right_push_down.extend(all_push_down);
+    }
+
+    // Keep substitutions on the preserved/output side after routing. Even a
+    // predicate that becomes column-free must not move to the opposite input.
+    if join.single_to_inner.is_none() {
+        match join_type {
+            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                rewrite_filter_constants(&mut left_push_down, func_ctx, |_| true);
+            }
+            JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
+                rewrite_filter_constants(&mut right_push_down, func_ctx, |_| true);
+            }
+            _ => (),
+        }
     }
 
     let mut left_child = join_expr.left_child_arc();

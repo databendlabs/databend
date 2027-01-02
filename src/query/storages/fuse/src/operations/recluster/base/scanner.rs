@@ -329,6 +329,8 @@ pub struct ReclusterCarry {
     decode_runtime: Option<(usize, Arc<Runtime>)>,
     /// Blocks participating in the full pass of a vector `RECLUSTER FINAL`.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
+    /// The node can rewrite the blocks of the full pass in one round.
+    pub(crate) vector_global: bool,
     /// Latched on `INVERTED_INDEX_MERGE_SCHEMA_MISMATCH` to rebuild indexes on retry.
     pub(crate) index_merge_disabled: bool,
     /// Latched on `RECLUSTER_LINEAGE_FALLBACK` to bypass lineage gather on retry.
@@ -340,6 +342,21 @@ pub struct ReclusterCarry {
 impl ReclusterCarry {
     pub fn reset(&mut self) {
         self.scan_cursor = 0;
+    }
+
+    /// Copy of the round-spanning carry flags with `scan_cursor` reset to 0, used to
+    /// probe whether work remains when `claimed_segments` hid all candidates.
+    pub fn clone_for_probe(&self) -> Self {
+        Self {
+            scan_cursor: 0,
+            cluster_key_id: self.cluster_key_id,
+            decode_runtime: self.decode_runtime.clone(),
+            vector_full_pass: self.vector_full_pass.clone(),
+            vector_global: self.vector_global,
+            index_merge_disabled: self.index_merge_disabled,
+            lineage_disabled: self.lineage_disabled,
+            range_budget_shift: self.range_budget_shift,
+        }
     }
 
     pub fn scan_cursor(&self) -> usize {
@@ -394,6 +411,10 @@ impl ReclusterCarry {
         self.vector_full_pass = Some(Arc::new(blocks));
     }
 
+    pub fn enable_vector_global(&mut self) {
+        self.vector_global = true;
+    }
+
     pub fn vector_full_pass(&self) -> Option<&Arc<HashSet<String>>> {
         self.vector_full_pass.as_ref()
     }
@@ -439,6 +460,9 @@ pub struct NodeTaskPlan {
     pub input_level_stats: Vec<ClusterLevelLogStats>,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     pub ttl_filter: bool,
+    /// The task rewrites all blocks of a vector full pass, with regions of the whole table.
+    #[serde(default)]
+    pub vector_global: bool,
 }
 
 /// Plan for a task-sharded recluster round (Hilbert, Vector, or metadata-only repack/TTL drop).
@@ -1340,6 +1364,7 @@ impl ReclusterScanner {
                     input_level_stats: sel.input_level_stats.clone(),
                     virtual_column_layout: task_vc.build(),
                     ttl_filter,
+                    vector_global: false,
                 });
             }
 

@@ -119,18 +119,18 @@ impl FlightService for DatabendQueryFlightService {
             "request_server_exchange" => {
                 let target = request.get_metadata("x-target")?;
                 let query_id = request.get_metadata("x-query-id")?;
-                Ok(RawResponse::new(Box::pin(
-                    DataExchangeManager::instance().handle_statistics_exchange(query_id, target)?,
-                )))
+                let receiver = DataExchangeManager::instance()
+                    .handle_statistics_exchange(query_id, target)
+                    .map_err(ErrorCode::into_flight_status)?;
+                Ok(RawResponse::new(Box::pin(receiver)))
             }
             "exchange_fragment" => {
                 let query_id = request.get_metadata("x-query-id")?;
                 let channel_id = request.get_metadata("x-channel-id")?;
-
-                Ok(RawResponse::new(Box::pin(
-                    DataExchangeManager::instance()
-                        .handle_exchange_fragment(query_id, channel_id)?,
-                )))
+                let receiver = DataExchangeManager::instance()
+                    .handle_exchange_fragment(query_id, channel_id)
+                    .map_err(ErrorCode::into_flight_status)?;
+                Ok(RawResponse::new(Box::pin(receiver)))
             }
             exchange_type => Err(Status::unimplemented(format!(
                 "Unimplemented exchange type: {:?}",
@@ -156,12 +156,14 @@ impl FlightService for DatabendQueryFlightService {
             Status::invalid_argument(format!("Failed to parse DoExchangeParams: {}", e))
         })?;
 
-        let router = DataExchangeManager::instance().handle_do_exchange(
-            &params.query_id,
-            &params.exchange_id,
-            params.num_threads,
-            params.max_bytes_per_connection,
-        )?;
+        let router = DataExchangeManager::instance()
+            .handle_do_exchange(
+                &params.query_id,
+                &params.exchange_id,
+                params.num_threads,
+                params.max_bytes_per_connection,
+            )
+            .map_err(ErrorCode::into_flight_status)?;
 
         let mut stream = req.into_inner();
         // A response per request in flight.
@@ -199,30 +201,30 @@ impl FlightService for DatabendQueryFlightService {
 
         let config = GlobalConfig::instance();
         if secret != config.query.node_secret {
-            return Err(Into::into(ErrorCode::AuthenticateFailure(format!(
+            let error = ErrorCode::AuthenticateFailure(format!(
                 "authenticate failure while flight, node: {}",
                 config.query.node_id,
-            ))));
+            ));
+            return Err(error.into_flight_status());
         }
 
         let action = request.into_inner();
         let work = self
             .actions
-            .do_action(&action.r#type, &action.body)?
+            .do_action(&action.r#type, &action.body)
+            .map_err(ErrorCode::into_flight_status)?
             .in_span(root);
+        let result = async move {
+            let body = work.await.map_err(ErrorCode::into_flight_status)?;
+            Ok(FlightResult { body: body.into() })
+        };
         if action.r#type == SECONDARY_INDEX {
-            // Reply with headers before doing the shard work. The Flight
-            // request deadline covers dispatch, and the response stream owns
+            // Send headers before shard work starts. The response stream owns
             // the work until completion or client cancellation.
-            return Ok(RawResponse::new(Box::pin(stream::once(async move {
-                Ok(FlightResult {
-                    body: work.await?.into(),
-                })
-            }))));
+            return Ok(RawResponse::new(Box::pin(stream::once(result))));
         }
-        let body = work.await?;
         Ok(RawResponse::new(Box::pin(tokio_stream::once(Ok(
-            FlightResult { body: body.into() },
+            result.await?
         )))))
     }
 

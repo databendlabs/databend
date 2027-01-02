@@ -14,10 +14,11 @@
 
 use std::collections::HashMap;
 
-use databend_storages_common_table_meta::table::is_fuse_backed_engine;
+use databend_common_meta_app::schema::DatabaseType;
+use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 
 use crate::ColumnEntry;
-use crate::IndexType;
 use crate::optimizer::ir::SExpr;
 use crate::planner::metadata::Metadata;
 use crate::plans::Join;
@@ -25,9 +26,30 @@ use crate::plans::JoinType;
 use crate::plans::RelOperator;
 use crate::plans::Scan;
 
+const ICEBERG_SNAPSHOT_ID_OPT: &str = "iceberg.snapshot_id";
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScanTargetKey {
+    CatalogTable {
+        table_id: u64,
+        snapshot_loc: Option<String>,
+        column_count: usize,
+    },
+    ExternalTable {
+        catalog_id: u64,
+        tenant: String,
+        catalog: String,
+        database: String,
+        name: String,
+        desc: String,
+        snapshot_id: Option<String>,
+        column_count: usize,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableSignature {
-    pub tables: Vec<IndexType>,
+    pub tables: Vec<ScanTargetKey>,
 }
 
 pub fn collect_table_signatures(
@@ -45,7 +67,7 @@ fn collect_table_signatures_rec(
     path: &mut Vec<usize>,
     metadata: &Metadata,
     signature_to_exprs: &mut HashMap<TableSignature, Vec<(Vec<usize>, SExpr)>>,
-) -> Option<Vec<IndexType>> {
+) -> Option<Vec<ScanTargetKey>> {
     let mut child_tables = Vec::with_capacity(expr.arity());
     for (child_index, child) in expr.children().enumerate() {
         path.push(child_index);
@@ -60,8 +82,8 @@ fn collect_table_signatures_rec(
 
     match expr.plan.as_ref() {
         RelOperator::Scan(scan) => {
-            let table_id = scan_signature(scan, metadata)?;
-            let tables = vec![table_id];
+            let target_key = scan_signature(scan, metadata)?;
+            let tables = vec![target_key];
             signature_to_exprs
                 .entry(TableSignature {
                     tables: tables.clone(),
@@ -92,7 +114,7 @@ fn collect_table_signatures_rec(
     }
 }
 
-fn scan_signature(scan: &Scan, metadata: &Metadata) -> Option<IndexType> {
+fn scan_signature(scan: &Scan, metadata: &Metadata) -> Option<ScanTargetKey> {
     let has_internal_column = scan.columns.iter().any(|column_index| {
         let column = metadata.column(*column_index);
         matches!(column, ColumnEntry::InternalColumn(_))
@@ -111,12 +133,46 @@ fn scan_signature(scan: &Scan, metadata: &Metadata) -> Option<IndexType> {
     }
 
     let table_entry = metadata.table(scan.table_index);
+    if table_entry.is_source_of_stage() {
+        return None;
+    }
     let table = table_entry.table();
-    if !is_fuse_backed_engine(table.engine()) {
+    if table.table_args().is_some() {
+        return None;
+    }
+    let table_info = table.get_table_info();
+    if !matches!(
+        table_info.db_type,
+        DatabaseType::NormalDB | DatabaseType::SharedDB
+    ) {
         return None;
     }
 
-    Some(table.get_id() as IndexType)
+    let column_count = scan.columns.len();
+    match StorageEngineKind::from_engine(table.engine()) {
+        StorageEngineKind::FuseBacked => Some(ScanTargetKey::CatalogTable {
+            table_id: table.get_id(),
+            snapshot_loc: table_info.options().get(OPT_KEY_SNAPSHOT_LOCATION).cloned(),
+            column_count,
+        }),
+        StorageEngineKind::Iceberg
+        | StorageEngineKind::Paimon
+        | StorageEngineKind::ExternalFile => Some(ScanTargetKey::ExternalTable {
+            catalog_id: table_info.catalog_info.id.catalog_id,
+            tenant: table_info.catalog_info.name_ident.tenant.clone(),
+            catalog: table_entry.catalog().to_string(),
+            database: table_entry.database().to_string(),
+            name: table_entry.name().to_string(),
+            desc: table_info.desc.clone(),
+            snapshot_id: table_info
+                .meta
+                .engine_options
+                .get(ICEBERG_SNAPSHOT_ID_OPT)
+                .cloned(),
+            column_count,
+        }),
+        StorageEngineKind::Other => None,
+    }
 }
 
 fn is_supported_cross_join(join: &Join) -> bool {

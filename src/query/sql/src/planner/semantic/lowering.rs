@@ -15,6 +15,7 @@
 use std::convert::Infallible;
 
 use databend_common_exception::Result;
+use databend_common_expression::ArgumentShape;
 use databend_common_expression::ColumnIndex;
 use databend_common_expression::DataSchema;
 use databend_common_expression::Expr;
@@ -162,6 +163,55 @@ impl ScalarExpr {
                 DummyColumnType::AsyncFunction,
             )?,
         })
+    }
+
+    /// Match `lower` without rebuilding the tree. A dummy column counts, but
+    /// lambda-local references in the separately stored lambda body do not.
+    #[recursive::recursive]
+    fn has_lowered_column(&self) -> bool {
+        match self {
+            Self::ConstantExpr(_) | Self::TypedConstantExpr(..) => false,
+            Self::FunctionCall(call) => call.arguments.iter().any(Self::has_lowered_column),
+            Self::LambdaFunction(call) => call.args.iter().any(Self::has_lowered_column),
+            Self::UDFLambdaCall(call) => call.scalar.has_lowered_column(),
+            Self::CastExpr(cast) => cast.argument.has_lowered_column(),
+            Self::BoundColumnRef(_)
+            | Self::WindowFunction(_)
+            | Self::AggregateFunction(_)
+            | Self::SubqueryExpr(_)
+            | Self::UDFCall(_)
+            | Self::UDAFCall(_)
+            | Self::AsyncFunctionCall(_) => true,
+        }
+    }
+
+    /// The binder already knows whether an argument references a column.
+    /// A redundant cast disappears in `check_cast`, exposing the next node.
+    pub(crate) fn argument_shape(&self, column_free: Option<bool>) -> Result<ArgumentShape> {
+        if column_free.unwrap_or_else(|| !self.has_lowered_column()) {
+            return Ok(ArgumentShape::ColumnFree);
+        }
+        let mut arg = self;
+        loop {
+            match arg {
+                Self::UDFLambdaCall(call) => arg = &call.scalar,
+                Self::CastExpr(cast) => {
+                    if type_check::cast_type(
+                        cast.span,
+                        cast.is_try,
+                        &cast.argument.data_type(),
+                        &cast.target_type,
+                        &BUILTIN_FUNCTIONS,
+                    )?
+                    .is_some()
+                    {
+                        return Ok(ArgumentShape::CastOfColumn);
+                    }
+                    arg = &cast.argument;
+                }
+                _ => return Ok(ArgumentShape::ColumnDependent),
+            }
+        }
     }
 
     pub fn as_expr(&self) -> Result<Expr<ColumnBinding>> {

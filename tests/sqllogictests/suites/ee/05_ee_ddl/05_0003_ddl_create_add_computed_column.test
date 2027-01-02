@@ -316,6 +316,27 @@ create vector index idx_s_vec on t_idx_guard(s_vec) distance='cosine'
 statement ok
 create spatial index idx_s_geo on t_idx_guard(s_geo)
 
+# A stored column missing from a block that is scanned in batches is computed from a string column
+# kept as a dictionary, whether that column is read too or not.
+statement ok
+create or replace table t_batches (id int not null, s string not null) row_per_block = 30000
+
+statement ok
+insert into t_batches select number, concat('dictionary_value_', (number % 7)::string) from numbers(30000)
+
+statement ok
+alter table t_batches add column g string null as (concat(s, '+')) stored
+
+query II
+settings (enable_encoded_columns = 1) select count(*), count_if(g = concat('dictionary_value_', (id % 7)::string, '+')) from t_batches
+----
+30000 30000
+
+query II
+settings (enable_encoded_columns = 1) select count(*), count_if(g = concat(s, '+') and s = concat('dictionary_value_', (id % 7)::string)) from t_batches
+----
+30000 30000
+
 statement ok
 USE default
 

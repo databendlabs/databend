@@ -27,6 +27,8 @@ use databend_common_expression::FILE_LAST_MODIFIED_COLUMN_NAME;
 use databend_common_expression::FILE_PATH_COLUMN_NAME;
 use databend_common_expression::FILE_ROW_NUMBER_COLUMN_NAME;
 use databend_common_expression::FILENAME_COLUMN_NAME;
+use databend_common_expression::ICEBERG_ROW_ID_COL_NAME;
+use databend_common_expression::LAST_UPDATED_SEQ_NUM_COL_NAME;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
 use databend_common_expression::SEARCH_SCORE_COL_NAME;
@@ -131,6 +133,19 @@ impl InternalColumnFactory {
             InternalColumn::new(
                 FILE_LAST_MODIFIED_COLUMN_NAME,
                 InternalColumnType::FileLastModified,
+            ),
+        );
+
+        internal_columns.insert(
+            ICEBERG_ROW_ID_COL_NAME.to_string(),
+            InternalColumn::new(ICEBERG_ROW_ID_COL_NAME, InternalColumnType::IcebergRowId),
+        );
+
+        internal_columns.insert(
+            LAST_UPDATED_SEQ_NUM_COL_NAME.to_string(),
+            InternalColumn::new(
+                LAST_UPDATED_SEQ_NUM_COL_NAME,
+                InternalColumnType::LastUpdatedSequenceNumber,
             ),
         );
 

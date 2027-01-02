@@ -121,6 +121,7 @@ fn test_disk_kinds() {
         "disk_cache_vector_index_file_meta_data",
         "disk_cache_spatial_index_file_meta_data",
         "disk_cache_virtual_column_file_meta_data",
+        "disk_cache_parquet_meta_data",
         "disk_cache_secondary_index_lsm_meta",
         "disk_cache_secondary_index_lsm",
         "disk_cache_bloom_index_filter",

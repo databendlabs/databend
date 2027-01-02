@@ -23,6 +23,7 @@ use databend_common_statistics::Histogram;
 mod cascades_task_dedup;
 mod collect_statistics;
 mod column_scope;
+mod constant_substitution;
 mod decorrelate_correlated_aliases;
 mod decorrelate_scalar_aggregate;
 mod decorrelate_window;

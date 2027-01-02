@@ -14,7 +14,6 @@
 
 #[cfg(debug_assertions)]
 use std::cell::Cell;
-#[cfg(debug_assertions)]
 use std::future::Future;
 #[cfg(debug_assertions)]
 use std::panic::Location;
@@ -31,9 +30,10 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 #[cfg(debug_assertions)]
 use std::task::Poll;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 use std::time::Duration;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 #[cfg(debug_assertions)]
 use pin_project_lite::pin_project;
@@ -372,6 +372,10 @@ impl GlobalIORuntime {
         GlobalInstance::get()
     }
 
+    pub fn try_instance() -> Option<Arc<Runtime>> {
+        GlobalInstance::try_get()
+    }
+
     /// Asserts in debug/CI builds that the current thread is not on `GlobalIORuntime`
     /// (including its blocking pool).
     #[inline]
@@ -453,6 +457,54 @@ impl GlobalQueryRuntime {
     /// The underlying query runtime, `None` where global services are not set up.
     pub fn try_runtime() -> Option<Arc<Runtime>> {
         Self::try_instance().map(|rt| rt.runtime_arc())
+    }
+
+    /// Runs `task` on `GlobalQueryRuntime` when initialized, aborting the spawned task if the
+    /// awaiting caller future is dropped (e.g. on query cancellation), and executes inline only
+    /// in isolated unit tests where global runtimes are not initialized.
+    pub async fn run<F, T>(name: &'static str, task: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        match Self::try_instance() {
+            Some(rt) => {
+                let mut results = Runtime::try_join_all([rt.runtime().spawn_named(task, name)])
+                    .await
+                    .map_err(|err| ErrorCode::Internal(format!("{name} task failed: {err}")))?;
+                results.pop().expect("single spawned task")
+            }
+            None => task.await,
+        }
+    }
+
+    /// Spawns `tasks` concurrently on `GlobalQueryRuntime` when initialized, aborting all
+    /// unfinished tasks if any task fails or if the awaiting caller future is dropped.
+    pub async fn run_all<I, F, T>(name: &'static str, tasks: I) -> Result<Vec<T>>
+    where
+        I: IntoIterator<Item = F>,
+        F: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        match Self::try_instance() {
+            Some(rt) => {
+                let handles: Vec<_> = tasks
+                    .into_iter()
+                    .map(|task| rt.runtime().spawn_named(task, name))
+                    .collect();
+                let results = Runtime::try_join_all(handles)
+                    .await
+                    .map_err(|err| ErrorCode::Internal(format!("{name} task failed: {err}")))?;
+                results.into_iter().collect()
+            }
+            None => {
+                let mut out = Vec::new();
+                for task in tasks {
+                    out.push(task.await?);
+                }
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -690,5 +742,48 @@ mod tests {
         })?;
 
         Ok(())
+    }
+
+    #[test]
+    fn test_global_query_runtime_run_aborts_spawned_task_on_drop() -> Result<()> {
+        static INIT_QUERY_RT: std::sync::Once = std::sync::Once::new();
+        INIT_QUERY_RT.call_once(|| {
+            GlobalInstance::init_production();
+            if GlobalQueryRuntime::try_instance().is_none() {
+                GlobalQueryRuntime::init(2).unwrap();
+            }
+        });
+
+        let caller_rt = Runtime::with_worker_threads(1, Some("caller-test".to_owned()))?;
+        caller_rt.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (_life_tx, mut life_rx) = tokio::sync::oneshot::channel::<()>();
+            let committed_after_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let committed_clone = committed_after_cancel.clone();
+
+            let mut run_fut = Box::pin(GlobalQueryRuntime::run("test_cancel_guard", async move {
+                let _guard = _life_tx;
+                let _ = started_tx.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                committed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok::<(), ErrorCode>(())
+            }));
+
+            tokio::select! {
+                _ = &mut run_fut => panic!("run_fut should not complete before sleep"),
+                res = started_rx => {
+                    res.expect("spawned task must start");
+                }
+            }
+
+            // Dropping the caller future must abort the spawned task on GlobalQueryRuntime.
+            drop(run_fut);
+            tokio::time::timeout(Duration::from_secs(2), &mut life_rx)
+                .await
+                .expect("spawned task was detached instead of aborted on drop")
+                .expect_err("guard channel closes when spawned task is aborted");
+            assert!(!committed_after_cancel.load(std::sync::atomic::Ordering::SeqCst));
+            Ok(())
+        })
     }
 }

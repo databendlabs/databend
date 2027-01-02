@@ -138,12 +138,8 @@ impl IPhysicalPlan for SecondaryIndexScan {
         if self.plan.layout.shuffle {
             builder.exchange_injector = Arc::new(PostingExchange(self.plan.layout.clone()));
         }
-        self.plan.build_scan(
-            ctx.clone(),
-            table,
-            SortSpillerImpl::new(ctx.clone())?,
-            &mut builder.main_pipeline,
-        )
+        self.plan
+            .build_scan(ctx.clone(), table, &mut builder.main_pipeline)
     }
 }
 

@@ -45,6 +45,7 @@ use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::query_kind::QueryKind;
+use databend_common_catalog::row_fetch::RowFetchSemaphores;
 use databend_common_catalog::statistics::data_cache_statistics::DataCacheMetrics;
 use databend_common_catalog::table_context::ContextError;
 use databend_common_catalog::table_context::StageAttachment;
@@ -67,7 +68,6 @@ use databend_common_settings::Settings;
 use databend_common_sql::QueryLineage;
 use databend_common_storage::DataOperator;
 use databend_common_storage::StorageMetrics;
-use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::UserApiProvider;
@@ -92,7 +92,6 @@ use crate::sessions::Session;
 use crate::sessions::query_affect::QueryAffect;
 use crate::sessions::query_status::QueryStatus;
 use crate::sessions::runtime_filter_state::RuntimeFilterState;
-use crate::spillers;
 use crate::storages::Table;
 
 pub struct MemoryUpdater {
@@ -204,7 +203,7 @@ pub struct QueryContextShared {
     pub(super) table_meta_timestamps: Arc<Mutex<HashMap<u64, TableMetaTimestamps>>>,
 
     pub(super) cluster_spill_progress: Arc<RwLock<HashMap<String, SpillProgress>>>,
-    pub(super) spilled_files: Arc<RwLock<HashMap<spillers::Location, spillers::Layout>>>,
+    pub(super) spilled_files: Arc<RwLock<HashSet<String>>>,
     pub(super) unload_callbacked: AtomicBool,
     pub(super) mem_stat: Arc<RwLock<Option<Arc<MemStat>>>>,
     pub(super) node_memory_usage: Arc<RwLock<HashMap<String, Arc<MemoryUpdater>>>>,

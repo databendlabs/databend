@@ -33,11 +33,11 @@ use databend_query::interpreters::build_insert_select_physical_plan;
 use databend_query::physical_plans::ConstantTableScan;
 use databend_query::physical_plans::DistributedInsertSelect;
 use databend_query::physical_plans::Exchange;
-use databend_query::physical_plans::PaimonWriteRoute;
 use databend_query::physical_plans::PhysicalPlan;
 use databend_query::physical_plans::PhysicalPlanCast;
 use databend_query::physical_plans::PhysicalPlanMeta;
 use databend_query::physical_plans::TableWritePrepare;
+use databend_query::physical_plans::TableWriteRoute;
 use databend_query::sessions::TableContextSettings;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
@@ -158,24 +158,25 @@ fn wrap_with_global_shuffle(input: PhysicalPlan) -> PhysicalPlan {
 fn assert_pk_write_route_shape(plan: &PhysicalPlan) {
     let plan_text = format_plan(plan);
     assert!(
-        plan_text.contains("PaimonWriteRoute"),
-        "pk plan missing PaimonWriteRoute:\n{plan_text}"
+        plan_text.contains("TableWriteRoute"),
+        "routed plan missing TableWriteRoute:\n{plan_text}"
     );
     assert!(
         plan_text.contains("GlobalShuffle"),
-        "pk plan missing GlobalShuffle:\n{plan_text}"
+        "routed plan missing GlobalShuffle:\n{plan_text}"
     );
     assert!(
         plan_text.contains("Merge"),
-        "pk plan missing Merge Exchange for commit gather:\n{plan_text}"
+        "routed plan missing Merge Exchange for commit gather:\n{plan_text}"
     );
     assert!(
         plan_text.contains("DistributedInsertSelect"),
-        "pk plan missing DistributedInsertSelect:\n{plan_text}"
+        "routed plan missing DistributedInsertSelect:\n{plan_text}"
     );
 
-    // Merge → DistributedInsertSelect → GlobalShuffle → PaimonWriteRoute
-    let outer = Exchange::from_physical_plan(plan).expect("pk plan must start with Merge Exchange");
+    // Merge → DistributedInsertSelect → GlobalShuffle → TableWriteRoute
+    let outer =
+        Exchange::from_physical_plan(plan).expect("routed plan must start with Merge Exchange");
     assert_eq!(outer.kind, FragmentKind::Merge);
     let insert = DistributedInsertSelect::from_physical_plan(&outer.input)
         .expect("Merge must wrap DistributedInsertSelect");
@@ -186,8 +187,8 @@ fn assert_pk_write_route_shape(plan: &PhysicalPlan) {
         !shuffle.allow_adjust_parallelism,
         "GlobalShuffle must keep allow_adjust_parallelism=false"
     );
-    let route = PaimonWriteRoute::from_physical_plan(&shuffle.input)
-        .expect("GlobalShuffle must wrap PaimonWriteRoute");
+    let route = TableWriteRoute::from_physical_plan(&shuffle.input)
+        .expect("GlobalShuffle must wrap TableWriteRoute");
     assert!(
         TableWritePrepare::from_physical_plan(&route.input).is_some(),
         "route input must be cast/fill/reorder prepared"
@@ -260,8 +261,8 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
     )?;
     let append_text = format_plan(&append_plan);
     assert!(
-        !append_text.contains("PaimonWriteRoute"),
-        "append plan must not contain PaimonWriteRoute:\n{append_text}"
+        !append_text.contains("TableWriteRoute"),
+        "append plan must not contain TableWriteRoute:\n{append_text}"
     );
     assert!(
         append_text.contains("DistributedInsertSelect"),
@@ -301,7 +302,7 @@ async fn test_paimon_write_route_plan_preserves_select_merge()
     )?;
     assert_pk_write_route_shape(&pk_plan);
 
-    // Append with top Merge: keep Merge, still no PaimonWriteRoute / GlobalShuffle.
+    // Append with top Merge: keep Merge, still no TableWriteRoute / GlobalShuffle.
     let append_table = databend_table(&warehouse.warehouse, &append_id).await;
     let (append_select, append_bindings) = dummy_select_plan(2);
     let append_schema = append_select.output_schema()?;
@@ -318,8 +319,8 @@ async fn test_paimon_write_route_plan_preserves_select_merge()
     )?;
     let append_text = format_plan(&append_plan);
     assert!(
-        !append_text.contains("PaimonWriteRoute"),
-        "append plan must not contain PaimonWriteRoute:\n{append_text}"
+        !append_text.contains("TableWriteRoute"),
+        "append plan must not contain TableWriteRoute:\n{append_text}"
     );
     assert!(
         !append_text.contains("GlobalShuffle"),
@@ -366,6 +367,157 @@ async fn test_prepared_global_shuffle_stays_below_insert() -> databend_common_ex
     let shuffle = Exchange::from_physical_plan(&insert.input)
         .expect("prepared GlobalShuffle must remain below the insert");
     assert_eq!(shuffle.kind, FragmentKind::GlobalShuffle);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exception::Result<()> {
+    use std::sync::Arc;
+
+    use databend_common_catalog::table::Table;
+    use databend_common_meta_app::schema::CatalogInfo;
+    use databend_common_meta_app::schema::CatalogMeta;
+    use databend_common_meta_app::schema::CatalogOption;
+    use databend_common_meta_app::schema::IcebergCatalogOption;
+    use databend_common_meta_app::schema::IcebergRestCatalogOption;
+    use databend_common_meta_app::schema::TableIdent;
+    use databend_common_meta_app::schema::TableInfo;
+    use databend_common_meta_app::schema::TableMeta;
+    use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
+    use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
+    use databend_common_meta_app::tenant::Tenant;
+    use databend_common_storages_iceberg::IcebergTable;
+    use iceberg::TableIdent as IcebergTableIdent;
+    use iceberg::io::FileIOBuilder;
+    use iceberg::spec::FormatVersion;
+    use iceberg::spec::NestedField;
+    use iceberg::spec::PartitionSpec;
+    use iceberg::spec::PrimitiveType;
+    use iceberg::spec::Schema as IcebergSchema;
+    use iceberg::spec::SortOrder;
+    use iceberg::spec::TableMetadataBuilder;
+    use iceberg::spec::Transform;
+    use iceberg::spec::Type;
+    use iceberg::spec::UnboundPartitionField;
+
+    let catalog_info = Arc::new(CatalogInfo::new(
+        CatalogNameIdent::new(Tenant::new_literal("test"), "ice"),
+        CatalogId::new(1),
+        CatalogMeta {
+            catalog_option: CatalogOption::Iceberg(IcebergCatalogOption::Rest(
+                IcebergRestCatalogOption {
+                    uri: "https://iceberg.example.com".to_string(),
+                    warehouse: "default".to_string(),
+                    props: HashMap::new(),
+                },
+            )),
+            created_on: chrono::Utc::now(),
+        },
+    ));
+
+    let build_fixture = |name: &str,
+                         partitioned: bool|
+     -> databend_common_exception::Result<Arc<dyn Table>> {
+        let ice_schema = IcebergSchema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "part", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .expect("iceberg schema");
+        let spec = if partitioned {
+            PartitionSpec::builder(ice_schema.clone())
+                .with_spec_id(1)
+                .add_unbound_fields(vec![UnboundPartitionField {
+                    source_id: 1,
+                    field_id: None,
+                    name: "part".to_string(),
+                    transform: Transform::Identity,
+                }])
+                .expect("add field")
+                .build()
+                .expect("partition spec")
+        } else {
+            PartitionSpec::unpartition_spec()
+        };
+        let metadata = TableMetadataBuilder::new(
+            ice_schema,
+            spec,
+            SortOrder::unsorted_order(),
+            format!("memory:///wh/db/{name}"),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .expect("metadata builder")
+        .build()
+        .expect("table metadata")
+        .metadata;
+        let raw_table = iceberg::table::Table::builder()
+            .identifier(IcebergTableIdent::from_strs(["db", name]).expect("ident"))
+            .metadata(Arc::new(metadata))
+            .file_io(
+                FileIOBuilder::new("memory")
+                    .build()
+                    .expect("memory file_io"),
+            )
+            .build()
+            .expect("iceberg table");
+        let table_schema = IcebergTable::get_schema(&raw_table)?;
+        let engine_options = IcebergTable::build_engine_options(&raw_table, &Default::default())?;
+        let info = TableInfo {
+            ident: TableIdent::new(0, 0),
+            desc: format!("db.{name}"),
+            name: name.to_string(),
+            meta: TableMeta {
+                schema: Arc::new(table_schema),
+                engine: "iceberg".to_string(),
+                engine_options,
+                created_on: chrono::Utc::now(),
+                ..Default::default()
+            },
+            catalog_info: catalog_info.clone(),
+            ..Default::default()
+        };
+        Ok(Arc::from(IcebergTable::try_create(info)?))
+    };
+
+    let part_table = build_fixture("part_t", true)?;
+    let unpart_table = build_fixture("unpart_t", false)?;
+
+    for (tbl, multi_node, expect_route) in [
+        (part_table.clone(), true, true),
+        (part_table, false, false),
+        (unpart_table, true, false),
+    ] {
+        let (select, bindings) = dummy_select_plan(2);
+        let schema = select.output_schema()?;
+        let input = if multi_node {
+            wrap_with_merge_exchange(select)
+        } else {
+            select
+        };
+        let plan = build_insert_select_physical_plan(
+            input,
+            schema.clone(),
+            bindings,
+            schema,
+            tbl,
+            false,
+            false,
+            TableMetaTimestamps::new(None, Duration::hours(1)),
+            multi_node,
+        )?;
+        if expect_route {
+            assert_pk_write_route_shape(&plan);
+        } else {
+            let text = format_plan(&plan);
+            assert!(
+                !text.contains("TableWriteRoute"),
+                "unexpected TableWriteRoute:\n{text}"
+            );
+        }
+    }
 
     Ok(())
 }

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::RayonContext;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
@@ -56,7 +57,6 @@ use super::manifest::SstMeta;
 use super::sst::Builder;
 use super::sst::SST_BYTES;
 use crate::FuseTable;
-use crate::operations::RayonContext;
 use crate::secondary_index::IndexObject;
 use crate::secondary_index::IndexWrite;
 use crate::secondary_index::check_index_worker;

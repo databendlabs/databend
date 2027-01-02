@@ -26,8 +26,6 @@ use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
-use databend_common_pipeline_transforms::traits::SortSpiller;
-use databend_common_pipeline_transforms::traits::SpillReader;
 use parking_lot::Mutex;
 
 use super::super::build::IndexBlock;
@@ -100,14 +98,13 @@ pub(super) fn pack(ctx: &dyn TableContext, mut columns: Vec<Keys>) -> Result<Dat
     ]))
 }
 
-struct Scan<S> {
+struct Scan {
     ctx: Arc<dyn TableContext>,
     table: Arc<dyn Table>,
     column: u32,
     blocks: Arc<Vec<IndexBlock>>,
     next: Arc<AtomicUsize>,
     replay: Arc<Mutex<Vec<Replay>>>,
-    spiller: S,
     pending: Option<DataBlock>,
     rows: usize,
 }
@@ -117,7 +114,6 @@ impl BulkPlan {
         &self,
         ctx: Arc<dyn TableContext>,
         table: Arc<dyn Table>,
-        spiller: impl SortSpiller,
         pipeline: &mut Pipeline,
     ) -> Result<()> {
         let blocks = self
@@ -150,7 +146,6 @@ impl BulkPlan {
                     blocks: blocks.clone(),
                     next: next.clone(),
                     replay: self.replay.clone(),
-                    spiller: spiller.clone(),
                     pending: None,
                     rows,
                 })
@@ -161,7 +156,7 @@ impl BulkPlan {
 }
 
 #[async_trait::async_trait]
-impl<S: SortSpiller> AsyncSource for Scan<S> {
+impl AsyncSource for Scan {
     const NAME: &'static str = "SecondaryIndexScan";
 
     async fn generate(&mut self) -> Result<Option<DataBlock>> {
@@ -171,10 +166,7 @@ impl<S: SortSpiller> AsyncSource for Scan<S> {
             let replay = self.replay.lock().pop();
             match replay {
                 Some(Replay::Memory(data)) => data,
-                Some(Replay::Spill(path)) => {
-                    let reader = self.spiller.reader(&path)?;
-                    run_index_task(async move { reader.read() }).await?
-                }
+                Some(Replay::Spill(read)) => run_index_task(async move { read() }).await?,
                 None => {
                     let blocks = self.blocks.clone();
                     let next = self.next.clone();

@@ -85,6 +85,7 @@ const TRANSPORT_ERROR_SNIPPETS: &[&str] = &[
 enum FlightDecodeIssue {
     TransportInterrupted,
     ServerStatus(String),
+    LocalFailure(String),
     SchemaMismatch,
     MalformedData,
     Other,
@@ -388,7 +389,12 @@ impl UDFFlightClient {
             .build(stream::iter(batches))
             .map(|data| data.unwrap());
         let request = self.make_request(flight_data_stream);
-        let flight_data_stream = self.inner.do_exchange(request).await?.into_inner();
+        let flight_data_stream = self
+            .inner
+            .do_exchange(request)
+            .await
+            .map_err(handle_exchange_status)?
+            .into_inner();
         let record_batch_stream = FlightRecordBatchStream::new_from_flight_data(
             flight_data_stream.map_err(|err| err.into()),
         )
@@ -444,10 +450,16 @@ fn handle_flight_decode_error(func_name: &str, err: FlightError) -> ErrorCode {
 
     match issue {
         FlightDecodeIssue::TransportInterrupted => ErrorCode::UDFDataError(format!(
-            "The user-defined function \"{func_name}\" stopped responding before it finished. Retry the query; if it keeps failing, ensure the UDF server is running or review its logs. (details: {err_text})"
+            "The response stream for the user-defined function \"{func_name}\" was interrupted. \
+             The function may already have executed. Check the UDF server and any intermediaries. \
+             Retry only if replay is safe. (details: {err_text})"
         )),
         FlightDecodeIssue::ServerStatus(status) => ErrorCode::UDFDataError(format!(
             "The user-defined function \"{func_name}\" reported an error: {status}. Review the UDF server logs."
+        )),
+        // Only the failure text, not its source details: retries decide on this message.
+        FlightDecodeIssue::LocalFailure(message) => ErrorCode::UDFDataError(format!(
+            "The request to the user-defined function \"{func_name}\" failed: {message}"
         )),
         FlightDecodeIssue::SchemaMismatch => ErrorCode::UDFDataError(format!(
             "The user-defined function \"{func_name}\" returned an unexpected schema. Ensure the UDF definition matches the server output. (details: {err_text})"
@@ -490,8 +502,29 @@ fn classify_arrow_error(err: &ArrowError) -> FlightDecodeIssue {
     }
 }
 
+// tonic decodes both Trailers-Only and final trailers without a source. Transport
+// errors, including the local request timeout, retain their underlying cause.
+fn is_server_status(status: &Status) -> bool {
+    status.source().is_none()
+}
+
+fn handle_exchange_status(status: Status) -> ErrorCode {
+    // Keep the original code and details: retry_on treats UDFDataError differently.
+    let from_server = is_server_status(&status);
+    let err = ErrorCode::from(status);
+    if from_server {
+        err.add_message("The UDF server reported an error:")
+    } else {
+        err
+    }
+}
+
 fn classify_status(status: &Status) -> FlightDecodeIssue {
-    classify_error_message(status.message())
+    if is_server_status(status) {
+        FlightDecodeIssue::ServerStatus(status.message().to_string())
+    } else {
+        classify_error_message(status.message())
+    }
 }
 
 fn classify_external_error(error: &(dyn StdError + Send + Sync + 'static)) -> FlightDecodeIssue {
@@ -506,11 +539,12 @@ fn classify_external_error(error: &(dyn StdError + Send + Sync + 'static)) -> Fl
     }
 }
 
+/// Classifies a local failure by its text.
 fn classify_error_message(message: &str) -> FlightDecodeIssue {
     if is_transport_error_message(message) {
         FlightDecodeIssue::TransportInterrupted
     } else {
-        FlightDecodeIssue::ServerStatus(message.to_string())
+        FlightDecodeIssue::LocalFailure(message.to_string())
     }
 }
 
@@ -520,24 +554,59 @@ pub fn is_transport_error_message(message: &str) -> bool {
         .iter()
         .any(|snippet| lower.contains(snippet))
 }
-pub fn error_kind(message: &str) -> &str {
+
+/// Metric label (`error_kind`) of an external server error, used by both UDFs and UDTFs.
+///
+/// "Server" is the far end of the Flight connection: the UDF server, or a proxy in front
+/// of it. Failures on the databend-query side (connect, DNS, request timeout) have their
+/// own labels.
+///
+/// - `ServerError`: the far end returned an error before or during the result stream
+///   (wrapped as `reported an error`), whatever its text says. Server failures such as
+///   a connection pool timeout or a reset connection to an API it calls belong here.
+/// - `ConnectTimeout` / `ConnectError`: `UDFFlightClient::connect` failed (`Cannot connect`).
+/// - `ConnectionReset`: the far end reset the HTTP/2 stream or the TCP connection.
+/// - Other local failures (`The request ... failed`) are labeled by their text only, as
+///   their source details are left out of the message.
+/// - `RequestTimeout`: the request exceeded `external_server_request_timeout_secs`. tonic
+///   attaches a local timeout source to `Status::cancelled("Timeout expired")`, unlike
+///   a server returning the same status in a Trailers-Only response.
+pub fn error_kind(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
-    if message.contains("timeout") || message.contains("timedout") {
-        // Error(Connect, Custom)
-        if message.contains("connect,") {
-            "ConnectTimeout"
-        } else {
-            "RequestTimeout"
-        }
+    let mentions_timeout = message.contains("timeout")
+        || message.contains("timedout")
+        || message.contains("timed out");
+    if message.contains("reported an error") {
+        "ServerError"
+    } else if mentions_timeout && message.contains("cannot connect") {
+        // The connector returns `io::Error(TimedOut, Elapsed)`, possibly in a `ConnectError`.
+        "ConnectTimeout"
     } else if message.contains("cannot connect") {
         "ConnectError"
-    } else if message.contains("stream closed because of a broken pipe") {
-        "ServerClosed"
     } else if message.contains("dns error") || message.contains("lookup address") {
         "DnsError"
+    } else if message.contains("stream closed because of a broken pipe") {
+        "ServerClosed"
+    } else if message.contains("connection reset")
+        // h2 can rebuild an IO error from its kind alone, losing the OS message.
+        || message.contains("kind(connectionreset)")
+        || is_remote_stream_reset(&message)
+    {
+        "ConnectionReset"
+    } else if mentions_timeout {
+        "RequestTimeout"
     } else {
         "Other"
     }
+}
+
+// h2 formats resets as `Reset(StreamId(1), INTERNAL_ERROR, Remote)`.
+// Only the last field identifies the initiator; Library and User are local.
+fn is_remote_stream_reset(message: &str) -> bool {
+    message
+        .split_once("reset(streamid(")
+        .and_then(|(_, rest)| rest.split(", ").nth(2))
+        .is_some_and(|initiator| initiator.starts_with("remote)"))
 }
 
 #[cfg(test)]
@@ -547,20 +616,26 @@ mod tests {
     use super::*;
     use crate::types::NumberDataType;
 
+    /// A status tonic builds from a local hyper/h2/io failure, keeping it as the source.
+    fn local_status(message: &str, source: std::io::Error) -> Status {
+        let mut status = Status::new(Code::Internal, message);
+        status.set_source(Arc::new(source));
+        status
+    }
+
     #[test]
     fn transport_error_returns_interrupt_hint() {
         let err = handle_flight_decode_error(
             "test_udf",
-            FlightError::Tonic(Box::new(Status::new(
-                Code::Internal,
+            FlightError::Tonic(Box::new(local_status(
                 "h2 protocol error: error reading a body from connection",
+                std::io::Error::from(std::io::ErrorKind::BrokenPipe),
             ))),
         );
         let message = err.message();
-        assert!(
-            message.contains("stopped responding before it finished"),
-            "unexpected transport hint: {message}"
-        );
+        assert_eq!(err.code(), ErrorCode::U_D_F_DATA_ERROR);
+        assert!(message.contains("was interrupted"), "{message}");
+        assert!(message.contains("h2 protocol error"), "{message}");
     }
 
     #[test]
@@ -605,6 +680,110 @@ mod tests {
             message.contains("could not parse"),
             "malformed data hint missing: {message}"
         );
+    }
+
+    #[test]
+    fn connection_reset_labels() {
+        use std::io::Error;
+        use std::io::ErrorKind;
+
+        let check = |source, expected: &str| {
+            let status = local_status("h2 protocol error: error reading a body", source);
+            let message =
+                handle_flight_decode_error("f", FlightError::Tonic(Box::new(status))).message();
+            assert!(is_transport_error_message(&message), "{message}");
+            assert_eq!(error_kind(&message), expected, "{message}");
+        };
+        check(Error::from(ErrorKind::ConnectionReset), "ConnectionReset");
+        check(Error::other("Connection reset by peer"), "ConnectionReset");
+        for (reason, initiator, expected) in [
+            ("Reason(ff)", "Remote", "ConnectionReset"),
+            ("PROTOCOL_ERROR", "Library", "Other"),
+            ("CANCEL", "User", "Other"),
+        ] {
+            let source = Error::other(format!(
+                "Error {{ kind: Reset(StreamId(1), {reason}, {initiator}) }}"
+            ));
+            check(source, expected);
+        }
+    }
+
+    #[test]
+    fn error_kind_labels() {
+        let decode = |status: Status| {
+            handle_flight_decode_error("f", FlightError::Tonic(Box::new(status))).message()
+        };
+        // Statuses from the trailers have no source: failures inside the UDF server, e.g. of
+        // its own database or HTTP connections, whatever their text says.
+        for message in [
+            "psycopg_pool.PoolTimeout: no connection",
+            "cannot connect to database: timed out",
+            "DNS error: lookup failed",
+            "ConnectionResetError: [Errno 104] Connection reset by peer",
+        ] {
+            let status = Status::new(Code::Unknown, message);
+            let decoded = decode(status);
+            assert_eq!(error_kind(&decoded), "ServerError", "{message}");
+            // The server's text stays in the message, so `retry_on` still decides on it.
+            assert_eq!(
+                is_transport_error_message(&decoded),
+                is_transport_error_message(message),
+                "{message}"
+            );
+        }
+        // A local failure whose text is not a transport error: hyper displays only
+        // `connection error`, and the reset is in the source. The message keeps the text
+        // alone, so `retry_on` still retries it, and it is not blamed on the server.
+        let status = local_status(
+            "connection error",
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "Connection reset by peer (os error 104)",
+            ),
+        );
+        let message = decode(status);
+        assert!(
+            message.contains(
+                "The request to the user-defined function \"f\" failed: connection error"
+            ),
+            "{message}"
+        );
+        assert!(!is_transport_error_message(&message), "{message}");
+        assert_eq!(error_kind(&message), "Other", "{message}");
+        let io_error = handle_flight_decode_error(
+            "f",
+            FlightError::ExternalError(Box::new(std::io::Error::other("disk quota exceeded"))),
+        )
+        .message();
+        assert_eq!(error_kind(&io_error), "Other", "{io_error}");
+        for (message, kind) in [
+            (
+                "Cannot connect to UDF Server http://udf:8815/: tonic::transport::Error(Transport, \
+                 ConnectError(\"tcp connect error\", 10.0.0.1:8815, \
+                 Custom { kind: TimedOut, error: Elapsed(()) }))",
+                "ConnectTimeout",
+            ),
+            (
+                "Cannot connect to UDF Server http://udf:8815/: tonic::transport::Error(Transport, \
+                 Custom { kind: TimedOut, error: Elapsed(()) })",
+                "ConnectTimeout",
+            ),
+            (
+                "Cannot connect to UDF Server http://udf:8815/: tonic::transport::Error(Transport, \
+                 ConnectError(\"tcp connect error\", 10.0.0.1:8815, \
+                 Os { code: 111, kind: ConnectionRefused, message: \"Connection refused\" }))",
+                "ConnectError",
+            ),
+            (
+                "Cannot connect to UDF Server http://udf:8815: dns error",
+                "ConnectError",
+            ),
+            ("failed to lookup address information", "DnsError"),
+            ("stream closed because of a broken pipe", "ServerClosed"),
+            ("something else", "Other"),
+        ] {
+            assert_eq!(error_kind(message), kind, "{message}");
+        }
     }
 
     fn check_columns(

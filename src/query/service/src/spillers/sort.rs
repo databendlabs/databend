@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -25,8 +26,8 @@ use databend_common_pipeline_transforms::traits::SpillReader;
 use databend_common_storage::DataOperator;
 use opendal::Buffer;
 use opendal::Operator;
+use parking_lot::Mutex;
 
-use super::Location;
 use super::SpillTarget;
 use super::SpillsBufferPool;
 use super::record_read_profile;
@@ -38,6 +39,7 @@ use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
+/// Writes one file per spill, for sort and Hilbert recluster.
 #[derive(Clone)]
 pub struct SortSpillerImpl(Arc<SortStorage>);
 
@@ -49,6 +51,8 @@ struct SortStorage {
     use_parquet: bool,
     writer_pool_bytes: usize,
     target: SpillTarget,
+    /// By path.
+    layouts: Mutex<HashMap<String, Layout>>,
 }
 
 impl SortSpillerImpl {
@@ -64,6 +68,7 @@ impl SortSpillerImpl {
             operator: data_operator.spill_operator(),
             target: SpillTarget::from_storage_params(data_operator.spill_params()),
             buffer_pool: SpillsBufferPool::instance(),
+            layouts: Default::default(),
             ctx,
         })))
     }
@@ -72,7 +77,7 @@ impl SortSpillerImpl {
 impl SortSpiller for SortSpillerImpl {
     type Reader = SortReader;
 
-    fn spill(&self, block: DataBlock) -> Result<String> {
+    fn spill(&self, blocks: Vec<DataBlock>) -> Result<String> {
         let start = Instant::now();
         let storage = &self.0;
         let path = format!(
@@ -85,13 +90,11 @@ impl SortSpiller for SortSpillerImpl {
             path.clone(),
             storage.writer_pool_bytes,
         )?;
-        let (layout, size) = serialize_blocks(vec![block], storage.use_parquet, &mut writer)?;
+        let (layout, size) = serialize_blocks(blocks, storage.use_parquet, &mut writer)?;
         writer.close()?;
         // Publish only after the background writer has closed the complete file.
-        storage
-            .ctx
-            .add_spill_file(Location::Remote(path.clone()), layout);
-        storage.ctx.incr_spill_progress(1, size);
+        storage.layouts.lock().insert(path.clone(), layout);
+        storage.ctx.add_spill_file(path.clone(), size);
         record_write_profile(storage.target, start.elapsed(), size);
         Ok(path)
     }
@@ -99,8 +102,10 @@ impl SortSpiller for SortSpillerImpl {
     fn reader(&self, path: &str) -> Result<SortReader> {
         let storage = &self.0;
         let layout = storage
-            .ctx
-            .get_spill_layout(&Location::Remote(path.to_owned()))
+            .layouts
+            .lock()
+            .get(path)
+            .cloned()
             .ok_or_else(|| ErrorCode::Internal(format!("Missing sort spill layout: {path}")))?;
         Ok(SortReader {
             receiver: storage

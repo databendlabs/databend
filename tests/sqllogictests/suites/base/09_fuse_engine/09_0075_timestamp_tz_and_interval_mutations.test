@@ -99,8 +99,8 @@ SELECT count(*) FROM ts_plans WHERE ts::VARCHAR LIKE '%+0800'
 ----
 1
 
-# Logical equality pushdown (`EquivalentConstantsVisitor`) must not substitute `'1 month'` into
-# `same_stored_value(...)` and discard `'30 days'` rows that compare equal under `=`.
+# Logical equality in a pushed predicate does not prove a unique stored interval.
+# Substituting `'1 month'` would discard `'30 days'` rows that compare equal under `=`.
 query I
 SELECT id FROM ts_plans
 WHERE period = '1 month'::INTERVAL AND NOT same_stored_value(period, '1 month'::INTERVAL)

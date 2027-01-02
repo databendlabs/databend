@@ -203,3 +203,80 @@ async fn test_non_equi_serial_subquery_and_right_outer_byte_budget() -> Result<(
     assert_eq!(lim_anti.matches("Limit").count(), 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_large_equi_build_prefers_hash_shuffle_and_nullable_grouped_semi_reorders()
+-> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(2);
+    ctx.set_table_warehouse_distribution(true);
+    for (ddl, rows, row_bytes) in [
+        (
+            "CREATE TABLE lineitem_fact (l_orderkey BIGINT NULL, l_suppkey BIGINT NULL, l_qty BIGINT NULL)",
+            180_000_000_u64,
+            48_u64,
+        ),
+        (
+            "CREATE TABLE orders_fact (o_orderkey BIGINT NULL, o_custkey BIGINT NULL)",
+            45_000_000_u64,
+            32_u64,
+        ),
+        (
+            "CREATE TABLE supplier_dim (s_suppkey BIGINT NULL, s_region BIGINT NULL)",
+            300_000_u64,
+            24_u64,
+        ),
+    ] {
+        let mut ts = table_statistics(rows);
+        ts.data_size = Some(rows * row_bytes);
+        ctx.register_table_sql_with_stats(ddl, Some(ts), HashMap::new(), HashMap::new())
+            .await?;
+    }
+
+    let c = &ctx;
+    let plan = |sql| async move {
+        let p = c.optimize_plan(c.bind_sql(sql).await?).await?;
+        p.format_indent(Default::default(), &c.stat_context()?)
+    };
+
+    // 180M probe vs 45M build (4:1) on a 2-node cluster must shard via GlobalHash rather than
+    // broadcasting all 45M build rows onto every node.
+    let large_join = plan(
+        "SELECT l.l_qty, o.o_custkey FROM lineitem_fact l JOIN orders_fact o ON l.l_orderkey = o.o_orderkey",
+    )
+    .await?;
+    assert!(
+        !large_join.contains("Exchange(Broadcast)") && large_join.contains("Exchange(Hash)"),
+        "expected GlobalHash shuffle for 180M x 45M equi-join, got:\n{large_join}"
+    );
+
+    // 180M probe vs 300K dimension build still broadcasts the small dimension table.
+    let dim_join = plan(
+        "SELECT l.l_qty, s.s_region FROM lineitem_fact l JOIN supplier_dim s ON l.l_suppkey = s.s_suppkey",
+    )
+    .await?;
+    assert!(
+        dim_join.contains("Exchange(Broadcast)"),
+        "expected Broadcast for 300K dimension build, got:\n{dim_join}"
+    );
+
+    // Nullable `IN (SELECT k FROM ... GROUP BY k HAVING ...)` rewrites `LeftSemi -> Inner`.
+    let semi_q18 = plan(
+        "SELECT o.o_orderkey, sum(l.l_qty)
+         FROM orders_fact o, lineitem_fact l
+         WHERE o.o_orderkey IN (
+             SELECT l2.l_orderkey FROM lineitem_fact l2 GROUP BY l2.l_orderkey HAVING sum(l2.l_qty) > 300
+         )
+         AND o.o_orderkey = l.l_orderkey
+         GROUP BY o.o_orderkey",
+    )
+    .await?;
+    assert!(
+        !semi_q18.contains("Join(LeftSemi)")
+            && !semi_q18.contains("Join(RightSemi)")
+            && semi_q18.contains("Join(Inner)"),
+        "expected nullable grouped semi-join to rewrite to Inner, got:\n{semi_q18}"
+    );
+
+    Ok(())
+}

@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 
+use databend_common_column::bitmap::Bitmap;
 use databend_common_expression::BlockConcatStream;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::BlockPartitionStream;
@@ -22,9 +23,12 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::DictColumn;
+use databend_common_expression::types::EncodedColumn;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::Int64Type;
+use databend_common_expression::types::NarrowBuffer;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::VectorColumnBuilder;
@@ -363,6 +367,47 @@ fn test_partition_null_type_turns_nullable() {
     let output = assert_same_as_expanded(&blocks, |_| 0, 0, 0);
     assert_eq!(output.len(), 1);
     assert_eq!(output[0].1.get_by_offset(0).data_type(), nullable_int64());
+}
+
+#[test]
+fn test_partition_encoded_columns() {
+    // A dictionary column, plain and nullable, mixed with a decoded block, cut by rows.
+    let encoded_block = |start: usize| {
+        let values = StringType::from_data(vec!["a", "", "ccc"]);
+        let keys = NarrowBuffer::pack((start..start + 7).map(|i| (i % 3) as u64), 2);
+        let column = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(keys, values))));
+        let validity = (0..7).map(|i| i % 4 != 1).collect::<Bitmap>();
+        let nullable = column.clone().wrap_nullable(Some(validity));
+        DataBlock::new_from_columns(vec![column, nullable])
+    };
+    let decoded_block = encoded_block(1).decode_owned();
+    let blocks = [encoded_block(0), decoded_block, encoded_block(2)];
+
+    let mut stream = BlockPartitionStream::create(4, 0, 2);
+    let mut reference = BlockPartitionStream::create(4, 0, 2);
+    let mut rows = 0;
+    for block in blocks {
+        let indices = (0..7).map(|i| u64::from(i % 3 == 0)).collect::<Vec<_>>();
+        let decoded = block.clone().decode_owned();
+        let actual = stream.partition(indices.clone(), block, true).unwrap();
+        let expected = reference.partition(indices, decoded, true).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for ((id, a), (expected_id, e)) in actual.iter().zip(&expected) {
+            assert_eq!(id, expected_id);
+            assert_same_values(a, e);
+            rows += a.num_rows();
+        }
+    }
+    for id in 0..2 {
+        let actual = stream.finalize_partition(id);
+        let expected = reference.finalize_partition(id);
+        assert_eq!(actual.is_some(), expected.is_some());
+        if let (Some(a), Some(e)) = (actual, expected) {
+            assert_same_values(&a, &e);
+            rows += a.num_rows();
+        }
+    }
+    assert_eq!(rows, 21);
 }
 
 #[test]

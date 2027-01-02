@@ -902,6 +902,10 @@ impl BindContext {
     /// keys.
     pub fn owns_symbol(&self, index: Symbol) -> bool {
         self.columns.iter().any(|column| column.index == index)
+            || self
+                .bound_internal_columns
+                .values()
+                .any(|&column_index| column_index == index)
             || self.aggregate_info.is_grouping_key_output(index)
     }
 
@@ -1435,10 +1439,7 @@ impl BindContext {
             self.get_internal_column_table_index(column_binding)?
         };
 
-        let (column_index, is_new) = match self
-            .bound_internal_columns
-            .entry((table_index, column_id))
-        {
+        let column_index = match self.bound_internal_columns.entry((table_index, column_id)) {
             btree_map::Entry::Vacant(e) => {
                 let mut metadata = metadata.write();
                 // The column may already be in the metadata without a binding in this
@@ -1451,12 +1452,9 @@ impl BindContext {
                         .add_internal_column(table_index, column_binding.internal_column.clone()),
                 };
                 e.insert(column_index);
-                (column_index, true)
+                column_index
             }
-            btree_map::Entry::Occupied(e) => {
-                let column_index = e.get();
-                (*column_index, false)
-            }
+            btree_map::Entry::Occupied(e) => *e.get(),
         };
 
         let metadata = metadata.read();
@@ -1485,8 +1483,7 @@ impl BindContext {
         .table_index(Some(table_index))
         .build();
 
-        if is_new {
-            debug_assert!(!self.columns.iter().any(|c| c == &column_binding));
+        if !self.columns.iter().any(|c| c.index == column_index) {
             self.columns.push(column_binding.clone());
         }
 

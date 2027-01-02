@@ -28,6 +28,7 @@ pub mod database;
 pub mod lock;
 pub mod plan;
 pub mod query_kind;
+pub mod row_fetch;
 pub mod runtime_filter_info;
 pub mod sbbf;
 pub mod session_access;

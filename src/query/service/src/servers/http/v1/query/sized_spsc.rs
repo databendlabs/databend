@@ -20,33 +20,30 @@
 use std::cmp::min;
 use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::mem;
 use std::result;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use databend_base::uniq_id::GlobalUniq;
 use databend_common_base::base::WatchNotify;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_io::prelude::OutputFormatSettings;
-use databend_common_pipeline_transforms::traits::DataBlockSpill;
-use databend_common_pipeline_transforms::traits::Location;
 use log::debug;
 use log::info;
+use opendal::Operator;
 use tokio::sync::Notify;
 
 use super::blocks_serializer::BlocksCollector;
 use super::blocks_serializer::BlocksSerializer;
+use crate::spillers::read_file;
+use crate::spillers::write_file;
 
-pub fn sized_spsc<S>(
-    max_size: usize,
-    page_size: usize,
-) -> (SizedChannelSender<S>, SizedChannelReceiver<S>)
-where
-    S: DataBlockSpill,
-{
+pub fn sized_spsc(max_size: usize, page_size: usize) -> (SizedChannelSender, SizedChannelReceiver) {
     let chan = Arc::new(SizedChannel::new(max_size, page_size));
     let sender = SizedChannelSender { chan: chan.clone() };
     let receiver = SizedChannelReceiver { chan };
@@ -55,14 +52,14 @@ where
 
 enum Page {
     Memory(Vec<DataBlock>),
-    Spilled(Location),
+    Spilled(String),
 }
 
 // Spilled pages stay in the queue until restore succeeds so a cancelled
 // restore future can be retried by the same page request.
 enum PageRead {
     Memory(Vec<DataBlock>),
-    Spilled(Location),
+    Spilled(String),
 }
 
 struct SizedChannelBuffer {
@@ -183,7 +180,7 @@ impl SizedChannelBuffer {
         }
     }
 
-    fn commit_spilled_page(&mut self, location: &Location) -> Result<()> {
+    fn commit_spilled_page(&mut self, location: &str) -> Result<()> {
         match self.pages.front() {
             Some(Page::Spilled(front)) if front == location => {
                 self.pages.pop_front();
@@ -295,7 +292,7 @@ impl PageBuilder {
     }
 }
 
-struct SizedChannel<S> {
+struct SizedChannel {
     buffer: Mutex<SizedChannelBuffer>,
     notify_on_sent: Notify,
     notify_on_recv: Notify,
@@ -303,7 +300,10 @@ struct SizedChannel<S> {
 
     is_plan_ready: WatchNotify,
     format_settings: Mutex<Option<OutputFormatSettings>>,
-    spiller: Mutex<Option<S>>,
+    /// The storage and the directory for the pages that do not fit in the buffer.
+    spill_to: Mutex<Option<(Operator, String)>>,
+    /// The client may read them after the query ended, so they are deleted on close.
+    spilled_files: Mutex<Vec<String>>,
 }
 
 /// Since when the sender has waited for the receiver to free a full buffer, if it waits now.
@@ -325,9 +325,7 @@ impl SendBlocked {
     }
 }
 
-impl<S> SizedChannel<S>
-where S: DataBlockSpill
-{
+impl SizedChannel {
     fn new(max_rows: usize, page_rows: usize) -> Self {
         SizedChannel {
             buffer: Mutex::new(SizedChannelBuffer::new(max_rows, page_rows)),
@@ -336,7 +334,8 @@ where S: DataBlockSpill
             send_blocked: Default::default(),
             is_plan_ready: WatchNotify::new(),
             format_settings: Default::default(),
-            spiller: Default::default(),
+            spill_to: Default::default(),
+            spilled_files: Default::default(),
         }
     }
 
@@ -344,19 +343,11 @@ where S: DataBlockSpill
         let rows_count = page.iter().map(|b| b.num_rows()).sum::<usize>();
         let memory_bytes = page.iter().map(|b| b.memory_size()).sum::<usize>();
 
-        if !self.should_spill() {
-            log::info!(
-                target: "result-set-spill",
-                "[RESULT-SET-SPILL] Spill disabled, page kept in memory blocks={}, rows={}, memory_bytes={}",
-                page.len(), rows_count, memory_bytes
-            );
-            return Ok(Page::Memory(page));
-        }
-        let spiller = self.spiller.lock().unwrap().clone();
-        let Some(spiller) = spiller.as_ref() else {
+        let spill_to = self.spill_to.lock().unwrap().clone();
+        let Some((operator, dir)) = spill_to else {
             log::warn!(
                 target: "result-set-spill",
-                "[RESULT-SET-SPILL] No spiller configured, page kept in memory blocks={}, rows={}, memory_bytes={}",
+                "[RESULT-SET-SPILL] Spill disabled, page kept in memory blocks={}, rows={}, memory_bytes={}",
                 page.len(), rows_count, memory_bytes
             );
             return Ok(Page::Memory(page));
@@ -370,26 +361,29 @@ where S: DataBlockSpill
             page.len(), rows_count, memory_bytes
         );
 
-        let location = match spiller.merge_and_spill(page).await {
-            Ok(location) => location,
-            Err(e) => {
-                log::error!(
-                    target: "result-set-spill",
-                    "[RESULT-SET-SPILL] Spill failed error={:?}",
-                    e
-                );
-                return Err(e);
-            }
-        };
+        let path = format!("{dir}/{}", GlobalUniq::unique());
+        if let Err(e) = write_file(&operator, &path, page).await {
+            log::error!(
+                target: "result-set-spill",
+                "[RESULT-SET-SPILL] Spill failed error={:?}",
+                e
+            );
+            return Err(e);
+        }
+        self.spilled_files.lock().unwrap().push(path.clone());
+        if self.spill_to.lock().unwrap().is_none() {
+            // Closed during the write, so `close` may have missed this file.
+            operator.delete(&path).await?;
+        }
         let duration_ms = start_time.elapsed().as_millis();
 
         log::info!(
             target: "result-set-spill",
             "[RESULT-SET-SPILL] Spill completed rows={}, duration_ms={}, location={:?}",
-            rows_count, duration_ms, location
+            rows_count, duration_ms, path
         );
 
-        Ok(Page::Spilled(location))
+        Ok(Page::Spilled(path))
     }
 
     #[async_backtrace::framed]
@@ -412,11 +406,6 @@ where S: DataBlockSpill
         let buffer = self.buffer.lock().unwrap();
         buffer.is_send_stopped && buffer.pages.is_empty()
     }
-
-    fn should_spill(&self) -> bool {
-        // todo: expected to be controlled externally
-        true
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -425,27 +414,30 @@ pub enum Wait {
     Deadline(Instant),
 }
 
-pub struct SizedChannelReceiver<S> {
-    chan: Arc<SizedChannel<S>>,
+pub struct SizedChannelReceiver {
+    chan: Arc<SizedChannel>,
 }
 
-impl<S> SizedChannelReceiver<S>
-where S: DataBlockSpill
-{
+impl SizedChannelReceiver {
     pub fn send_blocked(&self) -> SendBlocked {
         self.chan.send_blocked.clone()
     }
 
-    pub fn close(&mut self) -> Option<S> {
+    /// Deletes the spilled pages, so none can be read after this.
+    pub async fn close(&mut self) -> Result<()> {
         {
             let mut buffer = self.chan.buffer.lock().unwrap();
             buffer.stop_recv();
             buffer.current_page = None;
             buffer.pages.clear();
         }
-        let spiller = self.chan.spiller.lock().unwrap().take();
+        let spill_to = self.chan.spill_to.lock().unwrap().take();
         self.chan.notify_on_recv.notify_one();
-        spiller
+        let files = mem::take(&mut *self.chan.spilled_files.lock().unwrap());
+        if let Some((operator, _)) = spill_to {
+            operator.delete_iter(files).await?;
+        }
+        Ok(())
     }
 
     #[async_backtrace::framed]
@@ -518,8 +510,8 @@ where S: DataBlockSpill
                     location
                 );
 
-                let spiller = self.chan.spiller.lock().unwrap().clone().unwrap();
-                let block = spiller.restore(&location).await?;
+                let (operator, _) = self.chan.spill_to.lock().unwrap().clone().unwrap();
+                let block = read_file(&operator, &location).await?;
                 self.chan
                     .buffer
                     .lock()
@@ -553,13 +545,11 @@ where S: DataBlockSpill
     }
 }
 
-pub struct SizedChannelSender<S> {
-    chan: Arc<SizedChannel<S>>,
+pub struct SizedChannelSender {
+    chan: Arc<SizedChannel>,
 }
 
-impl<S> SizedChannelSender<S>
-where S: DataBlockSpill
-{
+impl SizedChannelSender {
     #[async_backtrace::framed]
     pub async fn send(&mut self, mut block: DataBlock) -> Result<bool> {
         loop {
@@ -631,27 +621,29 @@ where S: DataBlockSpill
         self.chan.notify_on_sent.notify_one();
     }
 
-    pub fn closer(&self) -> SizedChannelSenderCloser<S> {
+    pub fn closer(&self) -> SizedChannelSenderCloser {
         SizedChannelSenderCloser {
             chan: self.chan.clone(),
         }
     }
 
-    pub fn plan_ready(&mut self, format_settings: OutputFormatSettings, spiller: Option<S>) {
+    pub fn plan_ready(
+        &mut self,
+        format_settings: OutputFormatSettings,
+        spill_to: Option<(Operator, String)>,
+    ) {
         assert!(!self.chan.is_plan_ready.has_notified());
         *self.chan.format_settings.lock().unwrap() = Some(format_settings);
-        *self.chan.spiller.lock().unwrap() = spiller;
+        *self.chan.spill_to.lock().unwrap() = spill_to;
         self.chan.is_plan_ready.notify_waiters();
     }
 }
 
-pub struct SizedChannelSenderCloser<S> {
-    chan: Arc<SizedChannel<S>>,
+pub struct SizedChannelSenderCloser {
+    chan: Arc<SizedChannel>,
 }
 
-impl<S> SizedChannelSenderCloser<S>
-where S: DataBlockSpill
-{
+impl SizedChannelSenderCloser {
     pub fn abort(self) {
         self.chan.buffer.lock().unwrap().stop_send();
         self.chan.notify_on_sent.notify_one();
@@ -660,14 +652,9 @@ where S: DataBlockSpill
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use databend_common_exception::ErrorCode;
     use databend_common_expression::Column;
     use databend_common_expression::FromData;
     use databend_common_expression::types::DictColumn;
@@ -677,8 +664,7 @@ mod tests {
     use databend_common_expression::types::Number;
     use databend_common_expression::types::NumberType;
     use databend_common_expression::types::StringType;
-    use databend_common_pipeline_transforms::traits::DataBlockSpill;
-    use databend_common_pipeline_transforms::traits::Location;
+    use databend_common_storage::ConcurrentLimitLayer;
     use proptest::prelude::*;
     use proptest::strategy::ValueTree;
     use proptest::test_runner::TestRunner;
@@ -686,90 +672,16 @@ mod tests {
 
     use super::*;
 
-    #[derive(Clone, Default)]
-    struct MockSpiller {
-        storage: Arc<Mutex<HashMap<String, DataBlock>>>,
+    fn memory_storage() -> (Operator, String) {
+        let operator = Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .finish();
+        (operator, "spill".to_string())
     }
 
-    #[async_trait::async_trait]
-    impl DataBlockSpill for MockSpiller {
-        async fn spill(&self, data_block: DataBlock) -> Result<Location> {
-            let key = format!("block_{}", rand::random::<u64>());
-            self.storage.lock().unwrap().insert(key.clone(), data_block);
-            Ok(Location::Remote(key))
-        }
-
-        async fn merge_and_spill(&self, data_block: Vec<DataBlock>) -> Result<Location> {
-            self.spill(DataBlock::concat(&data_block)?).await
-        }
-
-        async fn restore(&self, location: &Location) -> Result<DataBlock> {
-            match location {
-                Location::Remote(key) => {
-                    let storage = self.storage.lock().unwrap();
-                    storage
-                        .get(key)
-                        .cloned()
-                        .ok_or_else(|| ErrorCode::Internal("Block not found in mock spiller"))
-                }
-                _ => Err(ErrorCode::Internal("Unsupported location type")),
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    struct BlockingRestoreSpiller {
-        storage: Arc<Mutex<HashMap<String, DataBlock>>>,
-        restore_started: Arc<Notify>,
-        allow_first_restore: Arc<Notify>,
-        block_first_restore: Arc<AtomicBool>,
-    }
-
-    impl BlockingRestoreSpiller {
-        fn with_page(key: &str, block: DataBlock) -> (Self, Location) {
-            let storage = Arc::new(Mutex::new(HashMap::new()));
-            storage.lock().unwrap().insert(key.to_string(), block);
-            (
-                BlockingRestoreSpiller {
-                    storage,
-                    restore_started: Arc::new(Notify::new()),
-                    allow_first_restore: Arc::new(Notify::new()),
-                    block_first_restore: Arc::new(AtomicBool::new(true)),
-                },
-                Location::Remote(key.to_string()),
-            )
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl DataBlockSpill for BlockingRestoreSpiller {
-        async fn spill(&self, data_block: DataBlock) -> Result<Location> {
-            let key = format!("block_{}", rand::random::<u64>());
-            self.storage.lock().unwrap().insert(key.clone(), data_block);
-            Ok(Location::Remote(key))
-        }
-
-        async fn merge_and_spill(&self, data_block: Vec<DataBlock>) -> Result<Location> {
-            self.spill(DataBlock::concat(&data_block)?).await
-        }
-
-        async fn restore(&self, location: &Location) -> Result<DataBlock> {
-            if self.block_first_restore.swap(false, Ordering::SeqCst) {
-                self.restore_started.notify_one();
-                self.allow_first_restore.notified().await;
-            }
-
-            match location {
-                Location::Remote(key) => {
-                    let storage = self.storage.lock().unwrap();
-                    storage
-                        .get(key)
-                        .cloned()
-                        .ok_or_else(|| ErrorCode::Internal("Block not found in mock spiller"))
-                }
-                _ => Err(ErrorCode::Internal("Unsupported location type")),
-            }
-        }
+    /// The same storage, whose requests never finish.
+    fn stuck(operator: &Operator) -> Operator {
+        operator.clone().layer(ConcurrentLimitLayer::new(0))
     }
 
     #[test]
@@ -794,7 +706,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_spsc_channel() {
-        let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(5, 4);
+        let (mut sender, mut receiver) = sized_spsc(5, 4);
 
         let test_data = vec![
             DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1, 2, 3])]),
@@ -805,8 +717,7 @@ mod tests {
         let sender_data = test_data.clone();
         let send_task = databend_common_base::runtime::spawn(async move {
             let format_settings = OutputFormatSettings::default();
-            let spiller = MockSpiller::default();
-            sender.plan_ready(format_settings, Some(spiller));
+            sender.plan_ready(format_settings, Some(memory_storage()));
 
             for block in sender_data {
                 sender.send(block).await.unwrap();
@@ -827,7 +738,7 @@ mod tests {
             }
         }
 
-        let _ = receiver.close().unwrap().storage;
+        receiver.close().await.unwrap();
 
         send_task.await.unwrap();
         assert_eq!(received_blocks_size, vec![4, 4, 1]);
@@ -835,7 +746,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_spsc_slow() {
-        let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(5, 4);
+        let (mut sender, mut receiver) = sized_spsc(5, 4);
 
         let test_data = vec![DataBlock::new_from_columns(vec![Int32Type::from_data(
             vec![1, 2, 3],
@@ -869,7 +780,7 @@ mod tests {
             .next_page(&Wait::Deadline(Instant::now() + Duration::from_secs(1)))
             .await
             .unwrap();
-        let _ = receiver.close();
+        receiver.close().await.unwrap();
         send_task.await.unwrap();
 
         assert_eq!(serializer.num_rows(), 3);
@@ -877,7 +788,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_send_blocked_while_buffer_full() {
-        let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(2, 1);
+        let (mut sender, mut receiver) = sized_spsc(2, 1);
         let blocked = receiver.send_blocked();
         let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1])]);
 
@@ -906,12 +817,12 @@ mod tests {
         assert!(blocked.since().is_none());
 
         sender.finish();
-        let _ = receiver.close();
+        receiver.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_spsc_returns_partial_page_before_finish() {
-        let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(5, 4);
+        let (mut sender, mut receiver) = sized_spsc(5, 4);
 
         let allow_finish = Arc::new(Notify::new());
         let sender_allow_finish = allow_finish.clone();
@@ -945,16 +856,16 @@ mod tests {
         assert_eq!(serializer.num_rows(), 0);
         assert!(is_end);
 
-        assert!(receiver.close().is_none());
+        receiver.close().await.unwrap();
         send_task.await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_timeout_preserves_page_order() {
         for enable_spill in [false, true] {
-            let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(4, 4);
-            let spiller = enable_spill.then(MockSpiller::default);
-            sender.plan_ready(OutputFormatSettings::default(), spiller);
+            let (mut sender, mut receiver) = sized_spsc(4, 4);
+            let spill_to = enable_spill.then(memory_storage);
+            sender.plan_ready(OutputFormatSettings::default(), spill_to.clone());
 
             // Deterministically pause at the timeout/fallback boundary: recv
             // observed an empty queue, then the producer publishes full pages
@@ -1009,16 +920,20 @@ mod tests {
             let (page, is_end) = receiver.next_page(&Wait::Async).await.unwrap();
             assert!(page.is_empty());
             assert!(is_end);
-            assert_eq!(receiver.close().is_some(), enable_spill);
+            receiver.close().await.unwrap();
+            if let Some((operator, dir)) = spill_to {
+                let left = operator.list(&format!("{dir}/")).await.unwrap();
+                assert!(left.iter().all(|entry| entry.metadata().is_dir()));
+            }
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_timeout_spilled_page_survives_cancelled_restore() {
-        let (_sender, mut receiver) = sized_spsc::<BlockingRestoreSpiller>(4, 4);
+        let (_sender, mut receiver) = sized_spsc(4, 4);
         let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1, 2, 3, 4])]);
-        let (spiller, location) = BlockingRestoreSpiller::with_page("spilled_page", block);
-        let restore_started = spiller.restore_started.clone();
+        let (operator, dir) = memory_storage();
+        let path = "spilled_page";
 
         assert!(
             tokio::time::timeout_at(tokio::time::Instant::now(), receiver.chan.recv())
@@ -1027,7 +942,7 @@ mod tests {
         );
         {
             let mut buffer = receiver.chan.buffer.lock().unwrap();
-            buffer.pages.push_back(Page::Spilled(location));
+            buffer.pages.push_back(Page::Spilled(path.to_string()));
             assert!(
                 buffer
                     .try_add_block(DataBlock::new_from_columns(vec![Int32Type::from_data(
@@ -1036,16 +951,13 @@ mod tests {
                     .is_ok()
             );
         }
-        *receiver.chan.spiller.lock().unwrap() = Some(spiller);
+        write_file(&operator, path, vec![block]).await.unwrap();
+        *receiver.chan.spill_to.lock().unwrap() = Some((stuck(&operator), dir.clone()));
 
         let mut cancelled_restore = Box::pin(receiver.try_take_page_after_timeout());
-        tokio::select! {
-            result = &mut cancelled_restore => {
-                panic!("restore completed before it could be cancelled: {}", result.is_ok());
-            }
-            _ = restore_started.notified() => {}
-        }
+        assert!(futures::poll!(&mut cancelled_restore).is_pending());
         drop(cancelled_restore);
+        *receiver.chan.spill_to.lock().unwrap() = Some((operator, dir));
 
         let page = receiver
             .try_take_page_after_timeout()
@@ -1065,32 +977,28 @@ mod tests {
             serde_json::to_value(&page).unwrap(),
             serde_json::json!([["5"]])
         );
-        assert!(receiver.close().is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_spilled_page_survives_cancelled_restore() {
-        let (_sender, mut receiver) = sized_spsc::<BlockingRestoreSpiller>(1, 1);
+        let (_sender, mut receiver) = sized_spsc(1, 1);
         let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![42])]);
-        let (spiller, location) = BlockingRestoreSpiller::with_page("spilled_page", block);
-        let restore_started = spiller.restore_started.clone();
+        let (operator, dir) = memory_storage();
+        let path = "spilled_page";
 
         {
             let mut buffer = receiver.chan.buffer.lock().unwrap();
-            buffer.pages.push_back(Page::Spilled(location));
+            buffer.pages.push_back(Page::Spilled(path.to_string()));
             buffer.stop_send();
         }
         *receiver.chan.format_settings.lock().unwrap() = Some(OutputFormatSettings::default());
-        *receiver.chan.spiller.lock().unwrap() = Some(spiller);
+        write_file(&operator, path, vec![block]).await.unwrap();
+        *receiver.chan.spill_to.lock().unwrap() = Some((stuck(&operator), dir.clone()));
 
         let mut cancelled_restore = Box::pin(receiver.next_page(&Wait::Async));
-        tokio::select! {
-            result = &mut cancelled_restore => {
-                panic!("restore completed before it could be cancelled: {}", result.is_ok());
-            }
-            _ = restore_started.notified() => {}
-        }
+        assert!(futures::poll!(&mut cancelled_restore).is_pending());
         drop(cancelled_restore);
+        *receiver.chan.spill_to.lock().unwrap() = Some((operator, dir));
 
         let (serializer, is_end) = receiver.next_page(&Wait::Async).await.unwrap();
         assert_eq!(serializer.num_rows(), 1);
@@ -1099,7 +1007,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_spsc_abort() {
-        let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(5, 4);
+        let (mut sender, mut receiver) = sized_spsc(5, 4);
 
         let test_data = vec![
             DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1, 2, 3])]),
@@ -1182,12 +1090,12 @@ mod tests {
                 .unwrap()
                 .current();
 
-            let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(max_size, page_size);
+            let (mut sender, mut receiver) = sized_spsc(max_size, page_size);
 
             let sender_data = test_data.clone();
             let send_task = databend_common_base::runtime::spawn(async move {
                 let format_settings = OutputFormatSettings::default();
-                sender.plan_ready(format_settings, has_spiller.then(MockSpiller::default));
+                sender.plan_ready(format_settings, has_spiller.then(memory_storage));
 
                 for block in sender_data {
                     delay().await;
@@ -1212,11 +1120,7 @@ mod tests {
 
             send_task.await.unwrap();
 
-            if has_spiller {
-                let _ = receiver.close().unwrap().storage;
-            } else {
-                assert!(receiver.close().is_none());
-            }
+            receiver.close().await.unwrap();
 
             let total = test_data.iter().map(|data| data.num_rows()).sum::<usize>();
 

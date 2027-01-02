@@ -293,7 +293,12 @@ impl Catalog for PaimonCatalog {
     ) -> Result<Vec<Arc<dyn Database>>> {
         let mut dbs = Vec::with_capacity(db_names.len());
         for db_name in db_names {
-            dbs.push(self.get_database(tenant, db_name.database_name()).await?);
+            match self.get_database(tenant, db_name.database_name()).await {
+                Ok(db) => dbs.push(db),
+                Err(err)
+                    if err.code() == databend_common_exception::ErrorCode::UNKNOWN_DATABASE => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(dbs)
     }

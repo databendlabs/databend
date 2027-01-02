@@ -22,6 +22,7 @@ mod memory;
 pub mod metrics;
 mod perf;
 pub mod profile;
+mod rayon_context;
 #[allow(clippy::module_inception)]
 mod runtime;
 mod runtime_tracker;
@@ -63,6 +64,7 @@ pub use perf::PerfEvent;
 pub use perf::PerfValue;
 pub use perf::ProfileScope;
 pub use perf::QueryPerf;
+pub use rayon_context::RayonContext;
 pub use runtime::Dropper;
 pub use runtime::GLOBAL_TASK;
 pub use runtime::Runtime;

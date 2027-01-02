@@ -220,7 +220,21 @@ impl DefaultCostModel {
                         * 100.0
             }
             Exchange::Broadcast => {
-                net_rows * self.network_per_row * (self.cluster_peers - 1) as f64
+                let extra_peers = self.cluster_peers.saturating_sub(1) as f64;
+                // Replicating a build input across `cluster_peers` forces every peer to
+                // materialize and probe the full unsharded hash table instead of a `1/N` shard;
+                // once replicated build cardinality exceeds the ~2M-row L3 working set,
+                // per-node DRAM/TLB hash-build and probe misses scale super-linearly.
+                let l3_spill_factor = (eff_rows / 2_000_000.0).clamp(1.0, 24.0);
+                let replicated_build_cost = if extra_peers > 0.0 && eff_rows > 2_000_000.0 {
+                    build_weight(&group.stat_info, cs, &sum)
+                        * self.hash_table_per_row
+                        * l3_spill_factor
+                        * self.cluster_peers as f64
+                } else {
+                    0.0
+                };
+                net_rows * self.network_per_row * extra_peers + replicated_build_cost
             }
         };
         Ok(Cost(cost))

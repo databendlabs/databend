@@ -34,6 +34,7 @@ use super::partial_controller::PartialAddStats;
 use super::partitioned_payload::PartitionedPayload;
 use super::payload::GroupRows;
 use super::payload_flush::PayloadFlushState;
+use super::probe_state::MAX_DENSE_GROUPS;
 use super::probe_state::ProbeState;
 use super::row_ptr::RowPtr;
 use crate::BlockEntry;
@@ -41,6 +42,7 @@ use crate::Column;
 use crate::ProjectedBlock;
 use crate::aggregate::aggregate_function::AggregateCallRef;
 use crate::aggregate::aggregate_function::AggregateStateSet;
+use crate::aggregate::aggregate_function::DenseGroupPlaces;
 use crate::types::DataType;
 use crate::types::EncodedColumn;
 
@@ -543,9 +545,18 @@ impl AggregateHashTable {
         row_count: usize,
     ) -> Result<()> {
         if !self.payload.aggrs.is_empty() {
-            let state_places = &state.state_places.as_slice()[0..row_count];
             let states_layout = self.payload.row_layout.states_layout.as_ref().unwrap();
             if agg_states.is_empty() {
+                self.prepare_dense_groups(state, row_count);
+                let state_places = &state.state_places.as_slice()[0..row_count];
+                let dense = match state.dense_group_count {
+                    0 => None,
+                    1 => Some(DenseGroupPlaces::Single(state.dense_group_places[0])),
+                    count => Some(DenseGroupPlaces::Indexed {
+                        group_places: &state.dense_group_places[..count],
+                        group_ids: &state.dense_group_ids[..row_count],
+                    }),
+                };
                 for ((func, params), loc) in self
                     .payload
                     .aggrs
@@ -553,9 +564,13 @@ impl AggregateHashTable {
                     .zip(params.iter())
                     .zip(states_layout.states_loc.iter())
                 {
-                    func.accumulate_keys(AggregateStateSet::new(state_places, loc), *params)?;
+                    func.accumulate_keys(
+                        AggregateStateSet::new_with_dense(state_places, loc, dense),
+                        *params,
+                    )?;
                 }
             } else {
+                let state_places = &state.state_places.as_slice()[0..row_count];
                 for ((func, state), loc) in self
                     .payload
                     .aggrs
@@ -568,6 +583,100 @@ impl AggregateHashTable {
             }
         }
         Ok(())
+    }
+
+    /// Maps `state.state_places[0..row_count]` to compact group indices once per batch
+    /// when the batch touches at most [`MAX_DENSE_GROUPS`] distinct groups.
+    fn prepare_dense_groups(&self, state: &mut ProbeState, row_count: usize) {
+        state.dense_group_count = 0;
+        if row_count == 0 {
+            return;
+        }
+        let places = &state.state_places[..row_count];
+        let p0 = places[0];
+        let few_groups = self.hash_index.count() <= MAX_DENSE_GROUPS;
+        if !few_groups && places[row_count - 1] != p0 {
+            return;
+        }
+
+        // Fast path 1: every row in the batch maps to the same group.
+        let p0_addr = p0.as_usize();
+        let mut diff = 0usize;
+        for &p in places {
+            diff |= p.as_usize() ^ p0_addr;
+        }
+        if diff == 0 {
+            state.dense_group_places[0] = p0;
+            state.dense_group_count = 1;
+            return;
+        }
+
+        if !few_groups {
+            return;
+        }
+
+        // Fast path 2: exactly 2 distinct groups (branchless scan).
+        let Some(p1) = places.iter().copied().find(|&p| p != p0) else {
+            state.dense_group_places[0] = p0;
+            state.dense_group_count = 1;
+            return;
+        };
+        let mut has_third = false;
+        for (id, &p) in state.dense_group_ids[..row_count]
+            .iter_mut()
+            .zip(places.iter())
+        {
+            let is_p1 = p == p1;
+            has_third |= (p != p0) & !is_p1;
+            *id = is_p1 as u8;
+        }
+        if !has_third {
+            state.dense_group_places[0] = p0;
+            state.dense_group_places[1] = p1;
+            state.dense_group_count = 2;
+            return;
+        }
+
+        // Fast path 3: 3..=MAX_DENSE_GROUPS distinct groups via a stack open-addressed table.
+        const TABLE_LEN: usize = 128;
+        const TABLE_MASK: usize = TABLE_LEN - 1;
+        let mut table_addr = [0usize; TABLE_LEN];
+        let mut table_id = [0u8; TABLE_LEN];
+        let mut count = 0usize;
+
+        for (id_out, &p) in state.dense_group_ids[..row_count]
+            .iter_mut()
+            .zip(places.iter())
+        {
+            let addr = p.as_usize();
+            if addr == 0 {
+                return;
+            }
+            let mut slot =
+                ((addr.wrapping_mul(0x9e37_79b9_7f4a_7c15usize)) >> (usize::BITS - 7)) & TABLE_MASK;
+            loop {
+                let entry = table_addr[slot];
+                if entry == addr {
+                    *id_out = table_id[slot];
+                    break;
+                }
+                if entry == 0 {
+                    if count == MAX_DENSE_GROUPS {
+                        return;
+                    }
+                    let gid = count as u8;
+                    table_addr[slot] = addr;
+                    table_id[slot] = gid;
+                    state.dense_group_places[count] = p;
+                    count += 1;
+                    *id_out = gid;
+                    break;
+                }
+                slot = (slot + 1) & TABLE_MASK;
+            }
+        }
+
+        state.dense_group_count = count;
     }
 
     /// Bytes of an index of `capacity` slots.

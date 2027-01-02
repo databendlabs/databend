@@ -18,6 +18,8 @@ use std::sync::Arc;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Projection;
+use databend_common_catalog::row_fetch::BlockIdPartitionExchange;
+use databend_common_catalog::table_context::TableContextTableFactory;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
@@ -31,8 +33,6 @@ use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline_transforms::create_dummy_item;
 use databend_common_settings::Settings;
-use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
-use databend_common_storages_fuse::operations::row_fetch_processor;
 use itertools::Itertools;
 
 use crate::physical_plans::explain::PlanStatsInfo;
@@ -210,7 +210,8 @@ impl IPhysicalPlan for RowFetch {
         let semaphores = builder
             .ctx
             .get_row_fetch_semaphores(max_io_requests, max_threads);
-        let processor = row_fetch_processor(
+        let table = builder.ctx.build_table_from_source_plan(&self.source)?;
+        let processor = table.create_row_fetcher(
             builder.ctx.clone(),
             self.row_id_col_offset,
             &self.source,

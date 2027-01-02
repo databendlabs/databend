@@ -539,6 +539,7 @@ dependencies = [
  "bitflags 2.9.0",
  "serde",
  "serde_core",
+ "serde_json",
 ]
 
 [[package]]
@@ -3026,6 +3027,7 @@ dependencies = [
  "parking_lot 0.12.3",
  "parquet",
  "rand 0.8.5",
+ "rayon",
  "roaring 0.10.12",
  "serde",
  "serde_json",
@@ -3227,6 +3229,7 @@ dependencies = [
  "geo",
  "geozero",
  "goldenfile",
+ "h2",
  "hex",
  "hyper-util",
  "itertools 0.13.0",
@@ -3250,6 +3253,7 @@ dependencies = [
  "simple_hll",
  "smallvec",
  "terminal_size",
+ "tokio",
  "tonic",
  "typetag",
  "unicode-segmentation",
@@ -3741,7 +3745,6 @@ dependencies = [
  "databend-common-pipeline",
  "databend-common-sql",
  "databend-common-tracing",
- "databend-storages-common-cache",
  "divan",
  "enum-as-inner",
  "fastrace",
@@ -3972,7 +3975,6 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "http 1.6.0",
- "iceberg",
  "log",
  "lru 0.12.5",
  "opendal 0.55.0",
@@ -4133,16 +4135,24 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-cast",
+ "arrow-ord",
  "arrow-schema",
+ "arrow-select",
  "async-backtrace",
  "async-trait",
+ "aws-config",
+ "aws-sdk-glue",
+ "aws-sdk-s3tables",
+ "aws-smithy-http-client",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "databend-common-ast",
  "databend-common-base",
  "databend-common-catalog",
  "databend-common-exception",
  "databend-common-expression",
+ "databend-common-functions",
  "databend-common-meta-app",
  "databend-common-pipeline",
  "databend-common-pipeline-transforms",
@@ -4153,6 +4163,7 @@ dependencies = [
  "databend-common-users",
  "databend-meta-client",
  "databend-storages-common-cache",
+ "databend-storages-common-pruner",
  "databend-storages-common-stage",
  "databend-storages-common-table-meta",
  "databend_educe",
@@ -4163,9 +4174,14 @@ dependencies = [
  "iceberg-catalog-hms",
  "iceberg-catalog-rest",
  "iceberg-catalog-s3tables",
+ "jsonb",
  "log",
+ "lru 0.12.5",
+ "opendal 0.55.0",
+ "parking_lot 0.12.3",
  "parquet",
  "reqwest",
+ "roaring 0.10.12",
  "serde",
  "serde_json",
  "tokio",
@@ -4259,11 +4275,13 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-schema",
+ "arrow-select",
  "async-backtrace",
  "async-trait",
  "bytes",
  "chrono",
  "chrono-tz 0.10.4",
+ "crc32fast",
  "databend-common-ast",
  "databend-common-base",
  "databend-common-catalog",
@@ -4282,11 +4300,16 @@ dependencies = [
  "databend-storages-common-stage",
  "databend-storages-common-table-meta",
  "futures",
+ "jsonb",
  "log",
+ "lru 0.12.5",
  "opendal 0.55.0",
  "parking_lot 0.12.3",
  "parquet",
+ "parquet-variant",
+ "parquet-variant-compute",
  "rand 0.8.5",
+ "roaring 0.10.12",
  "serde",
  "tokio",
  "typetag",
@@ -4836,6 +4859,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "databend-common-base",
  "databend-common-config",
  "databend-common-storage",
  "databend-common-tracing",
@@ -5459,6 +5483,7 @@ dependencies = [
  "http 1.6.0",
  "humantime",
  "hyper-util",
+ "iceberg",
  "itertools 0.13.0",
  "jsonb",
  "jwt-simple",
@@ -10419,6 +10444,9 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
+ "parquet-variant",
+ "parquet-variant-compute",
+ "parquet-variant-json",
  "paste",
  "seq-macro",
  "simdutf8",
@@ -10427,6 +10455,50 @@ dependencies = [
  "tokio",
  "twox-hash 2.1.0",
  "zstd",
+]
+
+[[package]]
+name = "parquet-variant"
+version = "58.4.0"
+source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=6cfabec#6cfabec600429490433f31b6eb9e8ea8d882c9cb"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "chrono",
+ "half",
+ "indexmap 2.14.0",
+ "num-traits",
+ "simdutf8",
+ "uuid",
+]
+
+[[package]]
+name = "parquet-variant-compute"
+version = "58.4.0"
+source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=6cfabec#6cfabec600429490433f31b6eb9e8ea8d882c9cb"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "chrono",
+ "half",
+ "indexmap 2.14.0",
+ "parquet-variant",
+ "parquet-variant-json",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "parquet-variant-json"
+version = "58.4.0"
+source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=6cfabec#6cfabec600429490433f31b6eb9e8ea8d882c9cb"
+dependencies = [
+ "arrow-schema",
+ "base64 0.22.1",
+ "chrono",
+ "parquet-variant",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

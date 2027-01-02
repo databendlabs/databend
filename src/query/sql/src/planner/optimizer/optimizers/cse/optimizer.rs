@@ -17,7 +17,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use databend_common_exception::Result;
 
-use super::analyze::analyze_common_subexpression;
+use super::analyze::CseMode;
+use super::analyze::analyze_common_subexpression_with_mode;
 use super::rewrite::rewrite_sexpr;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
@@ -25,6 +26,7 @@ use crate::optimizer::ir::SExpr;
 
 pub struct CommonSubexpressionOptimizer {
     pub(crate) opt_ctx: Arc<OptimizerContext>,
+    mode: CseMode,
 }
 
 #[async_trait]
@@ -33,7 +35,7 @@ impl Optimizer for CommonSubexpressionOptimizer {
         let metadata = self.opt_ctx.get_metadata();
         let mut metadata = metadata.write();
         let (replacements, materialized_ctes) =
-            analyze_common_subexpression(&s_expr, &mut metadata)?;
+            analyze_common_subexpression_with_mode(&s_expr, &mut metadata, self.mode)?;
         rewrite_sexpr(s_expr, replacements, materialized_ctes)
     }
 
@@ -44,6 +46,16 @@ impl Optimizer for CommonSubexpressionOptimizer {
 
 impl CommonSubexpressionOptimizer {
     pub fn new(opt_ctx: Arc<OptimizerContext>) -> Self {
-        Self { opt_ctx }
+        Self {
+            opt_ctx,
+            mode: CseMode::Full,
+        }
+    }
+
+    pub fn adaptive(opt_ctx: Arc<OptimizerContext>) -> Self {
+        Self {
+            opt_ctx,
+            mode: CseMode::AdaptiveMultiAggregate,
+        }
     }
 }

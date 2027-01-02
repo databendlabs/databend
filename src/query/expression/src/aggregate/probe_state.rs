@@ -21,6 +21,9 @@ use super::row_ptr::RowPtr;
 
 pub type SelectVector = [RowID; BATCH_SIZE];
 
+/// Maximum distinct groups per batch tracked in [`ProbeState::dense_group_places`].
+pub const MAX_DENSE_GROUPS: usize = 64;
+
 /// ProbeState is the state to probe HT
 /// It could be reuse during multiple probe process
 #[derive(Debug)]
@@ -33,6 +36,12 @@ pub struct ProbeState {
     pub(super) page_index: [usize; BATCH_SIZE],
     /// The states of the groups of the rows: a probe sets them with `addresses`.
     pub(super) state_places: [StateAddr; BATCH_SIZE],
+    /// Per-row dense group index (`0..dense_group_count`) when a batch touches at most
+    /// [`MAX_DENSE_GROUPS`] distinct groups.
+    pub(super) dense_group_ids: [u8; BATCH_SIZE],
+    /// Distinct group state addresses present in the current batch (`0..dense_group_count`).
+    pub(super) dense_group_places: [StateAddr; MAX_DENSE_GROUPS],
+    pub(super) dense_group_count: usize,
 
     pub(super) empty_vector: SelectVector,
 
@@ -53,6 +62,9 @@ impl Default for ProbeState {
             row_ids: [0; BATCH_SIZE],
             page_index: [0; BATCH_SIZE],
             state_places: [StateAddr::null(); BATCH_SIZE],
+            dense_group_ids: [0; BATCH_SIZE],
+            dense_group_places: [StateAddr::null(); MAX_DENSE_GROUPS],
+            dense_group_count: 0,
             group_compare_vector: [RowID::default(); BATCH_SIZE],
             no_match_vector: [RowID::default(); BATCH_SIZE],
             empty_vector: [RowID::default(); BATCH_SIZE],

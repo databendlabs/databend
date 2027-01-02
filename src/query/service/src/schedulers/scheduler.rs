@@ -44,6 +44,7 @@ use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelinePullingExecutor;
 use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentsActions;
+use crate::schedulers::local_execution::try_collapse_to_local_plan;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextRuntimeFilter;
@@ -86,6 +87,8 @@ pub async fn build_query_pipeline_without_render_result_set(
 ) -> Result<PipelineBuildResult> {
     let mut build_res = if !plan.is_distributed_plan() {
         build_local_pipeline(ctx, plan).await
+    } else if let Some(local_plan) = try_collapse_to_local_plan(ctx.as_ref(), plan) {
+        build_local_pipeline(ctx, &local_plan).await
     } else {
         if plan.is_warehouse_distributed_plan() {
             ctx.set_cluster(ctx.get_warehouse_cluster().await?);

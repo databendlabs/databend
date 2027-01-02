@@ -19,6 +19,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline_transforms::traits::SortSpiller;
+use databend_common_pipeline_transforms::traits::SpillReader;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use parking_lot::Mutex;
@@ -48,13 +49,12 @@ use crate::secondary_index::run_index_task;
 const SAMPLE_BLOCKS: usize = 192;
 const SAMPLE_KEYS: usize = 65_536;
 
-#[derive(Debug)]
 pub(super) enum Replay {
     Memory(DataBlock),
-    Spill(String),
+    Spill(Box<dyn FnOnce() -> Result<DataBlock> + Send>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BulkPlan {
     pub layout: Arc<BulkLayout>,
     pub(super) shards: HashMap<String, Arc<Vec<IndexBlock>>>,
@@ -62,6 +62,14 @@ pub struct BulkPlan {
     // in-process, so no retained posting payload goes into a Flight plan.
     #[serde(skip)]
     pub(super) replay: Arc<Mutex<Vec<Replay>>>,
+}
+
+impl std::fmt::Debug for BulkPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BulkPlan")
+            .field("layout", &self.layout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BulkPlan {
@@ -331,7 +339,13 @@ impl BulkLoad {
                 && (retained + size > (budget / 8).min(128 << 20)
                     || spiller.memory_settings().check_spill())
             {
-                replay.push(Replay::Spill(spiller.spill(data)?));
+                // The spill layout belongs to the writer. Keep it alive and
+                // start the read only when the local scan consumes this sample.
+                let path = spiller.spill(vec![data])?;
+                let spiller = spiller.clone();
+                replay.push(Replay::Spill(Box::new(move || {
+                    spiller.reader(&path)?.read()
+                })));
             } else {
                 retained += size;
                 replay.push(Replay::Memory(data));

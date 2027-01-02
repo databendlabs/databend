@@ -163,7 +163,10 @@ fn test_error_code_masks_url_credentials() {
         // Flight / tonic transport between nodes.
         assert_redacted(&SerializedError::from(&error).message);
         assert_redacted(&ErrorCode::from(&SerializedError::from(&error)).message());
-        assert_redacted(tonic::Status::from(error).message());
+        let status = error.into_flight_status();
+        assert_redacted(status.message());
+        let details: SerializedError = serde_json::from_slice(status.details()).unwrap();
+        assert_redacted(&details.message);
     }
 
     let with_detail = ErrorCode::StorageOther("x").add_detail(url.clone());

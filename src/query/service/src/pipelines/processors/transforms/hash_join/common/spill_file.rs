@@ -21,15 +21,12 @@ use databend_common_base::base::ProgressValues;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 use parquet::file::metadata::RowGroupMetaData;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataReader;
@@ -98,11 +95,7 @@ impl JoinSpillWriter {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         let (written, row_groups) = writer.close()?;
-        ctx.add_spill_file(
-            Location::Remote(self.path.clone()),
-            Layout::Parquet,
-            written,
-        );
+        ctx.add_spill_file(self.path.clone(), written);
 
         if row_groups.is_empty() {
             return Ok(None);

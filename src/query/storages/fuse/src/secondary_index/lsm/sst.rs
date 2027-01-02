@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use bytes::Bytes;
+use databend_common_base::runtime::RayonContext;
 use databend_common_exception::Result;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::MemCache;
@@ -52,7 +53,6 @@ use super::query::Query;
 use super::serialize;
 use super::verify;
 use crate::io::SecondaryIndexCache;
-use crate::operations::RayonContext;
 
 pub const SST_BYTES: usize = 64 << 20;
 const BLOCK_BYTES: usize = 48 << 10;
