@@ -33,8 +33,11 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Weak;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::LimitMemGuard;
 use databend_common_base::runtime::profile::Profile;
@@ -54,8 +57,10 @@ use opendal::raw::AccessorInfo;
 use parking_lot::Mutex;
 
 use crate::CacheFill;
+use crate::CacheManager;
 use crate::SingleFlight;
 use crate::UnitsRead;
+use crate::backend::ShrinkReport;
 
 /// Immutable Parquet / index / sidecar files up to this size (`256 KiB`) can be fetched in a
 /// single `0..file_size` read, decoding the footer and serving all column chunks from RAM
@@ -127,27 +132,41 @@ impl ShardState {
         }
     }
 
-    fn get(&mut self, key: &RangeCacheKey, caller_backend: &Arc<AccessorInfo>) -> Option<Bytes> {
-        let matches = self.entries.get(key).map(|entry| {
+    fn get(
+        &mut self,
+        key: &RangeCacheKey,
+        caller_backend: &Arc<AccessorInfo>,
+    ) -> (Option<Bytes>, usize) {
+        let Some(matches) = self.entries.get(key).map(|entry| {
             entry
                 .backend_info
                 .upgrade()
                 .filter(|live| Arc::ptr_eq(live, caller_backend))
                 .map(|_| entry.bytes.clone())
-        })?;
+        }) else {
+            return (None, 0);
+        };
+        let mut freed = 0usize;
         if matches.is_none()
             && let Some(stale) = self.entries.pop(key)
         {
-            self.resident_bytes = self.resident_bytes.saturating_sub(stale.bytes.len());
+            freed = stale.bytes.len();
+            self.resident_bytes = self.resident_bytes.saturating_sub(freed);
         }
-        matches
+        (matches, freed)
     }
 
-    fn insert(&mut self, key: RangeCacheKey, backend_info: &Arc<AccessorInfo>, value: Bytes) {
+    fn insert(
+        &mut self,
+        key: RangeCacheKey,
+        backend_info: &Arc<AccessorInfo>,
+        value: Bytes,
+    ) -> isize {
         let len = value.len();
         if len == 0 || len > self.cap_bytes || len > MAX_SINGLE_ENTRY_BYTES {
-            return;
+            return 0;
         }
+        let before = self.resident_bytes;
         if let Some(prev) = self.entries.pop(&key) {
             self.resident_bytes = self.resident_bytes.saturating_sub(prev.bytes.len());
         }
@@ -163,9 +182,11 @@ impl ShardState {
             backend_info: Arc::downgrade(backend_info),
             bytes: value,
         });
+        self.resident_bytes as isize - before as isize
     }
 
-    fn evict_paths(&mut self, storage_id: &str, paths: &HashSet<&str>) {
+    fn evict_paths(&mut self, storage_id: &str, paths: &HashSet<&str>) -> usize {
+        let before = self.resident_bytes;
         let doomed: Vec<RangeCacheKey> = self
             .entries
             .iter()
@@ -177,9 +198,36 @@ impl ShardState {
                 self.resident_bytes = self.resident_bytes.saturating_sub(removed.bytes.len());
             }
         }
+        before.saturating_sub(self.resident_bytes)
     }
 
-    fn clear_if_pressured(&mut self) {
+    fn set_cap(&mut self, cap_bytes: usize) -> usize {
+        let before = self.resident_bytes;
+        self.cap_bytes = cap_bytes;
+        if cap_bytes == 0 {
+            self.entries.clear();
+            self.resident_bytes = 0;
+        } else {
+            while self.resident_bytes > self.cap_bytes {
+                let Some((_, evicted)) = self.entries.pop_lru() else {
+                    self.resident_bytes = 0;
+                    break;
+                };
+                self.resident_bytes = self.resident_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+        before.saturating_sub(self.resident_bytes)
+    }
+
+    fn pop_one_lru_entry(&mut self) -> Option<(RangeCacheKey, CachedChunk, usize)> {
+        let (k, v) = self.entries.pop_lru()?;
+        let len = v.bytes.len();
+        self.resident_bytes = self.resident_bytes.saturating_sub(len);
+        Some((k, v, len))
+    }
+
+    fn clear_if_pressured(&mut self) -> usize {
+        let before = self.resident_bytes;
         for _ in 0..4 {
             let Some((_, evicted)) = self.entries.pop_lru() else {
                 self.resident_bytes = 0;
@@ -187,29 +235,145 @@ impl ShardState {
             };
             self.resident_bytes = self.resident_bytes.saturating_sub(evicted.bytes.len());
         }
+        before.saturating_sub(self.resident_bytes)
     }
 }
 
 pub struct StorageChunkCache {
     shards: [Mutex<ShardState>; NUM_SHARDS],
+    total_resident: AtomicUsize,
+    total_cap: AtomicUsize,
+    default_cap: usize,
     whole_file_flight: SingleFlight<Bytes>,
     units_flight: SingleFlight<MergeIOReadResult>,
 }
 
 impl StorageChunkCache {
+    pub fn default_capacity_for(max_server_memory_usage: u64) -> usize {
+        if max_server_memory_usage > 0 {
+            ((max_server_memory_usage / 12) as usize).min(MAX_CACHE_CAP_BYTES)
+        } else {
+            default_capacity_bytes()
+        }
+    }
+
+    fn per_shard_cap(total_cap_bytes: usize) -> usize {
+        if total_cap_bytes == 0 {
+            0
+        } else {
+            (total_cap_bytes / NUM_SHARDS).max(1)
+        }
+    }
+
     pub fn with_capacity(total_cap_bytes: usize) -> Self {
-        let per_shard = (total_cap_bytes / NUM_SHARDS).max(1);
+        let per_shard = Self::per_shard_cap(total_cap_bytes);
         Self {
             shards: std::array::from_fn(|_| Mutex::new(ShardState::new(per_shard))),
+            total_resident: AtomicUsize::new(0),
+            total_cap: AtomicUsize::new(total_cap_bytes),
+            default_cap: total_cap_bytes,
             whole_file_flight: SingleFlight::default(),
             units_flight: SingleFlight::default(),
         }
     }
 
-    pub fn global() -> &'static Self {
-        static GLOBAL: LazyLock<StorageChunkCache> =
-            LazyLock::new(|| StorageChunkCache::with_capacity(default_capacity_bytes()));
+    pub fn global() -> &'static Arc<Self> {
+        static GLOBAL: LazyLock<Arc<StorageChunkCache>> =
+            LazyLock::new(|| Arc::new(StorageChunkCache::with_capacity(default_capacity_bytes())));
         &GLOBAL
+    }
+
+    /// Returns the `StorageChunkCache` managed by the process [`CacheManager`] when initialized
+    /// (honoring `set_cache_capacity` and `shrink_for_pressure`), falling back to [`Self::global`]
+    /// in isolated tests without a global [`CacheManager`].
+    pub fn active() -> Arc<Self> {
+        GlobalInstance::try_get::<Arc<CacheManager>>()
+            .map(|m| m.chunk_cache())
+            .unwrap_or_else(|| Self::global().clone())
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.total_cap.load(Ordering::Relaxed) > 0
+    }
+
+    #[inline]
+    pub fn capacity_bytes(&self) -> usize {
+        self.total_cap.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.total_resident.load(Ordering::Relaxed)
+    }
+
+    fn apply_resident_delta(&self, delta: isize) {
+        if delta > 0 {
+            self.total_resident
+                .fetch_add(delta as usize, Ordering::Relaxed);
+        } else if delta < 0 {
+            self.total_resident
+                .fetch_sub((-delta) as usize, Ordering::Relaxed);
+        }
+    }
+
+    /// Resizes or disables (`0`) the cache, immediately evicting excess or all entries.
+    pub fn set_capacity(&self, total_cap_bytes: usize) {
+        let _unlimited = LimitMemGuard::enter_unlimited();
+        self.total_cap.store(total_cap_bytes, Ordering::Relaxed);
+        let per_shard = Self::per_shard_cap(total_cap_bytes);
+        let mut freed_total = 0usize;
+        for shard in &self.shards {
+            freed_total += shard.lock().set_cap(per_shard);
+        }
+        if freed_total > 0 {
+            self.apply_resident_delta(-(freed_total as isize));
+        }
+    }
+
+    /// Restores the initial capacity configured at construction.
+    pub fn restore_default_capacity(&self) {
+        self.set_capacity(self.default_cap);
+    }
+
+    /// Evicts unpinned compressed chunks under server memory pressure until `relieved()` is true.
+    ///
+    /// Invoked from [`CacheManager::shrink_for_pressure`] on an allocating thread that may hold
+    /// any lock: never blocks (`try_lock`), never allocates, never logs, and drops victims only
+    /// after releasing the shard lock.
+    pub fn shrink_for_pressure(&self, relieved: &dyn Fn() -> bool) -> ShrinkReport {
+        if self.total_resident.load(Ordering::Relaxed) == 0 {
+            return ShrinkReport::default();
+        }
+        let mut report = ShrinkReport::default();
+        loop {
+            let mut evicted_in_round = 0usize;
+            for shard in &self.shards {
+                if relieved() {
+                    return report;
+                }
+                let victim = {
+                    let Some(mut guard) = shard.try_lock() else {
+                        continue;
+                    };
+                    guard.pop_one_lru_entry()
+                };
+                if let Some((key, chunk, freed)) = victim {
+                    self.apply_resident_delta(-(freed as isize));
+                    report.freed += freed;
+                    report.evicted += 1;
+                    evicted_in_round += 1;
+                    drop(chunk);
+                    drop(key);
+                }
+            }
+            if evicted_in_round > 0 {
+                report.batches += 1;
+            } else {
+                break;
+            }
+        }
+        report
     }
 
     fn shard_index(key: &RangeCacheKey) -> usize {
@@ -271,6 +435,9 @@ impl StorageChunkCache {
         start: u64,
         end: u64,
     ) -> Option<Bytes> {
+        if !self.is_enabled() {
+            return None;
+        }
         let key = RangeCacheKey {
             storage_id: storage_id.clone(),
             path: path.clone(),
@@ -278,7 +445,11 @@ impl StorageChunkCache {
             end,
         };
         let idx = Self::shard_index(&key);
-        self.shards[idx].lock().get(&key, backend_info)
+        let (hit, freed) = self.shards[idx].lock().get(&key, backend_info);
+        if freed > 0 {
+            self.apply_resident_delta(-(freed as isize));
+        }
+        hit
     }
 
     fn get_range(
@@ -321,6 +492,9 @@ impl StorageChunkCache {
         end: u64,
         bytes: Bytes,
     ) {
+        if !self.is_enabled() {
+            return;
+        }
         let key = RangeCacheKey {
             storage_id: storage_id.clone(),
             path: path.clone(),
@@ -328,12 +502,15 @@ impl StorageChunkCache {
             end,
         };
         let idx = Self::shard_index(&key);
-        let mut shard = self.shards[idx].lock();
-        if !Self::has_memory_headroom() {
-            shard.clear_if_pressured();
-            return;
-        }
-        shard.insert(key, backend_info, bytes);
+        let delta = {
+            let mut shard = self.shards[idx].lock();
+            if !Self::has_memory_headroom() {
+                -(shard.clear_if_pressured() as isize)
+            } else {
+                shard.insert(key, backend_info, bytes)
+            }
+        };
+        self.apply_resident_delta(delta);
     }
 
     /// Evicts any cached ranges belonging to `paths` under `op`.
@@ -341,14 +518,21 @@ impl StorageChunkCache {
     /// Runs outside the caller's query memory limit so post-delete/vacuum invalidation never
     /// panics or leaves deleted bytes readable in RAM when a query is at its memory cap.
     pub fn evict_objects(&self, op: &Operator, paths: &[String]) {
-        if paths.is_empty() || !Self::is_cacheable_operator(op) {
+        if paths.is_empty()
+            || self.total_resident.load(Ordering::Relaxed) == 0
+            || !Self::is_cacheable_operator(op)
+        {
             return;
         }
         let _unlimited = LimitMemGuard::enter_unlimited();
         let storage_id = Self::storage_id(op);
         let normalized: HashSet<&str> = paths.iter().map(|p| p.trim_start_matches('/')).collect();
+        let mut freed_total = 0usize;
         for shard in &self.shards {
-            shard.lock().evict_paths(storage_id.as_ref(), &normalized);
+            freed_total += shard.lock().evict_paths(storage_id.as_ref(), &normalized);
+        }
+        if freed_total > 0 {
+            self.apply_resident_delta(-(freed_total as isize));
         }
     }
 
@@ -363,7 +547,7 @@ impl StorageChunkCache {
         fill: CacheFill,
     ) -> Result<Bytes> {
         let normalized = path.trim_start_matches('/');
-        if !fill.reads() || !Self::is_cacheable_operator(op) {
+        if !fill.reads() || !self.is_enabled() || !Self::is_cacheable_operator(op) {
             let buf = op.read_with(normalized).range(0..file_size).await?;
             return Ok(buf.to_bytes());
         }
@@ -431,9 +615,10 @@ impl StorageChunkCache {
         io_settings: &ReadSettings,
     ) -> Result<UnitsRead> {
         let normalized = location.trim_start_matches('/');
-        if !fill.reads() || !Self::is_cacheable_operator(op) {
+        if !fill.reads() || !self.is_enabled() || !Self::is_cacheable_operator(op) {
+            let effective = io_settings.with_bounded_fast_span(units);
             let fetched =
-                MergeIOReader::merge_io_read(io_settings, op.clone(), normalized, units).await?;
+                MergeIOReader::merge_io_read(&effective, op.clone(), normalized, units).await?;
             return Ok(UnitsRead {
                 cached: HashMap::new(),
                 fetched,
@@ -499,13 +684,42 @@ impl StorageChunkCache {
         let fetched = self
             .units_flight
             .run(&flight_key, async {
-                let raw_fetched =
-                    MergeIOReader::merge_io_read(io_settings, op.clone(), normalized, &misses)
-                        .await?;
-                if !fill.writes() {
+                let effective_settings = io_settings.with_bounded_fast_span(&misses);
+                let raw_fetched = MergeIOReader::merge_io_read(
+                    &effective_settings,
+                    op.clone(),
+                    normalized,
+                    &misses,
+                )
+                .await?;
+                if !fill.writes() || !self.is_enabled() {
                     return Ok(raw_fetched);
                 }
-                let single_chunk = raw_fetched.owner_memory.chunks.len() == 1 && misses.len() == 1;
+                if raw_fetched.owner_memory.chunks.len() == 1 && misses.len() == 1 {
+                    let (id, range) = &misses[0];
+                    let (chunk_idx, chunk_range) =
+                        raw_fetched.columns_chunk_offsets.get(id).ok_or_else(|| {
+                            ErrorCode::Internal(format!(
+                                "storage range unit {id} of {normalized} was not read"
+                            ))
+                        })?;
+                    let chunk = raw_fetched.owner_memory.get_chunk(*chunk_idx, normalized)?;
+                    let slice = chunk.slice(chunk_range.clone());
+                    // Exact single-unit read has no intervening gap bytes: keep `raw_fetched`
+                    // zero-copy regardless of size, and only admit to RAM when within the single
+                    // entry cap so >64 MiB columns never allocate a second full buffer.
+                    if slice.len() <= MAX_SINGLE_ENTRY_BYTES {
+                        self.put_exact_key(
+                            &backend_info,
+                            &storage_id,
+                            &path_arc,
+                            range.start,
+                            range.end,
+                            slice.to_bytes(),
+                        );
+                    }
+                    return Ok(raw_fetched);
+                }
                 let mut detached_chunks = Vec::with_capacity(misses.len());
                 let mut detached_offsets = HashMap::with_capacity(misses.len());
                 for (unit_idx, (id, range)) in misses.iter().enumerate() {
@@ -520,20 +734,18 @@ impl StorageChunkCache {
                     // Copy individual column chunks out of merged multi-chunk buffers once and
                     // reuse the detached `Bytes` in both the RAM cache and `MergeIOReadResult`
                     // so skipped gap bytes in `raw_fetched` are dropped immediately after I/O.
-                    let owned = if single_chunk && slice.len() <= MAX_SINGLE_ENTRY_BYTES {
-                        slice.to_bytes()
-                    } else {
-                        Bytes::from(slice.to_vec())
-                    };
+                    let owned = Bytes::from(slice.to_vec());
                     let unit_len = owned.len();
-                    self.put_exact_key(
-                        &backend_info,
-                        &storage_id,
-                        &path_arc,
-                        range.start,
-                        range.end,
-                        owned.clone(),
-                    );
+                    if unit_len <= MAX_SINGLE_ENTRY_BYTES {
+                        self.put_exact_key(
+                            &backend_info,
+                            &storage_id,
+                            &path_arc,
+                            range.start,
+                            range.end,
+                            owned.clone(),
+                        );
+                    }
                     detached_chunks.push((unit_idx, Buffer::from(owned)));
                     detached_offsets.insert(*id, (unit_idx, 0..unit_len));
                 }
@@ -824,5 +1036,71 @@ mod tests {
         assert_eq!(sub.cached.len(), 1);
         assert_eq!(sub.unit(7).unwrap().as_ref(), &payload[2048..3000]);
         assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_partial_cache_hit_does_not_amplify_cold_miss_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_len = 1024 * 1024;
+        let payload: Vec<u8> = (0..file_len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.path().join("wide.parquet"), &payload).unwrap();
+
+        let counting = CountingLayer::default();
+        let reads = counting.reads.clone();
+        let op = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap()
+            .layer(counting)
+            .finish();
+
+        let cache = StorageChunkCache::with_capacity(16 * 1024 * 1024);
+        let settings = ReadSettings {
+            max_gap_size: 256 * 1024,
+            max_range_size: 8 * 1024 * 1024,
+            parquet_fast_read_bytes: 1024 * 1024,
+        };
+
+        // Warm a 300 KiB middle column `[200 KiB .. 500 KiB)`.
+        let mid_range = (200 * 1024)..(500 * 1024);
+        let _ = cache
+            .read_units(
+                &op,
+                "wide.parquet",
+                &[(1, mid_range.clone())],
+                CacheFill::ReadWrite,
+                &settings,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // Request the warm middle column alongside two tiny cold outer columns `0..64` and
+        // `900 KiB..900 KiB + 64`: fast-span planning must run after removing the warm hit,
+        // issuing two 64-byte reads instead of one amplified 900 KiB span read.
+        let tail_start = 900 * 1024;
+        let out = cache
+            .read_units(
+                &op,
+                "wide.parquet",
+                &[
+                    (0, 0..64),
+                    (1, mid_range.clone()),
+                    (2, tail_start..(tail_start + 64)),
+                ],
+                CacheFill::ReadWrite,
+                &settings,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.cached.len(), 1);
+        assert_eq!(out.unit(0).unwrap().as_ref(), &payload[0..64]);
+        assert_eq!(
+            out.unit(1).unwrap().as_ref(),
+            &payload[mid_range.start as usize..mid_range.end as usize]
+        );
+        assert_eq!(
+            out.unit(2).unwrap().as_ref(),
+            &payload[tail_start as usize..(tail_start + 64) as usize]
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
     }
 }

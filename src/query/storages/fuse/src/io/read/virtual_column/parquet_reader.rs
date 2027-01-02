@@ -234,9 +234,8 @@ impl VirtualColumnReader {
         } else {
             self.policy.disk.at_most(self.policy.memory)
         };
-        let effective_settings = read_settings.with_bounded_fast_span(&ranges);
         let units = storage
-            .read_units(kind, virtual_loc, &ranges, fill, &effective_settings)
+            .read_units(kind, virtual_loc, &ranges, fill, read_settings)
             .await;
         let block_read_res = match units {
             Ok(units) => {

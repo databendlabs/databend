@@ -97,7 +97,7 @@ pub async fn read_metadata_and_inline_bytes_cached(
             )
             .await?
         } else {
-            StorageChunkCache::global()
+            StorageChunkCache::active()
                 .read_small_file(operator, path, size, CacheFill::ReadWrite)
                 .await?
         };

@@ -49,16 +49,20 @@ use crate::StorageChunkCache;
 pub struct DiskCachedStorage {
     op: Operator,
     disk: Option<Arc<DiskCache>>,
+    chunk_cache: Arc<StorageChunkCache>,
     /// Prepended to paths in disk cache keys: the storage of `op`, see [`Self::with_disk`].
     /// `None` without a disk cache, where keys are not used.
     key_prefix: Option<String>,
 }
 
 impl DiskCachedStorage {
-    /// `op` behind the node's disk cache, if the node has one.
+    /// `op` behind the node's disk and chunk caches, if the node has a [`CacheManager`].
     pub fn new(op: Operator) -> Self {
-        let disk = GlobalInstance::try_get::<Arc<CacheManager>>().and_then(|m| m.disk());
-        Self::with_disk(op, disk)
+        let (disk, chunk_cache) = match GlobalInstance::try_get::<Arc<CacheManager>>() {
+            Some(m) => (m.disk(), m.chunk_cache()),
+            None => (None, StorageChunkCache::global().clone()),
+        };
+        Self::with_caches(op, disk, chunk_cache)
     }
 
     /// `op` behind `disk`. Keys carry the scheme, name (the bucket) and root of `op`.
@@ -69,6 +73,14 @@ impl DiskCachedStorage {
     /// metadata. Without the storage in the key, one of them could read, or replace, what the
     /// disk cache holds of another under the same path.
     pub fn with_disk(op: Operator, disk: Option<Arc<DiskCache>>) -> Self {
+        Self::with_caches(op, disk, StorageChunkCache::active())
+    }
+
+    pub fn with_caches(
+        op: Operator,
+        disk: Option<Arc<DiskCache>>,
+        chunk_cache: Arc<StorageChunkCache>,
+    ) -> Self {
         let key_prefix = disk.as_ref().map(|_| {
             // The endpoint is not exposed by the operator and is not in the key, and the name
             // is empty for fs, hdfs, webhdfs and http: two storages on different endpoints
@@ -85,6 +97,7 @@ impl DiskCachedStorage {
         DiskCachedStorage {
             op,
             disk,
+            chunk_cache,
             key_prefix,
         }
     }
@@ -130,7 +143,7 @@ impl DiskCachedStorage {
     pub async fn evict_objects(&self, paths: &[String]) -> Result<()> {
         let task = {
             let _unlimited = LimitMemGuard::enter_unlimited();
-            StorageChunkCache::global().evict_objects(&self.op, paths);
+            self.chunk_cache.evict_objects(&self.op, paths);
             let Some(disk) = self.disk.clone() else {
                 return Ok(());
             };
@@ -259,7 +272,7 @@ impl DiskCachedStorage {
         if self.uses_disk(kind, fill) {
             return self.read(kind, path, Some(0..file_size), fill).await;
         }
-        StorageChunkCache::global()
+        self.chunk_cache
             .read_small_file(&self.op, path, file_size, fill)
             .await
     }
@@ -276,17 +289,21 @@ impl DiskCachedStorage {
         fill: CacheFill,
         settings: &ReadSettings,
     ) -> Result<UnitsRead> {
+        let is_col_data = kind == CacheKind::of::<crate::kinds::column::Data>();
         let Some(disk) = self.disk_for(kind, fill) else {
-            if kind == CacheKind::of::<crate::kinds::column::Data>()
-                && fill.reads()
-                && StorageChunkCache::is_cacheable_operator(&self.op)
-            {
-                return StorageChunkCache::global()
+            if is_col_data && fill.reads() && StorageChunkCache::is_cacheable_operator(&self.op) {
+                return self
+                    .chunk_cache
                     .read_units(&self.op, path, units, fill, settings)
                     .await;
             }
+            let effective = if is_col_data {
+                settings.with_bounded_fast_span(units)
+            } else {
+                *settings
+            };
             let fetched =
-                MergeIOReader::merge_io_read(settings, self.op.clone(), path, units).await?;
+                MergeIOReader::merge_io_read(&effective, self.op.clone(), path, units).await?;
             return Ok(UnitsRead {
                 cached: HashMap::new(),
                 fetched,
@@ -341,7 +358,13 @@ impl DiskCachedStorage {
         settings: &ReadSettings,
         disk: &DiskCache,
     ) -> Result<MergeIOReadResult> {
-        let fetched = MergeIOReader::merge_io_read(settings, self.op.clone(), path, misses).await?;
+        let effective = if kind == CacheKind::of::<crate::kinds::column::Data>() {
+            settings.with_bounded_fast_span(misses)
+        } else {
+            *settings
+        };
+        let fetched =
+            MergeIOReader::merge_io_read(&effective, self.op.clone(), path, misses).await?;
         let miss_bytes: u64 = misses.iter().map(|(_, r)| r.end - r.start).sum();
         disk.record_storage_read(kind, miss_bytes);
         if fill.writes() {

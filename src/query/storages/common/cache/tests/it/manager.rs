@@ -798,3 +798,75 @@ async fn test_restart_reloads_only_with_fuzzy() {
     wait_for(|| std::fs::read_dir(&tenant).unwrap().count() == 1);
     assert!(tenant.join("v2").is_dir());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_chunk_cache_follows_set_cache_capacity_and_pressure_reclaim() -> Result<()> {
+    use databend_storages_common_cache::CacheDef;
+    use databend_storages_common_cache::CacheFill;
+    use databend_storages_common_cache::DiskCachedStorage;
+    use databend_storages_common_io::ReadSettings;
+    use opendal::Operator;
+    use opendal::services::Fs;
+
+    let storage_dir = TempDir::new().unwrap();
+    std::fs::write(storage_dir.path().join("b.parquet"), vec![7u8; 4096]).unwrap();
+    let op = Operator::new(Fs::default().root(storage_dir.path().to_str().unwrap()))
+        .unwrap()
+        .finish();
+
+    let manager = manager(&shared_config(), false);
+    let chunk_cache = manager.chunk_cache();
+    assert!(chunk_cache.is_enabled());
+    let storage = DiskCachedStorage::with_caches(op, None, chunk_cache.clone());
+    let kind = CacheKind::of::<column::Data>();
+    let settings = ReadSettings::default();
+
+    // Cold read populates `chunk_cache`; `shrink_for_pressure` reclaims its unpinned bytes.
+    let _ = storage
+        .read_units(
+            kind,
+            "b.parquet",
+            &[(0, 0..1024)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert_eq!(chunk_cache.resident_bytes(), 1024);
+    let report = manager.shrink_for_pressure(&|| false);
+    assert_eq!(report.freed, 1024);
+    assert_eq!(chunk_cache.resident_bytes(), 0);
+
+    // `set_cache_capacity('memory_cache_table_data', 0)` and `('all', 0)` purge and disable
+    // the chunk cache, and `'default'` restores admission.
+    let _ = storage
+        .read_units(
+            kind,
+            "b.parquet",
+            &[(0, 0..1024)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert_eq!(chunk_cache.resident_bytes(), 1024);
+    manager.set_cache_capacity(column::Array::NAME, 0)?;
+    assert!(!chunk_cache.is_enabled());
+    assert_eq!(chunk_cache.resident_bytes(), 0);
+
+    let disabled_read = storage
+        .read_units(
+            kind,
+            "b.parquet",
+            &[(0, 0..1024)],
+            CacheFill::ReadWrite,
+            &settings,
+        )
+        .await?;
+    assert!(disabled_read.cached.is_empty());
+    assert_eq!(chunk_cache.resident_bytes(), 0);
+
+    manager.set_cache_capacity_arg(column::Array::NAME, "default")?;
+    assert!(chunk_cache.is_enabled());
+    manager.set_cache_capacity("all", 0)?;
+    assert!(!chunk_cache.is_enabled());
+    Ok(())
+}
