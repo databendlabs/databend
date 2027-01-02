@@ -432,6 +432,9 @@ impl Binder {
                 }
             }
         }
+        if clauses.items.is_empty() {
+            return Err(ErrorCode::SemanticError("SELECT with no columns"));
+        }
         clauses.expr_positions = expr_positions.into();
         clauses.aliased_positions = aliased_positions.into();
         clauses.selection = selection
