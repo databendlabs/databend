@@ -22,6 +22,7 @@ use databend_common_exception::Result;
 use databend_common_meta_api::fetch_id;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
 use databend_common_meta_api::reply::unpack_txn_reply;
+use databend_common_meta_api::txn_backoff::txn_backoff;
 use databend_common_meta_api::txn_cond_eq_seq;
 use databend_common_meta_api::txn_del;
 use databend_common_meta_api::txn_put_pb;
@@ -46,18 +47,20 @@ use databend_enterprise_features::data_sharing::*;
 use databend_meta_client::kvapi;
 use databend_meta_client::kvapi::DirName;
 use databend_meta_client::kvapi::ListOptions;
+use databend_meta_client::types::ConditionResult;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::SeqV;
 use databend_meta_client::types::TxnCondition;
 use databend_meta_client::types::TxnOp;
+use databend_meta_client::types::TxnOpResponse;
 use databend_meta_client::types::TxnRequest;
+use databend_meta_client::types::protobuf::txn_condition::Target;
+use databend_meta_client::types::protobuf::txn_op_response;
+use fastrace::func_name;
 use futures::TryStreamExt;
-use log::debug;
 
 use super::presentation::like_match;
 use crate::meta_service_error;
-
-const TXN_MAX_RETRY_TIMES: usize = 20;
 
 pub(crate) fn ensure_provider_table_can_be_shared(meta: &TableMeta) -> Result<()> {
     if !meta
@@ -135,7 +138,14 @@ impl ShareMgr {
     ) -> Result<()> {
         let name_ident = ShareNameIdent::new(provider.clone(), share);
 
-        for attempt in 1..=TXN_MAX_RETRY_TIMES {
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials
+                .next()
+                .unwrap()
+                .map_err(|e| ErrorCode::TxnRetryMaxTimes(e.to_string()))?
+                .await;
+
             let current = self
                 .kv_api
                 .get_pb(&name_ident)
@@ -197,17 +207,21 @@ impl ShareMgr {
             if self.send_txn(txn).await? {
                 return Ok(());
             }
-            log_txn_retry("create share", provider, share, attempt);
         }
-
-        Err(txn_retry_error("create share"))
     }
 
     #[fastrace::trace]
     pub async fn drop_share(&self, provider: &Tenant, share: &str) -> Result<()> {
         let name_ident = ShareNameIdent::new(provider.clone(), share);
 
-        for attempt in 1..=TXN_MAX_RETRY_TIMES {
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials
+                .next()
+                .unwrap()
+                .map_err(|e| ErrorCode::TxnRetryMaxTimes(e.to_string()))?
+                .await;
+
             let Some(id) = self
                 .kv_api
                 .get_pb(&name_ident)
@@ -239,10 +253,7 @@ impl ShareMgr {
             if self.send_txn(txn).await? {
                 return Ok(());
             }
-            log_txn_retry("drop share", provider, share, attempt);
         }
-
-        Err(txn_retry_error("drop share"))
     }
 
     pub async fn add_accounts(
@@ -324,7 +335,19 @@ impl ShareMgr {
         grant: ShareGrantDatabase,
     ) -> Result<()> {
         let name_ident = ShareNameIdent::new(provider.clone(), share);
-        for attempt in 1..=TXN_MAX_RETRY_TIMES {
+        let fixed_conditions = [txn_cond_eq_seq(
+            &DatabaseId::new(grant.database_id),
+            grant.database_meta_seq,
+        )];
+
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials
+                .next()
+                .unwrap()
+                .map_err(|e| ErrorCode::TxnRetryMaxTimes(e.to_string()))?
+                .await;
+
             let Some(id) = self
                 .kv_api
                 .get_pb(&name_ident)
@@ -376,20 +399,19 @@ impl ShareMgr {
                 meta.data.tables.keys().copied(),
                 &mut if_then,
             );
-            let txn = TxnRequest::new(
-                vec![
-                    txn_cond_eq_seq(&name_ident, id.seq),
-                    txn_cond_eq_seq(&id_ident, meta.seq),
-                    txn_cond_eq_seq(&DatabaseId::new(grant.database_id), grant.database_meta_seq),
-                ],
-                if_then,
-            );
-            if self.send_txn(txn).await? {
+            let mut conditions = vec![
+                txn_cond_eq_seq(&name_ident, id.seq),
+                txn_cond_eq_seq(&id_ident, meta.seq),
+            ];
+            conditions.extend(fixed_conditions.iter().cloned());
+            let txn = TxnRequest::new(conditions, if_then);
+            if self
+                .send_txn_with_fixed_conditions(txn, &fixed_conditions, "grant database")
+                .await?
+            {
                 return Ok(());
             }
-            log_txn_retry("grant database", provider, share, attempt);
         }
-        Err(txn_retry_error("grant database"))
     }
 
     pub(crate) async fn prepare_revoke_database(
@@ -901,7 +923,14 @@ impl ShareMgr {
         F: Fn(&mut DataShareMeta) -> Result<()>,
     {
         let name_ident = ShareNameIdent::new(provider.clone(), share);
-        for attempt in 1..=TXN_MAX_RETRY_TIMES {
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials
+                .next()
+                .unwrap()
+                .map_err(|e| ErrorCode::TxnRetryMaxTimes(e.to_string()))?
+                .await;
+
             let Some(id) = self
                 .kv_api
                 .get_pb(&name_ident)
@@ -939,12 +968,13 @@ impl ShareMgr {
                 &mut if_then,
             );
             let txn = TxnRequest::new(conditions, if_then);
-            if self.send_txn(txn).await? {
+            if self
+                .send_txn_with_fixed_conditions(txn, &extra_conditions, "update share")
+                .await?
+            {
                 return Ok(());
             }
-            log_txn_retry("update share", provider, share, attempt);
         }
-        Err(txn_retry_error("update share"))
     }
 
     async fn list_all(&self) -> Result<Vec<DataShareMeta>> {
@@ -965,6 +995,52 @@ impl ShareMgr {
             .map_err(meta_service_error)?;
         Ok(unpack_txn_reply(reply).0)
     }
+
+    async fn send_txn_with_fixed_conditions(
+        &self,
+        mut txn: TxnRequest,
+        fixed_conditions: &[TxnCondition],
+        operation: &str,
+    ) -> Result<bool> {
+        txn.else_then
+            .extend(fixed_conditions.iter().map(|c| TxnOp::get(c.key.clone())));
+        let reply = self
+            .kv_api
+            .transaction(txn)
+            .await
+            .map_err(meta_service_error)?;
+        let (succ, responses) = unpack_txn_reply(reply);
+        if !succ && fixed_precondition_mismatch(fixed_conditions, &responses) {
+            return Err(ErrorCode::InvalidOperation(format!(
+                "Provider object state changed while executing {operation}; retry"
+            )));
+        }
+        Ok(succ)
+    }
+}
+
+fn fixed_precondition_mismatch(
+    fixed_conditions: &[TxnCondition],
+    else_responses: &[TxnOpResponse],
+) -> bool {
+    fixed_conditions
+        .iter()
+        .zip(else_responses.iter())
+        .any(|(cond, resp)| {
+            if cond.expected != ConditionResult::Eq as i32 {
+                return false;
+            }
+            let Some(Target::Seq(expected_seq)) = cond.target else {
+                return false;
+            };
+            let current_seq = match &resp.response {
+                Some(txn_op_response::Response::Get(get_resp)) => {
+                    get_resp.value.as_ref().map(|v| v.seq).unwrap_or(0)
+                }
+                _ => return false,
+            };
+            current_seq != expected_seq
+        })
 }
 
 fn seq<T>(value: &Option<SeqV<T>>) -> u64 {
@@ -1031,23 +1107,6 @@ fn stale_binding(reason: &str) -> ErrorCode {
     ErrorCode::InvalidOperation(format!(
         "Shared database binding is no longer valid: {reason}"
     ))
-}
-
-fn txn_retry_error(operation: &str) -> ErrorCode {
-    ErrorCode::MetaServiceError(format!(
-        "Failed to {operation} after {TXN_MAX_RETRY_TIMES} concurrent retries"
-    ))
-}
-
-fn log_txn_retry(operation: &str, provider: &Tenant, share: &str, attempt: usize) {
-    debug!(
-        "Data share metadata transaction conflict: operation={}, provider={}, share={}, attempt={}/{}",
-        operation,
-        provider.tenant_name(),
-        share,
-        attempt,
-        TXN_MAX_RETRY_TIMES
-    );
 }
 
 #[cfg(test)]
@@ -2364,5 +2423,331 @@ mod tests {
         assert_eq!("db", described[0].name);
         assert_eq!("TABLE", described[1].kind);
         assert_eq!("db.orders", described[1].name);
+    }
+
+    struct ShareConflictKv {
+        inner: Arc<dyn kvapi::KVApi<Error = MetaError>>,
+        target_key: String,
+        remaining_conflicts: std::sync::atomic::AtomicUsize,
+        matching_txn_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ShareConflictKv {
+        fn new(inner: Arc<dyn kvapi::KVApi<Error = MetaError>>, target_key: String) -> Self {
+            Self {
+                inner,
+                target_key,
+                remaining_conflicts: std::sync::atomic::AtomicUsize::new(0),
+                matching_txn_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn inject_conflicts(&self, count: usize) {
+            self.matching_txn_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.remaining_conflicts
+                .store(count, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn matching_txn_calls(&self) -> usize {
+            self.matching_txn_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl kvapi::KVApi for ShareConflictKv {
+        type Error = MetaError;
+
+        async fn get_many_kv(
+            &self,
+            keys: futures::stream::BoxStream<'static, std::result::Result<String, MetaError>>,
+        ) -> std::result::Result<kvapi::KVStream<MetaError>, MetaError> {
+            self.inner.get_many_kv(keys).await
+        }
+
+        async fn list_kv(
+            &self,
+            opts: ListOptions<'_, str>,
+        ) -> std::result::Result<kvapi::KVStream<MetaError>, MetaError> {
+            self.inner.list_kv(opts).await
+        }
+
+        async fn transaction(
+            &self,
+            txn: TxnRequest,
+        ) -> std::result::Result<databend_meta_client::types::TxnReply, MetaError> {
+            use databend_meta_client::kvapi::KvApiExt;
+            use databend_meta_client::types::TxnReply;
+            use databend_meta_client::types::protobuf::txn_op::Request;
+
+            let matches_share = txn.condition.iter().any(|c| c.key == self.target_key);
+            if matches_share {
+                self.matching_txn_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let injected = self
+                    .remaining_conflicts
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_ok();
+                if injected {
+                    let mut reply = TxnReply::new("else");
+                    for op in txn.else_then {
+                        if let Some(Request::Get(get)) = op.request {
+                            let val = self.inner.get_kv(&get.key).await?;
+                            reply.responses.push(TxnOpResponse::get(get.key, val));
+                        }
+                    }
+                    return Ok(reply);
+                }
+            }
+            self.inner.transaction(txn).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_txn_retries_past_old_limit_with_backoff() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use databend_meta_client::kvapi::StructKey;
+
+        // 20 consecutive share conflicts exceed the old 20-attempt limit; attempt 21
+        // succeeds after cumulative backoff (~6.55s nominal, >= 5.24s with -20% jitter).
+        let conflicts = 20;
+        let min_backoff = Duration::from_secs(4);
+        let provider = tenant("provider");
+        let target_key = ShareNameIdent::new(provider.clone(), "sales").to_string_key();
+
+        let create_fut = async {
+            let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+            let kv = Arc::new(ShareConflictKv::new(store, target_key.clone()));
+            let manager = ShareMgr::create(kv.clone());
+
+            kv.inject_conflicts(conflicts);
+            let start = Instant::now();
+            manager
+                .create_share(&provider, CreateOption::Create, "sales", None, None)
+                .await
+                .unwrap();
+            let elapsed = start.elapsed();
+
+            assert_eq!(kv.matching_txn_calls(), conflicts + 1);
+            assert!(
+                elapsed >= min_backoff,
+                "create_share backoff elapsed {:?} < {:?}",
+                elapsed,
+                min_backoff
+            );
+        };
+
+        let drop_fut = async {
+            let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+            let kv = Arc::new(ShareConflictKv::new(store, target_key.clone()));
+            let manager = ShareMgr::create(kv.clone());
+            manager
+                .create_share(&provider, CreateOption::Create, "sales", None, None)
+                .await
+                .unwrap();
+
+            kv.inject_conflicts(conflicts);
+            let start = Instant::now();
+            manager.drop_share(&provider, "sales").await.unwrap();
+            let elapsed = start.elapsed();
+
+            assert_eq!(kv.matching_txn_calls(), conflicts + 1);
+            assert!(
+                elapsed >= min_backoff,
+                "drop_share backoff elapsed {:?} < {:?}",
+                elapsed,
+                min_backoff
+            );
+        };
+
+        let grant_db_fut = async {
+            let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+            let kv = Arc::new(ShareConflictKv::new(store, target_key.clone()));
+            let manager = ShareMgr::create(kv.clone());
+            manager
+                .create_share(&provider, CreateOption::Create, "sales", None, None)
+                .await
+                .unwrap();
+            let grant = database_grant(&manager, "db", 11).await;
+
+            kv.inject_conflicts(conflicts);
+            let start = Instant::now();
+            manager
+                .grant_database(&provider, "sales", grant)
+                .await
+                .unwrap();
+            let elapsed = start.elapsed();
+
+            assert_eq!(kv.matching_txn_calls(), conflicts + 1);
+            assert!(
+                elapsed >= min_backoff,
+                "grant_database backoff elapsed {:?} < {:?}",
+                elapsed,
+                min_backoff
+            );
+        };
+
+        let update_fut = async {
+            let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+            let kv = Arc::new(ShareConflictKv::new(store, target_key.clone()));
+            let manager = ShareMgr::create(kv.clone());
+            manager
+                .create_share(
+                    &provider,
+                    CreateOption::Create,
+                    "sales",
+                    Some("share_conn".to_string()),
+                    None,
+                )
+                .await
+                .unwrap();
+
+            kv.inject_conflicts(conflicts);
+            let start = Instant::now();
+            manager
+                .add_accounts(
+                    &provider,
+                    "sales",
+                    vec!["consumer_a".to_string()],
+                    "share_conn".to_string(),
+                    false,
+                )
+                .await
+                .unwrap();
+            let elapsed = start.elapsed();
+
+            assert_eq!(kv.matching_txn_calls(), conflicts + 1);
+            assert!(
+                elapsed >= min_backoff,
+                "update_share backoff elapsed {:?} < {:?}",
+                elapsed,
+                min_backoff
+            );
+        };
+
+        tokio::join!(create_fut, drop_fut, grant_db_fut, update_fut);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_fixed_provider_precondition_fails_fast_without_retrying() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use databend_meta_client::kvapi::StructKey;
+
+        let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+        let provider = tenant("provider");
+        let target_key = ShareNameIdent::new(provider.clone(), "sales").to_string_key();
+        let kv = Arc::new(ShareConflictKv::new(store, target_key));
+        let manager = ShareMgr::create(kv.clone());
+
+        manager
+            .create_share(
+                &provider,
+                CreateOption::Create,
+                "sales",
+                Some("share_conn".to_string()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1. Stale database_meta_seq in grant_database fails on attempt 1.
+        let stale_db_grant = database_grant(&manager, "db", 11).await;
+        manager
+            .kv_api
+            .upsert_pb(&UpsertPB::update(
+                DatabaseId::new(11),
+                DatabaseMeta::default(),
+            ))
+            .await
+            .unwrap();
+
+        kv.inject_conflicts(0);
+        let start = Instant::now();
+        let err = manager
+            .grant_database(&provider, "sales", stale_db_grant)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::INVALID_OPERATION);
+        assert_eq!(kv.matching_txn_calls(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // 2. Grant fresh database, then test stale database_meta_seq in grant_table
+        // (table_meta_seq still matches so the precheck passes and the txn runs).
+        manager
+            .grant_database(&provider, "sales", database_grant(&manager, "db", 11).await)
+            .await
+            .unwrap();
+        let stale_db_table_grant = table_grant(&manager, "db", 11, "orders", 101).await;
+        manager
+            .kv_api
+            .upsert_pb(&UpsertPB::update(
+                DatabaseId::new(11),
+                DatabaseMeta::default(),
+            ))
+            .await
+            .unwrap();
+
+        kv.inject_conflicts(0);
+        let start = Instant::now();
+        let err = manager
+            .grant_table(
+                &provider,
+                "sales",
+                stale_db_table_grant,
+                "share_conn".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::INVALID_OPERATION);
+        assert_eq!(kv.matching_txn_calls(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // 3. Grant fresh table, then test stale table_meta_seq in revoke_share_object.
+        let fresh_table_grant = table_grant(&manager, "db", 11, "orders", 101).await;
+        manager
+            .grant_table(
+                &provider,
+                "sales",
+                fresh_table_grant,
+                "share_conn".to_string(),
+            )
+            .await
+            .unwrap();
+        let target = manager
+            .prepare_revoke_table(
+                &provider,
+                "sales",
+                Some(ProviderObjectIds {
+                    database_id: 11,
+                    table_id: 101,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        manager
+            .kv_api
+            .upsert_pb(&UpsertPB::update(TableId::new(101), TableMeta::default()))
+            .await
+            .unwrap();
+
+        kv.inject_conflicts(0);
+        let start = Instant::now();
+        let err = manager
+            .revoke_share_object(&provider, "sales", target)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::INVALID_OPERATION);
+        assert_eq!(kv.matching_txn_calls(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

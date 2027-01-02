@@ -14,6 +14,7 @@
 
 #![allow(clippy::uninlined_format_args)]
 
+mod conflict_kv;
 mod empty_kv;
 mod owned_object_ownership;
 mod quota;

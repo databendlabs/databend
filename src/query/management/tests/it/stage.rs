@@ -225,3 +225,118 @@ async fn test_remove_files() -> anyhow::Result<()> {
     assert_eq!(new_mystage.number_of_files, 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stage_txn_retries_past_old_limit_with_backoff() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use crate::conflict_kv::ConflictTxnKv;
+
+    // 11 consecutive conflicts exceed the old 10-attempt limit; attempt 12 succeeds
+    // after cumulative backoff (584ms nominal, >= 467ms with -20% jitter).
+    let conflicts = 11;
+    let min_backoff = Duration::from_millis(400);
+
+    let add_fut = async {
+        let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+        let kv = Arc::new(ConflictTxnKv::new(store));
+        let stage_api = StageMgr::create(
+            kv.clone(),
+            &Tenant::new_or_err("admin", func_name!()).unwrap(),
+        );
+        stage_api
+            .add_stage_with_owner(create_test_stage_info(), false, None)
+            .await?;
+
+        kv.inject_conflicts(conflicts);
+        let start = Instant::now();
+        stage_api
+            .add_file("mystage", StageFile {
+                path: "books.csv".to_string(),
+                size: 100,
+                ..Default::default()
+            })
+            .await?;
+        let elapsed = start.elapsed();
+
+        assert_eq!(kv.txn_calls(), conflicts + 1);
+        assert!(
+            elapsed >= min_backoff,
+            "add_file backoff elapsed {:?} < {:?}",
+            elapsed,
+            min_backoff
+        );
+        assert_eq!(stage_api.get_stage("mystage").await?.1.number_of_files, 1);
+        anyhow::Ok(())
+    };
+
+    let remove_fut = async {
+        let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+        let kv = Arc::new(ConflictTxnKv::new(store));
+        let stage_api = StageMgr::create(
+            kv.clone(),
+            &Tenant::new_or_err("admin", func_name!()).unwrap(),
+        );
+        stage_api
+            .add_stage_with_owner(create_test_stage_info(), false, None)
+            .await?;
+        stage_api
+            .add_file("mystage", StageFile {
+                path: "books.csv".to_string(),
+                size: 100,
+                ..Default::default()
+            })
+            .await?;
+
+        kv.inject_conflicts(conflicts);
+        let start = Instant::now();
+        stage_api
+            .remove_files("mystage", vec!["books.csv".to_string()])
+            .await?;
+        let elapsed = start.elapsed();
+
+        assert_eq!(kv.txn_calls(), conflicts + 1);
+        assert!(
+            elapsed >= min_backoff,
+            "remove_files backoff elapsed {:?} < {:?}",
+            elapsed,
+            min_backoff
+        );
+        assert_eq!(stage_api.get_stage("mystage").await?.1.number_of_files, 0);
+        anyhow::Ok(())
+    };
+
+    let drop_fut = async {
+        let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+        let kv = Arc::new(ConflictTxnKv::new(store));
+        let stage_api = StageMgr::create(
+            kv.clone(),
+            &Tenant::new_or_err("admin", func_name!()).unwrap(),
+        );
+        stage_api
+            .add_stage_with_owner(create_test_stage_info(), false, None)
+            .await?;
+
+        kv.inject_conflicts(conflicts);
+        let start = Instant::now();
+        stage_api.drop_stage("mystage").await?;
+        let elapsed = start.elapsed();
+
+        assert_eq!(kv.txn_calls(), conflicts + 1);
+        assert!(
+            elapsed >= min_backoff,
+            "drop_stage backoff elapsed {:?} < {:?}",
+            elapsed,
+            min_backoff
+        );
+        assert!(stage_api.get_stage("mystage").await.is_err());
+        anyhow::Ok(())
+    };
+
+    let (r1, r2, r3) = tokio::join!(add_fut, remove_fut, drop_fut);
+    r1?;
+    r2?;
+    r3?;
+    Ok(())
+}

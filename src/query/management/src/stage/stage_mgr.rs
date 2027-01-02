@@ -19,11 +19,11 @@ use databend_common_exception::Result;
 use databend_common_meta_api::crud::create_owned_object;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
 use databend_common_meta_api::reply::unpack_txn_reply;
+use databend_common_meta_api::txn_backoff::txn_backoff;
 use databend_common_meta_api::txn_cond_eq_seq;
 use databend_common_meta_api::txn_cond_seq;
 use databend_common_meta_api::txn_del;
 use databend_common_meta_api::txn_put_pb;
-use databend_common_meta_app::app_error::TxnRetryMaxTimes;
 use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::StageFile;
 use databend_common_meta_app::principal::StageFileIdent;
@@ -39,13 +39,12 @@ use databend_meta_client::types::ConditionResult::Eq;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::TxnOp;
 use databend_meta_client::types::TxnRequest;
+use fastrace::func_name;
 use futures::TryStreamExt;
 
 use crate::errors::meta_service_error;
 use crate::serde::deserialize_struct;
 use crate::stage::StageApi;
-
-const TXN_MAX_RETRY_TIMES: u32 = 10;
 
 pub struct StageMgr {
     kv_api: Arc<dyn kvapi::KVApi<Error = MetaError>>,
@@ -138,9 +137,13 @@ impl StageApi for StageMgr {
         let stage_ident = self.stage_ident(name);
         let file_key_prefix = self.stage_file_prefix(name);
 
-        let mut retry = 0;
-        while retry < TXN_MAX_RETRY_TIMES {
-            retry += 1;
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials
+                .next()
+                .unwrap()
+                .map_err(|e| ErrorCode::TxnRetryMaxTimes(e.to_string()))?
+                .await;
 
             let stage_seq = match self
                 .kv_api
@@ -182,10 +185,6 @@ impl StageApi for StageMgr {
                 return Ok(());
             }
         }
-
-        Err(ErrorCode::TxnRetryMaxTimes(
-            TxnRetryMaxTimes::new("drop_stage", TXN_MAX_RETRY_TIMES).to_string(),
-        ))
     }
 
     #[async_backtrace::framed]
@@ -218,9 +217,13 @@ impl StageApi for StageMgr {
         let stage_ident = self.stage_ident(name);
         let file_ident = self.stage_file_ident(name, &file.path);
 
-        let mut retry = 0;
-        while retry < TXN_MAX_RETRY_TIMES {
-            retry += 1;
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials
+                .next()
+                .unwrap()
+                .map_err(|e| ErrorCode::TxnRetryMaxTimes(e.to_string()))?
+                .await;
 
             if let Some(_v) = self
                 .kv_api
@@ -275,10 +278,6 @@ impl StageApi for StageMgr {
                 return Ok(0);
             }
         }
-
-        Err(ErrorCode::TxnRetryMaxTimes(
-            TxnRetryMaxTimes::new("add_file", TXN_MAX_RETRY_TIMES).to_string(),
-        ))
     }
 
     #[async_backtrace::framed]
@@ -301,9 +300,13 @@ impl StageApi for StageMgr {
     async fn remove_files(&self, name: &str, paths: Vec<String>) -> Result<()> {
         let stage_ident = self.stage_ident(name);
 
-        let mut retry = 0;
-        while retry < TXN_MAX_RETRY_TIMES {
-            retry += 1;
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials
+                .next()
+                .unwrap()
+                .map_err(|e| ErrorCode::TxnRetryMaxTimes(e.to_string()))?
+                .await;
 
             let (stage_seq, mut old_stage): (_, StageInfo) = if let Some(seq_v) = self
                 .kv_api
@@ -345,9 +348,5 @@ impl StageApi for StageMgr {
                 return Ok(());
             }
         }
-
-        Err(ErrorCode::TxnRetryMaxTimes(
-            TxnRetryMaxTimes::new("remove_files", TXN_MAX_RETRY_TIMES).to_string(),
-        ))
     }
 }

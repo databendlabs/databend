@@ -24,7 +24,6 @@ use databend_common_meta_api::txn_del;
 use databend_common_meta_api::txn_put_pb;
 use databend_common_meta_app::KeyUnknownBuilder;
 use databend_common_meta_app::KeyWithTenant;
-use databend_common_meta_app::app_error::TxnRetryMaxTimes;
 use databend_common_meta_app::principal::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::OwnershipInfo;
@@ -65,8 +64,6 @@ use log::warn;
 use crate::role::role_api::RoleApi;
 use crate::serde::Quota;
 use crate::serde::check_and_upgrade_to_pb;
-
-static TXN_MAX_RETRY_TIMES: u32 = 60;
 
 #[derive(Clone)]
 pub struct RoleMgr {
@@ -396,9 +393,10 @@ impl RoleApi for RoleMgr {
         object: &OwnershipObject,
         new_role: &str,
     ) -> Result<(), MetaTxnError> {
-        let mut retry = 0;
-        while retry < TXN_MAX_RETRY_TIMES {
-            retry += 1;
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials.next().unwrap()?.await;
+
             let old_role = self.get_ownership(object).await?.map(|o| o.role);
             let grant_object = convert_to_grant_obj(object);
 
@@ -434,8 +432,6 @@ impl RoleApi for RoleMgr {
                 return Ok(());
             }
         }
-
-        Err(TxnRetryMaxTimes::new("grant_ownership", TXN_MAX_RETRY_TIMES).into())
     }
 
     #[async_backtrace::framed]
@@ -504,9 +500,10 @@ impl RoleApi for RoleMgr {
     #[async_backtrace::framed]
     #[fastrace::trace]
     async fn revoke_ownership(&self, object: &OwnershipObject) -> Result<(), MetaTxnError> {
-        let mut retry = 0;
-        while retry < TXN_MAX_RETRY_TIMES {
-            retry += 1;
+        let mut trials = txn_backoff(None, func_name!());
+        loop {
+            trials.next().unwrap()?.await;
+
             let role = self.get_ownership(object).await?.map(|o| o.role);
 
             let owner_key = self.ownership_object_ident(object);
@@ -546,8 +543,6 @@ impl RoleApi for RoleMgr {
                 return Ok(());
             }
         }
-
-        Err(TxnRetryMaxTimes::new("revoke_ownership", TXN_MAX_RETRY_TIMES).into())
     }
 
     #[async_backtrace::framed]
