@@ -61,6 +61,7 @@ use jsonb::parse_value;
 use parking_lot::Mutex;
 
 use super::ObjectDomain;
+use super::edge_reader::DecodedEdges;
 use super::edge_reader::EDGE_COLUMNS;
 use super::edge_reader::LineageObjectType;
 use super::edge_reader::RawLineageEdge;
@@ -512,9 +513,16 @@ impl LineageNeighborsTransform {
             } else {
                 "source_lineage_key"
             };
-            let edges = decode_edges(block, &self.input_schema, match_column, lookup_keys)?;
+            let mut decoded = DecodedEdges::default();
+            decode_edges(
+                block,
+                &self.input_schema,
+                match_column,
+                lookup_keys,
+                &mut decoded,
+            )?;
             let resolver = self.resolver.as_mut().unwrap();
-            for edge in edges {
+            for edge in decoded.edges {
                 let Some(source) = resolver.resolve(&edge.source).await? else {
                     continue;
                 };

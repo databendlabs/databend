@@ -93,7 +93,8 @@ async fn traverse_objects(
     for distance in 1..=args.distance {
         let raw_edges = reader
             .read_frontier(args.direction.match_column(), &frontier)
-            .await?;
+            .await?
+            .edges;
         let mut level_edges: HashMap<(String, String), TraversedObjectEdge> = HashMap::new();
         for edge in raw_edges {
             let Some(source) = resolver.resolve(&edge.source).await? else {
@@ -216,7 +217,8 @@ async fn traverse_columns(
             .collect::<BTreeSet<_>>();
         let raw_edges = reader
             .read_frontier(args.direction.match_column(), &lookup_keys)
-            .await?;
+            .await?
+            .edges;
         let mut level_edges: HashMap<(String, String, String, String), TraversedColumnEdge> =
             HashMap::new();
         let mut next_columns = Vec::new();

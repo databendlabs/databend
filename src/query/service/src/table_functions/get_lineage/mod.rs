@@ -51,8 +51,13 @@ use databend_common_pipeline::core::processor::ProcessorPtr;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
 use databend_meta_client::types::MetaId;
+pub(crate) use edge_reader::DecodedEdges;
 pub(crate) use edge_reader::LineageEdgeReader;
 pub(crate) use edge_reader::RawLineageEdge;
+#[cfg(test)]
+pub(crate) use edge_reader::tests::TestEdge;
+#[cfg(test)]
+pub(crate) use edge_reader::tests::decode_test_edges;
 pub use neighbors::GetLineageNeighborsTable;
 
 use crate::sessions::TableContext;

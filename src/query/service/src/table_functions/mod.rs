@@ -45,9 +45,14 @@ mod udf_table;
 
 pub use billing_usage_daily::BillingUsageDailyTable;
 pub use copy_history::CopyHistoryTable;
+pub(crate) use get_lineage::DecodedEdges;
 pub use get_lineage::GetLineageTable;
 pub(crate) use get_lineage::LineageEdgeReader;
 pub(crate) use get_lineage::RawLineageEdge;
+#[cfg(test)]
+pub(crate) use get_lineage::TestEdge;
+#[cfg(test)]
+pub(crate) use get_lineage::decode_test_edges;
 pub use numbers::NumbersPartInfo;
 pub use numbers::NumbersTable;
 pub use numbers::generate_numbers_parts;

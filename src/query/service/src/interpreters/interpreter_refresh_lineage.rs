@@ -63,6 +63,7 @@ use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::Session;
 use crate::sessions::TableContextTableAccess;
+use crate::table_functions::DecodedEdges;
 use crate::table_functions::LineageEdgeReader;
 use crate::table_functions::RawLineageEdge;
 
@@ -168,6 +169,20 @@ impl ViewEntry {
             self.kind.persisted_object_type(),
             self.table_id
         )
+    }
+
+    fn skipped_result(&self, reason: String) -> RefreshResult {
+        RefreshResult {
+            object_domain: self.kind.object_type(),
+            catalog: Some(DEFAULT_CATALOG.to_string()),
+            database: Some(self.database.clone()),
+            object_name: self.name.clone(),
+            status: "SKIPPED",
+            edge_count: 0,
+            upsert_count: 0,
+            delete_count: 0,
+            error: Some(reason),
+        }
     }
 }
 
@@ -647,110 +662,131 @@ impl Interpreter for RefreshLineageInterpreter {
                 .collect::<BTreeSet<_>>();
             let mut reader: LineageEdgeReader =
                 LineageEdgeReader::try_create(self.ctx.clone()).await?;
-            let existing_edges = reader
+            let existing = reader
                 .read_frontier("target_lineage_key", &target_keys)
                 .await?;
-            let mut existing_by_target = BTreeMap::<String, Vec<RawLineageEdge>>::new();
-            for edge in existing_edges {
-                existing_by_target
-                    .entry(edge.target.lineage_key.clone())
-                    .or_default()
-                    .push(edge);
-            }
-
-            let refresh_time = Utc::now();
-            let refresh_event_time = refresh_time.timestamp_micros();
-            let backfilled_at = refresh_time.to_rfc3339_opts(SecondsFormat::Micros, true);
-            let query_id = self.ctx.get_id();
-            let mut results = Vec::new();
-            let mut pending_logs = Vec::new();
-            for view in views {
-                match self.extract_view_lineage(catalog.as_ref(), &view).await {
-                    Ok(ViewLineageOutcome::InvalidSourceBinding(reason)) => {
-                        results.push(RefreshResult {
-                            object_domain: view.kind.object_type(),
-                            catalog: Some(DEFAULT_CATALOG.to_string()),
-                            database: Some(view.database),
-                            object_name: view.name,
-                            status: "SKIPPED",
-                            edge_count: 0,
-                            upsert_count: 0,
-                            delete_count: 0,
-                            error: Some(reason),
-                        })
-                    }
-                    Ok(ViewLineageOutcome::Lineage(lineage)) => {
-                        let existing = existing_by_target
-                            .get(&view.target_key())
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|edge| Self::existing_edge(view.kind, edge))
-                            .collect();
-                        let reconciliation =
-                            Self::reconcile(build_semantic_edges(lineage), existing);
-                        let upsert_count = reconciliation.upserts.len() as u64;
-                        let delete_count = reconciliation.deletes.len() as u64;
-                        // Large tenants commonly have mostly unchanged Views. Successful no-op
-                        // objects are intentionally omitted from the result set.
-                        if upsert_count == 0 && delete_count == 0 {
-                            continue;
-                        }
-
-                        if !self.plan.dry_run {
-                            let process = Self::backfill_process(
-                                &view,
-                                reconciliation.process_seed.as_ref(),
-                                &backfilled_at,
-                            );
-                            for edge in reconciliation.upserts {
-                                pending_logs.push(serialize_upsert_edge(edge, process.clone())?);
-                            }
-                            for identity in reconciliation.deletes {
-                                pending_logs.push(serialize_delete_edge(
-                                    identity,
-                                    refresh_event_time,
-                                    query_id.clone(),
-                                )?);
-                            }
-                        }
-
-                        results.push(RefreshResult {
-                            object_domain: view.kind.object_type(),
-                            catalog: Some(DEFAULT_CATALOG.to_string()),
-                            database: Some(view.database),
-                            object_name: view.name,
-                            status: if self.plan.dry_run {
-                                "DRY_RUN"
-                            } else {
-                                "REFRESHED"
-                            },
-                            edge_count: reconciliation.edge_count,
-                            upsert_count,
-                            delete_count,
-                            error: None,
-                        });
-                    }
-                    Err(error) => results.push(RefreshResult {
-                        object_domain: view.kind.object_type(),
-                        catalog: Some(DEFAULT_CATALOG.to_string()),
-                        database: Some(view.database),
-                        object_name: view.name,
-                        status: "ERROR",
-                        edge_count: 0,
-                        upsert_count: 0,
-                        delete_count: 0,
-                        error: Some(error.to_string()),
-                    }),
-                }
-            }
+            let dry_run = self.plan.dry_run;
+            let (results, pending_logs) =
+                Self::refresh_views(&views, existing, dry_run, self.ctx.get_id(), |view| {
+                    self.extract_view_lineage(catalog.as_ref(), view)
+                })
+                .await?;
 
             self.ctx.attach_query_lineage(None);
-            if !self.plan.dry_run {
+            if !dry_run {
                 self.ctx.attach_pending_lineage_logs(pending_logs);
             }
 
             PipelineBuildResult::from_blocks(vec![Self::result_block(results)])
         })
+    }
+}
+
+impl RefreshLineageInterpreter {
+    async fn refresh_views<'a, F>(
+        views: &'a [ViewEntry],
+        existing: DecodedEdges,
+        dry_run: bool,
+        query_id: String,
+        mut extract_lineage: impl FnMut(&'a ViewEntry) -> F,
+    ) -> Result<(Vec<RefreshResult>, Vec<String>)>
+    where
+        F: Future<Output = Result<ViewLineageOutcome>> + Send,
+    {
+        let mut existing_by_target = BTreeMap::<String, Vec<RawLineageEdge>>::new();
+        for edge in existing.edges {
+            existing_by_target
+                .entry(edge.target.lineage_key.clone())
+                .or_default()
+                .push(edge);
+        }
+
+        let refresh_time = Utc::now();
+        let refresh_event_time = refresh_time.timestamp_micros();
+        let backfilled_at = refresh_time.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let mut results = Vec::new();
+        let mut pending_logs = Vec::new();
+        for view in views {
+            let target_key = view.target_key();
+            // Reconciliation treats missing edges as absent, so it needs a complete set of
+            // this object's definition edges. Unrelated lineage kinds are not reconciled.
+            if existing
+                .skipped_kinds_by_key
+                .get(&target_key)
+                .is_some_and(|kinds| kinds.contains(view.kind.lineage_kind()))
+            {
+                results.push(view.skipped_result(
+                        "existing definition lineage uses an unsupported format; existing lineage kept"
+                            .to_string(),
+                    ));
+                continue;
+            }
+
+            match extract_lineage(view).await {
+                Ok(ViewLineageOutcome::InvalidSourceBinding(reason)) => {
+                    results.push(view.skipped_result(reason));
+                }
+                Ok(ViewLineageOutcome::Lineage(lineage)) => {
+                    let existing = existing_by_target
+                        .get(&target_key)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|edge| Self::existing_edge(view.kind, edge))
+                        .collect();
+                    let reconciliation = Self::reconcile(build_semantic_edges(lineage), existing);
+                    let upsert_count = reconciliation.upserts.len() as u64;
+                    let delete_count = reconciliation.deletes.len() as u64;
+                    // Large tenants commonly have mostly unchanged Views. Successful no-op
+                    // objects are intentionally omitted from the result set.
+                    if upsert_count == 0 && delete_count == 0 {
+                        continue;
+                    }
+
+                    if !dry_run {
+                        let process = Self::backfill_process(
+                            view,
+                            reconciliation.process_seed.as_ref(),
+                            &backfilled_at,
+                        );
+                        for edge in reconciliation.upserts {
+                            pending_logs.push(serialize_upsert_edge(edge, process.clone())?);
+                        }
+                        for identity in reconciliation.deletes {
+                            pending_logs.push(serialize_delete_edge(
+                                identity,
+                                refresh_event_time,
+                                query_id.clone(),
+                            )?);
+                        }
+                    }
+
+                    results.push(RefreshResult {
+                        object_domain: view.kind.object_type(),
+                        catalog: Some(DEFAULT_CATALOG.to_string()),
+                        database: Some(view.database.clone()),
+                        object_name: view.name.clone(),
+                        status: if dry_run { "DRY_RUN" } else { "REFRESHED" },
+                        edge_count: reconciliation.edge_count,
+                        upsert_count,
+                        delete_count,
+                        error: None,
+                    });
+                }
+                Err(error) => results.push(RefreshResult {
+                    object_domain: view.kind.object_type(),
+                    catalog: Some(DEFAULT_CATALOG.to_string()),
+                    database: Some(view.database.clone()),
+                    object_name: view.name.clone(),
+                    status: "ERROR",
+                    edge_count: 0,
+                    upsert_count: 0,
+                    delete_count: 0,
+                    error: Some(error.to_string()),
+                }),
+            }
+        }
+
+        Ok((results, pending_logs))
     }
 }
 
@@ -763,6 +799,101 @@ mod tests {
     use databend_common_sql::QueryLineageKind;
 
     use super::*;
+    use crate::table_functions::TestEdge;
+    use crate::table_functions::decode_test_edges;
+
+    #[tokio::test]
+    async fn test_refresh_skips_only_targets_with_unknown_definition_edges() -> Result<()> {
+        let rows = [
+            TestEdge {
+                target_lineage_key: Some("VIEW::ID::42"),
+                target_object_type: "FUTURE_OBJECT",
+                ..Default::default()
+            },
+            TestEdge {
+                target_lineage_key: Some("VIEW::ID::42"),
+                ..Default::default()
+            },
+            TestEdge {
+                target_lineage_key: Some("VIEW::ID::43"),
+                target_object_type: "FUTURE_OBJECT",
+                lineage_kind: "DML",
+                ..Default::default()
+            },
+            TestEdge {
+                target_lineage_key: Some("VIEW::ID::43"),
+                ..Default::default()
+            },
+        ];
+
+        for dry_run in [true, false] {
+            let view = |table_id, name: &str| ViewEntry {
+                kind: ViewKind::View,
+                database: "db".to_string(),
+                name: name.to_string(),
+                table_id,
+                created_on: 0,
+                query: None,
+                definition_scope: DefinitionScope::from_stored_options(&BTreeMap::new()),
+                logical_schema: None,
+                source_table_ids: BTreeSet::new(),
+                invalid_reason: None,
+            };
+            let views = vec![view(42, "protected"), view(43, "refreshable")];
+            let targets = views.iter().map(ViewEntry::target_key).collect();
+            let existing = decode_test_edges(&rows, "target_lineage_key", &targets)?;
+            let (results, logs) = RefreshLineageInterpreter::refresh_views(
+                &views,
+                existing,
+                dry_run,
+                "refresh-query".to_string(),
+                |view| async move {
+                    assert_eq!(
+                        view.name, "refreshable",
+                        "protected view must not be rebound"
+                    );
+                    Ok(ViewLineageOutcome::Lineage(view_lineage(
+                        view.table_id,
+                        "src",
+                        "a",
+                        "x",
+                    )))
+                },
+            )
+            .await?;
+
+            let statuses = results
+                .iter()
+                .map(|result| {
+                    (
+                        result.object_name.as_str(),
+                        result.status,
+                        result.upsert_count,
+                        result.delete_count,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let refreshed_status = if dry_run { "DRY_RUN" } else { "REFRESHED" };
+            assert_eq!(statuses, [
+                ("protected", "SKIPPED", 0, 0),
+                ("refreshable", refreshed_status, 1, 1)
+            ]);
+            if dry_run {
+                assert!(logs.is_empty());
+            } else {
+                let logs = logs
+                    .iter()
+                    .map(|log| serde_json::from_str::<serde_json::Value>(log).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(logs.len(), 2);
+                assert_eq!(logs[0]["operation"], "UPSERT_EDGE");
+                assert_eq!(logs[0]["target"]["lineage_key"], "VIEW::ID::43");
+                assert_eq!(logs[1]["operation"], "DELETE_EDGE");
+                assert_eq!(logs[1]["target_lineage_key"], "VIEW::ID::43");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_reconcile_unchanged_missing_and_hash_change() {
@@ -828,14 +959,25 @@ mod tests {
         source_column: &str,
         target_column: &str,
     ) -> SemanticLineageEdge {
-        build_semantic_edges(QueryLineage {
+        build_semantic_edges(view_lineage(42, source_name, source_column, target_column))
+            .pop()
+            .unwrap()
+    }
+
+    fn view_lineage(
+        target_id: u64,
+        source_name: &str,
+        source_column: &str,
+        target_column: &str,
+    ) -> QueryLineage {
+        QueryLineage {
             kind: QueryLineageKind::CreateView,
             targets: vec![LineageTarget {
                 relation: QueryLineageRelation {
                     catalog: DEFAULT_CATALOG.to_string(),
                     database: "db".to_string(),
                     name: "view".to_string(),
-                    id: Some(42),
+                    id: Some(target_id),
                     catalog_type: Some(CatalogType::Default),
                     kind: QueryLineageRelationKind::View,
                 },
@@ -860,9 +1002,7 @@ mod tests {
                     }],
                 }],
             }],
-        })
-        .pop()
-        .unwrap()
+        }
     }
 
     fn existing_edge(identity: LineageEdgeIdentity, updated_on: i64) -> ExistingLineageEdge {
