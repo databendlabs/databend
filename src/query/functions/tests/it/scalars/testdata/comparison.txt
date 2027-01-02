@@ -191,7 +191,7 @@ candidate functions:
   eq(Variant, Variant) :: Boolean
   eq(Variant NULL, Variant NULL) :: Boolean NULL
   eq(String, String) :: Boolean
-... and 80 more
+... and 82 more
 
 
 
@@ -505,7 +505,7 @@ candidate functions:
   noteq(Variant, Variant) :: Boolean
   noteq(Variant NULL, Variant NULL) :: Boolean NULL
   noteq(String, String) :: Boolean
-... and 80 more
+... and 82 more
 
 
 
@@ -3263,5 +3263,530 @@ evaluation (internal):
 | b      | Column(NullableColumn { column: StringColumn[, , y, z, ], validity: [0b___01101] }) |
 | Output | NullableColumn { column: Boolean([0b___01100]), validity: [0b___01101] }            |
 +--------+-------------------------------------------------------------------------------------+
+
+
+ast            : from_hex('61') = from_hex('61')
+raw expr       : eq(from_hex('61'), from_hex('61'))
+checked expr   : eq<Binary, Binary>(from_hex<String>("61"), from_hex<String>("61"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('61') = from_hex('62')
+raw expr       : eq(from_hex('61'), from_hex('62'))
+checked expr   : eq<Binary, Binary>(from_hex<String>("61"), from_hex<String>("62"))
+optimized expr : false
+output type    : Boolean
+output domain  : {FALSE}
+output         : false
+
+
+ast            : from_hex('61') != from_hex('62')
+raw expr       : noteq(from_hex('61'), from_hex('62'))
+checked expr   : noteq<Binary, Binary>(from_hex<String>("61"), from_hex<String>("62"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('61') != from_hex('61')
+raw expr       : noteq(from_hex('61'), from_hex('61'))
+checked expr   : noteq<Binary, Binary>(from_hex<String>("61"), from_hex<String>("61"))
+optimized expr : false
+output type    : Boolean
+output domain  : {FALSE}
+output         : false
+
+
+ast            : from_hex('') < from_hex('00')
+raw expr       : lt(from_hex(''), from_hex('00'))
+checked expr   : lt<Binary, Binary>(from_hex<String>(""), from_hex<String>("00"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('') <= from_hex('')
+raw expr       : lte(from_hex(''), from_hex(''))
+checked expr   : lte<Binary, Binary>(from_hex<String>(""), from_hex<String>(""))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('7f') < from_hex('80')
+raw expr       : lt(from_hex('7f'), from_hex('80'))
+checked expr   : lt<Binary, Binary>(from_hex<String>("7f"), from_hex<String>("80"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('80') < from_hex('ff')
+raw expr       : lt(from_hex('80'), from_hex('ff'))
+checked expr   : lt<Binary, Binary>(from_hex<String>("80"), from_hex<String>("ff"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('ff') > from_hex('80')
+raw expr       : gt(from_hex('ff'), from_hex('80'))
+checked expr   : gt<Binary, Binary>(from_hex<String>("ff"), from_hex<String>("80"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('6162') > from_hex('61')
+raw expr       : gt(from_hex('6162'), from_hex('61'))
+checked expr   : gt<Binary, Binary>(from_hex<String>("6162"), from_hex<String>("61"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('6162') >= from_hex('6162')
+raw expr       : gte(from_hex('6162'), from_hex('6162'))
+checked expr   : gte<Binary, Binary>(from_hex<String>("6162"), from_hex<String>("6162"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : from_hex('61') = null
+raw expr       : eq(from_hex('61'), NULL)
+checked expr   : eq<Binary NULL, Binary NULL>(CAST<Binary>(from_hex<String>("61") AS Binary NULL), CAST<NULL>(NULL AS Binary NULL))
+optimized expr : NULL
+output type    : Boolean NULL
+output domain  : {NULL}
+output         : NULL
+
+
+ast            : null = from_hex('61')
+raw expr       : eq(NULL, from_hex('61'))
+checked expr   : eq<Binary NULL, Binary NULL>(CAST<NULL>(NULL AS Binary NULL), CAST<Binary>(from_hex<String>("61") AS Binary NULL))
+optimized expr : NULL
+output type    : Boolean NULL
+output domain  : {NULL}
+output         : NULL
+
+
+ast            : from_hex('61') = 'a'
+raw expr       : eq(from_hex('61'), 'a')
+checked expr   : eq<Binary, Binary>(from_hex<String>("61"), CAST<String>("a" AS Binary))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : 'a' = from_hex('61')
+raw expr       : eq('a', from_hex('61'))
+checked expr   : eq<Binary, Binary>(CAST<String>("a" AS Binary), from_hex<String>("61"))
+optimized expr : true
+output type    : Boolean
+output domain  : {TRUE}
+output         : true
+
+
+ast            : lhs = rhs
+raw expr       : eq(lhs::Binary, rhs::Binary)
+checked expr   : eq<Binary, Binary>(lhs, rhs)
+evaluation:
++--------+-----------+-----------+---------------+
+|        | lhs       | rhs       | Output        |
++--------+-----------+-----------+---------------+
+| Type   | Binary    | Binary    | Boolean       |
+| Domain | Undefined | Undefined | {FALSE, TRUE} |
+| Row 0  |           |           | true          |
+| Row 1  | 00        |           | false         |
+| Row 2  | 7F        | 80        | false         |
+| Row 3  | 80        | 7F        | false         |
+| Row 4  | FF        | FF        | true          |
+| Row 5  | 616231    | 616232    | false         |
++--------+-----------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| rhs    | Column(Binary([0x, 0x, 0x80, 0x7f, 0xff, 0x616232]))   |
+| Output | Boolean([0b__010001])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : lhs != rhs
+raw expr       : noteq(lhs::Binary, rhs::Binary)
+checked expr   : noteq<Binary, Binary>(lhs, rhs)
+evaluation:
++--------+-----------+-----------+---------------+
+|        | lhs       | rhs       | Output        |
++--------+-----------+-----------+---------------+
+| Type   | Binary    | Binary    | Boolean       |
+| Domain | Undefined | Undefined | {FALSE, TRUE} |
+| Row 0  |           |           | false         |
+| Row 1  | 00        |           | true          |
+| Row 2  | 7F        | 80        | true          |
+| Row 3  | 80        | 7F        | true          |
+| Row 4  | FF        | FF        | false         |
+| Row 5  | 616231    | 616232    | true          |
++--------+-----------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| rhs    | Column(Binary([0x, 0x, 0x80, 0x7f, 0xff, 0x616232]))   |
+| Output | Boolean([0b__101110])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : lhs < rhs
+raw expr       : lt(lhs::Binary, rhs::Binary)
+checked expr   : lt<Binary, Binary>(lhs, rhs)
+evaluation:
++--------+-----------+-----------+---------------+
+|        | lhs       | rhs       | Output        |
++--------+-----------+-----------+---------------+
+| Type   | Binary    | Binary    | Boolean       |
+| Domain | Undefined | Undefined | {FALSE, TRUE} |
+| Row 0  |           |           | false         |
+| Row 1  | 00        |           | false         |
+| Row 2  | 7F        | 80        | true          |
+| Row 3  | 80        | 7F        | false         |
+| Row 4  | FF        | FF        | false         |
+| Row 5  | 616231    | 616232    | true          |
++--------+-----------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| rhs    | Column(Binary([0x, 0x, 0x80, 0x7f, 0xff, 0x616232]))   |
+| Output | Boolean([0b__100100])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : lhs <= rhs
+raw expr       : lte(lhs::Binary, rhs::Binary)
+checked expr   : lte<Binary, Binary>(lhs, rhs)
+evaluation:
++--------+-----------+-----------+---------------+
+|        | lhs       | rhs       | Output        |
++--------+-----------+-----------+---------------+
+| Type   | Binary    | Binary    | Boolean       |
+| Domain | Undefined | Undefined | {FALSE, TRUE} |
+| Row 0  |           |           | true          |
+| Row 1  | 00        |           | false         |
+| Row 2  | 7F        | 80        | true          |
+| Row 3  | 80        | 7F        | false         |
+| Row 4  | FF        | FF        | true          |
+| Row 5  | 616231    | 616232    | true          |
++--------+-----------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| rhs    | Column(Binary([0x, 0x, 0x80, 0x7f, 0xff, 0x616232]))   |
+| Output | Boolean([0b__110101])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : lhs > rhs
+raw expr       : gt(lhs::Binary, rhs::Binary)
+checked expr   : gt<Binary, Binary>(lhs, rhs)
+evaluation:
++--------+-----------+-----------+---------------+
+|        | lhs       | rhs       | Output        |
++--------+-----------+-----------+---------------+
+| Type   | Binary    | Binary    | Boolean       |
+| Domain | Undefined | Undefined | {FALSE, TRUE} |
+| Row 0  |           |           | false         |
+| Row 1  | 00        |           | true          |
+| Row 2  | 7F        | 80        | false         |
+| Row 3  | 80        | 7F        | true          |
+| Row 4  | FF        | FF        | false         |
+| Row 5  | 616231    | 616232    | false         |
++--------+-----------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| rhs    | Column(Binary([0x, 0x, 0x80, 0x7f, 0xff, 0x616232]))   |
+| Output | Boolean([0b__001010])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : lhs >= rhs
+raw expr       : gte(lhs::Binary, rhs::Binary)
+checked expr   : gte<Binary, Binary>(lhs, rhs)
+evaluation:
++--------+-----------+-----------+---------------+
+|        | lhs       | rhs       | Output        |
++--------+-----------+-----------+---------------+
+| Type   | Binary    | Binary    | Boolean       |
+| Domain | Undefined | Undefined | {FALSE, TRUE} |
+| Row 0  |           |           | true          |
+| Row 1  | 00        |           | true          |
+| Row 2  | 7F        | 80        | false         |
+| Row 3  | 80        | 7F        | true          |
+| Row 4  | FF        | FF        | true          |
+| Row 5  | 616231    | 616232    | false         |
++--------+-----------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| rhs    | Column(Binary([0x, 0x, 0x80, 0x7f, 0xff, 0x616232]))   |
+| Output | Boolean([0b__011011])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : lhs = from_hex('80')
+raw expr       : eq(lhs::Binary, from_hex('80'))
+checked expr   : eq<Binary, Binary>(lhs, from_hex<String>("80"))
+optimized expr : eq<Binary, Binary>(lhs, 80)
+evaluation:
++--------+-----------+---------------+
+|        | lhs       | Output        |
++--------+-----------+---------------+
+| Type   | Binary    | Boolean       |
+| Domain | Undefined | {FALSE, TRUE} |
+| Row 0  |           | false         |
+| Row 1  | 00        | false         |
+| Row 2  | 7F        | false         |
+| Row 3  | 80        | true          |
+| Row 4  | FF        | false         |
+| Row 5  | 616231    | false         |
++--------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| Output | Boolean([0b__001000])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : from_hex('80') < lhs
+raw expr       : lt(from_hex('80'), lhs::Binary)
+checked expr   : lt<Binary, Binary>(from_hex<String>("80"), lhs)
+optimized expr : lt<Binary, Binary>(80, lhs)
+evaluation:
++--------+-----------+---------------+
+|        | lhs       | Output        |
++--------+-----------+---------------+
+| Type   | Binary    | Boolean       |
+| Domain | Undefined | {FALSE, TRUE} |
+| Row 0  |           | false         |
+| Row 1  | 00        | false         |
+| Row 2  | 7F        | false         |
+| Row 3  | 80        | false         |
+| Row 4  | FF        | true          |
+| Row 5  | 616231    | false         |
++--------+-----------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------+
+| Column | Data                                                   |
++--------+--------------------------------------------------------+
+| lhs    | Column(Binary([0x, 0x00, 0x7f, 0x80, 0xff, 0x616231])) |
+| Output | Boolean([0b__010000])                                  |
++--------+--------------------------------------------------------+
+
+
+ast            : lhs_null = rhs_null
+raw expr       : eq(lhs_null::Binary NULL, rhs_null::Binary NULL)
+checked expr   : eq<Binary NULL, Binary NULL>(lhs_null, rhs_null)
+evaluation:
++--------+--------------------+--------------------+------------------------+
+|        | lhs_null           | rhs_null           | Output                 |
++--------+--------------------+--------------------+------------------------+
+| Type   | Binary NULL        | Binary NULL        | Boolean NULL           |
+| Domain | Undefined ∪ {NULL} | Undefined ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | 61                 | 61                 | true                   |
+| Row 1  | FF                 | NULL               | NULL                   |
+| Row 2  | NULL               | FF                 | NULL                   |
+| Row 3  | NULL               | NULL               | NULL                   |
+| Row 4  |                    | 00                 | false                  |
+| Row 5  | 0080               | 0080               | true                   |
++--------+--------------------+--------------------+------------------------+
+evaluation (internal):
++----------+-------------------------------------------------------------------------------------------------------+
+| Column   | Data                                                                                                  |
++----------+-------------------------------------------------------------------------------------------------------+
+| lhs_null | Column(NullableColumn { column: Binary([0x61, 0xff, 0x, 0x, 0x, 0x0080]), validity: [0b__110011] })   |
+| rhs_null | Column(NullableColumn { column: Binary([0x61, 0x, 0xff, 0x, 0x00, 0x0080]), validity: [0b__110101] }) |
+| Output   | NullableColumn { column: Boolean([0b__101001]), validity: [0b__110001] }                              |
++----------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : lhs_null != rhs_null
+raw expr       : noteq(lhs_null::Binary NULL, rhs_null::Binary NULL)
+checked expr   : noteq<Binary NULL, Binary NULL>(lhs_null, rhs_null)
+evaluation:
++--------+--------------------+--------------------+------------------------+
+|        | lhs_null           | rhs_null           | Output                 |
++--------+--------------------+--------------------+------------------------+
+| Type   | Binary NULL        | Binary NULL        | Boolean NULL           |
+| Domain | Undefined ∪ {NULL} | Undefined ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | 61                 | 61                 | false                  |
+| Row 1  | FF                 | NULL               | NULL                   |
+| Row 2  | NULL               | FF                 | NULL                   |
+| Row 3  | NULL               | NULL               | NULL                   |
+| Row 4  |                    | 00                 | true                   |
+| Row 5  | 0080               | 0080               | false                  |
++--------+--------------------+--------------------+------------------------+
+evaluation (internal):
++----------+-------------------------------------------------------------------------------------------------------+
+| Column   | Data                                                                                                  |
++----------+-------------------------------------------------------------------------------------------------------+
+| lhs_null | Column(NullableColumn { column: Binary([0x61, 0xff, 0x, 0x, 0x, 0x0080]), validity: [0b__110011] })   |
+| rhs_null | Column(NullableColumn { column: Binary([0x61, 0x, 0xff, 0x, 0x00, 0x0080]), validity: [0b__110101] }) |
+| Output   | NullableColumn { column: Boolean([0b__010110]), validity: [0b__110001] }                              |
++----------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : lhs_null < rhs_null
+raw expr       : lt(lhs_null::Binary NULL, rhs_null::Binary NULL)
+checked expr   : lt<Binary NULL, Binary NULL>(lhs_null, rhs_null)
+evaluation:
++--------+--------------------+--------------------+------------------------+
+|        | lhs_null           | rhs_null           | Output                 |
++--------+--------------------+--------------------+------------------------+
+| Type   | Binary NULL        | Binary NULL        | Boolean NULL           |
+| Domain | Undefined ∪ {NULL} | Undefined ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | 61                 | 61                 | false                  |
+| Row 1  | FF                 | NULL               | NULL                   |
+| Row 2  | NULL               | FF                 | NULL                   |
+| Row 3  | NULL               | NULL               | NULL                   |
+| Row 4  |                    | 00                 | true                   |
+| Row 5  | 0080               | 0080               | false                  |
++--------+--------------------+--------------------+------------------------+
+evaluation (internal):
++----------+-------------------------------------------------------------------------------------------------------+
+| Column   | Data                                                                                                  |
++----------+-------------------------------------------------------------------------------------------------------+
+| lhs_null | Column(NullableColumn { column: Binary([0x61, 0xff, 0x, 0x, 0x, 0x0080]), validity: [0b__110011] })   |
+| rhs_null | Column(NullableColumn { column: Binary([0x61, 0x, 0xff, 0x, 0x00, 0x0080]), validity: [0b__110101] }) |
+| Output   | NullableColumn { column: Boolean([0b__010100]), validity: [0b__110001] }                              |
++----------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : lhs_null <= rhs_null
+raw expr       : lte(lhs_null::Binary NULL, rhs_null::Binary NULL)
+checked expr   : lte<Binary NULL, Binary NULL>(lhs_null, rhs_null)
+evaluation:
++--------+--------------------+--------------------+------------------------+
+|        | lhs_null           | rhs_null           | Output                 |
++--------+--------------------+--------------------+------------------------+
+| Type   | Binary NULL        | Binary NULL        | Boolean NULL           |
+| Domain | Undefined ∪ {NULL} | Undefined ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | 61                 | 61                 | true                   |
+| Row 1  | FF                 | NULL               | NULL                   |
+| Row 2  | NULL               | FF                 | NULL                   |
+| Row 3  | NULL               | NULL               | NULL                   |
+| Row 4  |                    | 00                 | true                   |
+| Row 5  | 0080               | 0080               | true                   |
++--------+--------------------+--------------------+------------------------+
+evaluation (internal):
++----------+-------------------------------------------------------------------------------------------------------+
+| Column   | Data                                                                                                  |
++----------+-------------------------------------------------------------------------------------------------------+
+| lhs_null | Column(NullableColumn { column: Binary([0x61, 0xff, 0x, 0x, 0x, 0x0080]), validity: [0b__110011] })   |
+| rhs_null | Column(NullableColumn { column: Binary([0x61, 0x, 0xff, 0x, 0x00, 0x0080]), validity: [0b__110101] }) |
+| Output   | NullableColumn { column: Boolean([0b__111101]), validity: [0b__110001] }                              |
++----------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : lhs_null > rhs_null
+raw expr       : gt(lhs_null::Binary NULL, rhs_null::Binary NULL)
+checked expr   : gt<Binary NULL, Binary NULL>(lhs_null, rhs_null)
+evaluation:
++--------+--------------------+--------------------+------------------------+
+|        | lhs_null           | rhs_null           | Output                 |
++--------+--------------------+--------------------+------------------------+
+| Type   | Binary NULL        | Binary NULL        | Boolean NULL           |
+| Domain | Undefined ∪ {NULL} | Undefined ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | 61                 | 61                 | false                  |
+| Row 1  | FF                 | NULL               | NULL                   |
+| Row 2  | NULL               | FF                 | NULL                   |
+| Row 3  | NULL               | NULL               | NULL                   |
+| Row 4  |                    | 00                 | false                  |
+| Row 5  | 0080               | 0080               | false                  |
++--------+--------------------+--------------------+------------------------+
+evaluation (internal):
++----------+-------------------------------------------------------------------------------------------------------+
+| Column   | Data                                                                                                  |
++----------+-------------------------------------------------------------------------------------------------------+
+| lhs_null | Column(NullableColumn { column: Binary([0x61, 0xff, 0x, 0x, 0x, 0x0080]), validity: [0b__110011] })   |
+| rhs_null | Column(NullableColumn { column: Binary([0x61, 0x, 0xff, 0x, 0x00, 0x0080]), validity: [0b__110101] }) |
+| Output   | NullableColumn { column: Boolean([0b__000010]), validity: [0b__110001] }                              |
++----------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : lhs_null >= rhs_null
+raw expr       : gte(lhs_null::Binary NULL, rhs_null::Binary NULL)
+checked expr   : gte<Binary NULL, Binary NULL>(lhs_null, rhs_null)
+evaluation:
++--------+--------------------+--------------------+------------------------+
+|        | lhs_null           | rhs_null           | Output                 |
++--------+--------------------+--------------------+------------------------+
+| Type   | Binary NULL        | Binary NULL        | Boolean NULL           |
+| Domain | Undefined ∪ {NULL} | Undefined ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | 61                 | 61                 | true                   |
+| Row 1  | FF                 | NULL               | NULL                   |
+| Row 2  | NULL               | FF                 | NULL                   |
+| Row 3  | NULL               | NULL               | NULL                   |
+| Row 4  |                    | 00                 | false                  |
+| Row 5  | 0080               | 0080               | true                   |
++--------+--------------------+--------------------+------------------------+
+evaluation (internal):
++----------+-------------------------------------------------------------------------------------------------------+
+| Column   | Data                                                                                                  |
++----------+-------------------------------------------------------------------------------------------------------+
+| lhs_null | Column(NullableColumn { column: Binary([0x61, 0xff, 0x, 0x, 0x, 0x0080]), validity: [0b__110011] })   |
+| rhs_null | Column(NullableColumn { column: Binary([0x61, 0x, 0xff, 0x, 0x00, 0x0080]), validity: [0b__110101] }) |
+| Output   | NullableColumn { column: Boolean([0b__101011]), validity: [0b__110001] }                              |
++----------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : lhs_null = from_hex('61')
+raw expr       : eq(lhs_null::Binary NULL, from_hex('61'))
+checked expr   : eq<Binary NULL, Binary NULL>(lhs_null, CAST<Binary>(from_hex<String>("61") AS Binary NULL))
+optimized expr : eq<Binary NULL, Binary NULL>(lhs_null, 61)
+evaluation:
++--------+--------------------+------------------------+
+|        | lhs_null           | Output                 |
++--------+--------------------+------------------------+
+| Type   | Binary NULL        | Boolean NULL           |
+| Domain | Undefined ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | 61                 | true                   |
+| Row 1  | FF                 | false                  |
+| Row 2  | NULL               | NULL                   |
+| Row 3  | NULL               | NULL                   |
+| Row 4  |                    | false                  |
+| Row 5  | 0080               | false                  |
++--------+--------------------+------------------------+
+evaluation (internal):
++----------+-----------------------------------------------------------------------------------------------------+
+| Column   | Data                                                                                                |
++----------+-----------------------------------------------------------------------------------------------------+
+| lhs_null | Column(NullableColumn { column: Binary([0x61, 0xff, 0x, 0x, 0x, 0x0080]), validity: [0b__110011] }) |
+| Output   | NullableColumn { column: Boolean([0b__000001]), validity: [0b__110011] }                            |
++----------+-----------------------------------------------------------------------------------------------------+
 
 

@@ -100,5 +100,7 @@ fn test_has_exact_equality() {
     )));
     assert!(has_exact_equality(&DataType::Timestamp.wrap_nullable()));
     assert!(has_exact_equality(&DataType::String));
+    assert!(has_exact_equality(&DataType::Binary));
+    assert!(has_exact_equality(&DataType::Binary.wrap_nullable()));
     assert!(!has_exact_equality(&DataType::TimestampTz));
 }

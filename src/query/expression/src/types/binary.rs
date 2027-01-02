@@ -115,6 +115,36 @@ impl AccessType for BinaryType {
     fn compare(lhs: Self::ScalarRef<'_>, rhs: Self::ScalarRef<'_>) -> Ordering {
         lhs.cmp(rhs)
     }
+
+    #[inline(always)]
+    fn equal(lhs: Self::ScalarRef<'_>, rhs: Self::ScalarRef<'_>) -> bool {
+        lhs == rhs
+    }
+
+    #[inline(always)]
+    fn not_equal(lhs: Self::ScalarRef<'_>, rhs: Self::ScalarRef<'_>) -> bool {
+        lhs != rhs
+    }
+
+    #[inline(always)]
+    fn greater_than(lhs: Self::ScalarRef<'_>, rhs: Self::ScalarRef<'_>) -> bool {
+        lhs > rhs
+    }
+
+    #[inline(always)]
+    fn greater_than_equal(lhs: Self::ScalarRef<'_>, rhs: Self::ScalarRef<'_>) -> bool {
+        lhs >= rhs
+    }
+
+    #[inline(always)]
+    fn less_than(lhs: Self::ScalarRef<'_>, rhs: Self::ScalarRef<'_>) -> bool {
+        lhs < rhs
+    }
+
+    #[inline(always)]
+    fn less_than_equal(lhs: Self::ScalarRef<'_>, rhs: Self::ScalarRef<'_>) -> bool {
+        lhs <= rhs
+    }
 }
 
 impl ValueType for BinaryType {

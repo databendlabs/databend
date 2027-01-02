@@ -91,5 +91,173 @@ select a, b::string, c, e from t2;
 ----
 3 abc Infinity NaN
 
+# Issue #21517: BINARY comparison operators, equal_null, IS [NOT] DISTINCT FROM,
+# NULLIF, BETWEEN, IN, CASE, and JOIN (including NULLs and non-UTF-8 bytes).
+statement ok
+CREATE TABLE t_bin_cmp (id INT, v BINARY NULL, v_nn BINARY NOT NULL)
+
+statement ok
+INSERT INTO t_bin_cmp VALUES
+    (1, from_hex(''),       from_hex('00')),
+    (2, from_hex('00'),     from_hex('61')),
+    (3, from_hex('7f'),     from_hex('63')),
+    (4, from_hex('80'),     from_hex('80')),
+    (5, from_hex('ff'),     from_hex('ff')),
+    (6, NULL,               from_hex('63'))
+
+query I
+SELECT id FROM t_bin_cmp WHERE v = from_hex('80') ORDER BY id
+----
+4
+
+query I
+SELECT id FROM t_bin_cmp WHERE v != from_hex('80') ORDER BY id
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM t_bin_cmp WHERE v < from_hex('80') ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM t_bin_cmp WHERE v <= from_hex('80') ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM t_bin_cmp WHERE v > from_hex('7f') ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM t_bin_cmp WHERE v >= from_hex('7f') ORDER BY id
+----
+3
+4
+5
+
+query I
+SELECT id FROM t_bin_cmp WHERE v BETWEEN from_hex('00') AND from_hex('80') ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM t_bin_cmp WHERE v IN (from_hex(''), from_hex('ff')) ORDER BY id
+----
+1
+5
+
+query I
+SELECT id FROM t_bin_cmp WHERE equal_null(v, from_hex('7f')) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM t_bin_cmp WHERE equal_null(v, NULL::BINARY) ORDER BY id
+----
+6
+
+query I
+SELECT id FROM t_bin_cmp WHERE v IS NOT DISTINCT FROM NULL::BINARY ORDER BY id
+----
+6
+
+query I
+SELECT id FROM t_bin_cmp WHERE v IS DISTINCT FROM from_hex('7f') ORDER BY id
+----
+1
+2
+4
+5
+6
+
+query I
+SELECT id FROM t_bin_cmp WHERE equal_null(v, v_nn) ORDER BY id
+----
+4
+5
+
+query IT
+SELECT id, to_hex(nullif(v, from_hex('80'))) FROM t_bin_cmp ORDER BY id
+----
+1 (empty)
+2 00
+3 7f
+4 NULL
+5 ff
+6 NULL
+
+query II
+SELECT id, CASE v WHEN from_hex('') THEN 10 WHEN from_hex('ff') THEN 20 ELSE 0 END FROM t_bin_cmp ORDER BY id
+----
+1 10
+2 0
+3 0
+4 0
+5 20
+6 0
+
+# Exact pattern from #21517: ADD COLUMN v BINARY NOT NULL DEFAULT 'c' + equal_null
+statement ok
+CREATE TABLE t_bin_add (id INT)
+
+statement ok
+INSERT INTO t_bin_add VALUES (1), (2)
+
+statement ok
+ALTER TABLE t_bin_add ADD COLUMN v BINARY NOT NULL DEFAULT 'c'
+
+query I
+SELECT id FROM t_bin_add WHERE equal_null(v, from_hex('63')) ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM t_bin_add WHERE v = 'c' ORDER BY id
+----
+1
+2
+
+# Invalid odd-length hex fails at hex decode, not at eq(Binary, Binary) binding
+statement error Odd number of digits
+SELECT id FROM t_bin_add WHERE equal_null(v, from_hex('c'))
+
+# Implicit String -> Binary comparison respects binary_input_format
+statement ok
+SET binary_input_format = 'hex'
+
+query I
+SELECT id FROM t_bin_add WHERE v = '63' ORDER BY id
+----
+1
+2
+
+statement ok
+UNSET binary_input_format
+
+# JOIN on BINARY columns (both NOT NULL and NULLABLE)
+query II
+SELECT a.id, b.id
+FROM t_bin_cmp a
+JOIN t_bin_cmp b ON a.v = b.v_nn
+ORDER BY a.id, b.id
+----
+2 1
+4 4
+5 5
+
 statement ok
 DROP DATABASE db_binary

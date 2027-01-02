@@ -171,6 +171,23 @@ async fn test_paired_shuffle_key_selection() -> Result<()> {
         vec![derived.clone(), direct_pair(DataType::String), extra_pair()],
         &[1, 2],
     )?;
+    let binary_hex = |index| {
+        call(
+            "to_hex",
+            vec![column(index, DataType::Binary)],
+            DataType::String,
+        )
+    };
+    assert_keys(
+        ctx.clone(),
+        "paired derived binary keys",
+        vec![
+            pair(binary_hex(3), binary_hex(6)),
+            direct_pair(DataType::Binary),
+            extra_pair(),
+        ],
+        &[1, 2],
+    )?;
     let text = |name, index| {
         call(
             name,
@@ -505,29 +522,33 @@ async fn test_integer_shuffle_keys_keep_their_partitioning() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_derived_shuffle_keys_sql_plan() -> Result<()> {
-    let ctx = LiteTableContext::create().await?;
-    ctx.set_table_warehouse_distribution(true);
-    ctx.set_cluster_node_num(2);
-    for setting in ["enforce_shuffle_join", "disable_join_reorder"] {
-        ctx.get_settings()
-            .set_setting(setting.to_string(), "1".to_string())?;
-    }
-    for name in ["shuffle_left", "shuffle_right"] {
-        ctx.register_setup_sql(&format!(
-            "CREATE TABLE {name} (k INT, flag INT, tag STRING)"
-        ))
-        .await?;
-    }
-    let sql = "SELECT l.k, l.flag FROM shuffle_left l JOIN shuffle_right r \
-               ON l.tag = r.tag AND lower(l.tag) = lower(r.tag) AND l.flag = r.flag";
-    let plan = ctx.optimize_plan(ctx.bind_sql(sql).await?).await?;
     let mut file = open_golden_file("optimizer", "shuffle_keys.txt")?;
-    // The complete plan must retain the derived join predicate but omit it from both exchanges.
-    writeln!(file, "sql: {sql}")?;
-    writeln!(
-        file,
-        "{}",
-        plan.format_indent(Default::default(), &ctx.stat_context()?)?
-    )?;
+    for (col_type, derived) in [("STRING", "lower"), ("BINARY", "to_hex")] {
+        let ctx = LiteTableContext::create().await?;
+        ctx.set_table_warehouse_distribution(true);
+        ctx.set_cluster_node_num(2);
+        for setting in ["enforce_shuffle_join", "disable_join_reorder"] {
+            ctx.get_settings()
+                .set_setting(setting.to_string(), "1".to_string())?;
+        }
+        for name in ["shuffle_left", "shuffle_right"] {
+            ctx.register_setup_sql(&format!(
+                "CREATE TABLE {name} (k INT, flag INT, tag {col_type})"
+            ))
+            .await?;
+        }
+        let sql = format!(
+            "SELECT l.k, l.flag FROM shuffle_left l JOIN shuffle_right r \
+             ON l.tag = r.tag AND {derived}(l.tag) = {derived}(r.tag) AND l.flag = r.flag"
+        );
+        let plan = ctx.optimize_plan(ctx.bind_sql(&sql).await?).await?;
+        // The complete plan must retain the derived join predicate but omit it from both exchanges.
+        writeln!(file, "sql: {sql}")?;
+        writeln!(
+            file,
+            "{}",
+            plan.format_indent(Default::default(), &ctx.stat_context()?)?
+        )?;
+    }
     Ok(())
 }

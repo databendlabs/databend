@@ -1979,6 +1979,8 @@ Functions overloads:
 81 eq(Interval NULL, Interval NULL) :: Boolean NULL
 82 eq(Bitmap, Bitmap) :: Boolean
 83 eq(Bitmap NULL, Bitmap NULL) :: Boolean NULL
+84 eq(Binary, Binary) :: Boolean
+85 eq(Binary NULL, Binary NULL) :: Boolean NULL
 0 exp(UInt8) :: Float64
 1 exp(UInt8 NULL) :: Float64 NULL
 2 exp(UInt16) :: Float64
@@ -2164,6 +2166,8 @@ Functions overloads:
 79 gt FACTORY
 80 gt(Interval, Interval) :: Boolean
 81 gt(Interval NULL, Interval NULL) :: Boolean NULL
+82 gt(Binary, Binary) :: Boolean
+83 gt(Binary NULL, Binary NULL) :: Boolean NULL
 0 gte(Variant, Variant) :: Boolean
 1 gte(Variant NULL, Variant NULL) :: Boolean NULL
 2 gte(String, String) :: Boolean
@@ -2246,6 +2250,8 @@ Functions overloads:
 79 gte FACTORY
 80 gte(Interval, Interval) :: Boolean
 81 gte(Interval NULL, Interval NULL) :: Boolean NULL
+82 gte(Binary, Binary) :: Boolean
+83 gte(Binary NULL, Binary NULL) :: Boolean NULL
 0 h3_cell_area_m2(UInt64) :: Float64
 1 h3_cell_area_m2(UInt64 NULL) :: Float64 NULL
 0 h3_cell_area_rads2(UInt64) :: Float64
@@ -2654,6 +2660,8 @@ Functions overloads:
 79 lt FACTORY
 80 lt(Interval, Interval) :: Boolean
 81 lt(Interval NULL, Interval NULL) :: Boolean NULL
+82 lt(Binary, Binary) :: Boolean
+83 lt(Binary NULL, Binary NULL) :: Boolean NULL
 0 lte(Variant, Variant) :: Boolean
 1 lte(Variant NULL, Variant NULL) :: Boolean NULL
 2 lte(String, String) :: Boolean
@@ -2736,6 +2744,8 @@ Functions overloads:
 79 lte FACTORY
 80 lte(Interval, Interval) :: Boolean
 81 lte(Interval NULL, Interval NULL) :: Boolean NULL
+82 lte(Binary, Binary) :: Boolean
+83 lte(Binary NULL, Binary NULL) :: Boolean NULL
 0 ltrim(String) :: String
 1 ltrim(String NULL) :: String NULL
 2 ltrim(String, String) :: String
@@ -3519,6 +3529,8 @@ Functions overloads:
 81 noteq(Interval NULL, Interval NULL) :: Boolean NULL
 82 noteq(Bitmap, Bitmap) :: Boolean
 83 noteq(Bitmap NULL, Bitmap NULL) :: Boolean NULL
+84 noteq(Binary, Binary) :: Boolean
+85 noteq(Binary NULL, Binary NULL) :: Boolean NULL
 0 now() :: Timestamp
 0 object_construct FACTORY
 0 object_construct_keep_null FACTORY

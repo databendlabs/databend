@@ -288,6 +288,7 @@ fn has_exact_equality(data_type: &DataType) -> bool {
     match data_type {
         DataType::Boolean
         | DataType::String
+        | DataType::Binary
         | DataType::Date
         | DataType::Timestamp
         | DataType::Decimal(_) => true,
