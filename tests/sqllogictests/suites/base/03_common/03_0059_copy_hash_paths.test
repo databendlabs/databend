@@ -1,0 +1,35 @@
+# Hash normalization must not rewrite the paths or patterns used by COPY.
+statement ok
+CREATE OR REPLACE STAGE copy_hash_paths;
+
+statement ok
+CREATE OR REPLACE TABLE copy_hash_rows (n INT);
+
+statement ok
+COPY INTO @copy_hash_paths/data/a.csv FROM (SELECT 1) FILE_FORMAT=(TYPE=CSV) SINGLE=TRUE INCLUDE_QUERY_ID=FALSE USE_RAW_PATH=TRUE;
+
+statement ok
+COPY INTO @copy_hash_paths/data/b.csv FROM (SELECT 2) FILE_FORMAT=(TYPE=CSV) SINGLE=TRUE INCLUDE_QUERY_ID=FALSE USE_RAW_PATH=TRUE;
+
+statement ok
+COPY INTO copy_hash_rows FROM (SELECT $1 FROM @copy_hash_paths/data/) PATTERN='.*b[.]csv' FILE_FORMAT=(TYPE=CSV);
+
+query I
+SELECT n FROM copy_hash_rows;
+----
+2
+
+statement ok
+COPY INTO copy_hash_rows FROM @copy_hash_paths/data/ FILES=('a.csv') FILE_FORMAT=(TYPE=CSV);
+
+query I
+SELECT n FROM copy_hash_rows ORDER BY n;
+----
+1
+2
+
+statement ok
+DROP STAGE copy_hash_paths;
+
+statement ok
+DROP TABLE copy_hash_rows;

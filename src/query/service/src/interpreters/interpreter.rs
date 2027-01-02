@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::AlterTableAction;
 use databend_common_ast::ast::AlterTableStmt;
-use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::ModifyColumnAction;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::parser::mask_raw_sql_with_secrets;
@@ -40,8 +39,6 @@ use databend_common_sql::PlanExtras;
 use databend_common_sql::Planner;
 use databend_common_sql::plans::Plan;
 use databend_storages_common_cache::CacheManager;
-use derive_visitor::DriveMut;
-use derive_visitor::VisitorMut;
 use md5::Digest;
 use md5::Md5;
 
@@ -416,20 +413,7 @@ pub(crate) fn attach_query_hash(
 ) -> Result<()> {
     let (query_hash, query_parameterized_hash) = if let Some(stmt) = stmt {
         let query_hash = format!("{:x}", Md5::digest(stmt.to_string()));
-        // Use Literal::Null replace literal. Ignore Literal.
-        // SELECT * FROM t1 WHERE name = 'data' => SELECT * FROM t1 WHERE name = NULL
-        // SELECT * FROM t1 WHERE name = 'bend' => SELECT * FROM t1 WHERE name = NULL
-        #[derive(VisitorMut)]
-        #[visitor(Literal(enter))]
-        struct AstVisitor;
-
-        impl AstVisitor {
-            fn enter_literal(&mut self, lit: &mut Literal) {
-                *lit = Literal::Null;
-            }
-        }
-
-        stmt.drive_mut(&mut AstVisitor);
+        stmt.parameterize_for_hash();
 
         (query_hash, format!("{:x}", Md5::digest(stmt.to_string())))
     } else {

@@ -17,6 +17,7 @@ mod common;
 mod expr;
 mod format;
 mod param_substitution;
+mod parameterize_for_hash;
 mod query;
 pub mod quote;
 pub(crate) mod statements;

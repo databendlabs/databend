@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::FileLocation;
 use databend_common_ast::ast::UriLocation;
+use databend_common_ast::ast::split_stage_location;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_catalog::table_context::TableContextAuthorization;
 use databend_common_exception::ErrorCode;
@@ -66,20 +67,13 @@ use crate::planner::binder::file_format::ensure_query_file_format_supported;
 ///
 /// - ~/abc => ("~", "abc")
 pub fn parse_stage_location(location: &str) -> Result<(String, String)> {
-    let location = location.trim_start_matches('@');
-    let names: Vec<&str> = location.splitn(2, '/').filter(|v| !v.is_empty()).collect();
-    if names.is_empty() {
-        return Err(ErrorCode::BadArguments(
-            "stage path must include a stage name".to_string(),
-        ));
+    let (name, path) = split_stage_location(location).ok_or_else(|| {
+        ErrorCode::BadArguments("stage path must include a stage name".to_string())
+    })?;
+    if name == LEGACY_STREAMING_LOAD_PLACEHOLDER {
+        return Err(streaming_load_placeholder_error(name));
     }
-    if names[0] == LEGACY_STREAMING_LOAD_PLACEHOLDER {
-        return Err(streaming_load_placeholder_error(names[0]));
-    }
-
-    let path = names.get(1).unwrap_or(&"").trim_start_matches('/');
-    let path = if path.is_empty() { "/" } else { path };
-    Ok((names[0].to_string(), path.to_string()))
+    Ok((name.to_string(), path.to_string()))
 }
 
 pub fn parse_stage_name(location: &str) -> Result<String> {

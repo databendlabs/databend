@@ -27,6 +27,17 @@ use crate::ast::UriLocation;
 use crate::ast::write_comma_separated_string_list;
 use crate::ast::write_comma_separated_string_map;
 
+/// Split the stage name and relative path using the binder's location syntax.
+pub fn split_stage_location(location: &str) -> Option<(&str, &str)> {
+    let mut parts = location
+        .trim_start_matches('@')
+        .splitn(2, '/')
+        .filter(|s| !s.is_empty());
+    let name = parts.next()?;
+    let path = parts.next().unwrap_or_default().trim_start_matches('/');
+    Some((name, if path.is_empty() { "/" } else { path }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
 pub struct CreateStageStmt {
     pub create_option: CreateOption,

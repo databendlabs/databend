@@ -762,6 +762,11 @@ impl SecretMasker {
 }
 
 impl Statement {
+    /// Normalize a disposable statement for query_parameterized_hash, not execution.
+    pub fn parameterize_for_hash(&mut self) {
+        crate::ast::parameterize_for_hash::parameterize_for_hash(self);
+    }
+
     pub fn to_mask_sql(&self) -> String {
         self.to_mask_sql_with_secrets().0
     }
