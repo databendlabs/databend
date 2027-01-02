@@ -474,10 +474,19 @@ fn main() {
             allow_sccache,
             ensure_cache_dir,
         } => {
-            if let Some(dir) = ensure_cache_dir {
+            let cache_dir = ensure_cache_dir.map(PathBuf::from);
+            if let Some(dir) = &cache_dir {
                 let _ = fs::create_dir_all(dir);
             }
+            #[cfg(target_os = "linux")]
+            let reads = cache_dir
+                .as_deref()
+                .and_then(cache_reads::CacheReads::watch);
             let code = invoke_maybe_sccache(real_rustc, &args, allow_sccache);
+            #[cfg(target_os = "linux")]
+            if let Some(reads) = reads {
+                reads.mark_accessed();
+            }
             std::process::exit(code);
         }
         PlannedAction::MissingRustLld => {
@@ -485,6 +494,147 @@ fn main() {
                 "databend-rustc-wrapper: failed to locate rust-lld (`gcc-ld/ld.lld`) in toolchain sysroot for {real_rustc}"
             );
             std::process::exit(1);
+        }
+    }
+}
+
+/// Sets the access time of the ThinLTO objects that a link reads from the cache.
+///
+/// lld evicts objects by access time, and CI saves the objects accessed during the build, but a
+/// file system mounted with `noatime` does not record the reads.
+#[cfg(target_os = "linux")]
+mod cache_reads {
+    use std::collections::BTreeSet;
+    use std::ffi::c_char;
+    use std::ffi::c_int;
+    use std::ffi::CString;
+    use std::ffi::OsStr;
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::fs::FileTimes;
+    use std::io;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    const IN_NONBLOCK: c_int = 0o4000;
+    const IN_CLOEXEC: c_int = 0o2000000;
+    const IN_OPEN: u32 = 0x20;
+    const IN_Q_OVERFLOW: u32 = 0x4000;
+    /// `struct inotify_event` without its name: `wd`, `mask`, `cookie` and `len`, 4 bytes each.
+    const EVENT_HEADER_LEN: usize = 16;
+
+    extern "C" {
+        fn inotify_init1(flags: c_int) -> c_int;
+        fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
+    }
+
+    pub struct CacheReads {
+        dir: PathBuf,
+        /// The kernel queues the events until they are read after the link.
+        events: File,
+    }
+
+    /// The objects opened, and whether the kernel dropped events for lack of room in its queue.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Opened {
+        pub objects: BTreeSet<OsString>,
+        pub overflowed: bool,
+    }
+
+    impl Opened {
+        pub fn record(&mut self, mut events: &[u8]) {
+            while events.len() >= EVENT_HEADER_LEN {
+                let (header, tail) = events.split_at(EVENT_HEADER_LEN);
+                let mask = u32::from_ne_bytes(header[4..8].try_into().unwrap());
+                let name_len = u32::from_ne_bytes(header[12..].try_into().unwrap()) as usize;
+                let (name, tail) = tail.split_at(name_len.min(tail.len()));
+                let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+                self.overflowed |= mask & IN_Q_OVERFLOW != 0;
+                if name.starts_with(b"llvmcache-") {
+                    self.objects.insert(OsStr::from_bytes(name).to_os_string());
+                }
+                events = tail;
+            }
+        }
+    }
+
+    fn warn(dir: &Path, problem: &str) {
+        eprintln!(
+            "databend-rustc-wrapper: warning: {problem}, so ThinLTO objects reused from {} may \
+             not be saved",
+            dir.display()
+        );
+    }
+
+    impl CacheReads {
+        /// Returns `None` if the directory cannot be watched: the link does not depend on it.
+        pub fn watch(dir: &Path) -> Option<Self> {
+            let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+            // SAFETY: a new descriptor is owned by `events` only, and `path` outlives the call.
+            let watched = unsafe {
+                let fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                if fd < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    let events = File::from_raw_fd(fd);
+                    if inotify_add_watch(fd, path.as_ptr(), IN_OPEN) < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(events)
+                    }
+                }
+            };
+            match watched {
+                Ok(events) => Some(Self {
+                    dir: dir.to_path_buf(),
+                    events,
+                }),
+                Err(error) => {
+                    warn(dir, &format!("cannot watch the cache ({error})"));
+                    None
+                }
+            }
+        }
+
+        pub fn mark_accessed(mut self) {
+            let opened = self.opened();
+            if opened.overflowed {
+                warn(&self.dir, "the kernel dropped inotify events");
+            }
+            let now = FileTimes::new().set_accessed(SystemTime::now());
+            let mut failure = None;
+            for name in opened.objects {
+                // Another link may have evicted the object.
+                if let Ok(object) = File::open(self.dir.join(name)) {
+                    failure = object.set_times(now).err().or(failure);
+                }
+            }
+            if let Some(error) = failure {
+                warn(&self.dir, &format!("cannot set an access time ({error})"));
+            }
+        }
+
+        fn opened(&mut self) -> Opened {
+            let mut opened = Opened::default();
+            let mut buf = vec![0; 64 * 1024];
+            loop {
+                match self.events.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(len) => opened.record(&buf[..len]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    // The queue is empty.
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        warn(&self.dir, &format!("cannot read inotify events ({error})"));
+                        break;
+                    }
+                }
+            }
+            opened
         }
     }
 }
@@ -820,6 +970,65 @@ mod tests {
             .iter()
             .any(|x| x.contains("--compress-debug-sections")));
         assert!(!link_out.iter().any(|x| x.contains("--lto-")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn marks_only_the_cache_objects_read() {
+        use std::time::Duration;
+        use std::time::SystemTime;
+
+        let dir = env::temp_dir().join(format!("databend-wrapper-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for name in ["llvmcache-hit", "llvmcache-unused"] {
+            let object = fs::File::create(dir.join(name)).unwrap();
+            let times = fs::FileTimes::new().set_accessed(old).set_modified(old);
+            object.set_times(times).unwrap();
+        }
+
+        // Opening a file without reading it does not change its access time by itself.
+        let reads = cache_reads::CacheReads::watch(&dir).unwrap();
+        fs::File::open(dir.join("llvmcache-hit")).unwrap();
+        reads.mark_accessed();
+
+        let hit = fs::metadata(dir.join("llvmcache-hit")).unwrap();
+        let unused = fs::metadata(dir.join("llvmcache-unused")).unwrap();
+        assert!(hit.accessed().unwrap() > old + Duration::from_secs(1800));
+        assert_eq!(hit.modified().unwrap(), old);
+        assert_eq!(unused.accessed().unwrap(), old);
+        fs::remove_dir_all(&dir).unwrap();
+
+        // The link goes on without the watch, with a warning.
+        assert!(cache_reads::CacheReads::watch(&dir).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn records_opened_objects_and_queue_overflow() {
+        fn event(mask: u32, name: &[u8]) -> Vec<u8> {
+            let mut event = Vec::new();
+            for field in [1, mask, 0, name.len() as u32] {
+                event.extend(field.to_ne_bytes());
+            }
+            event.extend(name);
+            event
+        }
+
+        let mut events = event(0x20, b"llvmcache-hit\0\0\0");
+        events.extend(event(0x20, b"llvmcache.timestamp\0"));
+        events.extend(event(0x20, b""));
+        let mut opened = cache_reads::Opened::default();
+        opened.record(&events);
+        assert_eq!(opened.objects.into_iter().collect::<Vec<_>>(), [
+            "llvmcache-hit"
+        ]);
+        assert!(!opened.overflowed);
+
+        let mut opened = cache_reads::Opened::default();
+        opened.record(&event(0x4000, b""));
+        assert!(opened.objects.is_empty());
+        assert!(opened.overflowed);
     }
 
     #[test]
