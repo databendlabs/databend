@@ -32,9 +32,8 @@ use super::sort_spill::OutputData;
 use super::sort_spill::SortSpill;
 use crate::HookTransform;
 use crate::HookTransformer;
-use crate::traits::SortSpiller;
 
-pub struct TransformSortRestore<A: SortAlgorithm, S: SortSpiller> {
+pub struct TransformSortRestore<A: SortAlgorithm> {
     input: Vec<SortCollectedMeta>,
     output: Option<DataBlock>,
 
@@ -42,19 +41,17 @@ pub struct TransformSortRestore<A: SortAlgorithm, S: SortSpiller> {
     /// we can generate and output the order column to avoid the extra converting in the next transform.
     remove_order_col: bool,
 
-    base: Base<S>,
-    inner: Option<SortSpill<A, S>>,
+    base: Base,
+    inner: Option<SortSpill<A>>,
 }
 
-impl<A, S> TransformSortRestore<A, S>
-where
-    A: SortAlgorithm + Send + 'static,
-    S: SortSpiller,
+impl<A> TransformSortRestore<A>
+where A: SortAlgorithm + Send + 'static
 {
     pub fn new(
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
-        base: Base<S>,
+        base: Base,
         remove_order_col: bool,
     ) -> Result<HookTransformer<Self>> {
         Ok(HookTransformer::new(input, output, Self {
@@ -67,11 +64,10 @@ where
     }
 }
 
-impl<A, S> HookTransform for TransformSortRestore<A, S>
+impl<A> HookTransform for TransformSortRestore<A>
 where
     A: SortAlgorithm + 'static,
     A::Rows: 'static,
-    S: SortSpiller,
 {
     const NAME: &'static str = "TransformSortRestore";
 
@@ -122,7 +118,7 @@ where
             block,
             bound: (bound_index, _),
             finish,
-        } = spill_sort.on_restore(self.base.spiller.memory_settings())?;
+        } = spill_sort.on_restore(&self.base.memory_settings)?;
         if let Some(block) = block {
             let mut block =
                 block.add_meta(Some(SortBound::create(bound_index, SortBoundNext::More)))?;

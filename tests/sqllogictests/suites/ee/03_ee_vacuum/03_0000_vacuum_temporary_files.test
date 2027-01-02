@@ -35,7 +35,8 @@ UNSET max_block_bytes;
 statement ok
 SET force_aggregate_data_spill = 0;
 
-query ?
+# The hook runs in the background.
+query ? retry 60 backoff 500ms
 SELECT COUNT() FROM system.temp_files;
 ----
 0
@@ -67,6 +68,10 @@ query ?
 SELECT COUNT() > 0 FROM system.temp_files;
 ----
 1
+
+# Let the hook write back the rest of its manifest first.
+statement ok
+SELECT sleep(3);
 
 statement ok
 VACUUM TEMPORARY FILES RETAIN 0 SECONDS;
@@ -162,7 +167,7 @@ UNSET max_block_bytes;
 statement ok
 SET force_aggregate_data_spill = 0;
 
-query ?
+query ? retry 60 backoff 500ms
 SELECT
     (SELECT COUNT() FROM (SELECT file_name FROM system.temp_files EXCEPT SELECT file_name FROM vacuum_spill_before)) +
     (SELECT COUNT() FROM (SELECT file_name FROM vacuum_spill_before EXCEPT SELECT file_name FROM system.temp_files));

@@ -34,12 +34,13 @@ use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_row_nums_to_read;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::build_ordered_compact_pipeline;
 use databend_common_pipeline_transforms::columns::TransformAddStreamColumns;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
-use databend_common_pipeline_transforms::traits::SortSpiller;
+use databend_common_spill::Spiller;
 use databend_common_sql::StreamContext;
 use databend_storages_common_index::RegionSize;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -58,7 +59,7 @@ use crate::operations::recluster::base::append_recluster_serialize_and_index_mer
 
 /// Builds the full local execution pipeline for a single Vector recluster task.
 #[allow(clippy::too_many_arguments)]
-pub fn build_vector_task_pipeline<S: SortSpiller>(
+pub fn build_vector_task_pipeline(
     ctx: Arc<dyn TableContext>,
     pipeline: &mut Pipeline,
     table: &FuseTable,
@@ -67,7 +68,8 @@ pub fn build_vector_task_pipeline<S: SortSpiller>(
     table_meta_timestamps: TableMetaTimestamps,
     max_threads: usize,
     max_io_requests: usize,
-    spiller: S,
+    spiller: Spiller,
+    memory_settings: MemorySettings,
     sorter: &dyn ReclusterSortRunner,
 ) -> Result<()> {
     if task.parts.is_empty() {
@@ -186,6 +188,7 @@ pub fn build_vector_task_pipeline<S: SortSpiller>(
             RegionSize::new(output_rows, output_bytes),
             max_threads,
             spiller,
+            memory_settings,
         )?;
     } else {
         if !cluster_stats_gen.eval_operators.is_empty() {

@@ -48,7 +48,6 @@ pub trait VacuumHandler: Sync + Send + 'static {
     /// are reported through [`VacuumReport`].
     async fn do_vacuum_temporary_files(
         &self,
-        abort_checker: AbortChecker,
         temporary_dir: String,
         options: &VacuumTempOptions,
         vacuum_limit: usize,
@@ -62,8 +61,8 @@ pub type VacuumReport = Arc<dyn Fn(usize) + Send + Sync>;
 pub enum VacuumTempOptions {
     // nodes, query_id
     QueryHook(Vec<usize>, String),
-    // retain duration, progress report
-    VacuumCommand(Option<Duration>, VacuumReport),
+    // abort checker, retain duration, progress report
+    VacuumCommand(AbortChecker, Option<Duration>, VacuumReport),
 }
 
 pub fn set_vacuum_handler(handler: Arc<dyn VacuumHandler>) {

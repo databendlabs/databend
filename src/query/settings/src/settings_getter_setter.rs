@@ -55,12 +55,6 @@ impl FlightKeepAliveParams {
 }
 
 #[derive(Clone, Copy)]
-pub enum SpillFileFormat {
-    Arrow,
-    Parquet,
-}
-
-#[derive(Clone, Copy)]
 pub enum OutofMemoryBehavior {
     Throw,
     Spilling,
@@ -69,35 +63,6 @@ pub enum OutofMemoryBehavior {
 impl OutofMemoryBehavior {
     pub fn is_spilling(self) -> bool {
         matches!(self, Self::Spilling)
-    }
-}
-
-impl SpillFileFormat {
-    pub fn range() -> Vec<String> {
-        ["arrow", "parquet"]
-            .iter()
-            .copied()
-            .map(String::from)
-            .collect()
-    }
-
-    pub fn is_parquet(&self) -> bool {
-        matches!(self, SpillFileFormat::Parquet)
-    }
-}
-
-impl FromStr for SpillFileFormat {
-    type Err = ErrorCode;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "arrow" => Ok(SpillFileFormat::Arrow),
-            "parquet" => Ok(Self::Parquet),
-            _ => Err(ErrorCode::InvalidConfig(format!(
-                "invalid SpillFileFormat: {:?}",
-                s
-            ))),
-        }
     }
 }
 
@@ -468,14 +433,6 @@ impl Settings {
 
     pub fn get_materialized_cte_spilling_memory_ratio(&self) -> Result<usize> {
         Ok(self.try_get_u64("materialized_cte_spilling_memory_ratio")? as usize)
-    }
-
-    pub fn get_spill_writer_memory_pool_size_mb(&self) -> Result<usize> {
-        Ok(self.try_get_u64("spill_writer_memory_pool_size_mb")? as usize)
-    }
-
-    pub fn get_spilling_file_format(&self) -> Result<SpillFileFormat> {
-        self.try_get_string("spilling_file_format")?.parse()
     }
 
     pub fn get_spilling_to_disk_vacuum_unknown_temp_dirs_limit(&self) -> Result<usize> {

@@ -135,15 +135,14 @@ impl TransformFinalAggregate {
 
         let flush_state = PayloadFlushState::default();
 
-        let spiller = AggregateSpiller::try_create(
+        let spiller = AggregateSpiller::create(
             ctx.clone(),
             SPILL_BUCKET_NUM,
-            params.states_schema(),
             // Every final processor buffers the blocks it spills on its own: halve the block
             // bytes to bound the buffers of all of them.
             0,
             params.max_block_bytes / 2,
-        )?;
+        );
 
         Ok(Box::new(TransformFinalAggregate {
             input,
@@ -537,7 +536,7 @@ impl TransformFinalAggregate {
             let task_id = self.next_task_id();
             let rows = chunk
                 .iter()
-                .map(|payload| payload.row_group.num_rows() as usize)
+                .map(|payload| payload.block.num_rows())
                 .sum::<usize>();
             log::info!(
                 "Spill finish emitted task: task_id={}, processor={}, spill_depth={}, bucket={}, payloads={}, rows={}",
@@ -662,10 +661,12 @@ impl Processor for TransformFinalAggregate {
             self.ensure_spill_depth(task.spilled_depth);
             self.statistics.reset();
             let need_check_spill = task.spilled_depth < self.max_aggregate_spill_level;
-            for payload in mem::take(&mut task.spilled_payload) {
-                check_interrupt()?;
-                let restored = self.spiller.restore(payload)?;
-                self.handle_serialized(restored, need_check_spill)?;
+            let payloads = mem::take(&mut task.spilled_payload);
+            if !payloads.is_empty() {
+                for restored in self.spiller.restore(payloads)? {
+                    check_interrupt()?;
+                    self.handle_serialized(restored?, need_check_spill)?;
+                }
             }
             self.finish(Some(task.task_id), task.spilled_depth, task.tx)?;
         } else {

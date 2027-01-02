@@ -21,15 +21,12 @@
 //! strings share with a probability of 2^-128. The group keys of a row are packed into a `u64`
 //! with [`GroupLayout`].
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use databend_base::uniq_id::GlobalUniq;
-use databend_common_base::base::ProgressValues;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::buffer::Buffer;
 use databend_common_exception::ErrorCode;
@@ -37,9 +34,6 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataField;
-use databend_common_expression::DataSchema;
-use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FromData;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberColumn;
@@ -57,22 +51,17 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
 use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_storage::DataOperator;
-use databend_common_storages_parquet::ReadSettings;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
 use log::info;
 use parking_lot::Mutex;
-use parquet::file::metadata::RowGroupMetaData;
 
 use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::servers::flight::v1::exchange::ExchangeShuffleMeta;
 use crate::servers::flight::v1::exchange::ExchangeShuffleTransform;
 use crate::sessions::QueryContext;
-use crate::sessions::TableContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpillsBufferPool;
-use crate::spillers::SpillsDataWriter;
 
 /// The bits of a key of this type, mapped one to one to the low bits of a `u64` by
 /// [`read_bits`]: integers, Date and Timestamp, also inside `Nullable`. `None` for other types.
@@ -622,25 +611,19 @@ const _: () = assert!(SPILL_PARTITION_BITS <= MIN_BUCKET_BITS);
 /// with one request: smaller spills would cost more requests than the memory they free.
 const MIN_SPILL_BYTES: usize = 1 << 20;
 const MAX_SPILL_BYTES: usize = 256 << 20;
-/// The row groups a build fetches at once while it reads back a partition.
-const SPILL_READS_IN_FLIGHT: usize = 16;
 
-/// How the streams spill their keys under memory pressure: with the memory settings, files and
+/// How the streams spill their keys under memory pressure: with the memory settings, spiller and
 /// progress of the aggregation.
 struct SpillContext {
-    ctx: Arc<QueryContext>,
+    spiller: Spiller,
     memory: MemorySettings,
     /// The least bytes of keys a stream spills at once.
     min_bytes: usize,
-    schema: DataSchemaRef,
-    read_settings: ReadSettings,
-    writer_pool_bytes: usize,
-    prefix: String,
 }
 
 impl SpillContext {
     /// `None` when the aggregation does not spill, with `max_aggregate_spill_level = 0`.
-    fn try_create<K: RouteKey>(ctx: Arc<QueryContext>, streams: usize) -> Result<Option<Self>> {
+    fn try_create(ctx: Arc<QueryContext>, streams: usize) -> Result<Option<Self>> {
         let settings = ctx.get_settings();
         if settings.get_max_aggregate_spill_level()? == 0 {
             return Ok(None);
@@ -654,89 +637,31 @@ impl SpillContext {
             limit = limit.min(memory.max_query_memory_usage);
         }
         let min_bytes = (limit / (2 * streams.max(1))).clamp(MIN_SPILL_BYTES, MAX_SPILL_BYTES);
-        let uint64 = DataType::Number(NumberDataType::UInt64);
-        let mut fields = vec![];
-        if K::GROUPED {
-            fields.push(DataField::new("group", uint64.clone()));
-        }
-        for word in 0..K::Hash::WORDS {
-            fields.push(DataField::new(&format!("key_hash_{word}"), uint64.clone()));
-        }
-        let table_ctx: Arc<dyn TableContext> = ctx.clone();
-        let read_settings = ReadSettings::from_settings(&table_ctx.get_settings())?;
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1 << 20);
-        let prefix = ctx.query_id_spill_prefix();
+        let progress = ctx.get_aggregate_spill_progress();
         Ok(Some(SpillContext {
-            ctx,
+            spiller: Spiller::create(ctx).with_progress(progress),
             memory,
             min_bytes,
-            schema: Arc::new(DataSchema::new(fields)),
-            read_settings,
-            writer_pool_bytes,
-            prefix,
         }))
     }
 }
 
-/// The spill file of a stream, with one row group per partition and spill.
-struct SpillWriter {
-    path: String,
-    writer: SpillsDataWriter,
-    /// The partition of each row group written, in order.
-    partitions: Vec<usize>,
-    keys: usize,
-}
-
-impl SpillWriter {
-    fn try_create(spill: &SpillContext) -> Result<Self> {
-        let operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(operator.spill_params());
-        let path = format!("{}/{}", spill.prefix, GlobalUniq::unique());
-        let writer = SpillsBufferPool::instance().writer(
-            operator.spill_operator(),
-            path.clone(),
-            spill.writer_pool_bytes,
-            target,
-        )?;
-        Ok(SpillWriter {
-            path,
-            writer,
-            partitions: vec![],
-            keys: 0,
-        })
+fn keys_block<K: RouteKey>(buffers: &[Vec<K>]) -> DataBlock {
+    let keys = buffers.iter().flatten();
+    let mut columns = vec![];
+    if K::GROUPED {
+        columns.push(UInt64Type::from_data(
+            keys.clone().map(RouteKey::group).collect::<Vec<_>>(),
+        ));
     }
-
-    fn write<K: RouteKey>(&mut self, partition: usize, buffers: &[Vec<K>]) -> Result<()> {
-        let keys = buffers.iter().flatten();
-        let mut columns = vec![];
-        if K::GROUPED {
-            columns.push(UInt64Type::from_data(
-                keys.clone().map(RouteKey::group).collect::<Vec<_>>(),
-            ));
-        }
-        for word in 0..K::Hash::WORDS {
-            columns.push(UInt64Type::from_data(
-                keys.clone()
-                    .map(|key| key.key_hash().word(word))
-                    .collect::<Vec<_>>(),
-            ));
-        }
-        let block = DataBlock::new_from_columns(columns);
-        self.keys += block.num_rows();
-        self.writer.write(block)?;
-        // A block may take several row groups.
-        let row_groups = self.writer.flush_row_groups()?;
-        self.partitions.resize(row_groups, partition);
-        Ok(())
+    for word in 0..K::Hash::WORDS {
+        columns.push(UInt64Type::from_data(
+            keys.clone()
+                .map(|key| key.key_hash().word(word))
+                .collect::<Vec<_>>(),
+        ));
     }
-}
-
-/// The row groups of the spill file of a stream, by partition.
-struct SpilledFile {
-    location: String,
-    row_groups: Vec<Vec<RowGroupMetaData>>,
+    DataBlock::new_from_columns(columns)
 }
 
 /// Leaves the distinct keys of `keys` in it, with `scratch` as the set.
@@ -783,8 +708,8 @@ struct RouteState<K: RouteKey> {
     rows: Arc<[AtomicU64]>,
     /// `None` if the streams do not spill.
     spill: Option<SpillContext>,
-    /// The files of the streams that spilled, stored once they end.
-    spilled: Mutex<Vec<SpilledFile>>,
+    /// The blocks the streams spilled, by partition, stored once they end.
+    spilled: Mutex<Vec<Vec<Vec<SpilledBlock>>>>,
 }
 
 impl<K: RouteKey> RouteState<K> {
@@ -810,8 +735,8 @@ impl<K: RouteKey> RouteState<K> {
 /// then follow its keys, as a spill still drops the repeated keys first.
 ///
 /// Under memory pressure, as the aggregation checks it, a stream whose buffers hold at least
-/// `SpillContext::min_bytes` of distinct keys appends them to a file of its own, one row group
-/// per partition of buckets, and empties its buffers. A key may be written by several spills.
+/// `SpillContext::min_bytes` of distinct keys writes them out, one block per
+/// partition of buckets, and empties its buffers. A key may be written by several spills.
 struct Route<K: RouteKey> {
     state: Arc<RouteState<K>>,
     stream: usize,
@@ -834,8 +759,8 @@ struct Route<K: RouteKey> {
     packed_groups: Vec<u64>,
     bits: Vec<u64>,
     scratch: PrehashedTable<K, ()>,
-    /// The spill file of the stream, once it spilled.
-    writer: Option<SpillWriter>,
+    /// `None` until the stream spills.
+    spilled: Option<Vec<Vec<SpilledBlock>>>,
     /// The bytes of the buffers before the next check of the memory.
     next_spill_check: usize,
 }
@@ -872,7 +797,7 @@ impl<K: RouteKey> Route<K> {
             packed_groups: vec![],
             bits: vec![],
             scratch: PrehashedTable::with_slots(0),
-            writer: None,
+            spilled: None,
             next_spill_check,
         }
     }
@@ -949,17 +874,28 @@ impl<K: RouteKey> Route<K> {
             return Ok(());
         }
 
-        let writer = match &mut self.writer {
-            Some(writer) => writer,
-            None => self.writer.insert(SpillWriter::try_create(spill)?),
-        };
         let per_partition = self.buffers.len() / SPILL_PARTITIONS;
-        for (partition, buffers) in self.buffers.chunks_mut(per_partition).enumerate() {
-            if buffers.iter().any(|buffer| !buffer.is_empty()) {
-                writer.write(partition, buffers)?;
-            }
-            // Free the memory of the buffers.
-            buffers.fill_with(Vec::new);
+        let mut partitions = vec![];
+        let blocks = self
+            .buffers
+            .chunks_mut(per_partition)
+            .enumerate()
+            .filter_map(|(partition, buffers)| {
+                let block = keys_block(buffers);
+                // Free the memory of the buffers.
+                buffers.fill_with(Vec::new);
+                if block.is_empty() {
+                    return None;
+                }
+                partitions.push(partition);
+                Some(Ok(block))
+            });
+        let blocks = spill.spiller.write(blocks)?;
+        let spilled = self
+            .spilled
+            .get_or_insert_with(|| vec![vec![]; SPILL_PARTITIONS]);
+        for (partition, block) in partitions.into_iter().zip(blocks) {
+            spilled[partition].push(block);
         }
         self.buffered = 0;
         if self.budget != usize::MAX {
@@ -969,38 +905,19 @@ impl<K: RouteKey> Route<K> {
         Ok(())
     }
 
-    /// Closes the spill file of the stream, if any, and stores its row groups by partition.
-    fn finish_spill(&mut self) -> Result<()> {
-        let (Some(spill), Some(writer)) = (&self.state.spill, self.writer.take()) else {
-            return Ok(());
+    /// Stores what the stream spilled, if anything, by partition.
+    fn finish_spill(&mut self) {
+        let Some(spilled) = self.spilled.take() else {
+            return;
         };
-        let (bytes, row_groups) = writer.writer.close()?;
-        // Counts the file and its bytes in the spill statistics, and deletes it at the end.
-        spill.ctx.add_spill_file(writer.path.clone(), bytes);
-        spill
-            .ctx
-            .get_aggregate_spill_progress()
-            .incr(&ProgressValues {
-                rows: writer.keys,
-                bytes,
-            });
+        let blocks = spilled.iter().flatten();
         info!(
-            "CountDistinct stream {} spilled {} keys to {} in {} row groups, {} bytes",
+            "CountDistinct stream {} spilled {} keys, {} bytes",
             self.stream,
-            writer.keys,
-            writer.path,
-            row_groups.len(),
-            bytes
+            blocks.clone().map(SpilledBlock::num_rows).sum::<usize>(),
+            blocks.map(SpilledBlock::bytes).sum::<usize>()
         );
-        let mut by_partition = vec![vec![]; SPILL_PARTITIONS];
-        for (partition, row_group) in writer.partitions.iter().zip(row_groups) {
-            by_partition[*partition].push(row_group);
-        }
-        self.state.spilled.lock().push(SpilledFile {
-            location: writer.path,
-            row_groups: by_partition,
-        });
-        Ok(())
+        self.state.spilled.lock().push(spilled);
     }
 }
 
@@ -1066,7 +983,7 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
     }
 
     fn on_finish(&mut self, _output: bool) -> Result<Vec<DataBlock>> {
-        self.finish_spill()?;
+        self.finish_spill();
         self.leave_local_set();
         let streams = self.state.streams;
         for (bucket, buffer) in self.buffers.iter_mut().enumerate() {
@@ -1082,7 +999,7 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
 /// routes the counts by group to the partitions of [`CountDistinctCombine`].
 ///
 /// If a stream spilled, it claims a partition of buckets at a time instead: it reads back the
-/// row groups of the partition from the files of all streams, routes their keys to the buckets
+/// blocks of the partition that all streams spilled, routes their keys to the buckets
 /// and drops their repeated keys as they grow, then builds each bucket from them and the
 /// buffers. Its memory then follows the distinct keys of a partition, not the keys spilled.
 struct Build<K: RouteKey> {
@@ -1136,7 +1053,7 @@ impl<K: RouteKey> Build<K> {
         self.keys.clear();
     }
 
-    /// Reads back the spilled keys of `partition` from the files of all streams, by bucket of
+    /// Reads back the keys of `partition` that all streams spilled, by bucket of
     /// the partition.
     fn read_spilled(&mut self, partition: usize, per_partition: usize) -> Result<Vec<Vec<K>>> {
         let state = self.state.clone();
@@ -1145,78 +1062,51 @@ impl<K: RouteKey> Build<K> {
                 "CountDistinct reads spills it did not write",
             ));
         };
-        let files = state
+        let blocks = state
             .spilled
             .lock()
             .iter_mut()
-            .filter_map(|file| {
-                let row_groups = std::mem::take(&mut file.row_groups[partition]);
-                (!row_groups.is_empty()).then(|| (file.location.clone(), row_groups))
-            })
+            .flat_map(|blocks| std::mem::take(&mut blocks[partition]))
             .collect::<Vec<_>>();
 
         let mut restored = vec![vec![]; per_partition];
+        if blocks.is_empty() {
+            return Ok(restored);
+        }
         // A bucket drops its repeated keys once they are twice what a bucket set holds, and again
         // once they doubled, so that the keys read back stay bounded by the distinct keys.
         let limit = (BUCKET_SET_BYTES / size_of::<K>()).max(1024);
         let mut dedup_at = vec![limit; per_partition];
         let first_bucket = partition * per_partition;
-        // One reader per row group, which starts to fetch it at once: up to
-        // `SPILL_READS_IN_FLIGHT` requests overlap instead of waiting on each other, as the spill
-        // storage may be remote.
-        let operator = DataOperator::instance();
-        let open = |(location, row_group): (String, RowGroupMetaData)| {
-            SpillsBufferPool::instance().reader(
-                operator.spill_operator(),
-                location,
-                spill.schema.clone(),
-                vec![row_group],
-                SpillTarget::from_storage_params(operator.spill_params()),
-                spill.read_settings,
-            )
-        };
-        let mut row_groups = files.into_iter().flat_map(|(location, row_groups)| {
-            row_groups
-                .into_iter()
-                .map(move |row_group| (location.clone(), row_group))
-        });
-        let mut readers = VecDeque::with_capacity(SPILL_READS_IN_FLIGHT);
-        for row_group in row_groups.by_ref().take(SPILL_READS_IN_FLIGHT) {
-            readers.push_back(open(row_group)?);
-        }
-        while let Some(mut reader) = readers.pop_front() {
-            if let Some(row_group) = row_groups.next() {
-                readers.push_back(open(row_group)?);
+        let mut reader = spill.spiller.read(blocks)?;
+        while let Some(block) = reader.read()? {
+            check_interrupt()?;
+            // The group, if any, then the words of the key hash.
+            let first_word = K::GROUPED as usize;
+            let words = (0..K::Hash::WORDS)
+                .map(|word| uint64_column(&block, first_word + word))
+                .collect::<Result<Vec<_>>>()?;
+            let groups = match K::GROUPED {
+                true => Some(uint64_column(&block, 0)?),
+                false => None,
+            };
+            self.spilled_keys.clear();
+            let mut key_words = [0; 2];
+            for row in 0..block.num_rows() {
+                for (word, column) in words.iter().enumerate() {
+                    key_words[word] = column[row];
+                }
+                let group = groups.map_or(0, |groups| groups[row]);
+                let key_hash = K::Hash::from_words(&key_words[..K::Hash::WORDS]);
+                self.spilled_keys.push(K::new(group, key_hash));
             }
-            while let Some(block) = reader.read()? {
-                check_interrupt()?;
-                // The group, if any, then the words of the key hash.
-                let first_word = K::GROUPED as usize;
-                let words = (0..K::Hash::WORDS)
-                    .map(|word| uint64_column(&block, first_word + word))
-                    .collect::<Result<Vec<_>>>()?;
-                let groups = match K::GROUPED {
-                    true => Some(uint64_column(&block, 0)?),
-                    false => None,
-                };
-                self.spilled_keys.clear();
-                let mut key_words = [0; 2];
-                for row in 0..block.num_rows() {
-                    for (word, column) in words.iter().enumerate() {
-                        key_words[word] = column[row];
-                    }
-                    let group = groups.map_or(0, |groups| groups[row]);
-                    let key_hash = K::Hash::from_words(&key_words[..K::Hash::WORDS]);
-                    self.spilled_keys.push(K::new(group, key_hash));
-                }
-                for key in &self.spilled_keys {
-                    restored[state.bucket_of(key.slot_hash()) - first_bucket].push(*key);
-                }
-                for (keys, dedup_at) in restored.iter_mut().zip(dedup_at.iter_mut()) {
-                    if keys.len() > *dedup_at {
-                        drop_repeated(keys, &mut self.set);
-                        *dedup_at = limit.max(keys.len() * 2);
-                    }
+            for key in &self.spilled_keys {
+                restored[state.bucket_of(key.slot_hash()) - first_bucket].push(*key);
+            }
+            for (keys, dedup_at) in restored.iter_mut().zip(dedup_at.iter_mut()) {
+                if keys.len() > *dedup_at {
+                    drop_repeated(keys, &mut self.set);
+                    *dedup_at = limit.max(keys.len() * 2);
                 }
             }
         }
@@ -1236,7 +1126,7 @@ impl<K: RouteKey> AccumulatingTransform for Build<K> {
             return Ok(vec![]);
         }
         // Every stream ended before the barrier finished the input of this build, so all the
-        // builds see the same spilled files.
+        // builds see the same spilled blocks.
         let spilled = !self.state.spilled.lock().is_empty();
         let per_unit = match spilled {
             true => self.state.buckets() / SPILL_PARTITIONS,
@@ -1348,7 +1238,7 @@ fn build<K: RouteKey>(pipeline: &mut Pipeline, plan: CountDistinctPipeline) -> R
         null_groups: Mutex::new(vec![]),
         rows: plan.outputs.iter().map(|_| AtomicU64::new(0)).collect(),
         outputs: plan.outputs.clone(),
-        spill: SpillContext::try_create::<K>(plan.ctx.clone(), streams)?,
+        spill: SpillContext::try_create(plan.ctx.clone(), streams)?,
         spilled: Mutex::new(vec![]),
     });
 

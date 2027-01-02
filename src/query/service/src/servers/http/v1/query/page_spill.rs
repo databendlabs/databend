@@ -16,24 +16,17 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::ArrayRef;
-use arrow_ipc::reader::FileReaderBuilder;
 use arrow_schema::Schema;
-use buf_list::BufList;
-use buf_list::Cursor;
-use bytes::Buf;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::Value;
-use databend_common_expression::arrow::write_column;
 use databend_common_expression::infer_table_schema;
-use databend_common_expression::types::DataType;
+use databend_common_spill::SpillTarget;
+use databend_common_spill::record_read_profile;
+use databend_common_spill::record_write_profile;
 use databend_storages_common_io::BufferReader;
-use opendal::Buffer;
 use opendal::Operator;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -43,12 +36,12 @@ use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::ChunkReader;
 
-use super::SpillTarget;
-use super::record_read_profile;
-use super::record_write_profile;
-
-/// Writes `blocks` as one block to a Parquet file, which the caller has to delete.
-pub async fn write_file(operator: &Operator, path: &str, blocks: Vec<DataBlock>) -> Result<()> {
+/// Writes `blocks` as one page to the object `path`, which the caller has to delete.
+pub(super) async fn write_page(
+    operator: &Operator,
+    path: &str,
+    blocks: Vec<DataBlock>,
+) -> Result<()> {
     let start = Instant::now();
     let mut data = Vec::new();
     bare_blocks_to_parquet(blocks, &mut data)?;
@@ -58,99 +51,12 @@ pub async fn write_file(operator: &Operator, path: &str, blocks: Vec<DataBlock>)
     Ok(())
 }
 
-/// Reads a file of [`write_file`].
-pub async fn read_file(operator: &Operator, path: &str) -> Result<DataBlock> {
+/// Reads a page of [`write_page`].
+pub(super) async fn read_page(operator: &Operator, path: &str) -> Result<DataBlock> {
     let start = Instant::now();
     let data = operator.read(path).await?;
     record_read_profile(SpillTarget::Remote, start.elapsed(), data.len());
     bare_blocks_from_parquet(BufferReader(data))
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum Layout {
-    ArrowIpc(Box<[usize]>),
-    Parquet,
-}
-
-pub(super) fn serialize_blocks(
-    mut blocks: Vec<DataBlock>,
-    use_parquet: bool,
-    writer: &mut (impl Write + Send),
-) -> Result<(Layout, usize)> {
-    let mut writer = CountingWriter {
-        inner: writer,
-        bytes: 0,
-    };
-    let layout = if use_parquet {
-        bare_blocks_to_parquet(blocks, &mut writer)?;
-        Layout::Parquet
-    } else {
-        let block = if blocks.len() == 1 {
-            blocks.pop().unwrap()
-        } else {
-            DataBlock::concat(&blocks)?
-        };
-        let mut columns_layout = Vec::with_capacity(block.num_columns());
-        for entry in block.take_columns() {
-            let start = writer.bytes;
-            write_column(&entry.to_column(), &mut writer)?;
-            columns_layout.push(writer.bytes - start);
-        }
-        Layout::ArrowIpc(columns_layout.into_boxed_slice())
-    };
-    Ok((layout, writer.bytes))
-}
-
-struct CountingWriter<W> {
-    inner: W,
-    bytes: usize,
-}
-
-impl<W: Write> Write for CountingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let written = self.inner.write(buf)?;
-        self.bytes += written;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-pub(super) fn deserialize_block(columns_layout: &Layout, data: Buffer) -> Result<DataBlock> {
-    match columns_layout {
-        Layout::ArrowIpc(layout) => bare_blocks_from_arrow_ipc(layout, data),
-        Layout::Parquet => bare_blocks_from_parquet(BufferReader(data)),
-    }
-}
-
-fn bare_blocks_from_arrow_ipc(layout: &[usize], mut data: Buffer) -> Result<DataBlock> {
-    assert!(!layout.is_empty());
-    let mut entries = Vec::with_capacity(layout.len());
-    let mut read_array = |layout: usize| -> Result<(ArrayRef, DataType)> {
-        let ls = BufList::from_iter(data.slice(0..layout));
-        data.advance(layout);
-        let mut reader = FileReaderBuilder::new().build(Cursor::new(ls))?;
-        let schema = reader.schema();
-        let f = DataField::try_from(schema.field(0))?;
-        let data_type = f.data_type().clone();
-        let col = reader
-            .next()
-            .ok_or_else(|| ErrorCode::Internal("expected one arrow array"))??
-            .remove_column(0);
-        Ok((col, data_type))
-    };
-    let (array, data_type) = read_array(layout[0])?;
-    let num_rows = array.len();
-    let val = Value::from_arrow_rs(array, &data_type)?;
-    entries.push(BlockEntry::new(val, || (data_type, num_rows)));
-    for &layout in layout.iter().skip(1) {
-        let (array, data_type) = read_array(layout)?;
-        let val = Value::from_arrow_rs(array, &data_type)?;
-        entries.push(BlockEntry::new(val, || (data_type, num_rows)));
-    }
-    Ok(DataBlock::new(entries, num_rows))
 }
 
 /// Deserialize bare data block from parquet format.
@@ -241,7 +147,7 @@ mod tests {
         let mut data = Vec::new();
         bare_blocks_to_parquet(blocks.clone(), &mut data)?;
 
-        let reader = BufferReader(Buffer::from(Bytes::from(data)));
+        let reader = Bytes::from(data);
 
         let got = bare_blocks_from_parquet(reader)?;
         let want = DataBlock::concat(&blocks)?;

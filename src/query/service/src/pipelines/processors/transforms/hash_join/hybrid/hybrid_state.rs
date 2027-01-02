@@ -21,8 +21,8 @@ use std::sync::atomic::Ordering;
 use concurrent_queue::ConcurrentQueue;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_spill::SpilledBlock;
 
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::hash_join::grace::GraceHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::hash_join_factory::HashJoinFactory;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
@@ -123,13 +123,13 @@ impl HybridHashJoinState {
         Ok(states)
     }
 
-    /// The `index`-th file holding build rows of this level, once it switched to grace mode.
-    pub fn spilled_build_file(&self, index: usize) -> Option<SpillMetadata> {
+    /// The build blocks of the `index`-th spill of this level, once it switched to grace mode.
+    pub fn build_spill(&self, index: usize) -> Option<Vec<SpilledBlock>> {
         let next_level = self
             .next_level
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        next_level.as_ref()?.grace.build_file(index)
+        next_level.as_ref()?.grace.build_spill(index)
     }
 
     pub fn reset_next_level_states(&self) {

@@ -12,18 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod async_buffer;
-mod profile;
-mod serialize;
-mod sort;
+//! Moves blocks out of memory to spill storage and back.
+//!
+//! An operator decides which blocks to write and when, and holds the [`SpilledBlock`]s it reads
+//! back. [`Spiller`] encodes blocks as bytes and decodes them. [`SpillStore`] stores the bytes of
+//! all queries in objects and reads them.
 
-pub use async_buffer::BufferWriter;
-pub use async_buffer::SpillTarget;
-pub use async_buffer::SpillsBufferPool;
-pub use async_buffer::SpillsDataReader;
-pub use async_buffer::SpillsDataWriter;
+mod encoding;
+mod profile;
+mod read_ahead;
+mod spiller;
+mod store;
+
 pub use profile::record_read_profile;
 pub use profile::record_write_profile;
-pub use serialize::read_file;
-pub use serialize::write_file;
-pub use sort::SortSpillerImpl;
+pub use spiller::SpillQuery;
+pub use spiller::SpilledBlock;
+pub use spiller::SpilledBlockReader;
+pub use spiller::Spiller;
+pub use store::SpillStore;
+pub use store::SpillTarget;

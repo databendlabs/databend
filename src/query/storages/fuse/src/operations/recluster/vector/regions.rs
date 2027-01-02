@@ -60,8 +60,8 @@ use databend_common_pipeline_transforms::Transform;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::UnknownMode;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
-use databend_common_pipeline_transforms::traits::SortSpiller;
-use databend_common_pipeline_transforms::traits::SpillReader;
+use databend_common_spill::SpilledBlock;
+use databend_common_spill::Spiller;
 use databend_storages_common_index::RegionSize;
 use databend_storages_common_index::VectorLayoutModel;
 use databend_storages_common_index::VectorRegionModel;
@@ -183,7 +183,7 @@ fn node_budget(ctx: &Arc<dyn TableContext>) -> Result<usize> {
 /// Appends the stages that turn source rows into output blocks of about `target`,
 /// with the evaluated cluster keys and the sort key of the vector.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn add_vector_region_stages<S: SortSpiller>(
+pub(super) fn add_vector_region_stages(
     ctx: &Arc<dyn TableContext>,
     pipeline: &mut Pipeline,
     table: &FuseTable,
@@ -192,7 +192,8 @@ pub(super) fn add_vector_region_stages<S: SortSpiller>(
     stats_gen: &ClusterStatsGenerator,
     target: RegionSize,
     max_threads: usize,
-    spiller: S,
+    spiller: Spiller,
+    memory_settings: MemorySettings,
 ) -> Result<()> {
     let operator = stats_gen
         .vector_operator()
@@ -262,7 +263,7 @@ pub(super) fn add_vector_region_stages<S: SortSpiller>(
         can_spill,
         buffer_limit,
         lane_limit: (buffer_limit / scatter_lanes).max(1),
-        memory_settings: spiller.memory_settings().clone(),
+        memory_settings,
         max_block,
         total_rows: task.total_rows,
     });
@@ -586,7 +587,7 @@ async fn read_vectors(
 #[derive(Clone, Debug)]
 enum PieceData {
     Memory(DataBlock),
-    Spilled(String),
+    Spilled(SpilledBlock),
 }
 
 #[derive(Debug)]
@@ -683,16 +684,16 @@ impl Processor for TransformVectorRegionTrain {
     }
 }
 
-struct TransformVectorRegionScatter<S: SortSpiller> {
+struct TransformVectorRegionScatter {
     shared: Arc<RegionShared>,
-    spiller: S,
+    spiller: Spiller,
     offset: usize,
     /// Buffered blocks and byte size of each region.
     regions: Vec<(Vec<DataBlock>, usize)>,
     bytes: usize,
 }
 
-impl<S: SortSpiller> TransformVectorRegionScatter<S> {
+impl TransformVectorRegionScatter {
     /// Takes the largest regions, until the lane keeps at most `keep` bytes.
     fn take(&mut self, keep: usize, spill: bool) -> Result<DataBlock> {
         let mut order: Vec<_> = (0..self.regions.len()).collect();
@@ -732,9 +733,15 @@ impl<S: SortSpiller> TransformVectorRegionScatter<S> {
                 chunk.push(block);
             }
             let (data, piece_bytes) = if spill {
-                let path = self.spiller.spill(chunk)?;
+                let block = DataBlock::concat(&chunk)?;
+                drop(chunk);
+                let spilled = self
+                    .spiller
+                    .write([Ok(block)])?
+                    .pop()
+                    .ok_or_else(|| ErrorCode::Internal("Spilled an empty vector region"))?;
                 self.shared.buffered.fetch_sub(bytes, Ordering::Relaxed);
-                (PieceData::Spilled(path), bytes)
+                (PieceData::Spilled(spilled), bytes)
             } else {
                 let block = if chunk.len() == 1 {
                     chunk.pop().unwrap()
@@ -764,7 +771,7 @@ impl<S: SortSpiller> TransformVectorRegionScatter<S> {
     }
 }
 
-impl<S: SortSpiller> AccumulatingTransform for TransformVectorRegionScatter<S> {
+impl AccumulatingTransform for TransformVectorRegionScatter {
     const NAME: &'static str = "TransformVectorRegionScatter";
 
     fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
@@ -915,11 +922,11 @@ fn plan_blocks(
     blocks
 }
 
-struct TransformVectorRegionConcat<S: SortSpiller> {
-    spiller: S,
+struct TransformVectorRegionConcat {
+    spiller: Spiller,
 }
 
-impl<S: SortSpiller> BlockMetaTransform<BlockPieces> for TransformVectorRegionConcat<S> {
+impl BlockMetaTransform<BlockPieces> for TransformVectorRegionConcat {
     const UNKNOWN_MODE: UnknownMode = UnknownMode::Error;
     const NAME: &'static str = "TransformVectorRegionConcat";
 
@@ -928,13 +935,16 @@ impl<S: SortSpiller> BlockMetaTransform<BlockPieces> for TransformVectorRegionCo
         for batch in meta.pieces.chunks_mut(RESTORE_READS) {
             let mut reads = Vec::with_capacity(batch.len());
             for (piece, _) in batch {
-                if let PieceData::Spilled(path) = piece {
-                    let reader = self.spiller.reader(path)?;
+                if let PieceData::Spilled(spilled) = piece {
+                    let reader = self.spiller.read(vec![spilled.clone()])?;
                     reads.push((piece, reader));
                 }
             }
-            for (piece, reader) in reads {
-                *piece = PieceData::Memory(reader.read()?);
+            for (piece, mut reader) in reads {
+                let block = reader
+                    .read()?
+                    .ok_or_else(|| ErrorCode::Internal("Restored an empty vector region"))?;
+                *piece = PieceData::Memory(block);
             }
         }
         Ok(vec![concat_pieces(meta.pieces)?])

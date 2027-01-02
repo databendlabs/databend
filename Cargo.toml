@@ -97,6 +97,7 @@ databend-common-proto-conv = { path = "src/meta/proto-conv" }
 databend-common-protos = { path = "src/meta/protos" }
 databend-common-script = { path = "src/query/script" }
 databend-common-settings = { path = "src/query/settings" }
+databend-common-spill = { path = "src/query/spill" }
 databend-common-sql = { path = "src/query/sql" }
 databend-common-sql-test-support = { path = "src/query/sql/test-support" }
 databend-common-statistics = { path = "src/common/statistics" }
@@ -203,7 +204,6 @@ bitvec = "1.0.1"
 blake3 = "1.3.1"
 borsh = { version = "1.2.1", features = ["derive"] }
 bstr = "1"
-buf-list = "1.0.3"
 bumpalo = "3.12.0"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc", "must_cast", "transparentwrapper_extra"] }
 bytes = "1.5.0"

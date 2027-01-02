@@ -18,9 +18,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_spill::Spiller;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::plans::CacheSource;
-use databend_common_storages_parquet::ReadSettings;
 
 use crate::physical_plans::format::CacheScanFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -92,7 +92,7 @@ impl IPhysicalPlan for CacheScan {
             column_indexes,
             join.states.clone(),
             join.desc.clone(),
-            ReadSettings::from_settings(&builder.settings)?,
+            Spiller::create(builder.ctx.clone()),
         );
 
         builder.main_pipeline.add_source(

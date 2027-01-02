@@ -31,7 +31,6 @@ mod pipelines;
 mod servers;
 mod sessions;
 mod share;
-mod spillers;
 mod sql;
 mod storages;
 mod table_functions;

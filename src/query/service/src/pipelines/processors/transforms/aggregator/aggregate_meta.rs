@@ -20,12 +20,11 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockProfileStatistics;
 use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
-use parquet::file::metadata::RowGroupMetaData;
+use databend_common_spill::SpilledBlock;
 
 pub struct SpilledPayload {
     pub bucket: isize,
-    pub location: String,
-    pub row_group: RowGroupMetaData,
+    pub block: SpilledBlock,
 }
 
 /// The partial aggregate states of several buckets, passed between the processors of a node.

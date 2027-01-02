@@ -13,7 +13,7 @@
 ## limitations under the License.
 
 ## Verify that EXPLAIN ANALYZE inner pipelines run cleanup hooks
-## (QueryFinishHooks::nested_with_hooks) so spill temp files are vacuumed.
+## (QueryFinishHooks::nested_with_hooks) so spill temp files are vacuumed, in the background.
 
 statement ok
 SET force_aggregate_data_spill = 1;
@@ -25,7 +25,7 @@ SET max_block_bytes = 1048576;
 statement ok
 EXPLAIN ANALYZE SELECT COUNT() FROM (SELECT number::string, count() FROM numbers_mt(2000000) group by number::string order by 1 desc);
 
-query ?
+query ? retry 60 backoff 500ms
 SELECT COUNT() > 0 as c FROM system.temp_files
 ----
 0
@@ -33,7 +33,7 @@ SELECT COUNT() > 0 as c FROM system.temp_files
 statement ok
 EXPLAIN PERF SELECT COUNT() FROM (SELECT number::string, count() FROM numbers_mt(2000000) group by number::string order by 1 desc);
 
-query ?
+query ? retry 60 backoff 500ms
 SELECT COUNT() > 0 as c FROM system.temp_files
 ----
 0
@@ -41,7 +41,7 @@ SELECT COUNT() > 0 as c FROM system.temp_files
 statement ok
 SELECT count() FROM (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 1000) SELECT n::string, count() FROM t GROUP BY n::string);
 
-query ?
+query ? retry 60 backoff 500ms
 SELECT COUNT() > 0 as c FROM system.temp_files
 ----
 0

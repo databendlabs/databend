@@ -16,6 +16,7 @@ Databend Query is a Distributed Query Engine at scale.
 - [`script_udf_support`](./script_udf_support/) contains optional script UDF integrations that are wired into the query service through the `script-udf` cargo feature.
 - [`service`](./service/) is the `databend-query` service crate and runtime integration layer.
 - [`settings`](./settings/) defines global and session settings.
+- [`spill`](./spill/) moves the blocks of operators out of memory to spill storage and back.
 - [`sql`](./sql/) contains SQL-side planning, binding, optimization, and related execution support. Read `./sql/README.md` for crate structure and shared optimizer test-support entry points.
 - [`storage_stage_support`](./storage_stage_support/) contains optional stage-storage integrations that are wired into the query service through the `storage-stage` cargo feature.
 - [`task_support`](./task_support/) contains optional task support integrations that are wired into the query service through the `task-support` cargo feature.
