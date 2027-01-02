@@ -24,6 +24,7 @@ use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table_args::TableArgs;
 use databend_common_catalog::table_function::TableFunction;
+use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::ErrorCodeResultExt;
 use databend_common_exception::Result;
@@ -105,6 +106,7 @@ impl CatalogCreator for IcebergCreator {
             immutable_catalog: Arc::new(ImmutableCatalog::try_create_with_config(
                 None,
                 Some(catalog_name),
+                GlobalConfig::version(),
             )?),
             iceberg_catalog: Arc::new(IcebergMutableCatalog::try_create(info)?),
         };

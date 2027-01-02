@@ -39,7 +39,6 @@ use databend_common_sql::Metadata;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
 use databend_common_sql::ScriptVarRef;
-use databend_common_version::BUILD_INFO;
 use futures_util::TryStreamExt;
 use itertools::Itertools;
 
@@ -52,6 +51,7 @@ use crate::interpreters::interpreter::auto_commit_if_not_allowed_in_transaction;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextQueryIdentity;
+use crate::sessions::TableContextQueryInfo;
 use crate::sessions::TableContextSettings;
 
 pub fn check_system_history(
@@ -184,7 +184,11 @@ impl Client for ScriptClient {
         let ctx = self
             .ctx
             .get_current_session()
-            .create_query_context_with_cluster(self.ctx.get_cluster(), &BUILD_INFO, None)?;
+            .create_query_context_with_cluster(
+                self.ctx.get_cluster(),
+                self.ctx.get_version(),
+                None,
+            )?;
         Self::inherit_query_ctx(&self.ctx, &ctx);
         // A suppression covers every statement nested under it, e.g. in a procedure it calls.
         ctx.suppress_lineage(self.ctx.is_lineage_suppressed());

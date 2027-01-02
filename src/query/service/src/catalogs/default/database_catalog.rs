@@ -147,7 +147,8 @@ impl DatabaseCatalog {
         version: BuildInfoRef,
     ) -> Result<DatabaseCatalog> {
         let table_function_factory = TableFunctionFactory::create(&conf);
-        let immutable_catalog = ImmutableCatalog::try_create_with_config(Some(&conf), None)?;
+        let immutable_catalog =
+            ImmutableCatalog::try_create_with_config(Some(&conf), None, version)?;
         let mutable_catalog = MutableCatalog::try_create_with_config(conf, version).await?;
         let session_catalog = SessionCatalog::create(mutable_catalog, SessionState::default());
         let res = DatabaseCatalog {

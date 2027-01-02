@@ -149,6 +149,17 @@ static TEST_BUILD_INFO: BuildInfo = BuildInfo {
     semantic: Version::new(0, 0, 0),
     commit_detail: String::new(),
     embedded_license: String::new(),
+    license_public_key: "",
+    commit_authors: "",
+    credits_names: "",
+    credits_versions: "",
+    credits_licenses: "",
+    target_features: "",
+    build_profile: "",
+    opt_level: "",
+    telemetry_endpoint: "",
+    telemetry_api_key: "",
+    telemetry_source: "",
 };
 
 thread_local! {

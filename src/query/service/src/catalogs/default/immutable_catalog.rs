@@ -18,6 +18,7 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
+use databend_common_base::base::BuildInfoRef;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table_args::TableArgs;
 use databend_common_catalog::table_function::TableFunction;
@@ -118,6 +119,7 @@ impl ImmutableCatalog {
     pub fn try_create_with_config(
         conf: Option<&InnerConfig>,
         catalog_name: Option<&String>,
+        version: BuildInfoRef,
     ) -> Result<Self> {
         // The global db meta.
         let mut sys_db_meta = InMemoryMetas::create(SYS_DB_ID_BEGIN, SYS_TBL_ID_BEGIN);
@@ -129,7 +131,7 @@ impl ImmutableCatalog {
         } else {
             "default"
         };
-        let sys_db = SystemDatabase::create(&mut sys_db_meta, conf, catalog_name);
+        let sys_db = SystemDatabase::create(&mut sys_db_meta, conf, catalog_name, version);
         let info_schema_db = InformationSchemaDatabase::create(&mut sys_db_meta, catalog_name);
 
         Ok(Self {

@@ -67,7 +67,7 @@ async fn get_stream_backlog(
     let session = SessionManager::instance().register_session(dummy_session)?;
 
     let ctx: Arc<dyn TableContext> = session
-        .create_query_context(&databend_common_version::BUILD_INFO)
+        .create_query_context(GlobalConfig::version())
         .await?;
 
     let db_name = params.database.clone().unwrap_or("default".to_string());

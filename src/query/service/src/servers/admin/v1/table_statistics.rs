@@ -64,7 +64,7 @@ async fn dump_columns(
     let session = SessionManager::instance().register_session(dummy_session)?;
 
     let ctx: Arc<dyn TableContext> = session
-        .create_query_context(&databend_common_version::BUILD_INFO)
+        .create_query_context(GlobalConfig::version())
         .await?;
 
     let catalog = CatalogManager::instance().get_default_catalog(Default::default())?;
