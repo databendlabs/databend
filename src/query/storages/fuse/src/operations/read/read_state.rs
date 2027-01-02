@@ -36,7 +36,6 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_functions::local_fn;
 pub use databend_storages_common_pruner::BloomRuntimeFilterRef;
 use databend_storages_common_pruner::RangeResult;
 pub use databend_storages_common_pruner::RuntimeFilterPredicateRef;
