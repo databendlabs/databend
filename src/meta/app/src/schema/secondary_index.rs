@@ -19,6 +19,8 @@ use databend_meta_client::kvapi;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::schema::EmptyProto;
+use crate::tenant::Tenant;
 use crate::tenant_key::ident::TIdent;
 use crate::tenant_key::resource::TenantResource;
 
@@ -28,6 +30,42 @@ pub const HISTORY_RETENTION: Duration = Duration::from_secs(3600);
 pub struct SecondaryIndexId {
     pub table_id: u64,
     pub version: String,
+}
+
+/// Per-attempt keys allow concurrent builders. GC can atomically test the
+/// enclosing version prefix without modifying the publication sequence.
+pub const BUILD_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq, kvapi::KeyCodec)]
+pub struct IndexBuild {
+    pub table_id: u64,
+    pub version: String,
+    pub attempt: String,
+}
+
+pub type BuildIdent = TIdent<BuildResource, IndexBuild>;
+pub struct BuildResource;
+impl TenantResource for BuildResource {
+    const PREFIX: &'static str = "__fd_secondary_index_build";
+    const TYPE: &'static str = "SecondaryIndexBuild";
+    const HAS_TENANT: bool = false;
+    type ValueType = EmptyProto;
+}
+
+impl SecondaryIndexId {
+    pub fn build_key(&self, tenant: &Tenant, attempt: &str) -> BuildIdent {
+        BuildIdent::new_generic(tenant, IndexBuild {
+            table_id: self.table_id,
+            version: self.version.clone(),
+            attempt: attempt.into(),
+        })
+    }
+}
+
+pub enum BuildAction {
+    Register(u64),
+    Renew,
+    Release,
 }
 
 pub type HeadIdent = TIdent<HeadResource, SecondaryIndexId>;
@@ -103,4 +141,6 @@ pub struct SecondaryIndexUpdate {
     pub previous: SecondaryIndexHead,
     pub snapshot: SecondaryIndexSnapshot,
     pub first_write_ms: i64,
+    /// All full builds contributing to this transaction.
+    pub builds: Vec<String>,
 }

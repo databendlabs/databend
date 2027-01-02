@@ -59,10 +59,11 @@ pub(crate) async fn refresh_secondary_index(
                 return Ok(Some(count));
             }
             Err(e)
-                if matches!(
-                    e.code(),
-                    ErrorCode::TABLE_VERSION_MISMATCHED | ErrorCode::UNRESOLVABLE_CONFLICT
-                ) =>
+                if !ctx.txn_mgr().lock().is_active()
+                    && matches!(
+                        e.code(),
+                        ErrorCode::TABLE_VERSION_MISMATCHED | ErrorCode::UNRESOLVABLE_CONFLICT
+                    ) =>
             {
                 let Some(delay) = backoff.next_backoff() else {
                     return Err(e);

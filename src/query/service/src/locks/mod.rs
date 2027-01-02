@@ -13,9 +13,11 @@
 // limitations under the License.
 
 mod coordination_manager;
+mod index_build;
 mod lease_keeper;
 mod lock_holder;
 mod segment_claim;
 mod table_lock;
 
 pub use coordination_manager::CoordinationManager;
+pub(crate) use index_build::protect_index_build;

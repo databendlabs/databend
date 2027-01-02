@@ -308,9 +308,32 @@ pub struct Builder {
 
 impl Builder {
     pub fn push(&mut self, key: &[u8], seqs: &[u64], approximate: bool) {
-        self.keys.extend(key);
         self.postings.extend(seqs);
         self.associated.insert_slice(seqs);
+        self.end_key(key, approximate);
+    }
+
+    // Stage incoming fragments directly in the SST arena. Even a key present
+    // in every block needs only one copy of its uncompressed posting.
+    pub(super) fn push_seq(&mut self, seq: u64) {
+        self.postings.push(seq);
+    }
+
+    pub(super) fn finish_posting(&mut self, key: &[u8]) -> Result<()> {
+        let start = self.ends.last().map_or(0, |e| e.1 as usize);
+        u32::try_from(self.postings.len())?;
+        let seqs = &mut self.postings[start..];
+        seqs.sort_unstable();
+        if seqs.is_empty() || seqs.windows(2).any(|w| w[0] == w[1]) {
+            return Err(invalid("empty or duplicate posting in bulk load"));
+        }
+        self.associated.insert_slice(seqs);
+        self.end_key(key, false);
+        Ok(())
+    }
+
+    fn end_key(&mut self, key: &[u8], approximate: bool) {
+        self.keys.extend(key);
         self.ends.push((
             self.keys.len() as u32,
             self.postings.len() as u32,
@@ -324,6 +347,15 @@ impl Builder {
 
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
+    }
+
+    /// Check only between complete keys. A posting cannot straddle two files.
+    pub(super) fn needs_flush(&self, budget: usize) -> bool {
+        let allocated = self.keys.capacity()
+            + self.postings.capacity() * size_of::<u64>()
+            + self.ends.capacity() * size_of::<(u32, u32, bool)>()
+            + self.associated.bits.capacity() * size_of::<u64>();
+        self.estimated_bytes() >= SST_BYTES || allocated >= budget
     }
 
     pub fn estimated_bytes(&self) -> usize {
@@ -1351,7 +1383,9 @@ mod tests {
         left.push(&key("a"), &[1, 3], false);
         left.push(&key("b"), &[2], false);
         let mut right = Builder::default();
-        right.push(&key("c"), &[2, 4], false);
+        right.push_seq(4);
+        right.push_seq(2);
+        right.finish_posting(&key("c"))?;
         right.push(&key("d"), &[5], false);
         left.append_sorted(right);
         let (meta, bytes) = left.finish(("combined".into(), 1), || Ok(()))?;

@@ -29,6 +29,7 @@ use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::DatabaseIdToName;
 use databend_common_meta_app::schema::DropTableIndexReq;
+use databend_common_meta_app::schema::EmptyProto;
 use databend_common_meta_app::schema::GetIndexReply;
 use databend_common_meta_app::schema::GetMarkedDeletedIndexesReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
@@ -48,6 +49,8 @@ use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedInde
 use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
 use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
 use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
+use databend_common_meta_app::schema::secondary_index::BUILD_TTL;
+use databend_common_meta_app::schema::secondary_index::BuildAction;
 use databend_common_meta_app::schema::secondary_index::HeadIdent;
 use databend_common_meta_app::schema::secondary_index::HistoryIdent;
 use databend_common_meta_app::schema::secondary_index::RetiredIndex;
@@ -81,6 +84,7 @@ use crate::name_id_value_api::CreateIdValueResult;
 use crate::name_id_value_api::NameIdValueApi;
 use crate::serialize_struct;
 use crate::txn_backoff::txn_backoff;
+use crate::txn_condition_util::txn_cond_eq_keys_with_prefix;
 use crate::txn_condition_util::txn_cond_eq_seq;
 use crate::txn_condition_util::txn_cond_seq;
 use crate::txn_core_util::send_txn;
@@ -289,6 +293,41 @@ where
             .collect())
     }
 
+    async fn update_secondary_index_build(
+        &self,
+        tenant: &Tenant,
+        id: &SecondaryIndexId,
+        attempt: &str,
+        action: BuildAction,
+    ) -> Result<bool, KVAppError> {
+        use databend_meta_client::types::ConditionResult::Gt;
+
+        let build = id.build_key(tenant, attempt);
+        let head = HeadIdent::new_generic(tenant, id.clone());
+        let mut txn = TxnRequest::default();
+        match action {
+            BuildAction::Register(seq) => {
+                if seq == 0 {
+                    return Ok(false);
+                }
+                txn.condition.push(txn_cond_eq_seq(&head, seq));
+                txn.condition.push(txn_cond_eq_seq(&build, 0));
+            }
+            BuildAction::Renew => {
+                // Do not recreate an expired, committed or released lease.
+                txn.condition.push(txn_cond_seq(&head, Gt, 0));
+                txn.condition.push(txn_cond_seq(&build, Gt, 0));
+            }
+            BuildAction::Release => {
+                txn.if_then.push(txn_del(&build));
+                return Ok(send_txn(self, txn).await?.0);
+            }
+        }
+        txn.if_then
+            .push(txn_put_pb(&build, &EmptyProto {}).with_ttl(Some(BUILD_TTL)));
+        Ok(send_txn(self, txn).await?.0)
+    }
+
     async fn begin_secondary_index_gc(
         &self,
         tenant: &Tenant,
@@ -299,16 +338,21 @@ where
         let Some(mut current) = self.get_pb(&key).await? else {
             return Ok(None);
         };
+        let builds = DirName::new(id.build_key(tenant, ""));
+        let mut txn = TxnRequest::new(
+            vec![
+                txn_cond_eq_seq(&key, current.seq),
+                txn_cond_eq_keys_with_prefix(&builds, 0),
+            ],
+            vec![],
+        );
         if before_ms > current.data.gc_before_ms {
             current.data.gc_before_ms = before_ms;
-            let txn = TxnRequest::new(vec![txn_cond_eq_seq(&key, current.seq)], vec![txn_put_pb(
-                &key,
-                &current.data,
-            )]);
-            if !send_txn(self, txn).await?.0 {
-                // A concurrent publication won. Do not sweep with stale roots.
-                return Ok(None);
-            }
+            txn.if_then.push(txn_put_pb(&key, &current.data));
+        }
+        if !send_txn(self, txn).await?.0 {
+            // A builder is active or a publication won. Skip this version.
+            return Ok(None);
         }
 
         // After this fence, a writer can only inherit from this snapshot

@@ -59,6 +59,7 @@ enum RenewResult {
 /// owner after a terminal renewal failure, and deletes the lease after a normal shutdown. The
 /// lifecycle follows the same grant/keepalive/revoke model used by systems such as etcd, while
 /// retaining Databend's existing single-RPC renewal protocol.
+#[derive(Debug)]
 pub(super) struct LeaseKeeper {
     state: AtomicU8,
     notify: Notify,

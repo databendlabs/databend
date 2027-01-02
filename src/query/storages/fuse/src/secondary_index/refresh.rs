@@ -33,6 +33,7 @@ use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
 use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
 use databend_common_meta_app::schema::secondary_index::SecondaryIndexUpdate;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_session::IndexBuildGuard;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -55,8 +56,10 @@ use crate::io::TableFiles;
 use crate::secondary_index::IndexWorkers;
 use crate::secondary_index::file_uuid;
 use crate::secondary_index::index_block_id;
+use crate::secondary_index::lsm::build::BuildStats;
 use crate::secondary_index::lsm::build::IndexBlock;
 use crate::secondary_index::lsm::build::index_read_meta;
+use crate::secondary_index::lsm::bulk::BulkLoad;
 use crate::secondary_index::lsm::compaction;
 use crate::secondary_index::lsm::directory::DirectoryMerger;
 use crate::secondary_index::lsm::directory::align_segments;
@@ -122,6 +125,7 @@ impl Publication {
         base: &FuseTable,
         snapshot: SecondaryIndexSnapshot,
         manifest: &Manifest,
+        build: Option<Arc<dyn IndexBuildGuard>>,
         submitted: &mut bool,
     ) -> Result<()> {
         let catalog = ctx.get_catalog(base.get_table_info().catalog()).await?;
@@ -134,6 +138,7 @@ impl Publication {
             previous: self.previous.clone(),
             snapshot,
             first_write_ms: self.write.time.timestamp_millis(),
+            builds: build.iter().map(|b| b.attempt().to_owned()).collect(),
         };
         ctx.check_aborting()
             .map_err(|e| e.with_context("publishing a SECONDARY index"))?;
@@ -144,6 +149,13 @@ impl Publication {
                 ..Default::default()
             })
             .await?;
+        if let Some(build) = build {
+            let txn = ctx.txn_mgr();
+            let mut txn = txn.lock();
+            if txn.is_active() {
+                txn.hold_index_build(build);
+            }
+        }
         Ok(())
     }
 }
@@ -152,6 +164,7 @@ struct Prepared {
     directory: SecondaryIndexSnapshot,
     manifest: Manifest,
     blocks: Vec<IndexBlock>,
+    build: Option<Arc<dyn IndexBuildGuard>>,
     moved: usize,
     removed: usize,
 }
@@ -287,6 +300,7 @@ impl SecondaryIndexRefresh {
     async fn plan(
         &self,
         ctx: Arc<dyn TableContext>,
+        workers: &dyn IndexWorkers,
         created: &mut Vec<String>,
     ) -> Result<Option<Prepared>> {
         let mut segments = Vec::new();
@@ -358,6 +372,27 @@ impl SecondaryIndexRefresh {
         let merged = merger.finish(manifest.next_block_seq)?;
         manifest.directory = merged.directory;
         manifest.next_block_seq = merged.next_block_seq;
+        // Only additions get fresh sequences. If all live sequences are new,
+        // no historical posting can contribute, including on a full rewrite.
+        let replace = merged.added.len() as u64 == manifest.directory.live_seqs.len();
+        if replace {
+            manifest.runs.clear();
+        }
+        // Register before the first directory object is visible to VACUUM.
+        let build = if replace && !merged.added.is_empty() {
+            if self.write().time.timestamp_millis() < self.publication.previous.gc_before_ms {
+                return Err(ErrorCode::TableVersionMismatched(
+                    "SECONDARY index build predates the GC fence",
+                ));
+            }
+            Some(
+                workers
+                    .protect_build(&self.publication.id, self.publication.seq)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let generator = self.base().meta_location_generator();
         let segments_location =
             generator.gen_secondary_index_location(self.write(), IndexObject::Segments);
@@ -383,6 +418,7 @@ impl SecondaryIndexRefresh {
         Ok(Some(Prepared {
             manifest,
             blocks,
+            build,
             moved: merged.moved,
             removed: merged.removed,
             directory: SecondaryIndexSnapshot {
@@ -516,9 +552,10 @@ impl SecondaryIndexRefresh {
             directory,
             mut manifest,
             blocks,
+            build,
             moved,
             removed,
-        }) = self.plan(ctx.clone(), created).await?
+        }) = self.plan(ctx.clone(), workers, created).await?
         else {
             info!(event = "secondary_index.refresh", refreshed_blocks = 0, moved_blocks = 0, removed_blocks = 0,
                 dir_merge_ms = start.elapsed().as_millis() as u64, scan_base_ms = 0, build_sst_ms = 0, commit_ms = 0,
@@ -528,34 +565,46 @@ impl SecondaryIndexRefresh {
         };
         let dir_merge_ms = start.elapsed().as_millis() as u64;
         let refreshed = blocks.len() as u64;
-        let (mut runs, stats) = self.build(ctx.clone(), workers, blocks, created).await?;
+        let (mut runs, stats) = if build.is_some() {
+            let start = Instant::now();
+            let output = workers.bulk_load(BulkLoad::new(self, blocks)).await?;
+            created.extend(output.run.files.iter().map(|file| file.location.0.clone()));
+            let elapsed = start.elapsed().as_millis() as u64;
+            let scan_base_ms = output.scan_ms.min(elapsed);
+            (vec![output.run], BuildStats {
+                scan_base_ms,
+                build_sst_ms: elapsed - scan_base_ms,
+            })
+        } else {
+            self.build_incremental(ctx.clone(), workers, blocks, created)
+                .await?
+        };
         let sst_bytes_written: u64 = runs
             .iter()
             .flat_map(|r| r.files.iter())
             .map(|file| file.file_size)
             .sum();
         let sst_count: usize = runs.iter().map(|r| r.files.len()).sum();
-        if sst_count > 0 {
-            // An initial, single sorted non-overlapping run goes directly to the
-            // matching base level (handling >4 GiB seeds without an immediate
-            // L2->L3 promote/rewrite). Small first batches stay in L0.
-            if manifest.runs.is_empty()
-                && runs.len() == 1
-                && sst_bytes_written >= super::lsm::sst::SST_BYTES as u64
-            {
-                let mut bottom = manifest.base_level.max(2);
-                while sst_bytes_written > super::lsm::compaction::level_capacity(bottom) {
-                    bottom += 1;
-                }
-                manifest.base_level = bottom;
-                runs[0].level = bottom;
+        if build.is_some() {
+            let mut bottom = manifest.base_level.max(2);
+            while sst_bytes_written > compaction::level_capacity(bottom) {
+                bottom += 1;
             }
-            manifest.runs.extend(runs);
+            manifest.base_level = bottom;
+            runs[0].level = bottom;
         }
+        manifest.runs.extend(runs);
         let start = Instant::now();
         created.push(directory.manifest.clone());
         self.publication
-            .publish(ctx.as_ref(), self.base(), directory, &manifest, submitted)
+            .publish(
+                ctx.as_ref(),
+                self.base(),
+                directory,
+                &manifest,
+                build,
+                submitted,
+            )
             .await?;
         let io = io().delta_since(&before);
         info!(event = "secondary_index.refresh", index = self.index.name.as_str(),
@@ -635,7 +684,7 @@ pub async fn maintain_index(
                     .0;
                 let path = meta.manifest.clone();
                 let result = publication
-                    .publish(ctx.as_ref(), base, meta, &manifest, &mut false)
+                    .publish(ctx.as_ref(), base, meta, &manifest, None, &mut false)
                     .await;
                 // Each rebase writes a new manifest, but reuses the merged SSTs.
                 if let Err(e) = &result

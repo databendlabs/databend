@@ -20,6 +20,7 @@ use databend_common_meta_app::schema::secondary_index::HistoryIdent;
 use databend_common_meta_app::schema::secondary_index::RetiredIndex;
 use databend_common_meta_app::schema::secondary_index::SecondaryIndexUpdate;
 use databend_common_meta_app::tenant::Tenant;
+use databend_meta_client::types::ConditionResult;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::TxnRequest;
 
@@ -27,6 +28,8 @@ use super::table_api::pin_table_visibility;
 use crate::kv_app_error::KVAppError;
 use crate::kv_pb_api::KVPbApi;
 use crate::txn_condition_util::txn_cond_eq_seq;
+use crate::txn_condition_util::txn_cond_seq;
+use crate::txn_del;
 use crate::txn_put_pb;
 
 /// The definition and its head are created and dropped atomically. A
@@ -44,6 +47,7 @@ pub(super) async fn append_publication(
         mut previous,
         snapshot,
         first_write_ms,
+        builds,
     } = update;
     let table_id = id.table_id;
     if seq == 0 || first_write_ms < previous.gc_before_ms {
@@ -68,6 +72,12 @@ pub(super) async fn append_publication(
         previous = head.data;
     }
     txn.condition.push(txn_cond_eq_seq(&key, seq));
+    for attempt in builds {
+        let build = id.build_key(tenant, &attempt);
+        txn.condition
+            .push(txn_cond_seq(&build, ConditionResult::Gt, 0));
+        txn.if_then.push(txn_del(&build));
+    }
     if previous.snapshot.is_some() {
         let retired = HistoryIdent::new_generic(tenant, RetiredIndex {
             table_id,

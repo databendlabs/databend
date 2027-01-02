@@ -184,7 +184,7 @@ pub fn decode(key: &[u8], ty: &DataType) -> Result<Scalar> {
     })
 }
 
-fn varint(mut n: u64, out: &mut Vec<u8>) {
+pub(super) fn varint(mut n: u64, out: &mut Vec<u8>) {
     while n >= 128 {
         out.push(n as u8 | 128);
         n >>= 7;
@@ -200,7 +200,7 @@ pub fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
     Ok(value)
 }
 
-fn read_varint(input: &mut &[u8]) -> Result<u64> {
+pub(super) fn read_varint(input: &mut &[u8]) -> Result<u64> {
     let mut n = 0;
     for shift in (0..64).step_by(7) {
         let b = take(input, 1)?[0];

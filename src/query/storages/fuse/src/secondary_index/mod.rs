@@ -35,6 +35,7 @@ use databend_storages_common_table_meta::meta::try_extract_uuid_str_from_path;
 pub use lsm::build::IndexTask;
 pub use lsm::build::IndexTaskResult;
 pub use lsm::build::IndexWorkers;
+pub use lsm::bulk;
 pub use prune::KeptBlock;
 pub use prune::RuntimeSecondaryIndexes;
 pub use prune::SecondaryIndexPruner;
@@ -68,11 +69,15 @@ async fn run_index_task<T: Send + 'static>(
     handle.await?
 }
 
-fn check_index_worker(ctx: &dyn TableContext) -> Result<()> {
+fn check_index_aborting(ctx: &dyn TableContext) -> Result<()> {
     ctx.check_aborting()
-        .map_err(|e| e.with_context("maintaining a SECONDARY index"))?;
-    // Query limits are enforced by the allocator. An index shard cannot spill
-    // its retained keys or merge cursors, so stop at the group's spill threshold.
+        .map_err(|e| e.with_context("maintaining a SECONDARY index"))
+}
+
+fn check_index_worker(ctx: &dyn TableContext) -> Result<()> {
+    check_index_aborting(ctx)?;
+    // Incremental and compaction tasks cannot spill their retained keys or
+    // merge cursors. Bulk loads use the pipeline's spill and allocator limits.
     if MemorySettings::builder().build().check_spill() {
         return Err(ErrorCode::MemoryExceedsLimit(
             "SECONDARY index worker exceeded the workload group's memory budget",
@@ -131,7 +136,7 @@ impl IndexObject {
 
 /// Shared by all local and remote writers of one publication. Using a
 /// single timestamp gives GC a lower bound for every new object.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IndexWrite {
     pub version: Uuid,
     pub time: chrono::DateTime<chrono::Utc>,

@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Workers scan a shard of base blocks, build sorted posting runs locally
-//! and write SSTs to the base table's storage. Only metadata crosses Flight.
+//! Block scanning and the worker-local run builder for incremental refreshes.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -32,9 +31,11 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
 use databend_common_sql::DefaultExprBinder;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_session::IndexBuildGuard;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
@@ -44,6 +45,8 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::bulk::BulkLoad;
+use super::bulk::BulkOutput;
 use super::codec::Key;
 use super::codec::MAX_KEY;
 use super::codec::encode_into;
@@ -62,7 +65,7 @@ use crate::secondary_index::run_index_task;
 use crate::secondary_index::until_aborted;
 
 /// A block of the base table to scan for new keys.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct IndexBlock {
     pub seq: u64,
     pub meta: Arc<BlockMeta>,
@@ -94,7 +97,11 @@ pub(crate) fn index_read_meta(meta: &BlockMeta, column_id: ColumnId) -> BlockMet
         row_count: meta.row_count,
         block_size: meta.block_size,
         file_size: meta.file_size,
-        col_stats: HashMap::new(),
+        col_stats: meta
+            .col_stats
+            .get(&column_id)
+            .map(|stats| HashMap::from([(column_id, stats.clone())]))
+            .unwrap_or_default(),
         col_metas: chunk_of(&meta.col_metas),
         cluster_stats: None,
         partition_stats: None,
@@ -123,6 +130,12 @@ pub(crate) fn index_read_meta(meta: &BlockMeta, column_id: ColumnId) -> BlockMet
 #[async_trait::async_trait]
 pub trait IndexWorkers: Send + Sync {
     fn nodes(&self) -> usize;
+    async fn protect_build(
+        &self,
+        id: &SecondaryIndexId,
+        seq: u64,
+    ) -> Result<Arc<dyn IndexBuildGuard>>;
+    async fn bulk_load(&self, load: BulkLoad) -> Result<BulkOutput>;
     async fn execute(&self, partition: usize, task: IndexTask) -> Result<IndexTaskResult>;
 }
 
@@ -153,10 +166,10 @@ pub struct IndexTaskResult {
 }
 
 /// One base block, compacted into contiguous bytes and offsets.
-struct Keys {
-    seq: u64,
-    bytes: Vec<u8>,
-    offsets: Vec<u32>,
+pub(super) struct Keys {
+    pub seq: u64,
+    pub bytes: Vec<u8>,
+    pub offsets: Vec<u32>,
 }
 
 impl Keys {
@@ -194,6 +207,12 @@ impl Keys {
             bytes.extend_from_slice(k);
             offsets.push(u32::try_from(bytes.len())?);
         }
+        // A retained sample or scan batch can outlive the raw block. Do not
+        // keep the full row allocation alive for a low-cardinality column.
+        if offsets.len() <= count / 2 {
+            bytes.shrink_to_fit();
+            offsets.shrink_to_fit();
+        }
         Ok(Self {
             seq,
             bytes,
@@ -201,7 +220,7 @@ impl Keys {
         })
     }
 
-    fn key(&self, i: usize) -> &[u8] {
+    pub(super) fn key(&self, i: usize) -> &[u8] {
         &self.bytes[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 
@@ -256,7 +275,7 @@ impl IndexTask {
     }
 }
 
-async fn scan(
+pub(super) async fn scan(
     ctx: Arc<dyn TableContext>,
     base: &FuseTable,
     column_id: u32,
@@ -328,18 +347,31 @@ pub(super) async fn flush(
     write: IndexWrite,
     result: &mut IndexTaskResult,
 ) -> Result<()> {
+    write_sst(builder, table, write, &mut result.files, || {
+        check_index_worker(ctx)
+    })
+    .await
+}
+
+pub(super) async fn write_sst(
+    builder: &mut Builder,
+    table: &FuseTable,
+    write: IndexWrite,
+    files: &mut Vec<SstMeta>,
+    check: impl Fn() -> Result<()> + Sync,
+) -> Result<()> {
     if builder.is_empty() {
         return Ok(());
     }
-    check_index_worker(ctx)?;
+    check()?;
     let location = table
         .meta_location_generator()
         .gen_secondary_index_location(write, IndexObject::Posting);
-    let (file, data) = std::mem::take(builder).finish(location, || check_index_worker(ctx))?;
+    let (file, data) = std::mem::take(builder).finish(location, &check)?;
     // Encoding can outlive the request. Check again before issuing the PUT.
-    check_index_worker(ctx)?;
+    check()?;
     table.get_operator().write(&file.location.0, data).await?;
-    result.files.push(file);
+    files.push(file);
     Ok(())
 }
 
@@ -410,12 +442,13 @@ pub(crate) struct BuildStats {
 
 /// Merge keys in `[lo, hi)` directly from `columns` without copying bytes.
 /// `columns` must be sorted in strictly ascending `seq` order.
-fn merge_range_into_builders(
-    ctx: &dyn TableContext,
+pub(super) fn merge_range(
+    check: impl Fn() -> Result<()>,
     columns: &[Keys],
     lo: &[u8],
     hi: &[u8],
-) -> Result<Vec<Builder>> {
+    mut emit: impl FnMut(&[u8], &[u64]),
+) -> Result<()> {
     let mut heap = BinaryHeap::new();
     let mut ends = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
@@ -425,13 +458,11 @@ fn merge_range_into_builders(
             heap.push(Reverse((col.key(start), i, start)));
         }
     }
-    let mut finished = Vec::new();
-    let mut builder = Builder::default();
     let mut seqs = Vec::new();
     let mut processed = 0usize;
     while let Some(Reverse((key, i, row))) = heap.pop() {
         if processed.is_multiple_of(super::MERGE_CHECK_INTERVAL) {
-            check_index_worker(ctx)?;
+            check()?;
         }
         processed += 1;
         let col = &columns[i];
@@ -440,17 +471,11 @@ fn merge_range_into_builders(
             heap.push(Reverse((col.key(row + 1), i, row + 1)));
         }
         if heap.peek().is_none_or(|Reverse((next, _, _))| *next != key) {
-            builder.push(key, &seqs, false);
+            emit(key, &seqs);
             seqs.clear();
-            if builder.full() {
-                finished.push(std::mem::take(&mut builder));
-            }
         }
     }
-    if !builder.is_empty() {
-        finished.push(builder);
-    }
-    Ok(finished)
+    Ok(())
 }
 
 fn partitions_bounded(mut samples: Vec<Key>, lo: Key, hi: Key, parts: usize) -> Vec<(Key, Key)> {
@@ -559,7 +584,24 @@ async fn build_blocks_local(
                     vec![(lo, hi)]
                 };
                 let merge = |(lo, hi): &(Key, Key)| {
-                    merge_range_into_builders(ctx.as_ref(), &columns, lo, hi)
+                    let mut finished = Vec::new();
+                    let mut builder = Builder::default();
+                    merge_range(
+                        || check_index_worker(ctx.as_ref()),
+                        &columns,
+                        lo,
+                        hi,
+                        |key, seqs| {
+                            builder.push(key, seqs, false);
+                            if builder.full() {
+                                finished.push(std::mem::take(&mut builder));
+                            }
+                        },
+                    )?;
+                    if !builder.is_empty() {
+                        finished.push(builder);
+                    }
+                    Ok::<_, ErrorCode>(finished)
                 };
                 let builders = if sub_ranges.len() > 1 {
                     let worker = RayonContext::capture();
@@ -640,7 +682,7 @@ fn chunk_blocks(blocks: Vec<IndexBlock>, column_id: u32, nodes: usize) -> Vec<Ve
 }
 
 impl SecondaryIndexRefresh {
-    pub(crate) async fn build(
+    pub(crate) async fn build_incremental(
         &self,
         ctx: Arc<dyn TableContext>,
         workers: &dyn IndexWorkers,
@@ -765,7 +807,8 @@ mod tests {
     fn test_index_read_meta_keeps_the_indexed_chunk() {
         let meta = block((0..3).map(|id| (id, chunk(id as u64 * 10))).collect());
         let slim = index_read_meta(&meta, 1);
-        assert!(slim.col_stats.is_empty());
+        assert_eq!(slim.col_stats.len(), 1);
+        assert_eq!(slim.col_stats[&1], meta.col_stats[&1]);
         assert_eq!(slim.col_metas.len(), 1);
         assert_eq!(slim.column_meta(&1), meta.column_meta(&1));
         assert_eq!(slim.row_count, meta.row_count);

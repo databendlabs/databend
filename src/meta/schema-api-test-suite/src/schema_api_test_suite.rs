@@ -9287,6 +9287,7 @@ impl SchemaApiTestSuite {
 
     async fn secondary_index_publication<MT>(&self, mt: &MT) -> anyhow::Result<()>
     where MT: kvapi::KVApi<Error = MetaError> + DatabaseApi + TableApi + IndexApi {
+        use databend_common_meta_app::schema::secondary_index::BuildAction;
         use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
         use databend_common_meta_app::schema::secondary_index::SecondaryIndexSnapshot;
         use databend_common_meta_app::schema::secondary_index::SecondaryIndexUpdate;
@@ -9342,6 +9343,7 @@ impl SchemaApiTestSuite {
                 blocks_footer_offset: 10,
             },
             first_write_ms: 100,
+            builds: vec![],
         };
         let request = |update: &SecondaryIndexUpdate| UpdateMultiTableMetaReq {
             secondary_indexes: vec![update.clone()],
@@ -9353,6 +9355,31 @@ impl SchemaApiTestSuite {
                 KVAppError::AppError(AppError::MultiStatementTxnCommitFailed(_))
             ))
         };
+
+        // Registration and the GC fence are mutually exclusive. Release or
+        // expiry must prevent a late heartbeat from reviving the same build.
+        for action in [BuildAction::Register(initial.seq), BuildAction::Renew] {
+            assert!(
+                mt.update_secondary_index_build(&tenant, &id, "load", action)
+                    .await?
+            );
+            assert_eq!(mt.begin_secondary_index_gc(&tenant, &id, 101).await?, None);
+        }
+        assert!(
+            mt.update_secondary_index_build(&tenant, &id, "load", BuildAction::Release)
+                .await?
+        );
+        assert!(
+            !mt.update_secondary_index_build(&tenant, &id, "load", BuildAction::Renew)
+                .await?
+        );
+        update.builds.push("load".into());
+        conflict(
+            mt.update_multi_table_meta(&tenant, request(&update))
+                .await
+                .unwrap_err(),
+        );
+        update.builds.clear();
 
         // A sweep invalidates old writes even before the first publication.
         assert_eq!(
@@ -9386,6 +9413,13 @@ impl SchemaApiTestSuite {
         update.seq = first.seq;
         update.snapshot.manifest = "m2".into();
         assert!(
+            mt.update_secondary_index_build(&tenant, &id, "next", BuildAction::Register(first.seq))
+                .await?
+        );
+        update.builds.push("next".into());
+        // Repeating a sweep at the current fence must also respect a build.
+        assert_eq!(mt.begin_secondary_index_gc(&tenant, &id, 101).await?, None);
+        assert!(
             mt.update_multi_table_meta(&tenant, request(&update))
                 .await?
                 .is_ok()
@@ -9410,6 +9444,7 @@ impl SchemaApiTestSuite {
         update.previous = current.data;
         update.seq = current.seq;
         update.first_write_ms = 103;
+        update.builds.clear();
         // The head and table metadata survive DROP DATABASE. Retrying this
         // publication as a head conflict cannot make the owner visible.
         util.drop_db().await?;

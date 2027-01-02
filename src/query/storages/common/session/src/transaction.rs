@@ -94,6 +94,11 @@ pub struct TxnTableHook {
     pub enable_auto_analyze: bool,
 }
 
+/// Keep temporary build protection alive until the transaction is cleared.
+pub trait IndexBuildGuard: std::fmt::Debug + Send + Sync {
+    fn attempt(&self) -> &str;
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TxnBuffer {
     tenant: Option<Tenant>,
@@ -101,6 +106,7 @@ pub struct TxnBuffer {
     mutated_tables: HashMap<u64, TableInfo>,
     secondary_indexes: BTreeMap<SecondaryIndexId, SecondaryIndexUpdate>,
     index_maintenance: BTreeMap<SecondaryIndexId, TableInfo>,
+    index_builds: Vec<Arc<dyn IndexBuildGuard>>,
     base_snapshot_location: HashMap<u64, Option<String>>,
     lvt_check: HashMap<u64, TableLvtCheck>,
     copied_files: HashMap<u64, Vec<UpsertTableCopiedFileReq>>,
@@ -170,6 +176,7 @@ impl TxnBuffer {
 
         for mut update in req.secondary_indexes {
             if let Some(first) = self.secondary_indexes.get(&update.id) {
+                update.builds.extend_from_slice(&first.builds);
                 update.previous = first.previous.clone();
                 update.seq = first.seq;
                 update.first_write_ms = first.first_write_ms.min(update.first_write_ms);
@@ -492,6 +499,10 @@ impl TxnManager {
                             .map(|snapshot| snapshot.stream.clone())
                     })
             })
+    }
+
+    pub fn hold_index_build(&mut self, guard: Arc<dyn IndexBuildGuard>) {
+        self.txn_buffer.index_builds.push(guard);
     }
 
     pub fn defer_index_maintenance(&mut self, table: TableInfo, version: String) {

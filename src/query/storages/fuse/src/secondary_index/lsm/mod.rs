@@ -16,6 +16,7 @@
 //! directory in the same manifest. Sequence numbers are never recycled.
 
 pub(crate) mod build;
+pub mod bulk;
 pub(crate) mod codec;
 pub(crate) mod compaction;
 pub(crate) mod directory;

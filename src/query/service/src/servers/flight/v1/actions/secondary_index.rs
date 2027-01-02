@@ -20,9 +20,13 @@ use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_base::runtime::defer;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::secondary_index::SecondaryIndexId;
 use databend_common_storages_fuse::secondary_index::IndexTask;
 use databend_common_storages_fuse::secondary_index::IndexTaskResult;
 use databend_common_storages_fuse::secondary_index::IndexWorkers;
+use databend_common_storages_fuse::secondary_index::bulk::BulkLoad;
+use databend_common_storages_fuse::secondary_index::bulk::BulkOutput;
+use databend_storages_common_session::IndexBuildGuard;
 
 use super::init_query_env::tracking_payload;
 use crate::clusters::ClusterHelper;
@@ -59,6 +63,18 @@ pub struct IndexCluster(pub Arc<QueryContext>);
 
 #[async_trait::async_trait]
 impl IndexWorkers for IndexCluster {
+    async fn protect_build(
+        &self,
+        id: &SecondaryIndexId,
+        seq: u64,
+    ) -> Result<Arc<dyn IndexBuildGuard>> {
+        crate::locks::protect_index_build(&self.0, id, seq).await
+    }
+
+    async fn bulk_load(&self, load: BulkLoad) -> Result<BulkOutput> {
+        crate::physical_plans::bulk_load(&self.0, load).await
+    }
+
     fn nodes(&self) -> usize {
         self.0.get_cluster().nodes.len().max(1)
     }
