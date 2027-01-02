@@ -100,6 +100,13 @@ impl Column {
     pub fn maybe_gc(self) -> Self {
         match self {
             Column::String(c) => Column::String(c.maybe_gc()),
+            // Few rows are left: do not keep the whole dictionary for them.
+            Column::Encoded(c)
+                if c.as_dict()
+                    .is_some_and(|dict| dict.values.len() > dict.len()) =>
+            {
+                c.decode().maybe_gc()
+            }
             Column::Nullable(n) => {
                 let (column, validity) = n.destructure();
                 column.maybe_gc().wrap_nullable(Some(validity))

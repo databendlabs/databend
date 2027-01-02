@@ -28,7 +28,6 @@ fn make_role_key(role: &str) -> String {
 mod add {
 
     use databend_common_meta_app::principal::RoleInfo;
-    use databend_meta_client::kvapi::KVApi;
     use databend_meta_client::types::MatchSeq;
     use databend_meta_client::types::Operation;
 

@@ -1,0 +1,104 @@
+# A refresh of an ngram index writes new files, so that other snapshots and clones of the
+# table, which share its blocks, keep reading theirs. Vacuum removes only files out of use.
+
+statement ok
+CREATE OR REPLACE DATABASE test_vacuum_ngram
+
+statement ok
+USE test_vacuum_ngram
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE t (id INT, body STRING) ROW_PER_BLOCK = 2
+
+statement ok
+INSERT INTO t VALUES (1, 'alpha storage'), (2, 'beta fusion'), (3, 'gamma vector'), (4, 'delta index')
+
+statement ok
+CREATE ASYNC NGRAM INDEX idx ON t(body) gram_size = 3
+
+statement ok
+REFRESH NGRAM INDEX idx ON t
+
+statement ok
+CREATE TABLE t_clone CLONE t
+
+# Each table replaces the filters of the blocks they share.
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX idx ON t_clone(body) gram_size = 4 bloom_size = 4096
+
+statement ok
+OPTIMIZE TABLE t_clone REFRESH
+
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX idx ON t(body) gram_size = 5 bloom_size = 2048
+
+statement ok
+OPTIMIZE TABLE t REFRESH
+
+query I
+SELECT count() FROM fuse_block('test_vacuum_ngram', 't') WHERE bloom_filter_location IN (SELECT bloom_filter_location FROM fuse_block('test_vacuum_ngram', 't_clone'))
+----
+0
+
+query II
+SELECT count(), count_if(ngram_index_size > 0) FROM fuse_block('test_vacuum_ngram', 't_clone')
+----
+2 2
+
+query I
+SELECT id FROM t_clone WHERE body LIKE '%fusion%'
+----
+2
+
+statement ok
+SET data_retention_time_in_days = 0
+
+statement ok
+VACUUM TABLE t
+
+statement ok
+VACUUM TABLE t_clone
+
+query I
+SELECT id FROM t WHERE body LIKE '%vector%'
+----
+3
+
+query I
+SELECT id FROM t_clone WHERE body LIKE '%storage%'
+----
+1
+
+# Nothing in use was removed: there is nothing to build again.
+query I
+REFRESH NGRAM INDEX idx ON t
+----
+0
+
+query I
+REFRESH NGRAM INDEX idx ON t_clone
+----
+0
+
+statement ok
+DROP TABLE t
+
+query I
+SELECT id FROM t_clone WHERE body LIKE '%index%'
+----
+4
+
+statement ok
+UNSET (enable_compact_after_write, enable_experimental_clone_table, data_retention_time_in_days)
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_vacuum_ngram

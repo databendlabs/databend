@@ -1,7 +1,6 @@
-# The scan decodes a block larger than max_block_size in batches of max_block_size
-# rows, at least 8192. Output columns (both prewhere and remain) and internal row
-# offsets must match decoding the block whole across all prewhere modes, runtime
-# filters, and default-valued columns.
+# The scan decodes a block larger than 8192 rows in batches of 8192 rows. Output columns
+# (both prewhere and remain) and internal row offsets must match the rows inserted across
+# all prewhere modes, runtime filters, encoded columns, and default-valued columns.
 
 statement ok
 create or replace database db_scan_block_batches;
@@ -20,12 +19,11 @@ select count(*) from fuse_block('db_scan_block_batches', 't');
 ----
 1
 
-# Reference output decoded whole in a single batch.
+# Reference rows computed without scanning them from `t`: its only block holds them in order.
 statement ok
-set max_block_size = 65536;
-
-statement ok
-create or replace table r_whole as select id, _row_id as rid, s from t;
+create or replace table r_whole as
+select number::int as id, (select min(_row_id) from t) + number as rid, concat('value_', to_string(number), '_padding_padding') as s
+from numbers(30000);
 
 # Decode in batches of 8192, 8192, 8192, 5424 rows.
 statement ok
@@ -206,6 +204,9 @@ select count(*), sum(id) from t where s = 'updated';
 # Staged early prewhere on an oversized block (both PreOnly and TwoStage, with
 # retained early columns, _row_id offsets, pushdown/non-pushdown, and 0-row early).
 statement ok
+unset max_block_size;
+
+statement ok
 create or replace table t_staged (a int not null, b int not null, s string not null, p string not null) row_per_block = 30000;
 
 statement ok
@@ -214,10 +215,9 @@ select number, number % 13, concat('x', (number % 100)::string), concat('payload
 from numbers(30000);
 
 statement ok
-set max_block_size = 65536;
-
-statement ok
-create or replace table r_staged_whole as select a, b, _row_id as rid, s, p from t_staged;
+create or replace table r_staged_whole as
+select number::int as a, (number % 13)::int as b, (select min(_row_id) from t_staged) + number as rid, concat('x', (number % 100)::string) as s, concat('payload_', number::string) as p
+from numbers(30000);
 
 statement ok
 set max_block_size = 1000;
@@ -302,8 +302,8 @@ join (select _row_id as rid, s from t_staged where a % 2 = 0 and s <> 'x6') cur
 ----
 14700 14700
 
-# Larger batch_rows (> MIN_BATCH_ROWS = 8192): exercises retained-early decoding and
-# coalescing at batch_rows, filter-only early at MIN_BATCH_ROWS, and LIMIT early stop.
+# With a larger max_block_size: retained early columns, filter-only early stage, and LIMIT
+# early stop.
 statement ok
 set max_block_size = 16384;
 
@@ -371,7 +371,81 @@ join t_rf_sparse_keys k on t.k = k.k;
 300 4485000 pppppppppppppppppppppppppppppppppppppppp_0 pppppppppppppppppppppppppppppppppppppppp_9900
 
 statement ok
+unset max_block_size;
+
+statement ok
 unset prewhere_selectivity_threshold;
+
+# String columns kept as dictionaries: few values (`d`), more values than the rows of a batch
+# (`w`), nullable (`n`), and not dictionary encoded (`u`), next to a column that is not a string.
+statement ok
+create or replace table t_dict (id int not null, d string not null, w string not null, n string null, u string not null) row_per_block = 50000;
+
+statement ok
+insert into t_dict
+select number, concat('dictionary_value_', (number % 7)::string), concat('dictionary_value_', (number % 10000)::string),
+  if(number % 5 = 0, null, concat('nullable_value_', (number % 11)::string)), concat('unique_value_', number::string)
+from numbers(50000);
+
+query I
+select count(*) from fuse_block('db_scan_block_batches', 't_dict');
+----
+1
+
+statement ok
+create or replace table r_dict as
+select number::int as id, concat('dictionary_value_', (number % 7)::string) as d, concat('dictionary_value_', (number % 10000)::string) as w,
+  if(number % 5 = 0, null, concat('nullable_value_', (number % 11)::string)) as n, concat('unique_value_', number::string) as u
+from numbers(50000);
+
+query I
+settings (enable_encoded_columns = 1) select count(*) from t_dict t join r_dict r on t.id = r.id and t.d = r.d and t.w = r.w and t.n is not distinct from r.n and t.u = r.u;
+----
+50000
+
+query I
+settings (enable_encoded_columns = 0) select count(*) from t_dict t join r_dict r on t.id = r.id and t.d = r.d and t.w = r.w and t.n is not distinct from r.n and t.u = r.u;
+----
+50000
+
+# Selective predicates push a row selection down to the dictionary columns, others filter batches.
+query I
+settings (enable_encoded_columns = 1, prewhere_selectivity_threshold = 80) select count(*) from (select * from t_dict where id % 10 = 3) t join r_dict r on t.id = r.id and t.d = r.d and t.w = r.w and t.n is not distinct from r.n and t.u = r.u;
+----
+5000
+
+query I
+settings (enable_encoded_columns = 1, prewhere_selectivity_threshold = 0) select count(*) from (select * from t_dict where id % 10 = 3) t join r_dict r on t.id = r.id and t.d = r.d and t.w = r.w and t.n is not distinct from r.n and t.u = r.u;
+----
+5000
+
+# Predicates on the dictionary columns themselves.
+query II
+settings (enable_encoded_columns = 1) select count(*), sum(id) from t_dict where d = 'dictionary_value_3' and w <> 'dictionary_value_3' and u <> '';
+----
+7142 178574997
+
+query II
+settings (enable_encoded_columns = 1) select count(*), count(distinct w) from t_dict where n is null;
+----
+10000 2000
+
+# Groups of dictionary columns over several batches.
+query TII
+settings (enable_encoded_columns = 1) select d, count(*), sum(id) from t_dict group by d order by d;
+----
+dictionary_value_0 7143 178553571
+dictionary_value_1 7143 178560714
+dictionary_value_2 7143 178567857
+dictionary_value_3 7143 178575000
+dictionary_value_4 7143 178582143
+dictionary_value_5 7143 178589286
+dictionary_value_6 7142 178546429
+
+query III
+settings (enable_encoded_columns = 1) select count(*), min(c), max(c) from (select w, count(*) c from t_dict group by w);
+----
+10000 5 5
 
 statement ok
 drop database db_scan_block_batches;

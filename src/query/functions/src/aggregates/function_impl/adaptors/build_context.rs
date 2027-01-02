@@ -37,7 +37,7 @@ use super::UnaryEvalAdapter;
 use super::UnaryOrNull;
 use super::UnaryState;
 use super::UnaryStateEval;
-use super::input_rows::InputRowsEval;
+use super::input_rows::with_input_rows_flag;
 
 fn with_selected_version(
     state: AggregateStateDescription,
@@ -58,26 +58,6 @@ fn build_signature(request: &RawAggregateCall<'_>, return_type: DataType) -> Agg
         distinct: request.distinct,
         order_by: request.order_by.to_vec(),
         return_type,
-    }
-}
-
-fn create_with_optional_input_rows<const ORDERED: bool>(
-    combinator: Combinator,
-    signature: AggregateSignature,
-    metadata: AggregateMetadata,
-    state: AggregateStateDescription,
-    eval: impl AggregateEval,
-    input_rows_flag: bool,
-) -> Result<AggregateCallRef> {
-    if input_rows_flag {
-        combinator.create::<ORDERED>(
-            signature,
-            metadata,
-            state,
-            InputRowsEval::new(Box::new(eval)),
-        )
-    } else {
-        combinator.create::<ORDERED>(signature, metadata, state, eval)
     }
 }
 
@@ -147,13 +127,11 @@ impl<'a> UnaryBuildContext<'a> {
         }
         .with_state_settings(self.state_settings);
         let signature = build_signature(&self.call, return_type);
-        create_with_optional_input_rows::<false>(
-            combinator,
+        combinator.create::<false>(
             signature,
             self.metadata,
             state,
-            eval,
-            input_rows_flag,
+            with_input_rows_flag(Box::new(eval), input_rows_flag),
         )
     }
 
@@ -190,24 +168,20 @@ impl<'a> UnaryBuildContext<'a> {
         if signature.args_type[0].is_nullable_or_null() {
             let eval =
                 UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, true>::new(function_info.into()));
-            create_with_optional_input_rows::<false>(
-                combinator,
+            combinator.create::<false>(
                 signature,
                 self.metadata,
                 state,
-                eval,
-                input_rows_flag,
+                with_input_rows_flag(Box::new(eval), input_rows_flag),
             )
         } else {
             let eval =
                 UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, false>::new(function_info.into()));
-            create_with_optional_input_rows::<false>(
-                combinator,
+            combinator.create::<false>(
                 signature,
                 self.metadata,
                 state,
-                eval,
-                input_rows_flag,
+                with_input_rows_flag(Box::new(eval), input_rows_flag),
             )
         }
     }
@@ -237,14 +211,8 @@ impl<'a> UnaryBuildContext<'a> {
         };
         let state = with_selected_version(state, self.state_settings);
         let combinator = self.combinator.with_state_settings(self.state_settings);
-        create_with_optional_input_rows::<false>(
-            combinator,
-            signature,
-            self.metadata,
-            state,
-            eval,
-            input_rows_flag,
-        )
+        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
+        combinator.create::<false>(signature, self.metadata, state, eval)
     }
 
     pub(crate) fn create_unary_or_null_with_eval<I, R, U>(
@@ -269,15 +237,10 @@ impl<'a> UnaryBuildContext<'a> {
             state
         };
         let state = with_selected_version(state, self.state_settings);
-        let combinator = self.combinator.with_state_settings(self.state_settings);
-        create_with_optional_input_rows::<false>(
-            combinator,
-            signature,
-            self.metadata,
-            state,
-            eval,
-            input_rows_flag,
-        )
+        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
+        self.combinator
+            .with_state_settings(self.state_settings)
+            .create::<false>(signature, self.metadata, state, eval)
     }
 
     pub(crate) fn create_unary_distinct_or_null<S, I, R>(
@@ -355,15 +318,14 @@ impl<'a> MultiArgBuildContext<'a> {
             state
         };
         let state = with_selected_version(state, self.state_settings);
-        let combinator = self.combinator.with_state_settings(self.state_settings);
-        create_with_optional_input_rows::<false>(
-            combinator,
-            signature,
-            self.metadata,
-            state,
-            MultiArgOrNullEval::new(eval),
-            input_rows_flag,
-        )
+        self.combinator
+            .with_state_settings(self.state_settings)
+            .create::<false>(
+                signature,
+                self.metadata,
+                state,
+                with_input_rows_flag(Box::new(MultiArgOrNullEval::new(eval)), input_rows_flag),
+            )
     }
 }
 
@@ -408,7 +370,7 @@ impl<'a> DirectBuildContext<'a> {
         let state = with_selected_version(state, self.state_settings);
         let signature = build_signature(&self.call, return_type);
         self.combinator
-            .create::<false>(signature, self.metadata, state, eval)
+            .create::<false>(signature, self.metadata, state, Box::new(eval))
     }
 
     /// Native nullable kernels keep v1's input-presence flag while retaining
@@ -431,13 +393,11 @@ impl<'a> DirectBuildContext<'a> {
             .combinator
             .with_native_null_input()
             .with_state_settings(self.state_settings);
-        create_with_optional_input_rows::<false>(
-            combinator,
+        combinator.create::<false>(
             build_signature(&self.call, return_type),
             self.metadata,
             state,
-            eval,
-            enabled,
+            with_input_rows_flag(Box::new(eval), enabled),
         )
     }
 
@@ -462,15 +422,14 @@ impl<'a> DirectBuildContext<'a> {
             state
         };
         let signature = build_signature(&self.call, return_type);
-        let combinator = self.combinator.with_state_settings(self.state_settings);
-        create_with_optional_input_rows::<true>(
-            combinator,
-            signature,
-            self.metadata,
-            state,
-            eval,
-            input_rows_flag,
-        )
+        self.combinator
+            .with_state_settings(self.state_settings)
+            .create::<true>(
+                signature,
+                self.metadata,
+                state,
+                with_input_rows_flag(Box::new(eval), input_rows_flag),
+            )
     }
 }
 

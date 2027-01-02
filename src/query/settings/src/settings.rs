@@ -267,6 +267,12 @@ impl Settings {
         Ok(DefaultSettings::instance()?.settings.contains_key(key))
     }
 
+    /// Returns true if `key` was explicitly overridden at the session, global, or local config
+    /// level rather than left at its compiled `ScopeLevel::Default`.
+    pub fn is_explicitly_configured(&self, key: &str) -> bool {
+        self.changes.contains_key(key) || self.configs.contains_key(key)
+    }
+
     pub fn get_default_value(&self, key: &str) -> Result<Option<UserSettingValue>> {
         let val = DefaultSettings::instance()?
             .settings
@@ -473,44 +479,6 @@ mod tests {
                 .set_setting("enable_recluster_inverted_index_merge".into(), "2".into())
                 .is_err()
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_recluster_multiway_merge_setting() -> Result<()> {
-        let settings = Settings::create(Tenant::new_literal("test_tenant"));
-        // Disabled by default; users opt in per session or globally.
-        assert!(!settings.get_enable_recluster_multiway_merge()?);
-        settings.set_setting("enable_recluster_multiway_merge".into(), "1".into())?;
-        assert!(settings.get_enable_recluster_multiway_merge()?);
-        // Flight's QueryEnv transports Settings by serde, including session changes.
-        let remote: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
-        assert!(remote.get_enable_recluster_multiway_merge()?);
-        assert!(
-            settings
-                .set_setting("enable_recluster_multiway_merge".into(), "2".into())
-                .is_err()
-        );
-        settings.set_setting("enable_recluster_multiway_merge".into(), "0".into())?;
-        assert!(!settings.get_enable_recluster_multiway_merge()?);
-        Ok(())
-    }
-
-    #[test]
-    fn test_range_recluster_setting() -> Result<()> {
-        let settings = Settings::create(Tenant::new_literal("test_tenant"));
-        assert!(settings.get_enable_range_recluster()?);
-        settings.set_setting("enable_range_recluster".into(), "0".into())?;
-        assert!(!settings.get_enable_range_recluster()?);
-        let remote: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
-        assert!(!remote.get_enable_range_recluster()?);
-        assert!(
-            settings
-                .set_setting("enable_range_recluster".into(), "2".into())
-                .is_err()
-        );
-        settings.set_setting("enable_range_recluster".into(), "1".into())?;
-        assert!(settings.get_enable_range_recluster()?);
         Ok(())
     }
 

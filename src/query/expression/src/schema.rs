@@ -99,6 +99,8 @@ pub const FILE_PATH_COLUMN_NAME: &str = "metadata$file_path";
 pub const FILE_BASENAME_COLUMN_NAME: &str = "metadata$file_basename";
 pub const FILE_CONTENT_KEY_COLUMN_NAME: &str = "metadata$file_content_key";
 pub const FILE_LAST_MODIFIED_COLUMN_NAME: &str = "metadata$file_last_modified";
+pub const ICEBERG_ROW_ID_COL_NAME: &str = "_iceberg_row_id";
+pub const LAST_UPDATED_SEQ_NUM_COL_NAME: &str = "_last_updated_sequence_number";
 
 // stream column id.
 pub const ORIGIN_BLOCK_ROW_NUM_COLUMN_ID: u32 = u32::MAX - 10;
@@ -111,6 +113,8 @@ pub const FILE_PATH_COLUMN_ID: u32 = u32::MAX - 16;
 pub const FILE_BASENAME_COLUMN_ID: u32 = u32::MAX - 17;
 pub const FILE_CONTENT_KEY_COLUMN_ID: u32 = u32::MAX - 18;
 pub const FILE_LAST_MODIFIED_COLUMN_ID: u32 = u32::MAX - 19;
+pub const ICEBERG_ROW_ID_COLUMN_ID: u32 = u32::MAX - 20;
+pub const LAST_UPDATED_SEQ_NUM_COLUMN_ID: u32 = u32::MAX - 21;
 // stream column name.
 pub const ORIGIN_VERSION_COL_NAME: &str = "_origin_version";
 pub const ORIGIN_BLOCK_ID_COL_NAME: &str = "_origin_block_id";
@@ -141,13 +145,15 @@ pub static INTERNAL_COLUMNS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| 
         FILE_BASENAME_COLUMN_NAME,
         FILE_CONTENT_KEY_COLUMN_NAME,
         FILE_LAST_MODIFIED_COLUMN_NAME,
+        ICEBERG_ROW_ID_COL_NAME,
+        LAST_UPDATED_SEQ_NUM_COL_NAME,
     ])
 });
 
 #[inline]
 pub fn is_internal_column_id(column_id: ColumnId) -> bool {
     column_id >= VECTOR_SCORE_COLUMN_ID
-        || (FILE_LAST_MODIFIED_COLUMN_ID..=FILENAME_COLUMN_ID).contains(&column_id)
+        || (LAST_UPDATED_SEQ_NUM_COLUMN_ID..=FILENAME_COLUMN_ID).contains(&column_id)
 }
 
 #[inline]

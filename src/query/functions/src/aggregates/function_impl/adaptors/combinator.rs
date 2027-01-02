@@ -19,11 +19,6 @@ use databend_common_exception::Result;
 use databend_common_expression::StateSerdeType;
 use databend_common_expression::types::DataType;
 
-use super::AccumulateInput;
-use super::AccumulateKeysInput;
-use super::AccumulateRowCountInput;
-use super::AccumulateRowCountKeysInput;
-use super::AccumulateRowInput;
 use super::AggregateBoundOrderByItem;
 use super::AggregateBoundOrderBySource;
 use super::AggregateCallInstance;
@@ -34,12 +29,8 @@ use super::AggregateSignature;
 use super::AggregateStateDescription;
 use super::AggregateStateSettings;
 use super::FunctionInputLayout;
-use super::MergeResultInput;
-use super::MergeSerializedInput;
-use super::MergeStatesInput;
 use super::MultiArgOrNullEval;
 use super::MultiArgSkipNullEval;
-use super::SerializeInput;
 use super::StateCombinatorPlan;
 use super::if_combinator;
 use super::merge_combinator::MergeCombinator;
@@ -50,8 +41,11 @@ use super::state_combinator;
 ///
 /// Name routes select a combinator and pass it into a `UnaryBuildContext`,
 /// `MultiArgBuildContext`, or `DirectBuildContext`. Using a concrete enum here
-/// keeps function builders compiled once rather than duplicated per combinator
-/// while keeping plain non-ordered calls unboxed at the execution boundary.
+/// keeps function builders compiled once rather than duplicated per combinator.
+///
+/// The evaluator is erased when it enters the combinator. Combinators only
+/// rearrange inputs and states, and must forward batch methods (`merge_states_keys`
+/// included) to keep one dynamic call per batch.
 pub(crate) enum Combinator {
     Plain,
     If(IfCombinator),
@@ -83,67 +77,12 @@ pub(crate) struct MultiArgDistinctCombinator {
     pub(crate) args_type: Vec<DataType>,
 }
 
-struct BoxedEval(Box<dyn AggregateEval>);
-
-impl AggregateEval for BoxedEval {
-    fn init_state(&self, state: databend_common_expression::AggrState<'_>) {
-        self.0.init_state(state)
-    }
-
-    fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
-        self.0.accumulate(input)
-    }
-
-    fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
-        self.0.accumulate_keys(input)
-    }
-
-    fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
-        self.0.accumulate_row(input)
-    }
-
-    fn accumulate_row_count(&self, input: AccumulateRowCountInput<'_>) -> Result<()> {
-        self.0.accumulate_row_count(input)
-    }
-
-    fn accumulate_row_count_keys(&self, input: AccumulateRowCountKeysInput<'_>) -> Result<()> {
-        self.0.accumulate_row_count_keys(input)
-    }
-
-    fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
-        self.0.serialize(input)
-    }
-
-    fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        self.0.merge_serialized(input)
-    }
-
-    fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
-        self.0.merge_states(input)
-    }
-
-    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
-        self.0.merge_result(input)
-    }
-
-    fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
-        self.0.merge_result_read_only(input)
-    }
-
-    unsafe fn drop_state(&self, state: databend_common_expression::AggrState<'_>) {
-        unsafe { self.0.drop_state(state) }
-    }
-}
-
-fn finish<I>(
+fn finish(
     signature: AggregateSignature,
     call_metadata: AggregateMetadata,
     state: AggregateStateDescription,
-    eval: I,
-) -> AggregateCallRef
-where
-    I: AggregateEval,
-{
+    eval: Box<dyn AggregateEval>,
+) -> AggregateCallRef {
     Arc::new(AggregateCallInstance::new(
         signature,
         FunctionInputLayout::Identity,
@@ -153,16 +92,13 @@ where
     ))
 }
 
-fn finish_with_input_layout<I>(
+fn finish_with_input_layout(
     signature: AggregateSignature,
     input_layout: FunctionInputLayout,
     call_metadata: AggregateMetadata,
     state: AggregateStateDescription,
-    eval: I,
-) -> AggregateCallRef
-where
-    I: AggregateEval,
-{
+    eval: Box<dyn AggregateEval>,
+) -> AggregateCallRef {
     Arc::new(AggregateCallInstance::new(
         signature,
         input_layout,
@@ -172,20 +108,20 @@ where
     ))
 }
 
-fn finish_boxed_with_order_by(
+fn finish_with_order_by(
     signature: AggregateSignature,
     call_metadata: AggregateMetadata,
     state: AggregateStateDescription,
     eval: Box<dyn AggregateEval>,
 ) -> AggregateCallRef {
     if signature.order_by.is_empty() {
-        return finish(signature, call_metadata, state, BoxedEval(eval));
+        return finish(signature, call_metadata, state, eval);
     }
 
     let (input_types, order_by) =
         sort_combinator::sort_runtime_inputs(&signature.args_type, &signature.order_by);
     let state = sort_combinator::sort_state_description(&state);
-    let eval = sort_combinator::SortEval::from_boxed(eval, input_types, order_by);
+    let eval = Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
     finish(signature, call_metadata, state, eval)
 }
 
@@ -220,12 +156,9 @@ impl Combinator {
         signature: AggregateSignature,
         call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
-        if matches!(self, Self::Plain) && (!ORDERED || signature.order_by.is_empty()) {
-            return Ok(finish(signature, call_metadata, state, eval));
-        }
-        self.create_boxed(ORDERED, signature, call_metadata, state, Box::new(eval))
+        self.create_boxed(ORDERED, signature, call_metadata, state, eval)
     }
 
     pub(crate) fn create_boxed(
@@ -239,14 +172,9 @@ impl Combinator {
         match self {
             Self::Plain => {
                 if ordered {
-                    Ok(finish_boxed_with_order_by(
-                        signature,
-                        call_metadata,
-                        state,
-                        eval,
-                    ))
+                    Ok(finish_with_order_by(signature, call_metadata, state, eval))
                 } else {
-                    Ok(finish(signature, call_metadata, state, BoxedEval(eval)))
+                    Ok(finish(signature, call_metadata, state, eval))
                 }
             }
             Self::If(combinator) => {
@@ -255,7 +183,7 @@ impl Combinator {
             Self::State(combinator) => {
                 combinator.create_boxed(ordered, signature, call_metadata, state, eval)
             }
-            Self::Merge(combinator) => combinator.create_boxed(ordered, signature, state, eval),
+            Self::Merge(combinator) => combinator.create_boxed(ordered, signature, call_metadata, state, eval),
             Self::UnaryDistinct {
                 skip_nulls,
                 arg_type,
@@ -303,13 +231,13 @@ impl IfCombinator {
         eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         if !ordered || signature.order_by.is_empty() {
-            let eval = if_combinator::IfEval::new(
+            let eval = Box::new(if_combinator::IfEval::new(
                 eval,
                 self.condition_index,
                 self.nested_args_type.len(),
                 self.always_false,
                 self.strip_nullable_input,
-            );
+            ));
             return Ok(finish(signature, call_metadata, state, eval));
         }
 
@@ -355,13 +283,13 @@ impl IfCombinator {
             })
             .collect::<Vec<_>>();
         if nested_order_by.is_empty() {
-            let eval = if_combinator::IfEval::new(
+            let eval = Box::new(if_combinator::IfEval::new(
                 eval,
                 runtime_condition_index,
                 self.nested_args_type.len(),
                 self.always_false,
                 self.strip_nullable_input,
-            );
+            ));
             return Ok(finish_with_input_layout(
                 signature,
                 input_layout,
@@ -374,18 +302,14 @@ impl IfCombinator {
         let (input_types, order_by) =
             sort_combinator::sort_runtime_inputs(&self.nested_args_type, &nested_order_by);
         let state = sort_combinator::sort_state_description(&state);
-        let eval = Box::new(sort_combinator::SortEval::from_boxed(
-            eval,
-            input_types,
-            order_by,
-        ));
-        let eval = if_combinator::IfEval::new(
+        let eval = Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
+        let eval = Box::new(if_combinator::IfEval::new(
             eval,
             runtime_condition_index,
             self.nested_args_type.len(),
             self.always_false,
             self.strip_nullable_input,
-        );
+        ));
         Ok(finish_with_input_layout(
             signature,
             input_layout,
@@ -426,11 +350,8 @@ fn create_unary_distinct_combinator(
             &signature.order_by,
         );
         let state = sort_combinator::sort_state_description(&state);
-        let eval: Box<dyn AggregateEval> = Box::new(sort_combinator::SortEval::from_boxed(
-            eval,
-            input_types,
-            order_by,
-        ));
+        let eval: Box<dyn AggregateEval> =
+            Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
         (state, eval)
     } else {
         (state, eval)
@@ -486,18 +407,13 @@ impl StateCombinator {
             return_type,
             ..signature
         };
-        let eval = state_combinator::StateEval::new(
+        let eval = Box::new(state_combinator::StateEval::new(
             eval,
             self.plan.strip_nullable_input,
             self.plan.nullable_input_result_flag,
-        );
-        if ordered && !signature.order_by.is_empty() {
-            Ok(finish_boxed_with_order_by(
-                signature,
-                call_metadata,
-                state,
-                Box::new(eval),
-            ))
+        ));
+        if ordered {
+            Ok(finish_with_order_by(signature, call_metadata, state, eval))
         } else {
             Ok(finish(signature, call_metadata, state, eval))
         }

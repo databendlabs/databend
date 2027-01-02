@@ -37,17 +37,13 @@ pub(crate) struct UnaryDistinctState<S> {
 }
 
 pub(crate) struct UnaryDistinctEval<S, const SKIP_NULLS: bool> {
-    // Erase only the nested evaluator to avoid the set-type x evaluator-type
-    // monomorphization product. The DISTINCT evaluator itself stays concrete
-    // until the remaining combinators have built the final call.
+    // Erase the nested evaluator to avoid the set-type x evaluator-type
+    // monomorphization product.
     nested: Box<dyn AggregateEval>,
     arg_type: DataType,
     _set: std::marker::PhantomData<fn() -> S>,
 }
 
-/// Finish composition in each set-type branch. Returning a boxed DISTINCT
-/// evaluator here would introduce another dispatch layer just to cross this
-/// helper boundary and hide its concrete type from the remaining combinators.
 pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool>(
     combinator: Combinator,
     signature: AggregateSignature,
@@ -73,7 +69,7 @@ pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool>(
             signature,
             metadata,
             state,
-            UnaryDistinctEval::<S, SKIP_NULLS>::new(nested, arg_type),
+            Box::new(UnaryDistinctEval::<S, SKIP_NULLS>::new(nested, arg_type)),
         )
     }
     with_number_mapped_type!(|NUM| match arg_type.remove_nullable() {

@@ -212,8 +212,20 @@ impl AggregateEval for IfEval {
         self.nested.merge_states(input)
     }
 
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        self.nested.merge_states_keys(states, rhs)
+    }
+
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         self.nested.merge_result(input)
+    }
+
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        self.nested.merge_result_keys(states, builder)
     }
 
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {

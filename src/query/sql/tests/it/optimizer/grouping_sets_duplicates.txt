@@ -1,0 +1,498 @@
+=== empty_grouping_set_union_0 ===
+description: A single empty grouping set has no hash keys, so a 3-node plan must shuffle the aggregate by a constant.
+sql: SELECT n FROM (SELECT sum(a) AS n FROM t GROUP BY GROUPING SETS (())) g
+nodes: 3
+grouping_sets_to_union: 0
+raw_plan:
+EvalScalar
+├── scalars: [sum(a) (#3) AS (#3)]
+└── EvalScalar
+    ├── scalars: [sum(a) (#3) AS (#3)]
+    └── Aggregate(Initial)
+        ├── group items: [_grouping_id (#2) AS (#2)]
+        ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+        └── EvalScalar
+            ├── scalars: [t.a (#0) AS (#0)]
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+optimized_plan:
+Exchange(Merge)
+└── Aggregate(Final)
+    ├── group items: [_grouping_id (#2) AS (#2)]
+    ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+    └── Aggregate(Partial)
+        ├── group items: [_grouping_id (#2) AS (#2)]
+        ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+        └── Exchange(Hash)
+            ├── Exchange(Hash): keys: [0]
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+
+=== duplicate_empty_grouping_sets_union_0 ===
+description: Duplicate empty grouping sets expand above the aggregate; the 3-node plan must keep that ProjectSet and the constant exchange key.
+sql: SELECT count(*), count(DISTINCT n) FROM (SELECT sum(a) AS n FROM t GROUP BY GROUPING SETS ((), ())) g
+nodes: 3
+grouping_sets_to_union: 0
+raw_plan:
+EvalScalar
+├── scalars: [COUNT(*) (#6) AS (#6), count(DISTINCT n) (#7) AS (#7)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#6), count_distinct(sum(a) (#3)) AS (#7)]
+    └── EvalScalar
+        ├── scalars: [sum(a) (#3) AS (#3)]
+        └── EvalScalar
+            ├── scalars: [sum(a) (#3) AS (#3)]
+            └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 4, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 5 }] })
+                └── EvalScalar
+                    ├── scalars: [if(eq(_grouping_id (#2), 0), [0, 0], [0]) AS (#4)]
+                    └── Aggregate(Initial)
+                        ├── group items: [_grouping_id (#2) AS (#2)]
+                        ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+                        └── EvalScalar
+                            ├── scalars: [t.a (#0) AS (#0)]
+                            └── Scan
+                                ├── table: default.t (#0)
+                                ├── filters: []
+                                ├── order by: []
+                                └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [count() AS (#6), count_distinct(sum(a) (#3)) AS (#7)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#6), count_distinct(sum(a) (#3)) AS (#7)]
+    └── Exchange(Merge)
+        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 4, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 5 }] })
+            └── EvalScalar
+                ├── scalars: [if(eq(_grouping_id (#2), 0), [0, 0], [0]) AS (#4)]
+                └── Aggregate(Final)
+                    ├── group items: [_grouping_id (#2) AS (#2)]
+                    ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+                    └── Aggregate(Partial)
+                        ├── group items: [_grouping_id (#2) AS (#2)]
+                        ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+                        └── Exchange(Hash)
+                            ├── Exchange(Hash): keys: [0]
+                            └── Scan
+                                ├── table: default.t (#0)
+                                ├── filters: []
+                                ├── order by: []
+                                └── limit: NONE
+
+
+=== duplicate_reordered_keys_union_0 ===
+description: Duplicate grouping sets spelled in a different key order still expand above the aggregate after the distributed merge.
+sql: SELECT a, b, grouping(a, b), count(*) FROM t GROUP BY GROUPING SETS ((a, b), (b, a), (b), ())
+nodes: 3
+grouping_sets_to_union: 0
+raw_plan:
+EvalScalar
+├── scalars: [a (#2) AS (#2), b (#3) AS (#3), COUNT(*) (#5) AS (#5), grouping(0, 1)(_grouping_id (#4)) AS (#6)]
+└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 7, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 8 }] })
+    └── EvalScalar
+        ├── scalars: [if(eq(_grouping_id (#4), 0), [0, 0], [0]) AS (#7)]
+        └── Aggregate(Initial)
+            ├── group items: [a (#2) AS (#2), b (#3) AS (#3), _grouping_id (#4) AS (#4)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [t.a (#0) AS (#2), t.b (#1) AS (#3)]
+                └── Scan
+                    ├── table: default.t (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+Exchange(Merge)
+└── EvalScalar
+    ├── scalars: [a (#2) AS (#2), b (#3) AS (#3), COUNT(*) (#5) AS (#5), grouping(0, 1)(_grouping_id (#4)) AS (#6)]
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 7, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 8 }] })
+        └── EvalScalar
+            ├── scalars: [if(eq(_grouping_id (#4), 0), [0, 0], [0]) AS (#7)]
+            └── Aggregate(Final)
+                ├── group items: [a (#2) AS (#2), b (#3) AS (#3), _grouping_id (#4) AS (#4)]
+                ├── aggregate functions: [count() AS (#5)]
+                └── Aggregate(Partial)
+                    ├── group items: [a (#2) AS (#2), b (#3) AS (#3), _grouping_id (#4) AS (#4)]
+                    ├── aggregate functions: [count() AS (#5)]
+                    └── Exchange(Hash)
+                        ├── Exchange(Hash): keys: [a (#2)]
+                        └── EvalScalar
+                            ├── scalars: [t.a (#0) AS (#2), t.b (#1) AS (#3)]
+                            └── Scan
+                                ├── table: default.t (#0)
+                                ├── filters: []
+                                ├── order by: []
+                                └── limit: NONE
+
+
+=== duplicate_sets_with_window_union_0 ===
+description: A window over duplicate grouping sets runs after the ProjectSet that repeats each occurrence.
+sql: SELECT a, count(*) OVER () FROM t GROUP BY GROUPING SETS ((a), (a), ())
+nodes: 3
+grouping_sets_to_union: 0
+raw_plan:
+EvalScalar
+├── scalars: [a (#2) AS (#2), COUNT(*) OVER () (#4) AS (#4)]
+└── Window
+    ├── aggregate function: count
+    ├── partition items: []
+    ├── order by items: []
+    ├── frame: [Range: Preceding(None) ~ Following(None)]
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 5, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 6 }] })
+        └── EvalScalar
+            ├── scalars: [if(eq(_grouping_id (#3), 0), [0, 0], [0]) AS (#5)]
+            └── Aggregate(Initial)
+                ├── group items: [a (#2) AS (#2), _grouping_id (#3) AS (#3)]
+                ├── aggregate functions: []
+                └── EvalScalar
+                    ├── scalars: [t.a (#0) AS (#2)]
+                    └── Scan
+                        ├── table: default.t (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+optimized_plan:
+Window
+├── aggregate function: count
+├── partition items: []
+├── order by items: []
+├── frame: [Range: Preceding(None) ~ Following(None)]
+└── Exchange(Merge)
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 5, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 6 }] })
+        └── EvalScalar
+            ├── scalars: [if(eq(_grouping_id (#3), 0), [0, 0], [0]) AS (#5)]
+            └── Aggregate(Final)
+                ├── group items: [a (#2) AS (#2), _grouping_id (#3) AS (#3)]
+                ├── aggregate functions: []
+                └── Aggregate(Partial)
+                    ├── group items: [a (#2) AS (#2), _grouping_id (#3) AS (#3)]
+                    ├── aggregate functions: []
+                    └── Exchange(Hash)
+                        ├── Exchange(Hash): keys: [a (#2)]
+                        └── EvalScalar
+                            ├── scalars: [t.a (#0) AS (#2)]
+                            └── Scan
+                                ├── table: default.t (#0)
+                                ├── filters: []
+                                ├── order by: []
+                                └── limit: NONE
+
+
+=== empty_grouping_set_union_1 ===
+description: A single empty grouping set has no hash keys, so a 3-node plan must shuffle the aggregate by a constant.
+sql: SELECT n FROM (SELECT sum(a) AS n FROM t GROUP BY GROUPING SETS (())) g
+nodes: 3
+grouping_sets_to_union: 1
+raw_plan:
+EvalScalar
+├── scalars: [sum(a) (#3) AS (#3)]
+└── EvalScalar
+    ├── scalars: [sum(a) (#3) AS (#3)]
+    └── Aggregate(Initial)
+        ├── group items: [_grouping_id (#2) AS (#2)]
+        ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+        └── EvalScalar
+            ├── scalars: [t.a (#0) AS (#0)]
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+optimized_plan:
+Sequence(Sequence)
+├── MaterializedCTE
+│   ├── cte_name: cte_groupingsets_12381576086528357449
+│   ├── ref_count: 1
+│   ├── channel_size: Some(2)
+│   └── Scan
+│       ├── table: default.t (#0)
+│       ├── filters: []
+│       ├── order by: []
+│       └── limit: NONE
+└── EvalScalar
+    ├── scalars: [0 AS (#2), sum(a) (#3) AS (#3)]
+    └── Aggregate(Final)
+        ├── group items: []
+        ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+        └── Exchange(Merge)
+            └── Aggregate(Partial)
+                ├── group items: []
+                ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+                └── MaterializedCTERef
+                    ├── cte_name: cte_groupingsets_12381576086528357449
+                    ├── output columns: [t.a (#0), t.b (#1)]
+                    └── column mapping: [t.a (#0) -> t.a (#0), t.b (#1) -> t.b (#1)]
+
+
+=== duplicate_empty_grouping_sets_union_1 ===
+description: Duplicate empty grouping sets expand above the aggregate; the 3-node plan must keep that ProjectSet and the constant exchange key.
+sql: SELECT count(*), count(DISTINCT n) FROM (SELECT sum(a) AS n FROM t GROUP BY GROUPING SETS ((), ())) g
+nodes: 3
+grouping_sets_to_union: 1
+raw_plan:
+EvalScalar
+├── scalars: [COUNT(*) (#6) AS (#6), count(DISTINCT n) (#7) AS (#7)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#6), count_distinct(sum(a) (#3)) AS (#7)]
+    └── EvalScalar
+        ├── scalars: [sum(a) (#3) AS (#3)]
+        └── EvalScalar
+            ├── scalars: [sum(a) (#3) AS (#3)]
+            └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 4, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 5 }] })
+                └── EvalScalar
+                    ├── scalars: [if(eq(_grouping_id (#2), 0), [0, 0], [0]) AS (#4)]
+                    └── Aggregate(Initial)
+                        ├── group items: [_grouping_id (#2) AS (#2)]
+                        ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+                        └── EvalScalar
+                            ├── scalars: [t.a (#0) AS (#0)]
+                            └── Scan
+                                ├── table: default.t (#0)
+                                ├── filters: []
+                                ├── order by: []
+                                └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [count() AS (#6), count_distinct(sum(a) (#3)) AS (#7)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#6), count_distinct(sum(a) (#3)) AS (#7)]
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 4, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 5 }] })
+        └── Sequence(Sequence)
+            ├── MaterializedCTE
+            │   ├── cte_name: cte_groupingsets_12381576086528357449
+            │   ├── ref_count: 1
+            │   ├── channel_size: Some(2)
+            │   └── Scan
+            │       ├── table: default.t (#0)
+            │       ├── filters: []
+            │       ├── order by: []
+            │       └── limit: NONE
+            └── EvalScalar
+                ├── scalars: [0 AS (#2), if(eq(0, 0), [0, 0], [0]) AS (#4)]
+                └── Aggregate(Final)
+                    ├── group items: []
+                    ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+                    └── Exchange(Merge)
+                        └── Aggregate(Partial)
+                            ├── group items: []
+                            ├── aggregate functions: [sum(t.a (#0)) AS (#3)]
+                            └── MaterializedCTERef
+                                ├── cte_name: cte_groupingsets_12381576086528357449
+                                ├── output columns: [t.a (#0), t.b (#1)]
+                                └── column mapping: [t.a (#0) -> t.a (#0), t.b (#1) -> t.b (#1)]
+
+
+=== duplicate_reordered_keys_union_1 ===
+description: Duplicate grouping sets spelled in a different key order still expand above the aggregate after the distributed merge.
+sql: SELECT a, b, grouping(a, b), count(*) FROM t GROUP BY GROUPING SETS ((a, b), (b, a), (b), ())
+nodes: 3
+grouping_sets_to_union: 1
+raw_plan:
+EvalScalar
+├── scalars: [a (#2) AS (#2), b (#3) AS (#3), COUNT(*) (#5) AS (#5), grouping(0, 1)(_grouping_id (#4)) AS (#6)]
+└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 7, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 8 }] })
+    └── EvalScalar
+        ├── scalars: [if(eq(_grouping_id (#4), 0), [0, 0], [0]) AS (#7)]
+        └── Aggregate(Initial)
+            ├── group items: [a (#2) AS (#2), b (#3) AS (#3), _grouping_id (#4) AS (#4)]
+            ├── aggregate functions: [count() AS (#5)]
+            └── EvalScalar
+                ├── scalars: [t.a (#0) AS (#2), t.b (#1) AS (#3)]
+                └── Scan
+                    ├── table: default.t (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+optimized_plan:
+Exchange(Merge)
+└── EvalScalar
+    ├── scalars: [a (#2) AS (#2), b (#3) AS (#3), COUNT(*) (#5) AS (#5), grouping(0, 1)(_grouping_id (#4)) AS (#6)]
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 7, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 8 }] })
+        └── Sequence(Sequence)
+            ├── MaterializedCTE
+            │   ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_cols_2_3
+            │   ├── ref_count: 2
+            │   ├── channel_size: Some(2)
+            │   └── Aggregate(Final)
+            │       ├── group items: [a (#2) AS (#2), b (#3) AS (#3)]
+            │       ├── aggregate functions: [count() AS (#5)]
+            │       └── Aggregate(Partial)
+            │           ├── group items: [a (#2) AS (#2), b (#3) AS (#3)]
+            │           ├── aggregate functions: [count() AS (#5)]
+            │           └── Exchange(Hash)
+            │               ├── Exchange(Hash): keys: [a (#2)]
+            │               └── EvalScalar
+            │                   ├── scalars: [t.a (#0) AS (#2), t.b (#1) AS (#3)]
+            │                   └── Scan
+            │                       ├── table: default.t (#0)
+            │                       ├── filters: []
+            │                       ├── order by: []
+            │                       └── limit: NONE
+            └── Sequence(Sequence)
+                ├── MaterializedCTE
+                │   ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_cols_3
+                │   ├── ref_count: 2
+                │   ├── channel_size: Some(2)
+                │   └── Aggregate(Final)
+                │       ├── group items: [b (#3) AS (#3)]
+                │       ├── aggregate functions: [sum0(COUNT(*) (#5)) AS (#5)]
+                │       └── Aggregate(Partial)
+                │           ├── group items: [b (#3) AS (#3)]
+                │           ├── aggregate functions: [sum0(COUNT(*) (#5)) AS (#5)]
+                │           └── Exchange(Hash)
+                │               ├── Exchange(Hash): keys: [b (#3)]
+                │               └── MaterializedCTERef
+                │                   ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_cols_2_3
+                │                   ├── output columns: [COUNT(*) (#5), a (#2), b (#3)]
+                │                   └── column mapping: [a (#2) -> a (#2), b (#3) -> b (#3), COUNT(*) (#5) -> COUNT(*) (#5)]
+                └── Sequence(Sequence)
+                    ├── MaterializedCTE
+                    │   ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_empty
+                    │   ├── ref_count: 1
+                    │   ├── channel_size: Some(2)
+                    │   └── Exchange(Hash)
+                    │       ├── Exchange(Hash): keys: [0]
+                    │       └── Aggregate(Final)
+                    │           ├── group items: []
+                    │           ├── aggregate functions: [sum0(COUNT(*) (#5)) AS (#5)]
+                    │           └── Exchange(Merge)
+                    │               └── Aggregate(Partial)
+                    │                   ├── group items: []
+                    │                   ├── aggregate functions: [sum0(COUNT(*) (#5)) AS (#5)]
+                    │                   └── MaterializedCTERef
+                    │                       ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_cols_3
+                    │                       ├── output columns: [COUNT(*) (#5), b (#3)]
+                    │                       └── column mapping: [b (#3) -> b (#3), COUNT(*) (#5) -> COUNT(*) (#5)]
+                    └── UnionAll
+                        ├── output: [_grouping_set_copies (#7), COUNT(*) (#5), a (#2), b (#3), _grouping_id (#4)]
+                        ├── left: [_grouping_set_copies (#7), COUNT(*) (#5), a (#2), b (#3), _grouping_id (#4)]
+                        ├── right: [_grouping_set_copies (#7), COUNT(*) (#5), a (#2), b (#3), _grouping_id (#4)]
+                        ├── cte_scan_names: []
+                        ├── logical_recursive_cte_id: None
+                        ├── UnionAll
+                        │   ├── output: [_grouping_set_copies (#7), COUNT(*) (#5), a (#2), b (#3), _grouping_id (#4)]
+                        │   ├── left: [_grouping_set_copies (#7), COUNT(*) (#5), a (#2), b (#3), _grouping_id (#4)]
+                        │   ├── right: [_grouping_set_copies (#7), COUNT(*) (#5), a (#2), b (#3), _grouping_id (#4)]
+                        │   ├── cte_scan_names: []
+                        │   ├── logical_recursive_cte_id: None
+                        │   ├── EvalScalar
+                        │   │   ├── scalars: [a (#2) AS (#2), b (#3) AS (#3), 0 AS (#4), if(eq(0, 0), [0, 0], [0]) AS (#7)]
+                        │   │   └── MaterializedCTERef
+                        │   │       ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_cols_2_3
+                        │   │       ├── output columns: [COUNT(*) (#5), a (#2), b (#3)]
+                        │   │       └── column mapping: [a (#2) -> a (#2), b (#3) -> b (#3), COUNT(*) (#5) -> COUNT(*) (#5)]
+                        │   └── EvalScalar
+                        │       ├── scalars: [NULL AS (#2), b (#3) AS (#3), 1 AS (#4), if(eq(1, 0), [0, 0], [0]) AS (#7)]
+                        │       └── MaterializedCTERef
+                        │           ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_cols_3
+                        │           ├── output columns: [COUNT(*) (#5), b (#3)]
+                        │           └── column mapping: [b (#3) -> b (#3), COUNT(*) (#5) -> COUNT(*) (#5)]
+                        └── EvalScalar
+                            ├── scalars: [NULL AS (#2), NULL AS (#3), 3 AS (#4), if(eq(3, 0), [0, 0], [0]) AS (#7)]
+                            └── MaterializedCTERef
+                                ├── cte_name: cte_hierarchical_groupingsets_8179741599468323973_empty
+                                ├── output columns: [COUNT(*) (#5)]
+                                └── column mapping: [COUNT(*) (#5) -> COUNT(*) (#5)]
+
+
+=== duplicate_sets_with_window_union_1 ===
+description: A window over duplicate grouping sets runs after the ProjectSet that repeats each occurrence.
+sql: SELECT a, count(*) OVER () FROM t GROUP BY GROUPING SETS ((a), (a), ())
+nodes: 3
+grouping_sets_to_union: 1
+raw_plan:
+EvalScalar
+├── scalars: [a (#2) AS (#2), COUNT(*) OVER () (#4) AS (#4)]
+└── Window
+    ├── aggregate function: count
+    ├── partition items: []
+    ├── order by items: []
+    ├── frame: [Range: Preceding(None) ~ Following(None)]
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 5, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 6 }] })
+        └── EvalScalar
+            ├── scalars: [if(eq(_grouping_id (#3), 0), [0, 0], [0]) AS (#5)]
+            └── Aggregate(Initial)
+                ├── group items: [a (#2) AS (#2), _grouping_id (#3) AS (#3)]
+                ├── aggregate functions: []
+                └── EvalScalar
+                    ├── scalars: [t.a (#0) AS (#2)]
+                    └── Scan
+                        ├── table: default.t (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+optimized_plan:
+Window
+├── aggregate function: count
+├── partition items: []
+├── order by items: []
+├── frame: [Range: Preceding(None) ~ Following(None)]
+└── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: None, func_name: "unnest", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: None, column: ColumnBinding { database_name: None, table_name: None, column_position: None, table_index: None, column_name: "_grouping_set_copies", column_name_lower: None, index: 5, data_type: Array(Number(UInt8)), visibility: Visible, virtual_expr: None, is_srf: false } })] }), index: 6 }] })
+    └── Sequence(Sequence)
+        ├── MaterializedCTE
+        │   ├── cte_name: cte_groupingsets_690624431015473856
+        │   ├── ref_count: 2
+        │   ├── channel_size: Some(2)
+        │   └── EvalScalar
+        │       ├── scalars: [t.a (#0) AS (#2)]
+        │       └── Scan
+        │           ├── table: default.t (#0)
+        │           ├── filters: []
+        │           ├── order by: []
+        │           └── limit: NONE
+        └── UnionAll
+            ├── output: [_grouping_set_copies (#5), _grouping_id (#3), a (#2)]
+            ├── left: [_grouping_set_copies (#5), _grouping_id (#3), a (#2)]
+            ├── right: [_grouping_set_copies (#5), _grouping_id (#3), a (#2)]
+            ├── cte_scan_names: []
+            ├── logical_recursive_cte_id: None
+            ├── Exchange(Merge)
+            │   └── EvalScalar
+            │       ├── scalars: [a (#2) AS (#2), 0 AS (#3), if(eq(0, 0), [0, 0], [0]) AS (#5)]
+            │       └── Aggregate(Final)
+            │           ├── group items: [a (#2) AS (#2)]
+            │           ├── aggregate functions: []
+            │           └── Aggregate(Partial)
+            │               ├── group items: [a (#2) AS (#2)]
+            │               ├── aggregate functions: []
+            │               └── Exchange(Hash)
+            │                   ├── Exchange(Hash): keys: [a (#2)]
+            │                   └── MaterializedCTERef
+            │                       ├── cte_name: cte_groupingsets_690624431015473856
+            │                       ├── output columns: [t.a (#0), t.b (#1), a (#2)]
+            │                       └── column mapping: [t.a (#0) -> t.a (#0), t.b (#1) -> t.b (#1), a (#2) -> a (#2)]
+            └── EvalScalar
+                ├── scalars: [NULL AS (#2), 1 AS (#3), if(eq(1, 0), [0, 0], [0]) AS (#5)]
+                └── Aggregate(Final)
+                    ├── group items: []
+                    ├── aggregate functions: []
+                    └── Exchange(Merge)
+                        └── Aggregate(Partial)
+                            ├── group items: []
+                            ├── aggregate functions: []
+                            └── MaterializedCTERef
+                                ├── cte_name: cte_groupingsets_690624431015473856
+                                ├── output columns: [t.a (#0), t.b (#1), a (#2)]
+                                └── column mapping: [t.a (#0) -> t.a (#0), t.b (#1) -> t.b (#1), a (#2) -> a (#2)]
+
+

@@ -14,6 +14,7 @@
 
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::ArrayRef;
 use arrow_ipc::reader::FileReaderBuilder;
@@ -33,6 +34,7 @@ use databend_common_expression::infer_table_schema;
 use databend_common_expression::types::DataType;
 use databend_storages_common_io::BufferReader;
 use opendal::Buffer;
+use opendal::Operator;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use parquet::basic::Compression;
@@ -41,11 +43,33 @@ use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::ChunkReader;
 
+use super::SpillTarget;
+use super::record_read_profile;
+use super::record_write_profile;
+
+/// Writes `blocks` as one block to a Parquet file, which the caller has to delete.
+pub async fn write_file(operator: &Operator, path: &str, blocks: Vec<DataBlock>) -> Result<()> {
+    let start = Instant::now();
+    let mut data = Vec::new();
+    bare_blocks_to_parquet(blocks, &mut data)?;
+    let size = data.len();
+    operator.write(path, data).await?;
+    record_write_profile(SpillTarget::Remote, start.elapsed(), size);
+    Ok(())
+}
+
+/// Reads a file of [`write_file`].
+pub async fn read_file(operator: &Operator, path: &str) -> Result<DataBlock> {
+    let start = Instant::now();
+    let data = operator.read(path).await?;
+    record_read_profile(SpillTarget::Remote, start.elapsed(), data.len());
+    bare_blocks_from_parquet(BufferReader(data))
+}
+
 #[derive(Debug, Clone)]
-pub enum Layout {
+pub(super) enum Layout {
     ArrowIpc(Box<[usize]>),
     Parquet,
-    Aggregate,
 }
 
 pub(super) fn serialize_blocks(
@@ -98,7 +122,6 @@ pub(super) fn deserialize_block(columns_layout: &Layout, data: Buffer) -> Result
     match columns_layout {
         Layout::ArrowIpc(layout) => bare_blocks_from_arrow_ipc(layout, data),
         Layout::Parquet => bare_blocks_from_parquet(BufferReader(data)),
-        Layout::Aggregate => unreachable!(),
     }
 }
 

@@ -15,6 +15,7 @@
 mod accessor;
 mod management_mode_access;
 mod privilege_access;
+mod refresh_access;
 
 pub use accessor::AccessChecker;
 pub use accessor::Accessor;
@@ -23,3 +24,6 @@ pub use privilege_access::PrivilegeAccess;
 pub(crate) use privilege_access::validate_share_management_for_connection;
 pub(crate) use privilege_access::validate_share_object_by_id;
 pub(crate) use privilege_access::validate_stage_write_access;
+pub(crate) use refresh_access::check_refresh_mv_source_access;
+pub(crate) use refresh_access::check_refresh_select_access;
+pub(crate) use refresh_access::check_refresh_virtual_column_access;

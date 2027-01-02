@@ -41,6 +41,7 @@ use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::pipelines::processors::transforms::aggregator::AggregateMeta;
 use crate::pipelines::processors::transforms::aggregator::AggregatePayload;
 use crate::pipelines::processors::transforms::aggregator::AggregatorParams;
+use crate::pipelines::processors::transforms::aggregator::ordered_segment_tracker::OrderedSegmentTracker;
 use crate::pipelines::processors::transforms::aggregator::statistics::AggregationStatistics;
 use crate::sessions::QueryContext;
 
@@ -85,6 +86,7 @@ pub struct TransformPartialAggregate {
     /// Stats of all calls to the table, and why it was emitted.
     total: PartialAddStats,
     emits: EmitCounts,
+    ordered_tracker: Option<OrderedSegmentTracker>,
 }
 
 /// Times the table was emitted, by reason.
@@ -95,6 +97,7 @@ struct EmitCounts {
     shrink: usize,
     memory_full: usize,
     payload_full: usize,
+    ordered_segment: usize,
 }
 
 impl EmitCounts {
@@ -133,6 +136,8 @@ impl TransformPartialAggregate {
         mode: PartialAggregateMode,
         max_table_bytes: usize,
     ) -> Result<Self> {
+        let ordered_tracker =
+            OrderedSegmentTracker::try_new(&params.group_columns, &params.group_data_types);
         Ok(TransformPartialAggregate {
             table: None,
             config,
@@ -145,6 +150,7 @@ impl TransformPartialAggregate {
             output_rows: 0,
             total: PartialAddStats::default(),
             emits: EmitCounts::default(),
+            ordered_tracker,
             params,
         })
     }
@@ -207,6 +213,9 @@ impl TransformPartialAggregate {
             return Ok(vec![]);
         };
         self.emits.add(reason);
+        if let Some(tracker) = &mut self.ordered_tracker {
+            tracker.on_table_flushed();
+        }
         let payload = table.take_partial_payload();
         Ok(self.emit(payload))
     }
@@ -269,6 +278,19 @@ impl AccumulatingTransform for TransformPartialAggregate {
 
         // Aggregate a large block in slices, so that the state can change within it.
         let mut output = vec![];
+        if !matches!(self.state, PartialState::Bypass)
+            && let Some(tracker) = &mut self.ordered_tracker
+        {
+            let current_groups = self.table.as_ref().map_or(0, |t| t.payload.len());
+            let sampler_ready = self.state.sampler().is_none_or(|s| s.is_started());
+            if tracker.observe_block_and_should_flush(&block, current_groups, sampler_ready)
+                && let Some(table) = &mut self.table
+            {
+                self.emits.ordered_segment += 1;
+                let payload = table.take_partial_payload();
+                output.extend(self.emit(payload));
+            }
+        }
         let mut start = 0;
         // Each slice carries the whole dictionary of an encoded group column: find the groups of
         // its codes or hash it once, from the first aggregated slice, rather than again per slice.

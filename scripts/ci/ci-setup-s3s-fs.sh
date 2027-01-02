@@ -20,7 +20,7 @@ if ! pgrep -x s3s-fs >/dev/null; then
 fi
 
 # A bucket is a directory under the data root.
-mkdir -p "$S3S_DATA/testbucket" "$S3S_DATA/spillbucket" "$S3S_DATA/backupbucket"
+mkdir -p "$S3S_DATA/testbucket" "$S3S_DATA/spillbucket"
 
 if [ "${TEST_MINIO_CP_DATA:-false}" = "true" ]; then
 	mkdir -p "$S3S_DATA/testbucket/data"

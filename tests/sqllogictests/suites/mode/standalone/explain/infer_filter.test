@@ -698,12 +698,12 @@ explain select * from t3 join t4 on t3.b = t4.b where strip_null_value(t4.b) is 
 HashJoin
 ├── output columns: [t3.a (#0), t3.b (#1), t4.a (#2), t4.b (#3)]
 ├── join type: INNER
-├── build keys: [CAST(t4.b (#3) AS Int32 NULL)]
+├── build keys: [TRY_CAST(t4.b (#3) AS Int32 NULL)]
 ├── probe keys: [t3.b (#1)]
 ├── keys is null equal: [false]
 ├── filters: []
 ├── build join filters:
-│   └── filter id:0, build key:CAST(t4.b (#3) AS Int32 NULL), probe targets:[t3.b (#1)@scan0], filter type:bloom,inlist,min_max
+│   └── filter id:0, build key:TRY_CAST(t4.b (#3) AS Int32 NULL), probe targets:[t3.b (#1)@scan0], filter type:bloom,inlist,min_max
 ├── estimated rows: 0.00
 ├── TableScan(Build)
 │   ├── table: default.default.t4
@@ -797,7 +797,7 @@ TableScan
 ├── read size: 0
 ├── partitions total: 0
 ├── partitions scanned: 0
-├── push downs: [filters: [t1.i (#0) = 10 and t1.d (#1) = 10 and true], limit: NONE]
+├── push downs: [filters: [t1.i (#0) = 10 and t1.d (#1) = 10.00 and true], limit: NONE]
 └── estimated rows: 0.00
 
 statement ok

@@ -22,6 +22,7 @@
 use databend_common_exception::Result;
 use databend_common_expression::ColumnIndex;
 use databend_common_expression::Expr;
+use databend_common_expression::auto_cast_rules::is_auto_try_cast;
 use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::type_check::check_cast;
 use databend_common_expression::type_check::common_super_type;
@@ -29,6 +30,7 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::binder::wrap_cast;
+use crate::plans::CastExpr;
 use crate::plans::JoinEquiCondition;
 use crate::plans::ScalarExpr;
 
@@ -38,13 +40,16 @@ pub struct JoinKeyType(DataType);
 
 impl JoinKeyType {
     /// The keys of an equality, compared as `=` compares them. Keys that differ in nullability
-    /// and have no common type as they are compared as both nullable.
+    /// (or compare a non-nullable `Variant` via `TRY_CAST`) and have no common type as they are
+    /// compared as both nullable.
     pub fn equality(left: &DataType, right: &DataType) -> Option<Self> {
         let rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
         let compare_type = common_super_type(left.clone(), right.clone(), rules).or_else(|| {
-            (left.is_nullable() != right.is_nullable())
-                .then(|| common_super_type(left.wrap_nullable(), right.wrap_nullable(), rules))
-                .flatten()
+            (left.is_nullable() != right.is_nullable()
+                || matches!(left, DataType::Variant)
+                || matches!(right, DataType::Variant))
+            .then(|| common_super_type(left.wrap_nullable(), right.wrap_nullable(), rules))
+            .flatten()
         })?;
         Some(Self(compare_type))
     }
@@ -62,8 +67,17 @@ impl JoinKeyType {
 
     /// `key` as the compare type.
     pub fn cast_scalar(&self, key: &ScalarExpr) -> ScalarExpr {
-        if key.data_type().as_ref() == self.compare_type() {
+        let source_type = key.data_type();
+        if source_type.as_ref() == self.compare_type() {
             key.clone()
+        } else if is_auto_try_cast(&source_type, self.compare_type()) {
+            CastExpr {
+                span: key.span(),
+                is_try: true,
+                argument: Box::new(key.clone()),
+                target_type: Box::new(self.compare_type().clone()),
+            }
+            .into()
         } else {
             wrap_cast(key, self.compare_type())
         }
@@ -71,9 +85,10 @@ impl JoinKeyType {
 
     /// `key`, checked, as the compare type.
     pub fn cast_expr<Index: ColumnIndex>(&self, key: Expr<Index>) -> Result<Expr<Index>> {
+        let is_try = is_auto_try_cast(key.data_type(), self.compare_type());
         check_cast(
             key.span(),
-            false,
+            is_try,
             key,
             self.compare_type(),
             &BUILTIN_FUNCTIONS,

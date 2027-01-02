@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -22,6 +23,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TopKSorter;
 use parquet::arrow::FieldLevels;
@@ -37,12 +39,13 @@ use super::policy::ReadPolicyImpl;
 use super::utils::check_num_rows;
 use super::utils::evaluate_topk;
 use super::utils::read_all;
-use crate::parquet_reader::predicate::ParquetPredicate;
+use super::utils::selected_rows;
+use super::utils::split_batches;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::parquet_reader::topk::BuiltTopK;
 use crate::parquet_reader::topk::ParquetTopK;
 use crate::parquet_reader::utils::BatchReadPlan;
-use crate::parquet_reader::utils::compute_output_read_plan;
+use crate::parquet_reader::utils::compute_output_read_plan_with_virtual_columns;
 use crate::parquet_reader::utils::transform_record_batch;
 use crate::read_schema::ParquetReadSchema;
 
@@ -63,10 +66,14 @@ pub struct TopkOnlyPolicyBuilder {
 }
 
 impl TopkOnlyPolicyBuilder {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         schema_desc: &SchemaDescriptor,
         arrow_schema: Option<&arrow_schema::Schema>,
         topk: &BuiltTopK,
+        base_output_schema: &TableSchema,
+        virtual_fields: &[VirtualColumnField],
+        func_ctx: FunctionContext,
         output_schema: &TableSchema,
         output_leaves: &[usize],
         inner_projection: bool,
@@ -81,43 +88,54 @@ impl TopkOnlyPolicyBuilder {
         // Prefetch the topk column. Compute the remain columns.
         let remain_leaves = output_leaves
             .iter()
-            .cloned()
-            .filter(|i| i != leaf_id)
+            .copied()
+            .filter(|i| Some(*i) != *leaf_id)
             .collect::<Vec<_>>();
         let remain_projection = ProjectionMask::leaves(schema_desc, remain_leaves);
 
-        let mut remain_fields = Vec::with_capacity(output_schema.num_fields());
+        let mut base_remain_fields = Vec::with_capacity(base_output_schema.num_fields());
         let mut topk_in_output = false;
-        for f in output_schema.fields() {
+        for f in base_output_schema.fields() {
             if f.name() != topk_field.name() {
-                remain_fields.push(f.clone());
+                base_remain_fields.push(f.clone());
             } else {
                 topk_in_output = true;
             }
         }
-        let remain_schema = TableSchema::new(remain_fields);
+        let base_remain_schema = TableSchema::new(base_remain_fields);
         let remain_field_levels = parquet_to_arrow_field_levels(
             schema_desc,
             remain_projection.clone(),
             arrow_schema.map(|s| &s.fields),
         )?;
-        let remain_read_plan = Arc::new(compute_output_read_plan(
+        let remain_read_plan = Arc::new(compute_output_read_plan_with_virtual_columns(
             schema_desc,
             &remain_projection,
-            &remain_schema,
+            &base_remain_schema,
+            virtual_fields,
+            func_ctx,
             inner_projection,
             read_schema,
             arrow_schema,
         )?);
 
-        let mut src_schema = remain_schema.clone();
+        let mut remain_full_schema = base_remain_schema;
+        for vc in virtual_fields {
+            remain_full_schema.add_internal_field(
+                &vc.name,
+                *vc.data_type.clone(),
+                vc.query_column_id,
+            );
+        }
+
+        let mut src_schema = remain_full_schema.clone();
         if topk_in_output {
             src_schema.fields.push(topk_field.clone());
         }
         let src_schema = Arc::new(DataSchema::from(&src_schema));
         let dst_schema = Arc::new(DataSchema::from(output_schema));
         let prefetch_schema = Arc::new(DataSchema::new(vec![DataField::from(topk_field)]));
-        let remain_schema = Arc::new(DataSchema::from(&remain_schema));
+        let remain_schema = Arc::new(DataSchema::from(&remain_full_schema));
 
         Ok(Box::new(Self {
             topk: topk.clone(),
@@ -133,80 +151,63 @@ impl TopkOnlyPolicyBuilder {
     }
 }
 
-#[async_trait::async_trait]
 impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
-    async fn fetch_and_build(
-        &self,
-        mut row_group: InMemoryRowGroup<'_>,
-        mut selection: Option<RowSelection>,
-        sorter: &mut Option<TopKSorter>,
-        batch_size: usize,
-        _filter: Option<Arc<ParquetPredicate>>,
-    ) -> Result<Option<ReadPolicyImpl>> {
-        debug_assert!(sorter.is_some());
-        let sorter = sorter.as_mut().unwrap();
-        let mut num_rows = selection
-            .as_ref()
-            .map(|x| x.row_count())
-            .unwrap_or(row_group.row_count());
+    fn filter_projection(&self) -> Option<&ProjectionMask> {
+        Some(self.topk.projection())
+    }
 
-        // Prefetch the topk column.
-        row_group
-            .fetch(self.topk.projection(), selection.as_ref())
-            .await?;
+    fn filter(
+        &self,
+        row_group: &InMemoryRowGroup,
+        selection: &mut Option<RowSelection>,
+        sorter: &mut Option<TopKSorter>,
+    ) -> Result<Option<DataBlock>> {
+        let sorter = sorter
+            .as_mut()
+            .ok_or_else(|| ErrorCode::Internal("the TopK read policy requires a TopK sorter"))?;
         let block = read_all(
             &self.prefetch_schema,
-            &row_group,
+            row_group,
             self.topk.field_levels(),
             selection.clone(),
             self.topk.read_plan(),
-            num_rows,
+            selected_rows(row_group, selection),
         )?;
-        let prefetched =
-            if let Some(block) = evaluate_topk(block, &self.topk, &mut selection, sorter)? {
-                block
-            } else {
-                // All rows are filtered out.
-                return Ok(None);
-            };
+        evaluate_topk(block, &self.topk, selection, sorter)
+    }
 
+    fn output_projection(&self) -> &ProjectionMask {
+        &self.remain_projection
+    }
+
+    fn build(
+        &self,
+        row_group: &InMemoryRowGroup,
+        selection: Option<RowSelection>,
+        prefetched: Option<DataBlock>,
+        batch_size: usize,
+    ) -> Result<ReadPolicyImpl> {
         // Only store the topk column when we need to output it.
-        let prefetched_cols = if self.topk_in_output {
-            // Slice the prefetched block by `batch_size`.
-            num_rows = prefetched.num_rows();
-            let mut prefetched_cols = VecDeque::with_capacity(num_rows.div_ceil(batch_size));
-            if num_rows > batch_size {
-                for i in (0..num_rows).step_by(batch_size) {
-                    let end = std::cmp::min(i + batch_size, num_rows);
-                    let block = prefetched.slice(i..end);
-                    prefetched_cols.push_back(block.columns()[0].clone());
-                }
-            } else {
-                prefetched_cols.push_back(prefetched.columns()[0].clone());
-            }
-            Some(prefetched_cols)
-        } else {
-            None
-        };
-
-        // Fetch remain columns.
-        row_group
-            .fetch(&self.remain_projection, selection.as_ref())
-            .await?;
+        let prefetched = prefetched.filter(|_| self.topk_in_output).map(|block| {
+            split_batches(&block, batch_size)
+                .into_iter()
+                .map(|block| block.columns()[0].clone())
+                .collect()
+        });
         let reader = ParquetRecordBatchReader::try_new_with_row_groups(
             &self.remain_field_levels,
-            &row_group,
+            row_group,
             batch_size,
             selection,
         )?;
-        Ok(Some(Box::new(TopkOnlyPolicy {
-            prefetched: prefetched_cols,
+        Ok(Box::new(TopkOnlyPolicy {
+            prefetched,
             reader,
             remain_read_plan: self.remain_read_plan.clone(),
             remain_schema: self.remain_schema.clone(),
             src_schema: self.src_schema.clone(),
             dst_schema: self.dst_schema.clone(),
-        })))
+        }))
     }
 }
 

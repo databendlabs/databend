@@ -37,16 +37,7 @@ pub struct SortEval {
 }
 
 impl SortEval {
-    #[cfg(test)]
     pub fn new(
-        nested: impl AggregateEval,
-        input_types: Vec<DataType>,
-        order_by: Vec<AggregateRuntimeOrderByItem>,
-    ) -> Self {
-        Self::from_boxed(Box::new(nested), input_types, order_by)
-    }
-
-    pub fn from_boxed(
         nested: Box<dyn AggregateEval>,
         input_types: Vec<DataType>,
         order_by: Vec<AggregateRuntimeOrderByItem>,

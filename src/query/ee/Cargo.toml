@@ -14,9 +14,7 @@ test-util = ["databend-query/test-util"]
 [dependencies]
 async-backtrace = { workspace = true }
 async-trait = { workspace = true }
-base64 = { workspace = true }
 chrono = { workspace = true }
-dashmap = { workspace = true }
 databend-common-ast = { workspace = true }
 databend-common-base = { workspace = true }
 databend-common-catalog = { workspace = true }
@@ -36,6 +34,7 @@ databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
 databend-common-version = { workspace = true }
 databend-enterprise-features = { workspace = true }
+databend-enterprise-license = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-query = { workspace = true }
 databend-storages-common-cache = { workspace = true }
@@ -44,7 +43,6 @@ databend-storages-common-table-meta = { workspace = true }
 fastrace = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
-jsonwebtoken = { workspace = true }
 jwt-simple = { workspace = true }
 log = { workspace = true }
 opendal = { workspace = true }

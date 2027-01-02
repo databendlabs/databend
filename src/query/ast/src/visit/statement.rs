@@ -160,6 +160,7 @@ impl Walk for Statement {
             Statement::AlterTable(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::RenameTable(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::OptimizeTable(stmt) => try_walk!(stmt.walk(visitor)),
+            Statement::OptimizeTables(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::VacuumTable(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::VacuumTables(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::VacuumAll(_) => {}
@@ -387,6 +388,7 @@ impl WalkMut for Statement {
             Statement::AlterTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::RenameTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::OptimizeTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
+            Statement::OptimizeTables(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::VacuumTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::VacuumTables(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::VacuumAll(_) => {}

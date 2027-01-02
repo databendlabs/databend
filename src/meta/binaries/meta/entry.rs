@@ -20,6 +20,7 @@ use anyerror::AnyError;
 use databend_base::shutdown::ShutdownGroup;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::tls::install_crypto_provider;
 use databend_common_storage::init_operator;
 use databend_common_tracing::Config as LogConfig;
 use databend_common_tracing::GlobalLogger;
@@ -65,6 +66,10 @@ pub async fn entry<RT: RuntimeApi>(conf: MetaConfig) -> anyhow::Result<()> {
     if run_cmd(&conf) {
         return Ok(());
     }
+
+    // Install before logging or any other startup step can open a TLS connection.
+    install_crypto_provider(&conf.tls_policy()?).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
     let binary_version = DATABEND_COMMIT_VERSION.clone();
 
     set_panic_hook(binary_version);

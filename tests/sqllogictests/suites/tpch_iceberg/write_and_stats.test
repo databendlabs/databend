@@ -1,0 +1,467 @@
+statement ok
+DROP CATALOG IF EXISTS ctl_write_stats;
+
+statement ok
+CREATE CATALOG ctl_write_stats
+TYPE=ICEBERG
+CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:9002'
+);
+
+statement ok
+USE CATALOG ctl_write_stats;
+
+statement ok
+CREATE DATABASE IF NOT EXISTS db_write_stats;
+
+statement ok
+USE db_write_stats;
+
+statement ok
+DROP TABLE IF EXISTS t_fanout_24;
+
+statement ok
+DROP TABLE IF EXISTS t_nested_part;
+
+statement ok
+DROP TABLE IF EXISTS t_tuple_stats;
+
+statement ok
+DROP TABLE IF EXISTS t_multi_manifest;
+
+statement ok
+DROP TABLE IF EXISTS t_hidden_part;
+
+statement ok
+DROP TABLE IF EXISTS t_ctas_hidden;
+
+# ============================================================================
+# 1. Single-block wide partition fanout (> MAX_CONCURRENT_PARTITION_WRITERS = 8)
+#    + NULL partition key + empty INSERT (0 snapshots) + aborted INSERT (0 snapshots)
+# ============================================================================
+
+statement ok
+CREATE TABLE t_fanout_24 (
+    id BIGINT,
+    bucket_id INT,
+    payload VARCHAR
+) PARTITION BY (bucket_id);
+
+# Empty INSERT (0 rows) must commit 0 snapshots
+statement ok
+INSERT INTO t_fanout_24 SELECT 1, 1, 'skip' WHERE 1 = 0;
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_fanout_24');
+----
+0
+
+# Single block writing 24 distinct partition keys (0..22 + NULL) -> 1 snapshot with 24 data files
+statement ok
+INSERT INTO t_fanout_24
+SELECT
+    number::BIGINT AS id,
+    if(number % 24 = 23, NULL, (number % 24)::INT) AS bucket_id,
+    concat('p_', to_string(number)) AS payload
+FROM numbers(48);
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_fanout_24');
+----
+1
+
+query I
+SELECT sum(added_data_files_count) FROM iceberg_manifest('db_write_stats', 't_fanout_24');
+----
+24
+
+query II
+SELECT count(*), sum(id) FROM t_fanout_24;
+----
+48 1128
+
+query IT rowsort
+SELECT id, payload FROM t_fanout_24 WHERE bucket_id = 19;
+----
+19 p_19
+43 p_43
+
+query IT rowsort
+SELECT id, payload FROM t_fanout_24 WHERE bucket_id IS NULL;
+----
+23 p_23
+47 p_47
+
+# Aborted INSERT must NOT commit a partial snapshot (CALL_ON_FINISH_ON_ERROR = false)
+statement error
+INSERT INTO t_fanout_24
+SELECT
+    number::BIGINT,
+    to_int32(if(number = 15, 'not_an_int', to_string(number % 4))),
+    'bad'
+FROM numbers(20);
+
+query II
+SELECT count(*), (SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_fanout_24')) FROM t_fanout_24;
+----
+48 1
+
+# ============================================================================
+# 2. 1-based positive Iceberg Field IDs + 1000+ Partition Field IDs across
+#    top-level & nested Tuple / Array / Map / Decimal columns
+# ============================================================================
+
+statement ok
+CREATE TABLE t_nested_part (
+    id BIGINT,
+    region VARCHAR,
+    amt DECIMAL(18, 2),
+    buyer Tuple(uid BIGINT, tags Array(VARCHAR), meta Tuple(tier INT, vip BOOLEAN)),
+    attrs Map(VARCHAR, INT)
+) PARTITION BY (region);
+
+query I
+SELECT count(*) FROM ctl_write_stats.information_schema.columns WHERE table_schema = 'db_write_stats' AND table_name = 't_nested_part';
+----
+5
+
+statement ok
+INSERT INTO t_nested_part VALUES
+    (1, 'BR', 105.25, (1001, ['fast', 'app'], (3, true)), {'clicks': 7, 'views': 20}),
+    (2, 'AR', 88.50,  (1002, ['web'], (1, false)), {'clicks': 2}),
+    (3, 'BR', 210.75, (1003, ['vip', 'app'], (5, true)), {'clicks': 15});
+
+query IIIRIB rowsort
+SELECT id, buyer['uid'], attrs['clicks'], amt, buyer['meta']['tier'], buyer['meta']['vip']
+FROM t_nested_part
+WHERE region = 'BR';
+----
+1 1001 7 105.25 3 1
+3 1003 15 210.75 5 1
+
+query TR rowsort
+SELECT region, sum(amt) FROM t_nested_part GROUP BY region;
+----
+AR 88.50
+BR 316.00
+
+# Leaf-spaced top-level Iceberg IDs must prevent an all-NULL trailing column's statistics
+# from colliding with a preceding tuple's inner child (`RuleFoldCountAggregate` on `COUNT(s['b'])`).
+statement ok
+CREATE TABLE t_tuple_stats (
+    s Tuple(a INT, b INT NULL) NOT NULL,
+    tail INT NULL
+);
+
+statement ok
+INSERT INTO t_tuple_stats VALUES ((1, 10), NULL), ((2, 20), NULL);
+
+query II
+SELECT count(s['b']), count(tail) FROM t_tuple_stats;
+----
+2 0
+
+# ============================================================================
+# 3. Multi-manifest concurrent IcebergStatistics::parse_snapshot + bounds pruning
+#    (10 sequential commits -> 10 Avro manifests, 20 data files, 100 rows)
+# ============================================================================
+
+statement ok
+CREATE TABLE t_multi_manifest (
+    id BIGINT,
+    part INT,
+    val BIGINT
+) PARTITION BY (part);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT number::BIGINT, (number % 2)::INT, (number * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 10)::BIGINT, (number % 2)::INT, ((number + 10) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 20)::BIGINT, (number % 2)::INT, ((number + 20) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 30)::BIGINT, (number % 2)::INT, ((number + 30) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 40)::BIGINT, (number % 2)::INT, ((number + 40) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 50)::BIGINT, (number % 2)::INT, ((number + 50) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 60)::BIGINT, (number % 2)::INT, ((number + 60) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 70)::BIGINT, (number % 2)::INT, ((number + 70) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 80)::BIGINT, (number % 2)::INT, ((number + 80) * 10)::BIGINT FROM numbers(10);
+
+statement ok
+INSERT INTO t_multi_manifest SELECT (number + 90)::BIGINT, (number % 2)::INT, NULL::BIGINT FROM numbers(10);
+
+query III
+SELECT num_rows, number_of_blocks, number_of_segments
+FROM ctl_write_stats.system.tables
+WHERE database = 'db_write_stats' AND name = 't_multi_manifest';
+----
+100 20 10
+
+query III
+SELECT count(*), count(val), sum(val) FROM t_multi_manifest;
+----
+100 90 40050
+
+query I
+SELECT count(*) FROM t_multi_manifest WHERE id >= 80;
+----
+20
+
+query I
+SELECT count(*) FROM t_multi_manifest WHERE id > 99999;
+----
+0
+
+# ============================================================================
+# 4. Hidden v2 Partition DDL (year, month, day, bucket, truncate) + CTAS +
+#    Decimal / IN / NOT IN / BETWEEN / prefix LIKE pushdown + Prewhere + TopK
+# ============================================================================
+
+statement error
+CREATE TABLE t_bad_part (id BIGINT, score DOUBLE) PARTITION BY (score);
+
+statement error
+CREATE TABLE t_bad_part (id BIGINT) PARTITION BY (bucket(0, id));
+
+statement ok
+CREATE TABLE t_hidden_part (
+    id BIGINT,
+    dt DATE,
+    ts TIMESTAMP,
+    region VARCHAR,
+    amt DECIMAL(18, 2)
+) PARTITION BY (year(dt), day(ts), bucket(4, id), truncate(2, region));
+
+statement ok
+INSERT INTO t_hidden_part
+SELECT
+    number::BIGINT AS id,
+    if(number < 8, '2025-06-10'::DATE, '2026-03-15'::DATE) AS dt,
+    if(number % 2 = 0, '2026-03-15 08:30:00'::TIMESTAMP, '2026-03-16 14:45:00'::TIMESTAMP) AS ts,
+    CASE number % 4
+        WHEN 0 THEN 'BR-SP'
+        WHEN 1 THEN 'BR-RJ'
+        WHEN 2 THEN 'AR-BA'
+        ELSE 'CL-RM'
+    END AS region,
+    ((number + 1) * 25)::DECIMAL(18, 2) AS amt
+FROM numbers(16);
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_write_stats', 't_hidden_part');
+----
+1
+
+query IIR
+SELECT count(*), sum(id), sum(amt) FROM t_hidden_part;
+----
+16 120 3400.00
+
+query ITR
+SELECT id, region, amt
+FROM t_hidden_part
+WHERE dt = '2026-03-15'
+  AND region LIKE 'BR%'
+  AND id IN (8, 9, 12, 15)
+  AND amt BETWEEN 200.00 AND 350.00
+ORDER BY id;
+----
+8 BR-SP 225.00
+9 BR-RJ 250.00
+12 BR-SP 325.00
+
+query I
+SELECT count(*) FROM t_hidden_part WHERE region NOT IN ('AR-BA', 'CL-RM');
+----
+8
+
+query IR
+SELECT id, amt FROM t_hidden_part ORDER BY id DESC LIMIT 3;
+----
+15 400.00
+14 375.00
+13 350.00
+
+statement ok
+CREATE TABLE t_ctas_hidden PARTITION BY (month(dt), bucket(4, id)) AS
+SELECT id, dt, region, amt FROM t_hidden_part WHERE dt = '2026-03-15';
+
+query III
+SELECT count(*), min(id), max(id) FROM t_ctas_hidden;
+----
+8 8 15
+
+# ============================================================================
+# 5. Schema Evolution (ALTER TABLE ADD / RENAME / DROP COLUMN) +
+#    INSERT OVERWRITE + TRUNCATE TABLE + v2 RowDelta (DELETE / UPDATE / MERGE)
+# ============================================================================
+
+statement ok
+DROP TABLE IF EXISTS t_dml_evolve;
+
+statement ok
+DROP TABLE IF EXISTS t_dml_src;
+
+statement ok
+CREATE TABLE t_dml_evolve (
+    id BIGINT,
+    region VARCHAR,
+    amt BIGINT,
+    obsolete INT
+) PARTITION BY (region);
+
+statement ok
+INSERT INTO t_dml_evolve VALUES
+    (1, 'BR', 100, 1),
+    (2, 'BR', 200, 2),
+    (3, 'BR', 300, 3),
+    (4, 'AR', 400, 4),
+    (5, 'AR', 500, 5);
+
+statement error
+ALTER TABLE t_dml_evolve DROP COLUMN region;
+
+statement error
+ALTER TABLE t_dml_evolve ADD COLUMN bad_nn INT NOT NULL;
+
+statement ok
+ALTER TABLE t_dml_evolve ADD COLUMN note VARCHAR AFTER region;
+
+statement ok
+ALTER TABLE t_dml_evolve RENAME COLUMN amt TO amount;
+
+statement ok
+ALTER TABLE t_dml_evolve DROP COLUMN obsolete;
+
+statement ok
+INSERT INTO t_dml_evolve VALUES (6, 'BR', 'new', 600);
+
+query ITTI rowsort
+SELECT id, region, note, amount FROM t_dml_evolve;
+----
+1 BR NULL 100
+2 BR NULL 200
+3 BR NULL 300
+4 AR NULL 400
+5 AR NULL 500
+6 BR new 600
+
+# Chained Merge-on-Read DELETE + UPDATE + MERGE INTO
+query I
+DELETE FROM t_dml_evolve WHERE id = 1;
+----
+1
+
+query I
+DELETE FROM t_dml_evolve WHERE id = 3;
+----
+1
+
+query I
+UPDATE t_dml_evolve SET region = 'MX', amount = amount + 50, note = 'moved' WHERE id = 2;
+----
+1
+
+statement ok
+CREATE TABLE t_dml_src (id BIGINT, region VARCHAR, amount BIGINT, op VARCHAR);
+
+statement ok
+INSERT INTO t_dml_src VALUES
+    (4, 'AR', 0, 'DEL'),
+    (5, 'AR', 555, 'UPD'),
+    (7, 'CL', 700, 'INS');
+
+query III
+MERGE INTO t_dml_evolve t
+USING t_dml_src s
+ON t.id = s.id
+WHEN MATCHED AND s.op = 'DEL' THEN DELETE
+WHEN MATCHED THEN UPDATE SET amount = s.amount, note = 'merged'
+WHEN NOT MATCHED THEN INSERT (id, region, amount) VALUES (s.id, s.region, s.amount);
+----
+1 1 1
+
+query ITTI rowsort
+SELECT id, region, note, amount FROM t_dml_evolve;
+----
+2 MX moved 250
+5 AR merged 555
+6 BR new 600
+7 CL NULL 700
+
+# Duplicate source rows updating the same target row must fail with MultipleSourceRowsMatched
+statement error 1135
+MERGE INTO t_dml_evolve t
+USING (SELECT 5::BIGINT AS id, 1::BIGINT AS amount UNION ALL SELECT 5::BIGINT, 2::BIGINT) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET amount = s.amount;
+
+# INSERT OVERWRITE replaces all live data and delete files atomically
+statement ok
+INSERT OVERWRITE INTO t_dml_evolve VALUES (10, 'BR', 'ow', 1000), (20, 'AR', 'ow', 2000);
+
+query ITTI rowsort
+SELECT id, region, note, amount FROM t_dml_evolve;
+----
+10 BR ow 1000
+20 AR ow 2000
+
+# TRUNCATE TABLE clears table to 0 rows
+statement ok
+TRUNCATE TABLE t_dml_evolve;
+
+query I
+SELECT count(*) FROM t_dml_evolve;
+----
+0
+
+statement ok
+DROP TABLE t_dml_evolve;
+
+statement ok
+DROP TABLE t_dml_src;
+
+# Cleanup
+statement ok
+DROP TABLE t_fanout_24;
+
+statement ok
+DROP TABLE t_nested_part;
+
+statement ok
+DROP TABLE t_tuple_stats;
+
+statement ok
+DROP TABLE t_multi_manifest;
+
+statement ok
+DROP TABLE t_hidden_part;
+
+statement ok
+DROP TABLE t_ctas_hidden;
+
+statement ok
+DROP DATABASE db_write_stats;
+
+statement ok
+USE CATALOG default;
+
+statement ok
+DROP CATALOG ctl_write_stats;

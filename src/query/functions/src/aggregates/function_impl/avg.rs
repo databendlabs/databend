@@ -23,6 +23,8 @@ use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnView;
 use databend_common_expression::StateSerdeItem;
+use databend_common_expression::aggregate::DenseGroupPlaces;
+use databend_common_expression::aggregate::MAX_DENSE_GROUPS;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::Bitmap;
@@ -31,6 +33,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataKind;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::DecimalType;
+use databend_common_expression::types::EncodedView;
 use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
@@ -43,11 +46,13 @@ use databend_common_expression::types::number::Number;
 use databend_common_expression::utils::arithmetics_type::ResultTypeOfUnary;
 use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_decimal_mapped_type;
+use databend_common_expression::with_narrow_buffer;
 use databend_common_expression::with_number_mapped_type;
 use num_traits::AsPrimitive;
 
 use super::AggregateRegistration;
 use super::adaptors::*;
+use super::sum::DecimalSumOps;
 
 struct AvgBuilder;
 
@@ -155,6 +160,87 @@ where
         Ok(())
     }
 
+    fn add_batch(
+        &mut self,
+        values: ColumnView<I>,
+        validity: Option<&Bitmap>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let len = values.len();
+        let valid_count = match validity {
+            None => len,
+            Some(v) => v.true_count(),
+        };
+        if valid_count == 0 {
+            return Ok(());
+        }
+        self.count += valid_count as u64;
+        with_column_view_iter!(I, &values, |iter| {
+            match validity {
+                None => {
+                    for value in iter {
+                        self.value += I::to_owned_scalar(value).as_();
+                    }
+                }
+                Some(validity) => {
+                    for (value, valid) in iter.zip(validity.iter()) {
+                        if valid {
+                            self.value += I::to_owned_scalar(value).as_();
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn add_keys(
+        states: AggregateStateSet<'_>,
+        values: ColumnView<I>,
+        validity: Option<&Bitmap>,
+        function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let (_places, offset) = states.typed_places::<Self>()?;
+        if let Some(DenseGroupPlaces::Single(place)) = states.dense() {
+            let state = place.next(offset).get::<Self>();
+            return state.add_batch(values, validity, function_info);
+        }
+        if validity.is_none()
+            && !matches!(
+                S::data_type(),
+                DataType::Number(NumberDataType::Float32 | NumberDataType::Float64)
+            )
+            && let Some(DenseGroupPlaces::Indexed {
+                group_places,
+                group_ids,
+            }) = states.dense()
+        {
+            let num_groups = group_places.len();
+            if num_groups <= MAX_DENSE_GROUPS {
+                let mut sums = [S::Scalar::default(); MAX_DENSE_GROUPS];
+                let mut counts = [0u64; MAX_DENSE_GROUPS];
+                with_column_view_iter!(I, &values, |iter| {
+                    for (&gid, v) in group_ids.iter().zip(iter) {
+                        let g = gid as usize;
+                        sums[g] += I::to_owned_scalar(v).as_();
+                        counts[g] += 1;
+                    }
+                });
+                for (g, &place) in group_places.iter().enumerate() {
+                    let state = place.next(offset).get::<Self>();
+                    state.value += sums[g];
+                    state.count += counts[g];
+                }
+                return Ok(());
+            }
+        }
+        with_column_view_iter!(I, &values, |values| {
+            states.try_for_each_state_value::<Self, _>(values, validity, |state, value| {
+                state.add(value, function_info)
+            })
+        })
+    }
+
     fn merge(&mut self, rhs: &Self, _function_info: &Self::FunctionInfo) -> Result<()> {
         self.count += rhs.count;
         self.value += rhs.value;
@@ -239,7 +325,7 @@ pub struct DecimalAvgData {
 }
 
 impl<const SHOULD_CHECK_OVERFLOW: bool, T> AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, T>
-where T: Decimal + std::ops::AddAssign
+where T: DecimalSumOps + std::ops::AddAssign
 {
     fn add_internal(&mut self, count: u64, value: T) -> Result<()> {
         self.count += count;
@@ -256,9 +342,267 @@ where T: Decimal + std::ops::AddAssign
     }
 }
 
+trait DecimalAvgFastOps: DecimalSumOps + std::ops::AddAssign {
+    fn try_add_keys_dense<const SHOULD_CHECK_OVERFLOW: bool>(
+        _offset: usize,
+        _group_places: &[databend_common_expression::StateAddr],
+        _group_ids: &[u8],
+        _values: &ColumnView<DecimalType<Self>>,
+    ) -> Option<Result<()>> {
+        None
+    }
+}
+
+impl DecimalAvgFastOps for i64 {
+    fn try_add_keys_dense<const SHOULD_CHECK_OVERFLOW: bool>(
+        offset: usize,
+        group_places: &[databend_common_expression::StateAddr],
+        group_ids: &[u8],
+        values: &ColumnView<DecimalType<Self>>,
+    ) -> Option<Result<()>> {
+        let num_groups = group_places.len();
+        if num_groups == 0 || num_groups > MAX_DENSE_GROUPS {
+            return None;
+        }
+        match values {
+            ColumnView::Column(buf) => {
+                let slice = buf.as_slice();
+                let n = slice.len();
+                let mut sums = [0i128; MAX_DENSE_GROUPS * 4];
+                let mut counts = [0u64; MAX_DENSE_GROUPS * 4];
+                let mut max_abs = 0u64;
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let g0 = (group_ids[i] as usize) << 2;
+                    let g1 = ((group_ids[i + 1] as usize) << 2) | 1;
+                    let g2 = ((group_ids[i + 2] as usize) << 2) | 2;
+                    let g3 = ((group_ids[i + 3] as usize) << 2) | 3;
+                    let v0 = slice[i];
+                    let v1 = slice[i + 1];
+                    let v2 = slice[i + 2];
+                    let v3 = slice[i + 3];
+                    max_abs = max_abs
+                        .max(v0.unsigned_abs())
+                        .max(v1.unsigned_abs())
+                        .max(v2.unsigned_abs())
+                        .max(v3.unsigned_abs());
+                    sums[g0] += v0 as i128;
+                    sums[g1] += v1 as i128;
+                    sums[g2] += v2 as i128;
+                    sums[g3] += v3 as i128;
+                    counts[g0] += 1;
+                    counts[g1] += 1;
+                    counts[g2] += 1;
+                    counts[g3] += 1;
+                    i += 4;
+                }
+                while i < n {
+                    let g = (group_ids[i] as usize) << 2;
+                    let v = slice[i];
+                    max_abs = max_abs.max(v.unsigned_abs());
+                    sums[g] += v as i128;
+                    counts[g] += 1;
+                    i += 1;
+                }
+
+                // Verify no intermediate prefix in any group could have exceeded DECIMAL_MAX.
+                let mut total_sums = [0i128; MAX_DENSE_GROUPS];
+                let mut total_counts = [0u64; MAX_DENSE_GROUPS];
+                for g in 0..num_groups {
+                    let base = g << 2;
+                    let ds = sums[base] + sums[base + 1] + sums[base + 2] + sums[base + 3];
+                    let dc = counts[base] + counts[base + 1] + counts[base + 2] + counts[base + 3];
+                    total_sums[g] = ds;
+                    total_counts[g] = dc;
+                    if SHOULD_CHECK_OVERFLOW {
+                        let state = group_places[g]
+                            .next(offset)
+                            .get::<AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, i64>>();
+                        let worst = (state.value as i128).abs() + (max_abs as i128) * (dc as i128);
+                        if worst > i64::DECIMAL_MAX as i128 {
+                            return None;
+                        }
+                    }
+                }
+                for g in 0..num_groups {
+                    let state = group_places[g]
+                        .next(offset)
+                        .get::<AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, i64>>();
+                    state.value = state.value.wrapping_add(total_sums[g] as i64);
+                    state.count += total_counts[g];
+                }
+                Some(Ok(()))
+            }
+            ColumnView::Encoded(EncodedView::Dict { keys, values: dict }) => {
+                let dict_slice = dict.as_slice();
+                let mut max_abs = 0u64;
+                for &v in dict_slice {
+                    max_abs = max_abs.max(v.unsigned_abs());
+                }
+                let mut sums = [0i128; MAX_DENSE_GROUPS * 4];
+                let mut counts = [0u64; MAX_DENSE_GROUPS * 4];
+                with_narrow_buffer!(keys, |codes| {
+                    let n = codes.len();
+                    let mut i = 0usize;
+                    while i + 4 <= n {
+                        let g0 = (group_ids[i] as usize) << 2;
+                        let g1 = ((group_ids[i + 1] as usize) << 2) | 1;
+                        let g2 = ((group_ids[i + 2] as usize) << 2) | 2;
+                        let g3 = ((group_ids[i + 3] as usize) << 2) | 3;
+                        // SAFETY: dictionary codes are guaranteed in bounds of `dict_slice`.
+                        unsafe {
+                            sums[g0] += *dict_slice.get_unchecked(codes[i] as usize) as i128;
+                            sums[g1] += *dict_slice.get_unchecked(codes[i + 1] as usize) as i128;
+                            sums[g2] += *dict_slice.get_unchecked(codes[i + 2] as usize) as i128;
+                            sums[g3] += *dict_slice.get_unchecked(codes[i + 3] as usize) as i128;
+                        }
+                        counts[g0] += 1;
+                        counts[g1] += 1;
+                        counts[g2] += 1;
+                        counts[g3] += 1;
+                        i += 4;
+                    }
+                    while i < n {
+                        let g = (group_ids[i] as usize) << 2;
+                        // SAFETY: dictionary codes are guaranteed in bounds of `dict_slice`.
+                        sums[g] += unsafe { *dict_slice.get_unchecked(codes[i] as usize) as i128 };
+                        counts[g] += 1;
+                        i += 1;
+                    }
+                });
+                let mut total_sums = [0i128; MAX_DENSE_GROUPS];
+                let mut total_counts = [0u64; MAX_DENSE_GROUPS];
+                for g in 0..num_groups {
+                    let base = g << 2;
+                    let ds = sums[base] + sums[base + 1] + sums[base + 2] + sums[base + 3];
+                    let dc = counts[base] + counts[base + 1] + counts[base + 2] + counts[base + 3];
+                    total_sums[g] = ds;
+                    total_counts[g] = dc;
+                    if SHOULD_CHECK_OVERFLOW {
+                        let state = group_places[g]
+                            .next(offset)
+                            .get::<AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, i64>>();
+                        let worst = (state.value as i128).abs() + (max_abs as i128) * (dc as i128);
+                        if worst > i64::DECIMAL_MAX as i128 {
+                            return None;
+                        }
+                    }
+                }
+                for g in 0..num_groups {
+                    let state = group_places[g]
+                        .next(offset)
+                        .get::<AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, i64>>();
+                    state.value = state.value.wrapping_add(total_sums[g] as i64);
+                    state.count += total_counts[g];
+                }
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl DecimalAvgFastOps for i128 {
+    fn try_add_keys_dense<const SHOULD_CHECK_OVERFLOW: bool>(
+        offset: usize,
+        group_places: &[databend_common_expression::StateAddr],
+        group_ids: &[u8],
+        values: &ColumnView<DecimalType<Self>>,
+    ) -> Option<Result<()>> {
+        let num_groups = group_places.len();
+        if num_groups == 0 || num_groups > MAX_DENSE_GROUPS {
+            return None;
+        }
+        let ColumnView::Column(buf) = values else {
+            return None;
+        };
+        let slice = buf.as_slice();
+        let n = slice.len();
+        // Fast path when all values in this batch fit in i64 and all existing states are
+        // well within i128::DECIMAL_MAX - i64::MAX.
+        if SHOULD_CHECK_OVERFLOW {
+            let safe_limit = i128::DECIMAL_MAX - (i64::MAX as i128);
+            for &place in group_places {
+                let state = place
+                    .next(offset)
+                    .get::<AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, i128>>();
+                if state.value > safe_limit || state.value < -safe_limit {
+                    return None;
+                }
+            }
+        }
+        let mut sums = [0i64; MAX_DENSE_GROUPS * 4];
+        let mut counts = [0u64; MAX_DENSE_GROUPS * 4];
+        let mut hi_mismatch = 0u64;
+        let mut max_abs = 0u64;
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let v0 = slice[i];
+            let v1 = slice[i + 1];
+            let v2 = slice[i + 2];
+            let v3 = slice[i + 3];
+            let lo0 = v0 as i64;
+            let lo1 = v1 as i64;
+            let lo2 = v2 as i64;
+            let lo3 = v3 as i64;
+            hi_mismatch |= ((v0 >> 64) as u64) ^ ((lo0 >> 63) as u64);
+            hi_mismatch |= ((v1 >> 64) as u64) ^ ((lo1 >> 63) as u64);
+            hi_mismatch |= ((v2 >> 64) as u64) ^ ((lo2 >> 63) as u64);
+            hi_mismatch |= ((v3 >> 64) as u64) ^ ((lo3 >> 63) as u64);
+            max_abs = max_abs
+                .max(lo0.unsigned_abs())
+                .max(lo1.unsigned_abs())
+                .max(lo2.unsigned_abs())
+                .max(lo3.unsigned_abs());
+            let g0 = (group_ids[i] as usize) << 2;
+            let g1 = ((group_ids[i + 1] as usize) << 2) | 1;
+            let g2 = ((group_ids[i + 2] as usize) << 2) | 2;
+            let g3 = ((group_ids[i + 3] as usize) << 2) | 3;
+            sums[g0] = sums[g0].wrapping_add(lo0);
+            sums[g1] = sums[g1].wrapping_add(lo1);
+            sums[g2] = sums[g2].wrapping_add(lo2);
+            sums[g3] = sums[g3].wrapping_add(lo3);
+            counts[g0] += 1;
+            counts[g1] += 1;
+            counts[g2] += 1;
+            counts[g3] += 1;
+            i += 4;
+        }
+        while i < n {
+            let v = slice[i];
+            let lo = v as i64;
+            hi_mismatch |= ((v >> 64) as u64) ^ ((lo >> 63) as u64);
+            max_abs = max_abs.max(lo.unsigned_abs());
+            let g = (group_ids[i] as usize) << 2;
+            sums[g] = sums[g].wrapping_add(lo);
+            counts[g] += 1;
+            i += 1;
+        }
+        if hi_mismatch != 0 || (max_abs as u128) * (n as u128) > i64::MAX as u128 {
+            return None;
+        }
+        for (g, place) in group_places.iter().enumerate().take(num_groups) {
+            let base = g << 2;
+            let ds = sums[base] as i128
+                + sums[base + 1] as i128
+                + sums[base + 2] as i128
+                + sums[base + 3] as i128;
+            let dc = counts[base] + counts[base + 1] + counts[base + 2] + counts[base + 3];
+            let state = place
+                .next(offset)
+                .get::<AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, i128>>();
+            state.value += ds;
+            state.count += dc;
+        }
+        Some(Ok(()))
+    }
+}
+
+impl DecimalAvgFastOps for i256 {}
+
 impl<const SHOULD_CHECK_OVERFLOW: bool, T> AvgState<DecimalType<T>, DecimalType<T>>
     for AggregateDecimalAvgState<SHOULD_CHECK_OVERFLOW, T>
-where T: Decimal + std::ops::AddAssign
+where T: DecimalAvgFastOps
 {
     type FunctionInfo = DecimalAvgData;
 
@@ -272,6 +616,59 @@ where T: Decimal + std::ops::AddAssign
 
     fn add(&mut self, value: T, _function_info: &Self::FunctionInfo) -> Result<()> {
         self.add_internal(1, value)
+    }
+
+    fn add_batch(
+        &mut self,
+        values: ColumnView<DecimalType<T>>,
+        validity: Option<&Bitmap>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let valid_count = match validity {
+            None => values.len(),
+            Some(v) => v.true_count(),
+        };
+        if valid_count == 0 {
+            return Ok(());
+        }
+        let mut raw = self.value.to_u64_array();
+        let res = T::add_batch_decimal::<SHOULD_CHECK_OVERFLOW>(&mut raw, values, validity);
+        self.value = T::from_u64_array(raw);
+        res?;
+        self.count += valid_count as u64;
+        Ok(())
+    }
+
+    fn add_keys(
+        states: AggregateStateSet<'_>,
+        values: ColumnView<DecimalType<T>>,
+        validity: Option<&Bitmap>,
+        function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let (_places, offset) = states.typed_places::<Self>()?;
+        if let Some(DenseGroupPlaces::Single(place)) = states.dense() {
+            let state = place.next(offset).get::<Self>();
+            return state.add_batch(values, validity, function_info);
+        }
+        if validity.is_none()
+            && let Some(DenseGroupPlaces::Indexed {
+                group_places,
+                group_ids,
+            }) = states.dense()
+            && let Some(res) = T::try_add_keys_dense::<SHOULD_CHECK_OVERFLOW>(
+                offset,
+                group_places,
+                group_ids,
+                &values,
+            )
+        {
+            return res;
+        }
+        with_column_view_iter!(DecimalType<T>, &values, |values| {
+            states.try_for_each_state_value::<Self, _>(values, validity, |state, value| {
+                state.add(value, function_info)
+            })
+        })
     }
 
     fn merge(&mut self, rhs: &Self, _function_info: &Self::FunctionInfo) -> Result<()> {
@@ -441,6 +838,22 @@ where
         })
     }
 
+    fn add_keys(
+        states: AggregateStateSet<'_>,
+        values: ColumnView<I>,
+        validity: Option<&Bitmap>,
+        function_info: &Self::FunctionInfo,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        with_column_view_iter!(I, &values, |values| {
+            states.try_for_each_state_value::<Self, _>(values, validity, |state, value| {
+                state.add(value, function_info)
+            })
+        })
+    }
+
     fn merge(&mut self, rhs: &Self, function_info: &Self::FunctionInfo) -> Result<()>;
 
     fn merge_owned(&mut self, rhs: &mut Self, function_info: &Self::FunctionInfo) -> Result<()> {
@@ -513,13 +926,7 @@ where
 
     fn accumulate_keys(&self, input: UnaryAccumulateKeysInput<'_>) -> Result<()> {
         let values = input.column.downcast::<I>().unwrap();
-        with_column_view_iter!(I, &values, |values| {
-            input
-                .states
-                .try_for_each_state_value::<S, _>(values, input.validity, |state, value| {
-                    state.add(value, &self.function_info)
-                })
-        })
+        S::add_keys(input.states, values, input.validity, &self.function_info)
     }
 
     fn accumulate_row(&self, input: UnaryAccumulateRowInput<'_>) -> Result<()> {
@@ -555,5 +962,103 @@ where
     unsafe fn drop_state(&self, state: AggrState<'_>) {
         let state = state.get::<S>();
         unsafe { S::drop_state(state, &self.function_info) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::AggrStateLoc;
+    use databend_common_expression::StateAddr;
+    use databend_common_expression::types::NarrowBuffer;
+
+    use super::*;
+
+    #[test]
+    fn decimal_avg_dense_groups_and_overflow() -> Result<()> {
+        let loc = [AggrStateLoc::Custom(0, 0)];
+        let mut states = [
+            AggregateDecimalAvgState::<true, i64>::default(),
+            AggregateDecimalAvgState::<true, i64>::default(),
+            AggregateDecimalAvgState::<true, i64>::default(),
+            AggregateDecimalAvgState::<true, i64>::default(),
+        ];
+        let gp: Vec<StateAddr> = states
+            .iter_mut()
+            .map(|s| StateAddr::from((s as *mut AggregateDecimalAvgState<true, i64>).cast::<u8>()))
+            .collect();
+        let n = 500usize;
+        let gids: Vec<u8> = (0..n).map(|i| (i % 4) as u8).collect();
+        let places: Vec<StateAddr> = gids.iter().map(|&g| gp[g as usize]).collect();
+        let vals: Vec<i64> = (0..n as i64).map(|i| (i + 1) * 100).collect();
+        let info = DecimalAvgData { scale_add: 2 };
+
+        // Plain Column dense fast path
+        AggregateDecimalAvgState::<true, i64>::add_keys(
+            AggregateStateSet::new_with_dense(
+                &places,
+                &loc,
+                Some(DenseGroupPlaces::Indexed {
+                    group_places: &gp,
+                    group_ids: &gids,
+                }),
+            ),
+            ColumnView::Column(vals.clone().into()),
+            None,
+            &info,
+        )?;
+        // Dict Column dense fast path
+        let dict_vals = vec![10i64, 20, 30, 40];
+        let codes: Vec<u8> = (0..n).map(|i| (i % 4) as u8).collect();
+        AggregateDecimalAvgState::<true, i64>::add_keys(
+            AggregateStateSet::new_with_dense(
+                &places,
+                &loc,
+                Some(DenseGroupPlaces::Indexed {
+                    group_places: &gp,
+                    group_ids: &gids,
+                }),
+            ),
+            ColumnView::Encoded(EncodedView::Dict {
+                keys: NarrowBuffer::U8(codes.into()),
+                values: dict_vals.clone().into(),
+            }),
+            None,
+            &info,
+        )?;
+
+        for g in 0..4usize {
+            let expected_sum: i64 = (0..n as i64)
+                .filter(|&i| i as usize % 4 == g)
+                .map(|i| (i + 1) * 100 + dict_vals[g])
+                .sum();
+            assert_eq!(states[g].value, expected_sum);
+            assert_eq!(states[g].count, (n / 4 * 2) as u64);
+        }
+
+        // Overflow near DECIMAL_MAX falls back cleanly and returns Err.
+        let mut ov = [AggregateDecimalAvgState::<true, i64> {
+            value: i64::DECIMAL_MAX - 1,
+            count: 1,
+        }];
+        let ov_gp = [StateAddr::from(
+            (&mut ov[0] as *mut AggregateDecimalAvgState<true, i64>).cast::<u8>(),
+        )];
+        let ov_places = [ov_gp[0], ov_gp[0], ov_gp[0]];
+        let ov_gids = [0u8, 0, 0];
+        let res = AggregateDecimalAvgState::<true, i64>::add_keys(
+            AggregateStateSet::new_with_dense(
+                &ov_places,
+                &loc,
+                Some(DenseGroupPlaces::Indexed {
+                    group_places: &ov_gp,
+                    group_ids: &ov_gids,
+                }),
+            ),
+            ColumnView::Column(vec![1i64, 1, -1].into()),
+            None,
+            &info,
+        );
+        assert!(res.is_err());
+        Ok(())
     }
 }

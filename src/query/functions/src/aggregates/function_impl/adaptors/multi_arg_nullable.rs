@@ -245,6 +245,20 @@ impl<const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> AggregateEval
         })
     }
 
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        if RESULT_NULL {
+            for (dst, src) in states.iter().zip(states.with_places(rhs).iter()) {
+                if Self::seen(src) {
+                    Self::mark_seen(dst);
+                }
+            }
+            self.nested
+                .merge_states_keys(states.without_last_loc(), rhs)
+        } else {
+            self.nested.merge_states_keys(states, rhs)
+        }
+    }
+
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         if RESULT_NULL {
             Self::merge_result_or_null(input.state, input.builder, |state, builder| {

@@ -72,6 +72,8 @@ use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::ICEBERG_ROW_ID_COLUMN_ID;
+use databend_common_expression::LAST_UPDATED_SEQ_NUM_COLUMN_ID;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
@@ -169,7 +171,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
                 let thread_name = std::thread::current().name().unwrap().to_string();
                 GlobalInstance::init_testing(&thread_name);
                 GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-                LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+                LiteLicenseManager::init();
                 SecurityPolicyCacheManager::init().unwrap();
             });
         });
@@ -181,7 +183,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
         INIT_GLOBALS.call_once(|| {
             GlobalInstance::init_production();
             GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-            LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+            LiteLicenseManager::init();
             SecurityPolicyCacheManager::init().expect("init security policy cache manager");
         });
     }
@@ -189,12 +191,13 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
 
 struct LiteLicenseManager;
 
-impl LicenseManager for LiteLicenseManager {
-    fn init(_tenant: String) -> Result<()> {
+impl LiteLicenseManager {
+    fn init() {
         GlobalInstance::set(Arc::new(LicenseManagerSwitch::create(Box::new(Self))));
-        Ok(())
     }
+}
 
+impl LicenseManager for LiteLicenseManager {
     fn instance() -> Arc<Box<dyn LicenseManager>> {
         GlobalInstance::get()
     }
@@ -280,6 +283,18 @@ impl DummyCatalog {
         }
     }
 
+    fn set_table_cluster_key(&self, database: &str, table_name: &str, cluster_key: String) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.cluster_key_v2 = Some((0, cluster_key));
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
     fn add_table_index(&self, req: CreateTableIndexReq) -> Result<()> {
         let mut tables = self.tables.write().unwrap();
         for table in tables.values_mut() {
@@ -319,6 +334,7 @@ struct FakeTable {
     stream_source_table_info: Option<TableInfo>,
     warehouse_distribution: bool,
     table_stats: Option<TableStatistics>,
+    num_rows_is_estimate: bool,
     column_stats: HashMap<ColumnId, BasicColumnStatistics>,
     histograms: HashMap<ColumnId, Histogram>,
     top_n: HashMap<ColumnId, ColumnTopN>,
@@ -332,6 +348,7 @@ struct FakeColumnStatisticsProvider {
     top_n: HashMap<ColumnId, ColumnTopN>,
     count_min_sketch: HashMap<ColumnId, ColumnCountMinSketch>,
     num_rows: Option<u64>,
+    num_rows_is_estimate: bool,
 }
 
 impl ColumnStatisticsProvider for FakeColumnStatisticsProvider {
@@ -345,6 +362,10 @@ impl ColumnStatisticsProvider for FakeColumnStatisticsProvider {
 
     fn stats_num_rows(&self) -> Option<u64> {
         self.num_rows
+    }
+
+    fn has_inexact_row_count(&self) -> bool {
+        self.num_rows_is_estimate
     }
 
     fn average_size(&self, column_id: ColumnId) -> Option<u64> {
@@ -395,6 +416,12 @@ impl Table for FakeTable {
     // for test MERGE INTO, DELETE with `_block_name`, `_segment_name` or `_snapshot_name`,
     // and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
+        if self.table_info.engine().eq_ignore_ascii_case("ICEBERG") {
+            return matches!(
+                column_id,
+                ROW_ID_COLUMN_ID | ICEBERG_ROW_ID_COLUMN_ID | LAST_UPDATED_SEQ_NUM_COLUMN_ID
+            );
+        }
         matches!(
             column_id,
             ROW_ID_COLUMN_ID
@@ -408,6 +435,21 @@ impl Table for FakeTable {
 
     fn support_index(&self) -> bool {
         self.table_info.engine().eq_ignore_ascii_case("FUSE")
+    }
+
+    fn support_virtual_column(&self) -> bool {
+        if self.table_info.engine().eq_ignore_ascii_case("ICEBERG") {
+            return self
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| matches!(f.data_type().remove_nullable(), TableDataType::Variant));
+        }
+        self.table_info.get_option("enable_virtual_column", false)
+    }
+
+    fn cluster_key_meta(&self) -> Option<(u32, String)> {
+        self.table_info.meta.cluster_key_meta()
     }
 
     fn change_tracking_enabled(&self) -> bool {
@@ -438,6 +480,11 @@ impl Table for FakeTable {
 
     fn supported_lazy_materialize(&self) -> bool {
         self.table_info.engine().eq_ignore_ascii_case("FUSE")
+            || self.table_info.engine().eq_ignore_ascii_case("ICEBERG")
+    }
+
+    fn optimize_table_compact_blocks_only(&self) -> bool {
+        self.table_info.engine().eq_ignore_ascii_case("ICEBERG")
     }
 
     fn has_exact_total_row_count(&self) -> bool {
@@ -482,6 +529,7 @@ impl Table for FakeTable {
             top_n: self.top_n.clone(),
             count_min_sketch: self.count_min_sketch.clone(),
             num_rows: self.table_stats.and_then(|stats| stats.num_rows),
+            num_rows_is_estimate: self.num_rows_is_estimate,
         }))
     }
 
@@ -498,6 +546,17 @@ impl Catalog for DummyCatalog {
 
     fn info(&self) -> Arc<CatalogInfo> {
         self.info.clone()
+    }
+
+    fn support_partition(&self) -> bool {
+        matches!(self.info.meta.catalog_option, CatalogOption::Iceberg(_))
+    }
+
+    fn default_table_engine(&self) -> Engine {
+        match self.info.meta.catalog_option {
+            CatalogOption::Iceberg(_) => Engine::Iceberg,
+            _ => Engine::Fuse,
+        }
     }
 
     fn disable_table_info_refresh(self: Arc<Self>) -> Result<Arc<dyn Catalog>> {
@@ -778,6 +837,7 @@ impl Catalog for DummyCatalog {
 pub struct LiteTableContext {
     catalog_manager: Arc<CatalogManager>,
     default_catalog: Arc<DummyCatalog>,
+    external_catalogs: RwLock<HashMap<String, Arc<dyn Catalog>>>,
     settings: Arc<Settings>,
     shared_settings: Arc<Settings>,
     tenant: Tenant,
@@ -855,12 +915,14 @@ impl LiteTableContext {
         configure_optimizer_settings(settings.as_ref(), auto_stats)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_fake_table(
         &self,
         database: &str,
         table_name: &str,
         fields: Vec<TableField>,
         table_stats: Option<TableStatistics>,
+        num_rows_is_estimate: bool,
         column_stats: ColumnStatsMap,
         histograms: HistogramStatsMap,
         frequency_stats: FrequencyStatsMap,
@@ -968,6 +1030,7 @@ impl LiteTableContext {
             stream_source_table_info: None,
             warehouse_distribution,
             table_stats,
+            num_rows_is_estimate,
             column_stats,
             histograms,
             top_n,
@@ -1022,6 +1085,7 @@ impl LiteTableContext {
         let ctx = Arc::new(Self {
             catalog_manager,
             default_catalog,
+            external_catalogs: RwLock::new(HashMap::new()),
             settings,
             shared_settings,
             tenant,
@@ -1067,8 +1131,42 @@ impl LiteTableContext {
         *self.license_key.write().unwrap() = LITE_COMMERCIAL_LICENSE_KEY.to_string();
     }
 
+    pub fn register_iceberg_catalog(&self, name: &str) {
+        use databend_common_meta_app::schema::IcebergCatalogOption;
+        use databend_common_meta_app::schema::IcebergRestCatalogOption;
+        use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
+        use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
+
+        let catalog = Arc::new(DummyCatalog {
+            info: Arc::new(CatalogInfo::new(
+                CatalogNameIdent::new(self.tenant.clone(), name.to_string()),
+                CatalogId::new(1),
+                CatalogMeta {
+                    catalog_option: CatalogOption::Iceberg(IcebergCatalogOption::Rest(
+                        IcebergRestCatalogOption {
+                            uri: "https://iceberg.example.com".to_string(),
+                            warehouse: "default".to_string(),
+                            props: HashMap::new(),
+                        },
+                    )),
+                    created_on: Utc::now(),
+                },
+            )),
+            tables: Arc::new(RwLock::new(HashMap::new())),
+        });
+        self.external_catalogs
+            .write()
+            .unwrap()
+            .insert(name.to_string(), catalog);
+    }
+
     pub fn set_table_warehouse_distribution(&self, enabled: bool) {
         *self.warehouse_distribution.write().unwrap() = enabled;
+    }
+
+    pub fn set_table_engine(&self, database: &str, table_name: &str, engine: &str) {
+        self.default_catalog
+            .set_table_engine(database, table_name, engine);
     }
 
     pub fn set_cluster_node_num(&self, nodes: u64) {
@@ -1145,6 +1243,7 @@ impl LiteTableContext {
             table_name,
             fields,
             table_stats,
+            false,
             column_stats,
             histograms,
             frequency_stats,
@@ -1238,6 +1337,7 @@ impl LiteTableContext {
             stream_source_table_info: Some(source.get_table_info().clone()),
             warehouse_distribution: false,
             table_stats: None,
+            num_rows_is_estimate: false,
             column_stats: HashMap::new(),
             histograms: HashMap::new(),
             top_n: HashMap::new(),
@@ -1276,6 +1376,7 @@ impl LiteTableContext {
             stream_source_table_info: None,
             warehouse_distribution: false,
             table_stats: None,
+            num_rows_is_estimate: false,
             column_stats: HashMap::new(),
             histograms: HashMap::new(),
             top_n: HashMap::new(),
@@ -1304,6 +1405,7 @@ impl LiteTableContext {
             &table_name,
             table.fields,
             table.table_stats,
+            table.num_rows_is_estimate,
             table.column_stats,
             table.histograms,
             FrequencyStatsMap::default(),
@@ -1555,6 +1657,21 @@ impl LiteTableContext {
                 if matches!(stmt.engine, Some(Engine::Fuse)) {
                     self.default_catalog
                         .set_table_engine(&database, &table_name, "FUSE");
+                }
+                if let Some(cluster_by) = stmt.cluster_by
+                    && !cluster_by.cluster_exprs.is_empty()
+                {
+                    let cluster_key = format!(
+                        "({})",
+                        cluster_by
+                            .cluster_exprs
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    self.default_catalog
+                        .set_table_cluster_key(&database, &table_name, cluster_key);
                 }
                 Ok(())
             }
@@ -1965,6 +2082,9 @@ impl TableContextTableFactory for LiteTableContext {
 #[async_trait::async_trait]
 impl TableContextTableAccess for LiteTableContext {
     async fn get_catalog(&self, catalog_name: &str) -> Result<Arc<dyn Catalog>> {
+        if let Some(catalog) = self.external_catalogs.read().unwrap().get(catalog_name) {
+            return Ok(catalog.clone());
+        }
         self.catalog_manager
             .get_catalog(
                 self.tenant.tenant_name(),
@@ -2360,6 +2480,7 @@ $$
             }],
             table_stats: HashMap::from([(0, crate::ReplayTable {
                 statistics: None,
+                num_rows_is_estimate: false,
                 fields: test_fields(),
                 row_access_policy: None,
             })]),
@@ -2388,6 +2509,7 @@ $$
             udfs: vec![],
             table_stats: HashMap::from([(0, crate::ReplayTable {
                 statistics: None,
+                num_rows_is_estimate: false,
                 fields: test_fields(),
                 row_access_policy: Some(crate::ReplayRowAccessPolicy {
                     policy_id: 1,
@@ -2433,6 +2555,7 @@ $$
             udfs: vec![],
             table_stats: HashMap::from([(0, crate::ReplayTable {
                 statistics: None,
+                num_rows_is_estimate: false,
                 fields: test_fields(),
                 row_access_policy: None,
             })]),

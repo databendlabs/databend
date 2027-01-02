@@ -44,6 +44,7 @@ use databend_common_storages_parquet::ParquetPart;
 use databend_common_storages_parquet::ParquetReaderBuilder;
 use databend_common_storages_parquet::ParquetSource;
 use databend_common_storages_parquet::ParquetSourceType;
+use databend_common_storages_parquet::RowGroupQueue;
 
 const RESULT_SCAN: &str = "result_scan";
 
@@ -129,6 +130,11 @@ impl Table for ResultScan {
             dedup_key: format!("{}_{}", self.location, self.file_size),
             bucket_option: None,
             meta: Default::default(),
+            non_null_fill_ids: Vec::new(),
+            file_stats: None,
+            row_id_file_index: None,
+            first_row_id: None,
+            data_sequence_number: None,
         });
 
         let part_info: Box<dyn PartInfo> = Box::new(part);
@@ -176,6 +182,8 @@ impl Table for ResultScan {
                     plan.push_downs.clone(),
                     table_schema.clone(),
                     op.clone(),
+                    Arc::new(RowGroupQueue::default()),
+                    None,
                 )
             },
             1,

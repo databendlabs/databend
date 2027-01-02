@@ -136,7 +136,6 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storages_basic::RecursiveCteMemoryTable;
 use databend_common_storages_basic::ResultScan;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_orc::OrcTable;
 use databend_common_storages_parquet::ParquetTable;
 use databend_common_storages_stream::stream_table::StreamTable;
@@ -156,6 +155,7 @@ use databend_storages_common_table_meta::meta::SnapshotTimestampValidationContex
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 use log::debug;
 use log::info;
 use log::warn;
@@ -182,8 +182,7 @@ use crate::sessions::Session;
 use crate::sessions::SessionManager;
 use crate::sessions::query_affect::QueryAffect;
 use crate::sessions::query_ctx_shared::MemoryUpdater;
-use crate::spillers;
-use crate::sql::binder::StageResolver;
+use crate::sessions::query_status::Work;
 use crate::storages::Table;
 
 const MYSQL_VERSION: &str = "8.0.90";
@@ -615,6 +614,69 @@ impl QueryContext {
         self.shared.next_exchange_generation()
     }
 
+    /// Shows `scope` in front of the status of the query until the guard is dropped.
+    pub fn enter_status_scope(&self, scope: String) -> impl Drop + Send + use<> {
+        struct Guard(Arc<QueryContextShared>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.status.pop_scope();
+            }
+        }
+        self.shared.status.push_scope(scope);
+        Guard(self.shared.clone())
+    }
+
+    /// Announces the blocks that the query is about to read and write: the status shows how
+    /// far it is until the guard is dropped, and clients get the total for their progress bar.
+    /// `total.rows` is 0 if it is not known.
+    pub fn track_work(
+        &self,
+        blocks: usize,
+        total: ProgressValues,
+    ) -> impl Drop + Send + Sync + use<> {
+        struct Guard(Arc<QueryContextShared>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.status.set_work(None);
+            }
+        }
+        self.incr_total_scan_value(total.clone());
+        self.shared.status.set_work(Some(Work::start(
+            blocks,
+            total.rows,
+            self.get_scan_progress_value(),
+            self.get_write_progress_value(),
+        )));
+        Guard(self.shared.clone())
+    }
+
+    /// Takes back what maintenance after a write added to the total of the write.
+    pub fn restore_total_scan_value(&self, value: &ProgressValues) {
+        self.shared.total_scan_values.set(value);
+    }
+
+    pub fn enter_round_scoped_remote_errors(&self) -> impl Drop + Send + use<> {
+        struct Guard(Arc<QueryContextShared>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0
+                    .round_scoped_remote_errors
+                    .store(self.1, Ordering::Release);
+            }
+        }
+        let prev = self
+            .shared
+            .round_scoped_remote_errors
+            .swap(true, Ordering::AcqRel);
+        Guard(self.shared.clone(), prev)
+    }
+
+    pub fn is_round_scoped_remote_errors(&self) -> bool {
+        self.shared
+            .round_scoped_remote_errors
+            .load(Ordering::Acquire)
+    }
+
     pub fn reset_remote_nodes_memory_usage(&self) {
         self.shared.reset_remote_nodes_memory_usage()
     }
@@ -780,9 +842,10 @@ impl QueryContext {
         self.shared.cluster_spill_progress.write().clear();
     }
 
-    pub fn add_spill_file(&self, location: spillers::Location, layout: spillers::Layout) {
-        let mut w = self.shared.spilled_files.write();
-        w.insert(location, layout);
+    /// Counts a spill file in the statistics of the query, which deletes the file when it ends.
+    pub fn add_spill_file(&self, path: String, bytes: usize) {
+        self.incr_spill_progress(1, bytes);
+        self.shared.spilled_files.write().insert(path);
     }
 
     pub fn set_cluster_spill_progress(&self, source_target: &str, stats: SpillProgress) {
@@ -811,14 +874,9 @@ impl QueryContext {
         total
     }
 
-    pub fn get_spill_layout(&self, location: &spillers::Location) -> Option<spillers::Layout> {
+    pub fn get_spilled_files(&self) -> Vec<String> {
         let r = self.shared.spilled_files.read();
-        r.get(location).cloned()
-    }
-
-    pub fn get_spilled_files(&self) -> Vec<spillers::Location> {
-        let r = self.shared.spilled_files.read();
-        r.keys().cloned().collect()
+        r.iter().cloned().collect()
     }
 
     pub fn query_tenant_spill_prefix(&self) -> String {
@@ -880,24 +938,14 @@ impl QueryContext {
         self.check_data_sharing_license(table.get_table_info())?;
         // the better place to do this is in the QueryContextShared::get_table() method,
         // but there is no way to access dyn TableContext.
-        Ok(match table.engine() {
-            "PAIMON" => databend_common_storages_paimon::table_from_info(table.get_table_info())?,
-            "ICEBERG" => {
-                let sp = StageResolver::from_authorization_ref(
-                    self.get_tenant(),
-                    self.get_current_user()?.identity(),
-                    self.get_settings(),
-                    self,
-                    UserApiProvider::instance(),
-                    GlobalConfig::instance().storage.allow_insecure,
-                )?
-                .resolve_storage_params_from_options(table.options())
-                .await?;
-                let mut info = table.get_table_info().to_owned();
-                info.meta.storage_params = Some(sp);
-                IcebergTable::try_create(info)?.into()
+        Ok(match StorageEngineKind::from_engine(table.engine()) {
+            StorageEngineKind::Paimon => {
+                databend_common_storages_paimon::table_from_info(table.get_table_info())?
             }
-            _ => table,
+            StorageEngineKind::FuseBacked
+            | StorageEngineKind::Iceberg
+            | StorageEngineKind::ExternalFile
+            | StorageEngineKind::Other => table,
         })
     }
 
@@ -1070,26 +1118,11 @@ impl QueryContext {
 
     pub fn unload_spill_meta(&self) {
         const SPILL_META_SUFFIX: &str = ".list";
-        let r = self.shared.spilled_files.read();
-        let mut remote_spill_files = r
-            .iter()
-            .map(|(k, _)| k)
-            .filter_map(|l| match l {
-                spillers::Location::Remote(r) => Some(r),
-                _ => None,
-            })
-            .cloned()
+        let mut remote_spill_files = std::mem::take(&mut *self.shared.spilled_files.write())
+            .into_iter()
             .collect::<Vec<_>>();
-
-        drop(r);
-
         if remote_spill_files.is_empty() {
             return;
-        }
-
-        {
-            let mut w = self.shared.spilled_files.write();
-            w.clear();
         }
 
         let location_prefix = self.query_tenant_spill_prefix();
@@ -1247,7 +1280,7 @@ impl QueryContext {
         &self,
         max_io_requests: usize,
         max_threads: usize,
-    ) -> databend_common_storages_fuse::operations::RowFetchSemaphores {
+    ) -> databend_common_catalog::row_fetch::RowFetchSemaphores {
         self.shared
             .get_row_fetch_semaphores(max_io_requests, max_threads)
     }

@@ -19,6 +19,7 @@ use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FromData;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::RawExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::filter_helper::FilterHelpers;
 use databend_common_expression::type_check;
@@ -58,6 +59,48 @@ fn checked_function_to_cast(
             &BUILTIN_FUNCTIONS,
         )
     })
+}
+
+#[test]
+fn test_eq_normalizes_only_fitting_raw_integer_literals() {
+    let small = DataType::Number(NumberDataType::Int16);
+    let wide = DataType::Number(NumberDataType::Int32);
+    for value in [12456i32, 100000] {
+        let operand = RawExpr::ColumnRef {
+            span: None,
+            id: 0usize,
+            data_type: small.clone(),
+            display_name: "c".into(),
+        };
+        let literal = RawExpr::Constant {
+            span: None,
+            scalar: Scalar::Number(value.into()),
+            data_type: None,
+        };
+        let args = vec![operand, literal];
+        let typed = args
+            .iter()
+            .cloned()
+            .map(|arg| type_check::check(arg, &BUILTIN_FUNCTIONS).unwrap())
+            .collect();
+        let direct =
+            type_check::check_function(None, "eq", &[], typed, &BUILTIN_FUNCTIONS).unwrap();
+        assert_eq!(
+            direct.as_function_call().unwrap().args[1].data_type(),
+            &wide
+        );
+        let raw = RawExpr::FunctionCall {
+            span: None,
+            name: "eq".into(),
+            params: vec![],
+            args,
+        };
+        let checked = type_check::check(raw, &BUILTIN_FUNCTIONS).unwrap();
+        let expected = if value == 12456 { &small } else { &wide };
+        for arg in &checked.as_function_call().unwrap().args {
+            assert_eq!(arg.data_type(), expected);
+        }
+    }
 }
 
 #[test]

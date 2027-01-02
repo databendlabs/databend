@@ -88,6 +88,8 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
     ) -> Result<DataBlock> {
         let limit = limit.unwrap_or(usize::MAX);
         let source_column_names = build_source_column_name_map(tbl.schema().as_ref());
+        // An ATTACH table with a column list shows only the listed columns.
+        let listed_only = FuseTable::has_attached_column_list(&tbl.schema());
         let func_ctx = ctx.get_function_context()?;
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), tbl.schema());
         let mut segment_locations = Vec::new();
@@ -127,6 +129,7 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                             &virtual_block_meta.virtual_column_metas,
                             &path_map,
                             &source_column_names,
+                            listed_only,
                             &func_ctx,
                         );
                         virtual_column_metas.push(Some(virtual_column_meta));
@@ -142,6 +145,7 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                             path_stat,
                             &path_map,
                             &source_column_names,
+                            listed_only,
                             &func_ctx,
                         );
                         virtual_path_statistics.push(Some(virtual_path_statistic));
@@ -173,6 +177,7 @@ fn build_virtual_column_metas(
     virtual_column_metas: &HashMap<ColumnId, VirtualColumnMeta>,
     path_map: &HashMap<ColumnId, (ColumnId, &str)>,
     source_column_names: &HashMap<ColumnId, String>,
+    listed_only: bool,
     func_ctx: &FunctionContext,
 ) -> Vec<u8> {
     let mut column_ids = Vec::with_capacity(virtual_column_metas.len());
@@ -190,6 +195,16 @@ fn build_virtual_column_metas(
     let mut sorted_metas = virtual_column_metas.iter().collect::<Vec<_>>();
     sorted_metas.sort_unstable_by_key(|(column_id, _)| **column_id);
     for (column_id, virtual_column_meta) in sorted_metas {
+        // Only the columns of `source_column_names` when `listed_only`.
+        if listed_only
+            && !path_map
+                .get(column_id)
+                .is_some_and(|(source_column_id, _)| {
+                    source_column_names.contains_key(source_column_id)
+                })
+        {
+            continue;
+        }
         let path_name = path_map
             .get(column_id)
             .map(|(source_column_id, path)| {
@@ -290,6 +305,7 @@ fn build_virtual_path_statistic(
     virtual_path_statistics: &HashMap<ColumnId, VirtualColumnPathStatistics>,
     path_map: &HashMap<ColumnId, (ColumnId, &str)>,
     source_column_names: &HashMap<ColumnId, String>,
+    listed_only: bool,
     func_ctx: &FunctionContext,
 ) -> Vec<u8> {
     let mut column_ids = Vec::new();
@@ -301,6 +317,10 @@ fn build_virtual_path_statistic(
     for (source_column_id, path_stats) in sorted_statistics {
         let mut sorted_path_counts = path_stats.path_counts.iter().collect::<Vec<_>>();
         sorted_path_counts.sort_unstable_by_key(|(column_id, _)| *column_id);
+        // Only the columns of `source_column_names` when `listed_only`.
+        if listed_only && !source_column_names.contains_key(source_column_id) {
+            continue;
+        }
         let source_name = source_column_names
             .get(source_column_id)
             .cloned()

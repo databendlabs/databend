@@ -1022,7 +1022,7 @@ EvalScalar
     ├── partitions total: 1
     ├── partitions scanned: 0
     ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 0 cost: <slt:ignore>>]
-    ├── push downs: [filters: [t1.a (#2) > 100 and 1 <= t1.a (#2)], limit: NONE]
+    ├── push downs: [filters: [t1.a (#2) > 100 and t1.a (#2) >= 1], limit: NONE]
     └── estimated rows: 0.00
 
 query T

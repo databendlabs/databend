@@ -232,7 +232,7 @@ mod tests {
             FunctionInputLayout::Identity,
             AggregateFeatures::default(),
             Probe::state_description(DataType::Null),
-            ArrayCollectEval::<UInt64Type, Probe>::default(),
+            Box::new(ArrayCollectEval::<UInt64Type, Probe>::default()),
         ))
     }
 

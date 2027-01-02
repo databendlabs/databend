@@ -15,6 +15,10 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_base::base::Progress;
+use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::profile::Profile;
+use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfo;
@@ -27,7 +31,11 @@ use databend_common_catalog::table::DistributionLevel;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Scalar;
+use databend_common_expression::TableSchemaRef;
+use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipeline;
@@ -56,6 +64,57 @@ impl PartInfo for SystemTablePart {
     fn hash(&self) -> u64 {
         0
     }
+}
+
+pub(crate) fn single_system_partition() -> (PartStatistics, Partitions) {
+    (
+        PartStatistics::default(),
+        Partitions::create(PartitionsShuffleKind::Seq, vec![Arc::new(Box::new(
+            SystemTablePart,
+        ))]),
+    )
+}
+
+pub(crate) fn default_const_entry(data_type: DataType, rows: usize) -> BlockEntry {
+    let scalar = Scalar::default_value(&data_type);
+    BlockEntry::new_const_column(data_type, scalar, rows)
+}
+
+pub(crate) fn build_count_only_block(schema: &TableSchemaRef, rows: usize) -> DataBlock {
+    let entries = schema
+        .fields()
+        .iter()
+        .map(|field| default_const_entry(field.data_type().into(), rows))
+        .collect();
+    DataBlock::new(entries, rows)
+}
+
+pub(crate) fn record_system_scan_block(
+    schema: &TableSchemaRef,
+    scan_progress: &Progress,
+    block: &DataBlock,
+) {
+    #[cfg(debug_assertions)]
+    {
+        let data_types: Vec<DataType> = block.columns().iter().map(|v| v.data_type()).collect();
+        let schema_types: Vec<DataType> = schema
+            .fields()
+            .iter()
+            .map(|f| f.data_type().into())
+            .collect();
+        assert_eq!(
+            data_types, schema_types,
+            "data_types: {:?}, schema_types: {:?}",
+            data_types, schema_types
+        );
+    }
+
+    let bytes = block.memory_size();
+    scan_progress.incr(&ProgressValues {
+        rows: block.num_rows(),
+        bytes,
+    });
+    Profile::record_usize_profile(ProfileStatisticsName::ScanBytes, bytes);
 }
 
 pub trait SyncSystemTable: Send + Sync {

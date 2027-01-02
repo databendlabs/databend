@@ -65,7 +65,7 @@ use crate::pruning::ExprBloomFilter;
 const WINDOW_BLOCKS: usize = 64;
 const INITIAL_COOLDOWN_BLOCKS: usize = 512;
 const MAX_COOLDOWN_BLOCKS: usize = 4096;
-/// Batch size for Phase 1 filter-only Parquet decoding (matches `read_state::MIN_BATCH_ROWS`).
+/// Batch size for Phase 1 filter-only Parquet decoding (matches `read_state::BATCH_ROWS`).
 const PHASE1_BATCH_ROWS: usize = 8192;
 
 enum GateState {

@@ -831,40 +831,6 @@ impl Display for crate::ast::VacuumTemporaryFiles {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
-pub struct OptimizeTableStmt {
-    pub catalog: Option<Identifier>,
-    pub database: Option<Identifier>,
-    pub table: Identifier,
-    pub action: OptimizeTableAction,
-    pub limit: Option<u64>,
-}
-
-impl Display for OptimizeTableStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        self.fmt_with_target(f, "TABLE")
-    }
-}
-
-impl OptimizeTableStmt {
-    pub(super) fn fmt_with_target(&self, f: &mut Formatter, target: &str) -> std::fmt::Result {
-        write!(f, "OPTIMIZE {target} ")?;
-        write_dot_separated_list(
-            f,
-            self.catalog
-                .iter()
-                .chain(&self.database)
-                .chain(Some(&self.table)),
-        )?;
-        write!(f, " {}", self.action)?;
-        if let Some(limit) = self.limit {
-            write!(f, " LIMIT {limit}")?;
-        }
-
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct AnalyzeTableStmt {
     pub catalog: Option<Identifier>,
@@ -972,47 +938,6 @@ impl From<&str> for Engine {
             "iceberg" => Engine::Iceberg,
             "paimon" => Engine::Paimon,
             _ => unreachable!("invalid engine: {}", s),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut, Walk, WalkMut)]
-pub enum CompactTarget {
-    Block,
-    Segment,
-}
-
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
-pub enum OptimizeTableAction {
-    Compact {
-        target: CompactTarget,
-    },
-    Recluster {
-        is_final: bool,
-        selection: Option<Box<Expr>>,
-    },
-}
-
-impl Display for OptimizeTableAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            OptimizeTableAction::Compact { target } => match target {
-                CompactTarget::Block => write!(f, "COMPACT"),
-                CompactTarget::Segment => write!(f, "COMPACT SEGMENT"),
-            },
-            OptimizeTableAction::Recluster {
-                is_final,
-                selection,
-            } => {
-                write!(f, "RECLUSTER")?;
-                if *is_final {
-                    write!(f, " FINAL")?;
-                }
-                if let Some(selection) = selection {
-                    write!(f, " WHERE {selection}")?;
-                }
-                Ok(())
-            }
         }
     }
 }

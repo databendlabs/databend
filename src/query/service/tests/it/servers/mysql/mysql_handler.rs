@@ -32,9 +32,12 @@ use mysql_async::consts::ColumnFlags;
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::FromRow;
 use mysql_async::prelude::Queryable;
+use rustls::NamedGroup;
+use rustls::ProtocolVersion;
 use tokio::sync::Barrier;
 
 use crate::tests::tls_constants::*;
+use crate::tests::tls_probe::probe_mysql_tls;
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_generic_code_with_on_query() -> anyhow::Result<()> {
@@ -68,6 +71,29 @@ async fn test_connect_with_tls() -> anyhow::Result<()> {
     let result = connection.query_iter("SELECT 1, 2, 3;").await;
 
     assert!(result.is_ok());
+
+    let (group, version) = probe_mysql_tls(runnable_server, TEST_CA_CERT).await?;
+    assert_eq!(group, NamedGroup::X25519MLKEM768);
+    assert_eq!(version, ProtocolVersion::TLSv1_3);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_tls_with_sec1_key() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+
+    let tls_config = MySQLTlsConfig::new(
+        TEST_EC_SERVER_CERT.to_string(),
+        TEST_EC_SERVER_SEC1_KEY.to_string(),
+    );
+    let mut handler = MySQLHandler::create(120, tls_config)?;
+    let listening = handler.start("127.0.0.1:0".parse()?).await?;
+
+    // The certificate is self-signed, so it is its own trust anchor.
+    let (group, version) = probe_mysql_tls(listening, TEST_EC_SERVER_CERT).await?;
+    assert_eq!(group, NamedGroup::X25519MLKEM768);
+    assert_eq!(version, ProtocolVersion::TLSv1_3);
 
     Ok(())
 }

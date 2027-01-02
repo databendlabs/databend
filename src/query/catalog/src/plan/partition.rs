@@ -27,7 +27,6 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use databend_common_metrics::cluster::metrics_inc_partition_placement;
 use databend_meta_client::types::NodeInfo;
-use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
@@ -38,8 +37,6 @@ use rand::prelude::SliceRandom;
 use rand::thread_rng;
 use sha2::Digest;
 
-use crate::plan::PartStatistics;
-use crate::plan::VirtualColumnLayout;
 use crate::table_context::TableContext;
 
 /// Partition information.
@@ -641,45 +638,6 @@ impl ClusterLevelLogStats {
     }
 }
 
-/// Work performed by the row-sort stage of a recluster task.
-///
-/// Task plans are exchanged only between query processes running the same version;
-/// this enum is not part of persisted FUSE metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ReclusterTaskKind {
-    /// Establish row order. Ordinary linear FUSE tasks form output blocks first
-    /// and sort each one independently. Other layouts retain their existing
-    /// sort paths.
-    SortBlocks,
-    /// Merge blocks already ordered by the current linear cluster key, without
-    /// sorting their rows again.
-    MergeBlocks,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ReclusterTask {
-    pub parts: Partitions,
-    pub stats: PartStatistics,
-    pub total_rows: usize,
-    pub total_bytes: usize,
-    pub total_compressed: usize,
-    /// Base level; the serializer requests `level + 1` (perfect blocks may become -1).
-    pub level: i32,
-    /// Effective input levels under the current cluster key, not historical stored levels.
-    #[serde(default)]
-    pub input_level_stats: Vec<ClusterLevelLogStats>,
-    pub kind: ReclusterTaskKind,
-    /// The most selected blocks that overlap at one key, as task selection measured it; 0
-    /// when it was not measured. A chain of blocks is shallower than its block count.
-    #[serde(default)]
-    pub overlap_depth: usize,
-    pub virtual_column_layout: Option<VirtualColumnLayout>,
-    pub ttl_filter: bool,
-    /// Index metadata in original input-block order; absent when reuse is disabled.
-    #[serde(default)]
-    pub inverted_index_sources: Vec<Vec<BlockIndexMeta>>,
-}
-
 /// A surviving block keeps its segment-local virtual-column interpretation
 /// and per-block statistics when maintenance replaces the containing segment.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -689,29 +647,6 @@ pub struct RetainedBlockMeta {
     pub top_n: Option<BlockTopN>,
     /// Local index into the enclosing container's `virtual_schemas`.
     pub virtual_schema_index: usize,
-}
-
-#[derive(Clone, Default)]
-pub struct ReclusterParts {
-    pub tasks: Vec<ReclusterTask>,
-    /// Placement witness: indices into `tasks`, grouped by executor. Scheduling
-    /// must preserve these batches rather than reshuffling individual tasks.
-    pub task_batches: Option<Vec<Vec<usize>>>,
-    pub remained_blocks: Vec<RetainedBlockMeta>,
-    pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
-    pub removed_segment_indexes: Vec<usize>,
-    pub removed_segment_summary: Statistics,
-    /// Rows dropped by metadata, excluding rows filtered by workers.
-    pub deleted_rows: u64,
-}
-
-impl ReclusterParts {
-    pub fn is_empty(&self) -> bool {
-        // A round may only drop segments that expired as a whole.
-        self.tasks.is_empty()
-            && self.remained_blocks.is_empty()
-            && self.removed_segment_indexes.is_empty()
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]

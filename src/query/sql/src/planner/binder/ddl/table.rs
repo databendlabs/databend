@@ -27,7 +27,6 @@ use databend_common_ast::ast::ClusterOption;
 use databend_common_ast::ast::ClusterType as AstClusterType;
 use databend_common_ast::ast::ColumnDefinition;
 use databend_common_ast::ast::ColumnExpr;
-use databend_common_ast::ast::CompactTarget;
 use databend_common_ast::ast::ConstraintDefinition;
 use databend_common_ast::ast::ConstraintType as AstConstraintType;
 use databend_common_ast::ast::CreateTableSource;
@@ -43,8 +42,6 @@ use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::IntervalKind;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::ModifyColumnAction;
-use databend_common_ast::ast::OptimizeTableAction as AstOptimizeTableAction;
-use databend_common_ast::ast::OptimizeTableStmt;
 use databend_common_ast::ast::Query;
 use databend_common_ast::ast::RenameTableStmt;
 use databend_common_ast::ast::ShowCreateTableStmt;
@@ -73,13 +70,13 @@ use databend_common_ast::parser::tokenize_sql;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::table::CompactionLimits;
 use databend_common_catalog::table::NavigationPoint;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AutoIncrementExpr;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataField;
@@ -106,7 +103,6 @@ use databend_common_meta_app::schema::SecurityPolicyColumnMap;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableMeta;
-use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::set_s3_storage_class;
@@ -153,7 +149,6 @@ use crate::binder::ConstraintExprBinder;
 use crate::binder::StageResolver;
 use crate::binder::scalar::ScalarBinder;
 use crate::materialize_ttl_predicate;
-use crate::optimizer::ir::SExpr;
 use crate::parse_computed_expr_to_string;
 use crate::planner::binder::ddl::database::DEFAULT_STORAGE_CONNECTION;
 use crate::planner::binder::ddl::database::DEFAULT_STORAGE_PATH;
@@ -192,12 +187,8 @@ use crate::plans::ModifyColumnAction as ModifyColumnActionInPlan;
 use crate::plans::ModifyTableColumnPlan;
 use crate::plans::ModifyTableCommentPlan;
 use crate::plans::ModifyTableConnectionPlan;
-use crate::plans::OptimizeCompactBlock;
-use crate::plans::OptimizeCompactSegmentPlan;
 use crate::plans::Plan;
-use crate::plans::ReclusterPlan;
 use crate::plans::RefreshTableCachePlan;
-use crate::plans::RelOperator;
 use crate::plans::RenameTableColumnPlan;
 use crate::plans::RenameTablePlan;
 use crate::plans::RevertTablePlan;
@@ -1063,23 +1054,20 @@ impl Binder {
             )));
         }
 
-        // Iceberg currently supports identity partition columns. Fuse partition expressions
-        // are normalized after the table schema has been bound below.
+        // Iceberg supports identity and hidden v2 partition transforms (`year`, `month`, `day`,
+        // `hour`, `bucket`, `truncate`). Fuse partition expressions are normalized after the table
+        // schema has been bound below.
         let table_partition = if matches!(engine, Engine::Iceberg) {
             partition_by
                 .as_ref()
                 .map(|partitions| {
                     partitions
                         .iter()
-                        .map(|partition| match partition {
-                            AstExpr::ColumnRef { column, .. }
-                                if column.database.is_none() && column.table.is_none() =>
-                            {
-                                Ok(column.column.to_string())
-                            }
-                            _ => Err(ErrorCode::BadArguments(format!(
-                                "Iceberg PARTITION BY only supports column identifiers, got `{partition:#}`"
-                            ))),
+                        .map(|partition| {
+                            super::iceberg::normalize_iceberg_partition_expr(
+                                partition,
+                                &self.name_resolution_ctx,
+                            )
                         })
                         .collect::<Result<Vec<_>>>()
                 })
@@ -2250,84 +2238,6 @@ impl Binder {
     }
 
     #[async_backtrace::framed]
-    pub(in crate::planner::binder) async fn bind_optimize_table(
-        &mut self,
-        _bind_context: &mut BindContext,
-        stmt: &OptimizeTableStmt,
-    ) -> Result<Plan> {
-        let OptimizeTableStmt {
-            catalog,
-            database,
-            table,
-            action: ast_action,
-            limit,
-        } = stmt;
-
-        let (catalog, database, table) =
-            self.normalize_object_identifier_triple(catalog, database, table);
-        let limit = limit.map(|v| v as usize);
-        let plan = match ast_action {
-            AstOptimizeTableAction::Compact { target } => match target {
-                CompactTarget::Block => {
-                    let compact_block = RelOperator::CompactBlock(OptimizeCompactBlock {
-                        catalog,
-                        database,
-                        table,
-                        expected_table_id: None,
-                        limit: CompactionLimits {
-                            segment_limit: limit,
-                            block_limit: None,
-                        },
-                    });
-                    let s_expr = SExpr::create_leaf(Arc::new(compact_block));
-                    Plan::OptimizeCompactBlock {
-                        s_expr: Box::new(s_expr),
-                    }
-                }
-                CompactTarget::Segment => {
-                    Plan::OptimizeCompactSegment(Box::new(OptimizeCompactSegmentPlan {
-                        catalog,
-                        database,
-                        table,
-                        num_segment_limit: limit,
-                    }))
-                }
-            },
-            AstOptimizeTableAction::Recluster {
-                is_final,
-                selection,
-            } => {
-                let target_table = self.ctx.get_table(&catalog, &database, &table).await?;
-                let target = if is_materialized_view_engine(target_table.engine()) {
-                    self.check_materialized_view_license()?;
-                    if selection.is_some() {
-                        return Err(ErrorCode::Unimplemented(
-                            "RECLUSTER WHERE is not supported for materialized views",
-                        ));
-                    }
-                    MaintenanceTarget::MaterializedView {
-                        table_id: target_table.get_id(),
-                    }
-                } else {
-                    MaintenanceTarget::Table
-                };
-                Plan::ReclusterTable(Box::new(ReclusterPlan {
-                    catalog,
-                    database,
-                    table,
-                    target,
-                    expected_table_id: None,
-                    limit,
-                    selection: selection.as_deref().cloned(),
-                    is_final: *is_final,
-                }))
-            }
-        };
-
-        Ok(plan)
-    }
-
-    #[async_backtrace::framed]
     pub(in crate::planner::binder) async fn bind_vacuum_table(
         &mut self,
         _bind_context: &mut BindContext,
@@ -3125,13 +3035,19 @@ impl Binder {
     }
 }
 
+/// `masked_column` is the column a masking policy masks, `None` for the row access policy.
 fn validate_policy_column_types(
     table_meta: &TableMeta,
+    current_schema: &TableSchema,
     policy: &SecurityPolicyColumnMap,
     policy_args: &[(String, String)],
-    policy_kind: &str,
+    masked_column: Option<ColumnId>,
     operation: &str,
 ) -> Result<()> {
+    let policy_kind = match masked_column {
+        Some(_) => "masking",
+        None => "row access",
+    };
     if policy.columns_ids.len() != policy_args.len() {
         return Err(ErrorCode::UnmatchColumnDataType(format!(
             "Cannot {operation} the selected snapshot: {policy_kind} policy {} expects {} column(s), but its assignment contains {}",
@@ -3142,15 +3058,20 @@ fn validate_policy_column_types(
     }
 
     for (column_id, (_, type_name)) in policy.columns_ids.iter().zip(policy_args) {
-        let field = table_meta
-            .schema
-            .field_of_column_id(*column_id)
-            .map_err(|_| {
-                ErrorCode::IllegalReference(format!(
-                    "Cannot {operation} the selected snapshot: {policy_kind} policy {} references column ID {} that does not exist in its schema",
-                    policy.policy_id, column_id
-                ))
-            })?;
+        // The snapshot lacks the column, so only the current table names it.
+        let Ok(field) = table_meta.schema.field_of_column_id(*column_id) else {
+            let owner = match masked_column {
+                Some(masked) => format!(
+                    "the masking policy of column '{}'",
+                    current_schema.field_of_column_id(masked)?.name()
+                ),
+                None => "the row access policy".to_string(),
+            };
+            return Err(ErrorCode::IllegalReference(format!(
+                "Cannot {operation} the selected snapshot: {owner} reads column '{}', which does not exist in the snapshot",
+                current_schema.field_of_column_id(*column_id)?.name()
+            )));
+        };
         let policy_type = resolve_type_name_by_str(type_name, false)?.remove_nullable();
         if field.data_type().remove_nullable() != policy_type {
             return Err(ErrorCode::UnmatchColumnDataType(format!(
@@ -3169,10 +3090,12 @@ fn validate_policy_column_types(
 ///
 /// Policy definitions live in Meta and belong to the SQL/security layer rather than storage.
 /// Callers that persist historical metadata use this to reject missing or type-incompatible
-/// definitions before publishing the projected schema.
+/// definitions before publishing the projected schema. `current_schema`, the schema of the
+/// table now, names the columns the projected schema lacks.
 pub async fn validate_security_policies_by_schema(
     ctx: Arc<dyn TableContext>,
     table_meta: &TableMeta,
+    current_schema: &TableSchema,
     operation: &str,
 ) -> Result<()> {
     if table_meta.column_mask_policy_columns_ids.is_empty()
@@ -3231,9 +3154,10 @@ pub async fn validate_security_policies_by_schema(
         }
         validate_policy_column_types(
             table_meta,
+            current_schema,
             policy,
             &definition.data.args,
-            "masking",
+            Some(*column_id),
             operation,
         )?;
     }
@@ -3251,9 +3175,10 @@ pub async fn validate_security_policies_by_schema(
             })?;
         validate_policy_column_types(
             table_meta,
+            current_schema,
             policy,
             &definition.data.args,
-            "row access",
+            None,
             operation,
         )?;
     }

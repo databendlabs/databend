@@ -40,6 +40,7 @@ use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 use parquet::file::serialized_reader::SerializedPageReader;
 
+use crate::parquet_reader::chunk_cache::ParquetChunkCache;
 use crate::read_settings::ReadSettings;
 
 /// An in-memory column chunk.
@@ -103,32 +104,43 @@ impl ChunkReader for ColumnChunkData {
 ///
 /// It's inspired by `InMemoryRowGroup` in apache `parquet` crate,
 /// but it is a private struct. Therefore, we copied the main codes here and did some optimizations.
-pub struct InMemoryRowGroup<'a> {
-    location: &'a str,
+pub struct InMemoryRowGroup {
+    location: String,
     op: Operator,
+    inline_bytes: Option<Bytes>,
 
-    core: RowGroupCore<&'a RowGroupMetaData>,
+    core: RowGroupCore<RowGroupMetaData>,
     read_settings: ReadSettings,
 }
 
-impl<'a> InMemoryRowGroup<'a> {
+impl InMemoryRowGroup {
     pub fn new(
-        location: &'a str,
+        location: &str,
         op: Operator,
-        rg: &'a RowGroupMetaData,
+        rg: RowGroupMetaData,
         page_locations: Option<Vec<Vec<PageLocation>>>,
         read_settings: ReadSettings,
     ) -> Self {
         Self {
-            location,
+            location: location.to_string(),
             op,
+            inline_bytes: None,
             core: RowGroupCore::new(rg, page_locations),
             read_settings,
         }
     }
 
+    pub fn with_inline_bytes(mut self, inline_bytes: Option<Bytes>) -> Self {
+        self.inline_bytes = inline_bytes;
+        self
+    }
+
     pub fn row_count(&self) -> usize {
         self.core.num_rows()
+    }
+
+    pub fn has_page_locations(&self) -> bool {
+        self.core.page_locations.is_some()
     }
 
     /// Fetches the necessary column data into memory
@@ -139,10 +151,19 @@ impl<'a> InMemoryRowGroup<'a> {
         projection: &ProjectionMask,
         selection: Option<&RowSelection>,
     ) -> Result<()> {
+        let inline_bytes = self.inline_bytes.clone();
         self.core
             .async_fetch(projection, selection, async |ranges| {
+                if let Some(bytes) = &inline_bytes
+                    && ranges.iter().all(|r| r.end <= bytes.len() as u64)
+                {
+                    return Ok(ranges
+                        .iter()
+                        .map(|r| bytes.slice(r.start as usize..r.end as usize))
+                        .collect());
+                }
                 let (chunk, _) =
-                    get_ranges(ranges, &self.read_settings, self.location, &self.op).await?;
+                    get_ranges(ranges, &self.read_settings, &self.location, &self.op).await?;
                 Ok(chunk)
             })
             .await
@@ -200,14 +221,28 @@ pub async fn get_ranges(
         CacheFill::Bypass
     };
     let storage = DiskCachedStorage::new(op.clone());
+    let kind = CacheKind::of::<column::Data>();
+    if read_settings.enable_cache
+        && !storage.uses_disk(kind, fill)
+        && ParquetChunkCache::is_cacheable_operator(op)
+    {
+        let (resolved, merged) = ParquetChunkCache::global()
+            .read_units_cached(op, location, &units, &io_settings)
+            .await?;
+        let mut result = vec![Bytes::new(); ranges.len()];
+        for (id, _) in &units {
+            let data = resolved.get(id).cloned().ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "parquet range unit {id} of {location} was not read"
+                ))
+            })?;
+            result[*id as usize] = data;
+        }
+        return Ok((result, merged));
+    }
+
     let read = storage
-        .read_units(
-            CacheKind::of::<column::Data>(),
-            location,
-            &units,
-            fill,
-            &io_settings,
-        )
+        .read_units(kind, location, &units, fill, &io_settings)
         .await?;
 
     let merged = read.fetched.owner_memory.chunks.len() + read.cached.len() < units.len();
@@ -486,7 +521,7 @@ impl Iterator for ColumnChunkIterator {
 
 impl PageIterator for ColumnChunkIterator {}
 
-impl RowGroups for InMemoryRowGroup<'_> {
+impl RowGroups for InMemoryRowGroup {
     fn num_rows(&self) -> usize {
         self.core.num_rows()
     }
@@ -617,7 +652,7 @@ mod test {
         let meta = RowGroupMetaData::builder(descr.into()).build().unwrap();
 
         // for gap=0;
-        let gap0 = InMemoryRowGroup::new(path, op.clone(), &meta, None, ReadSettings {
+        let gap0 = InMemoryRowGroup::new(path, op.clone(), meta.clone(), None, ReadSettings {
             max_gap_size: 0,
             max_range_size: 0,
             parquet_fast_read_bytes: 1,
@@ -625,7 +660,7 @@ mod test {
         });
 
         // for gap=10
-        let gap10 = InMemoryRowGroup::new(path, op, &meta, None, ReadSettings {
+        let gap10 = InMemoryRowGroup::new(path, op, meta, None, ReadSettings {
             max_gap_size: 10,
             max_range_size: 200,
             parquet_fast_read_bytes: 1,
@@ -635,7 +670,7 @@ mod test {
         let (gap0_chunks, gap0_merged) = get_ranges(
             ranges.as_ref(),
             &gap0.read_settings,
-            gap0.location,
+            &gap0.location,
             &gap0.op,
         )
         .await
@@ -644,7 +679,7 @@ mod test {
         let (gap10_chunks, gap10_merged) = get_ranges(
             ranges.as_ref(),
             &gap10.read_settings,
-            gap10.location,
+            &gap10.location,
             &gap10.op,
         )
         .await

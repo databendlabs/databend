@@ -152,6 +152,9 @@ public class Driver {
         spark.sql("INSERT INTO iceberg.test.test_merge_on_read_deletes VALUES (CAST('2023-03-30' AS date), 6, 'z');");
 
         writeCompositeEqualityDeletes(spark, restCatalog);
+        writeRequiredEqualityDeletes(spark, restCatalog);
+        writeRenamedEqualityDeletes(spark, restCatalog);
+        writeEvolvedEqualityDeletes(spark, restCatalog);
         writeSharedPositionDeletes(spark, restCatalog);
     }
 
@@ -253,7 +256,87 @@ public class Driver {
         deletes.add(compositeDelete(deleteSchema, null, "n"));
         deletes.add(compositeDelete(deleteSchema, 4, null));
 
-        String deleteFilePath = "s3://iceberg-tpch/test/test_equality_deletes_composite/data/equality-delete-file-composite.parquet";
+        writeEqualityDeletes(table, deleteSchema, deletes);
+    }
+
+    // Ids 1..5, of which 2 is deleted. The required column lets a TopK on it be pushed down.
+    static void writeRequiredEqualityDeletes(SparkSession spark, RESTCatalog restCatalog) throws IOException {
+        spark.sql("CREATE OR REPLACE TABLE iceberg.test.test_equality_deletes_required (\n" +
+                "    id   integer NOT NULL,\n" +
+                "    note string\n" +
+                ")\n" +
+                "USING iceberg\n" +
+                "TBLPROPERTIES ('format-version'='2');");
+        spark.sql("INSERT INTO iceberg.test.test_equality_deletes_required\n" +
+                "VALUES (1, 'r1'), (2, 'r2'), (3, 'r3'), (4, 'r4'), (5, 'r5');");
+
+        Table table = restCatalog.loadTable(TableIdentifier.of("test", "test_equality_deletes_required"));
+        Schema deleteSchema = table.schema().select("id");
+        Record delete = GenericRecord.create(deleteSchema);
+        delete.setField("id", 2);
+        writeEqualityDeletes(table, deleteSchema, List.of(delete));
+    }
+
+    // Rows (1, 3), (2, 8), (3, 9) with an equality delete of a = 3. After a is
+    // renamed to k and b to a, the delete still applies to field id 1.
+    static void writeRenamedEqualityDeletes(SparkSession spark, RESTCatalog restCatalog) throws IOException {
+        spark.sql("CREATE OR REPLACE TABLE iceberg.test.test_equality_deletes_renamed (\n" +
+                "    a integer NOT NULL,\n" +
+                "    b integer NOT NULL\n" +
+                ")\n" +
+                "USING iceberg\n" +
+                "TBLPROPERTIES ('format-version'='2');");
+        spark.sql("INSERT INTO iceberg.test.test_equality_deletes_renamed\n" +
+                "VALUES (1, 3), (2, 8), (3, 9);");
+
+        Table table = restCatalog.loadTable(TableIdentifier.of("test", "test_equality_deletes_renamed"));
+        Schema deleteSchema = table.schema().select("a");
+        Record delete = GenericRecord.create(deleteSchema);
+        delete.setField("a", 3);
+        writeEqualityDeletes(table, deleteSchema, List.of(delete));
+
+        spark.sql("ALTER TABLE iceberg.test.test_equality_deletes_renamed RENAME COLUMN a TO k");
+        spark.sql("ALTER TABLE iceberg.test.test_equality_deletes_renamed RENAME COLUMN b TO a");
+    }
+
+    // Equality deletes on a later-dropped column (`drop_col = 'rm'`) and an int column
+    // later promoted to bigint (`score = 30`), followed by adding an optional `tag` column.
+    static void writeEvolvedEqualityDeletes(SparkSession spark, RESTCatalog restCatalog) throws IOException {
+        spark.sql("CREATE OR REPLACE TABLE iceberg.test.test_equality_deletes_evolved (\n" +
+                "    id       integer NOT NULL,\n" +
+                "    drop_col string,\n" +
+                "    score    integer\n" +
+                ")\n" +
+                "USING iceberg\n" +
+                "TBLPROPERTIES ('format-version'='2');");
+        spark.sql("INSERT INTO iceberg.test.test_equality_deletes_evolved\n" +
+                "VALUES (1, 'rm', 10), (2, 'ok', 20), (3, 'ok', 30), (4, 'ok', 40);");
+
+        Table table = restCatalog.loadTable(TableIdentifier.of("test", "test_equality_deletes_evolved"));
+        Schema dropSchema = table.schema().select("drop_col");
+        Record delDrop = GenericRecord.create(dropSchema);
+        delDrop.setField("drop_col", "rm");
+        writeEqualityDeletesNamed(table, dropSchema, List.of(delDrop), "equality-delete-drop.parquet");
+
+        table = restCatalog.loadTable(TableIdentifier.of("test", "test_equality_deletes_evolved"));
+        Schema scoreSchema = table.schema().select("score");
+        Record delScore = GenericRecord.create(scoreSchema);
+        delScore.setField("score", 30);
+        writeEqualityDeletesNamed(table, scoreSchema, List.of(delScore), "equality-delete-score.parquet");
+
+        spark.sql("ALTER TABLE iceberg.test.test_equality_deletes_evolved DROP COLUMN drop_col");
+        spark.sql("ALTER TABLE iceberg.test.test_equality_deletes_evolved ALTER COLUMN score TYPE bigint");
+        spark.sql("ALTER TABLE iceberg.test.test_equality_deletes_evolved ADD COLUMN tag string");
+    }
+
+    // Delete the rows equal to one of `deletes` on the columns of `deleteSchema`.
+    static void writeEqualityDeletes(Table table, Schema deleteSchema, List<Record> deletes) throws IOException {
+        writeEqualityDeletesNamed(table, deleteSchema, deletes, "equality-delete-file.parquet");
+    }
+
+    static void writeEqualityDeletesNamed(Table table, Schema deleteSchema, List<Record> deletes, String fileName)
+            throws IOException {
+        String deleteFilePath = table.location() + "/data/" + fileName;
         OutputFile outputFile = table.io().newOutputFile(deleteFilePath);
         FileAppender<Record> appender = Parquet.write(outputFile)
                 .schema(deleteSchema)
@@ -264,9 +347,7 @@ public class Driver {
 
         PartitionSpec spec = table.spec();
         DeleteFile deleteFile = FileMetadata.deleteFileBuilder(spec)
-                .ofEqualityDeletes(
-                        deleteSchema.findField("id").fieldId(),
-                        deleteSchema.findField("name").fieldId())
+                .ofEqualityDeletes(deleteSchema.columns().stream().mapToInt(field -> field.fieldId()).toArray())
                 .withFormat(FileFormat.PARQUET)
                 .withPath(deleteFilePath)
                 .withPartition(new PartitionData(spec.partitionType()))

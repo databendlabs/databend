@@ -118,8 +118,13 @@ desc abc.t;
 ----
 id INT YES NULL (empty)
 
-statement error 1302
+statement ok
 ALTER TABLE abc.t rename column id to b
+
+query TTTTT
+desc abc.t;
+----
+b INT YES NULL (empty)
 
 statement ok
 create or replace table abc.t1(c1 int, c2 string);

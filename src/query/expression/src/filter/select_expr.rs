@@ -56,12 +56,9 @@ pub struct SelectExprBuilder {
 
 impl SelectExprBuilder {
     pub fn new(fn_registry: &'static FunctionRegistry) -> Self {
-        let funcs =
-            fn_registry.search_candidates("not", &[], &[Expr::<usize>::Constant(Constant {
-                span: None,
-                scalar: Scalar::Boolean(true),
-                data_type: DataType::Boolean,
-            })]);
+        let funcs = fn_registry
+            .family("not")
+            .candidates(&[], [&DataType::Boolean].into_iter());
 
         SelectExprBuilder {
             not_function: funcs

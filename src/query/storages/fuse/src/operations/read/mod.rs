@@ -22,7 +22,6 @@ mod parquet_rows_fetcher;
 mod read_block_context;
 mod read_data_transform;
 mod read_state;
-pub(crate) mod runtime_filter_wait;
 pub mod top_n_boundary_cache;
 mod two_phase_rf;
 
@@ -33,6 +32,7 @@ mod util;
 
 pub use block_partition_meta::BlockPartitionMeta;
 pub use fuse_rows_fetcher::RowFetchSemaphores;
+pub(crate) use fuse_rows_fetcher::create_fuse_row_fetcher;
 pub use fuse_rows_fetcher::row_fetch_processor;
 pub use fuse_source::build_fuse_source_pipeline;
 pub use parquet_data_source_deserializer::DeserializeDataTransform;

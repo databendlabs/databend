@@ -69,7 +69,6 @@ impl OperatorHumanizer<RelOperator> for DefaultOperatorHumanizer {
             | RelOperator::ExpressionScan(_)
             | RelOperator::CacheScan(_)
             | RelOperator::RecursiveCteScan(_)
-            | RelOperator::CompactBlock(_)
             | RelOperator::MutationSource(_)
             | RelOperator::Sequence(_) => FormatTreeNode::with_children(format!("{op:?}"), vec![]),
         }
@@ -110,7 +109,6 @@ impl OperatorHumanizer<PhysicalRelOperator> for DefaultOperatorHumanizer {
             | PhysicalRelOperator::ExpressionScan(_)
             | PhysicalRelOperator::CacheScan(_)
             | PhysicalRelOperator::RecursiveCteScan(_)
-            | PhysicalRelOperator::CompactBlock(_)
             | PhysicalRelOperator::MutationSource(_)
             | PhysicalRelOperator::Sequence(_) => {
                 FormatTreeNode::with_children(format!("{op:?}"), vec![])

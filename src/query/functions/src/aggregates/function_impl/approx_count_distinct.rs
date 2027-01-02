@@ -15,7 +15,6 @@
 use std::alloc::Layout;
 use std::hash::Hash;
 
-use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
@@ -178,8 +177,7 @@ impl Hll {
 
     fn merge_serialized(&mut self, mut data: &[u8]) -> Result<()> {
         dispatch_hll!(self, |h| {
-            let rhs = HyperLogLog::deserialize_reader(&mut data)?;
-            h.merge(&rhs);
+            h.merge_borsh_reader(&mut data)?;
         });
         Ok(())
     }
@@ -202,13 +200,13 @@ impl ApproxCountDistinctState {
 
 #[inline]
 fn hll_hash_value<T: ?Sized + Hash>(value: &T) -> u64 {
-    <ahash::AHasher as HllHasher>::hll_hash(value)
+    <simple_hll::FrozenAHash as HllHasher>::hll_hash(value)
 }
 
 fn hash_typed_into_hll<T>(entry: &BlockEntry, validity: Option<&Bitmap>, state: &mut Hll)
 where
     T: ValueType,
-    T::Scalar: Hash,
+    for<'a> T::ScalarRef<'a>: Hash,
 {
     const CHUNK: usize = 1024;
     let mut hashes = [0u64; CHUNK];
@@ -216,7 +214,7 @@ where
     let view = entry.downcast::<T>().unwrap();
     with_column_view_iter!(T, &view, |iter| {
         for_each_selected(iter, validity, |value| {
-            hashes[len] = hll_hash_value(&T::to_owned_scalar(value));
+            hashes[len] = hll_hash_value(&value);
             len += 1;
             if len == CHUNK {
                 state.add_hashes(&hashes);
@@ -256,7 +254,7 @@ fn hash_typed_keys<T>(
 ) -> Result<()>
 where
     T: ValueType,
-    T::Scalar: Hash,
+    for<'a> T::ScalarRef<'a>: Hash,
 {
     let view = entry.downcast::<T>().unwrap();
     with_column_view_iter!(T, &view, |iter| {
@@ -264,7 +262,7 @@ where
             iter,
             validity,
             |state, value| {
-                state.hll.add_hash(hll_hash_value(&T::to_owned_scalar(value)));
+                state.hll.add_hash(hll_hash_value(&value));
             },
         )
     })
@@ -307,7 +305,7 @@ fn hash_single_row(entry: &BlockEntry, arg_type: &DataType, row: usize) -> u64 {
         }
         _ => {
             let view = entry.downcast::<AnyType>().unwrap();
-            hll_hash_value(&view.index(row).unwrap().to_owned())
+            hll_hash_value(&view.index(row).unwrap())
         }
     })
 }

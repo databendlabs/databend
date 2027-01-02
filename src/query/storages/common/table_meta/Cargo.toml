@@ -29,7 +29,8 @@ enum-as-inner = { workspace = true }
 half = { workspace = true }
 log = { workspace = true }
 parquet = { workspace = true }
-rmp-serde = { workspace = true }
+# Fast IgnoredAny for projected block statistics (3Hren/msgpack-rust#398).
+rmp-serde = { git = "https://github.com/databendlabs/msgpack-rust", rev = "14e421850676a3ac7cf02bc9cbc67f56dc573abe" }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }

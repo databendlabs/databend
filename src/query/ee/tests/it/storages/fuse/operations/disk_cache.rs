@@ -403,10 +403,10 @@ async fn bloom_indexes(fixture: &TestFixture, name: &str) -> Result<Vec<String>>
     Ok(paths)
 }
 
-/// An ngram index refresh rewrites the bloom index files in place. Read before by a query,
-/// whole or by range, they are read as rewritten after, and the new filters prune.
+/// An ngram index refresh writes new bloom index files and leaves the old ones, which other
+/// snapshots reference and other nodes cache, as they are. The new filters prune.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_ngram_refresh_rewrites_are_not_read_back_as_they_were() -> anyhow::Result<()> {
+async fn test_ngram_refresh_keeps_the_files_it_replaces() -> anyhow::Result<()> {
     let dir = TempDir::new()?;
     let fixture = setup(&dir).await?;
     create_table(&fixture, "t", "").await?;
@@ -414,14 +414,8 @@ async fn test_ngram_refresh_rewrites_are_not_read_back_as_they_were() -> anyhow:
     let op = FuseTable::try_from_table(table.as_ref())?.get_operator();
     let indexes = bloom_indexes(&fixture, "t").await?;
     assert_eq!(indexes.len(), 3);
-    let (meta, filter) = (
-        CacheKind::of::<bloom::IndexMeta>(),
-        CacheKind::of::<bloom::Filter>(),
-    );
     let mut old = Vec::new();
     for path in &indexes {
-        fill(&op, meta, path, None).await?;
-        fill(&op, filter, path, Some(0..64)).await?;
         old.push(op.read(path).await?.to_bytes());
     }
 
@@ -433,14 +427,14 @@ async fn test_ngram_refresh_rewrites_are_not_read_back_as_they_were() -> anyhow:
         .await?;
     settle().await;
 
-    assert_eq!(bloom_indexes(&fixture, "t").await?, indexes);
+    let refreshed = bloom_indexes(&fixture, "t").await?;
+    assert_eq!(refreshed.len(), 3);
+    assert!(refreshed.iter().all(|path| !indexes.contains(path)));
     for (path, old) in indexes.iter().zip(old) {
         assert!(
-            op.read(path).await?.to_bytes() != old,
-            "{path} was not rewritten in place"
+            op.read(path).await?.to_bytes() == old,
+            "{path} was rewritten"
         );
-        assert_reads_as_stored(&op, meta, path, None).await?;
-        assert_reads_as_stored(&op, filter, path, Some(0..64)).await?;
     }
     let rows = query(
         &fixture,

@@ -1974,7 +1974,12 @@ impl Column {
             Column::Array(col) => col.memory_size(gc),
             Column::Map(col) => col.memory_size(gc),
             Column::Bitmap(col) => col.memory_size(),
-            Column::Nullable(c) => c.memory_size(gc),
+            Column::Nullable(c) => match c.column() {
+                Column::Encoded(col) if gc => {
+                    col.decoded_size(Some(c.validity())) + c.validity().as_slice().0.len()
+                }
+                _ => c.memory_size(gc),
+            },
             Column::Tuple(fields) => fields.iter().map(|f| f.memory_size(gc)).sum(),
             Column::Variant(col) => col.memory_size(),
             Column::Geometry(col) => col.memory_size(),

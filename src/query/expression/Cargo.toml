@@ -57,7 +57,6 @@ rand = { workspace = true }
 rand_distr = { workspace = true }
 recursive = { workspace = true }
 rust_decimal = { workspace = true }
-rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 simple_hll = { workspace = true }
@@ -73,9 +72,11 @@ databend-common-expression-test-support = { workspace = true }
 databend-common-functions = { workspace = true }
 divan = { workspace = true }
 goldenfile = { workspace = true }
+h2 = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 roaring = { workspace = true }
+tokio = { workspace = true }
 
 [[bench]]
 name = "bench"

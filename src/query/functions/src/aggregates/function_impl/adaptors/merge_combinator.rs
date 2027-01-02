@@ -19,7 +19,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::Scalar;
+use databend_common_expression::StateAddr;
 use databend_common_expression::StateSerdeType;
 use databend_common_expression::types::AggregateFunctionParam;
 use databend_common_expression::types::AggregateStateDataType;
@@ -109,15 +111,16 @@ enum StateMigration {
 }
 
 impl MergeCombinator {
-    pub(crate) fn with_state_settings(mut self, settings: AggregateStateSettings) -> Self {
+    pub(super) fn with_state_settings(mut self, settings: AggregateStateSettings) -> Self {
         self.state_settings = settings;
         self
     }
 
-    pub(crate) fn create_boxed(
+    pub(super) fn create_boxed(
         self,
         ordered: bool,
         signature: AggregateSignature,
+        _metadata: AggregateMetadata,
         state: AggregateStateDescription,
         eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
@@ -127,14 +130,19 @@ impl MergeCombinator {
                 &signature.order_by,
             );
             let state = super::sort_combinator::sort_state_description(&state);
-            let eval =
-                Box::new(super::sort_combinator::SortEval::from_boxed(eval, input_types, order_by));
+            let eval = Box::new(super::sort_combinator::SortEval::new(
+                eval,
+                input_types,
+                order_by,
+            ));
             self.finish(signature, state, eval)
         } else {
             self.finish(signature, state, eval)
         }
     }
+}
 
+impl MergeCombinator {
     fn finish(
         mut self,
         nested_signature: AggregateSignature,
@@ -176,11 +184,11 @@ impl MergeCombinator {
             FunctionInputLayout::Identity,
             self.metadata.into_features(),
             state,
-            MergeEval {
+            Box::new(MergeEval {
                 nested: eval,
                 returns_state: self.returns_state,
                 migration,
-            },
+            }),
         )))
     }
 
@@ -552,6 +560,10 @@ impl AggregateEval for MergeEval {
         self.nested.merge_states(input)
     }
 
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        self.nested.merge_states_keys(states, rhs)
+    }
+
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         if self.returns_state {
             let places = [input.state.addr];
@@ -562,6 +574,19 @@ impl AggregateEval for MergeEval {
             })
         } else {
             self.nested.merge_result(input)
+        }
+    }
+
+    fn merge_result_keys(
+        &self,
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+    ) -> Result<()> {
+        if self.returns_state {
+            let builders = builder.as_tuple_mut().unwrap().as_mut_slice();
+            self.nested.serialize(SerializeInput { states, builders })
+        } else {
+            self.nested.merge_result_keys(states, builder)
         }
     }
 

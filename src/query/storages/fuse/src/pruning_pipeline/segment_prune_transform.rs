@@ -24,10 +24,10 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransformer;
+use databend_storages_common_pruner::RuntimeFilterPruneContext;
 use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractSegment;
 
 use super::PrunedSegmentMeta;
-use super::RuntimeFilterPruneContext;
 use crate::pruning::PruningContext;
 use crate::pruning::SegmentPruner;
 use crate::pruning_pipeline::LazySegmentMeta;

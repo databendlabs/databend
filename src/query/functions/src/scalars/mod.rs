@@ -61,6 +61,8 @@ pub use variant::nested_to_variant_function;
 pub fn register(registry: &mut FunctionRegistry) {
     // Only the variant functions that read the session are context dependent.
     variant::register(registry);
+    // Variant index deletion competes with numeric subtraction.
+    registry.register_preserve_column("minus");
     databend_functions_scalar_decimal::register_decimal_minus(registry);
     arithmetic::register(registry);
     // register basic arithmetic operation (+ - * / %)

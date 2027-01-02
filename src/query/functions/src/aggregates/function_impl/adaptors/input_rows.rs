@@ -45,7 +45,18 @@ pub(crate) fn remove_serialized_input_rows_flag(
 /// other. Keep this compatibility detail out of the nested aggregate evaluator.
 /// `enabled` must match the extra flag in the state description; the builder
 /// controls both; semantically required flags are independent of the setting.
-pub(super) struct InputRowsEval {
+pub(super) fn with_input_rows_flag(
+    nested: Box<dyn AggregateEval>,
+    enabled: bool,
+) -> Box<dyn AggregateEval> {
+    if enabled {
+        Box::new(InputRowsEval { nested })
+    } else {
+        nested
+    }
+}
+
+struct InputRowsEval {
     nested: Box<dyn AggregateEval>,
 }
 
@@ -54,24 +65,10 @@ fn input_rows_flag(state: AggrState<'_>) -> &mut u8 {
     state_at(state, state.loc.len() - 1)
 }
 
-impl InputRowsEval {
-    pub(super) fn new(nested: Box<dyn AggregateEval>) -> Self {
-        Self { nested }
-    }
-
-    fn inner_state<'a>(state: AggrState<'a>) -> AggrState<'a> {
-        state.remove_last_loc()
-    }
-
-    fn inner_states<'a>(states: AggregateStateSet<'a>) -> AggregateStateSet<'a> {
-        states.without_last_loc()
-    }
-}
-
 impl AggregateEval for InputRowsEval {
     fn init_state(&self, state: AggrState<'_>) {
         *input_rows_flag(state) = 0;
-        self.nested.init_state(Self::inner_state(state));
+        self.nested.init_state(state.remove_last_loc());
     }
 
     fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
@@ -80,7 +77,7 @@ impl AggregateEval for InputRowsEval {
             *input_rows_flag(input.state) = 1;
         }
         self.nested.accumulate(AccumulateInput {
-            state: Self::inner_state(input.state),
+            state: input.state.remove_last_loc(),
             ..input
         })
     }
@@ -88,7 +85,7 @@ impl AggregateEval for InputRowsEval {
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
         input.states.mark_last_flag(input.validity)?;
         self.nested.accumulate_keys(AccumulateKeysInput {
-            states: Self::inner_states(input.states),
+            states: input.states.without_last_loc(),
             ..input
         })
     }
@@ -96,7 +93,7 @@ impl AggregateEval for InputRowsEval {
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
         *input_rows_flag(input.state) = 1;
         self.nested.accumulate_row(AccumulateRowInput {
-            state: Self::inner_state(input.state),
+            state: input.state.remove_last_loc(),
             ..input
         })
     }
@@ -105,7 +102,7 @@ impl AggregateEval for InputRowsEval {
         let (builders, flag) = input.builders.split_at_mut(input.builders.len() - 1);
         input.states.serialize_last_flag(&mut flag[0])?;
         self.nested.serialize(SerializeInput {
-            states: Self::inner_states(input.states),
+            states: input.states.without_last_loc(),
             builders,
         })
     }
@@ -116,7 +113,7 @@ impl AggregateEval for InputRowsEval {
         input.states.mark_last_flag(filter.as_ref())?;
         let state = project_serialized_fields(input.state, 0, flag_field);
         self.nested.merge_serialized(MergeSerializedInput {
-            states: Self::inner_states(input.states),
+            states: input.states.without_last_loc(),
             state: &state,
             filter: filter.as_ref(),
         })
@@ -128,9 +125,23 @@ impl AggregateEval for InputRowsEval {
         }
         *input_rows_flag(input.state) = 1;
         self.nested.merge_states(MergeStatesInput {
-            state: Self::inner_state(input.state),
-            rhs: Self::inner_state(input.rhs),
+            state: input.state.remove_last_loc(),
+            rhs: input.rhs.remove_last_loc(),
         })
+    }
+
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        let (places, rhs): (Vec<_>, Vec<_>) = states
+            .iter()
+            .zip(states.with_places(rhs).iter())
+            .filter(|(_, rhs)| *input_rows_flag(*rhs) != 0)
+            .map(|(state, rhs)| {
+                *input_rows_flag(state) = 1;
+                (state.addr, rhs.addr)
+            })
+            .unzip();
+        self.nested
+            .merge_states_keys(states.with_places(&places).without_last_loc(), &rhs)
     }
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
@@ -141,7 +152,7 @@ impl AggregateEval for InputRowsEval {
             return Ok(());
         }
         self.nested.merge_result(MergeResultInput {
-            state: Self::inner_state(input.state),
+            state: input.state.remove_last_loc(),
             ..input
         })
     }
@@ -152,12 +163,12 @@ impl AggregateEval for InputRowsEval {
             return Ok(());
         }
         self.nested.merge_result_read_only(MergeResultInput {
-            state: Self::inner_state(input.state),
+            state: input.state.remove_last_loc(),
             ..input
         })
     }
 
     unsafe fn drop_state(&self, state: AggrState<'_>) {
-        unsafe { self.nested.drop_state(Self::inner_state(state)) }
+        unsafe { self.nested.drop_state(state.remove_last_loc()) }
     }
 }

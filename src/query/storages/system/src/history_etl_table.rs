@@ -197,7 +197,7 @@ impl HistoryEtlTable {
 
 #[cfg(test)]
 mod tests {
-    use databend_meta_client::types::KVMeta;
+    use state_machine_api::KVMeta;
 
     use super::*;
 
@@ -232,6 +232,8 @@ mod tests {
                 checkpoint(Some(KVMeta {
                     expire_at: None,
                     proposed_at_ms: Some(1788834023067),
+                    cascade_id: None,
+                    owner_cascade_id: None,
                 })),
             ),
             (

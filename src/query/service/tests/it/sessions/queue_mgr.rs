@@ -421,6 +421,22 @@ async fn test_heavy_actions() -> anyhow::Result<()> {
             add_to_queue: true,
         },
         Query {
+            sql: "optimize table t1",
+            add_to_queue: true,
+        },
+        Query {
+            sql: "optimize table t1 refresh",
+            add_to_queue: true,
+        },
+        Query {
+            sql: "optimize tables refresh",
+            add_to_queue: true,
+        },
+        Query {
+            sql: "refresh virtual column for t1",
+            add_to_queue: false,
+        },
+        Query {
             sql: "vacuum table t",
             add_to_queue: true,
         },

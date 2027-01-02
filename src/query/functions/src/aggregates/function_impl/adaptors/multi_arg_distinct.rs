@@ -139,7 +139,10 @@ pub(super) fn create_multi_arg_distinct(
         signature,
         metadata,
         state,
-        MultiArgSkipNullEval::new(MultiArgDistinctEval { nested, args_type }),
+        Box::new(MultiArgSkipNullEval::new(MultiArgDistinctEval {
+            nested,
+            args_type,
+        })),
     )
 }
 

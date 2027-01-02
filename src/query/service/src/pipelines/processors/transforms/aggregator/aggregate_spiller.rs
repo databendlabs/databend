@@ -23,7 +23,6 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockPartitionStream;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 use log::debug;
@@ -36,8 +35,6 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataWriter;
@@ -185,11 +182,7 @@ impl AggregatePayloadWriters {
                 );
             }
 
-            self.ctx.add_spill_file(
-                Location::Remote(path.clone()),
-                Layout::Aggregate,
-                written_size,
-            );
+            self.ctx.add_spill_file(path.clone(), written_size);
 
             if row_groups.is_empty() {
                 continue;

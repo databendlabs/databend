@@ -115,7 +115,6 @@ pub(crate) fn implement_operator(
         RelOperator::RecursiveCteScan(op) => PhysicalRelOperator::RecursiveCteScan(op.clone()),
         RelOperator::AsyncFunction(op) => PhysicalRelOperator::AsyncFunction(op.clone()),
         RelOperator::Mutation(op) => PhysicalRelOperator::Mutation(op.clone()),
-        RelOperator::CompactBlock(op) => PhysicalRelOperator::CompactBlock(op.clone()),
         RelOperator::MutationSource(op) => PhysicalRelOperator::MutationSource(op.clone()),
         RelOperator::MaterializedCTE(op) => PhysicalRelOperator::MaterializedCTE(op.clone()),
         RelOperator::MaterializedCTERef(op) => PhysicalRelOperator::MaterializedCTERef(op.clone()),

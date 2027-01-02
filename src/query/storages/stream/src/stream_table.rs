@@ -215,7 +215,7 @@ impl StreamTable {
         let fuse_table = FuseTable::try_from_table(source.as_ref())?;
         fuse_table.check_changes_valid(&source.get_table_info().desc, self.offset()?)?;
 
-        let Some((batch_table, _)) = fuse_table
+        let Some(batch_table) = fuse_table
             .find_stream_batch_snapshot(
                 self.snapshot_loc().as_ref(),
                 &self.mode(),
@@ -229,7 +229,7 @@ impl StreamTable {
             return Ok(source);
         };
 
-        Ok(batch_table)
+        Ok(Arc::<FuseTable>::from(batch_table))
     }
 
     pub fn max_batch_size(&self) -> Option<u64> {

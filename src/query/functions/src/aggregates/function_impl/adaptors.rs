@@ -700,7 +700,7 @@ mod tests {
         order_by: Vec<AggregateRuntimeOrderByItem>,
     ) -> AggregateCallRef {
         let eval = MultiArgOrNullEval::new(SortEval::new(
-            distinct_sum(drop_count),
+            Box::new(distinct_sum(drop_count)),
             vec![UInt64Type::data_type(), UInt64Type::data_type()],
             order_by,
         ));
@@ -722,7 +722,7 @@ mod tests {
                 ..Default::default()
             },
             full_modifier_state_description(),
-            eval,
+            Box::new(eval),
         ))
     }
 
@@ -752,7 +752,7 @@ mod tests {
                 vec![StateSerdeItem::DataType(UInt64Type::data_type())],
             )
             .with_manual_drop(true),
-            plain_sum(drop_count.clone()),
+            Box::new(plain_sum(drop_count.clone())),
         ));
         let owners = (0..3)
             .map(|_| AggregateStateOwner::new(vec![function.clone()]))
@@ -796,7 +796,7 @@ mod tests {
             FunctionInputLayout::Identity,
             AggregateFeatures::default(),
             or_null_sum_state_description(),
-            MultiArgOrNullEval::new(plain_sum(drop_count.clone())),
+            Box::new(MultiArgOrNullEval::new(plain_sum(drop_count.clone()))),
         ));
 
         {
@@ -830,7 +830,7 @@ mod tests {
                 ..Default::default()
             },
             distinct_sum_state_description(),
-            distinct_sum(drop_count.clone()),
+            Box::new(distinct_sum(drop_count.clone())),
         ));
 
         {

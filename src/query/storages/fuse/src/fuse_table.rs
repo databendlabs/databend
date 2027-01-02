@@ -36,6 +36,7 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::table::Bound;
@@ -1320,43 +1321,13 @@ impl FuseTable {
                     .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), location);
 
                 // tweak schema
-                if let Some(ids_string) = table_info
-                    .schema()
-                    .metadata
-                    .get(FUSE_OPT_KEY_ATTACH_COLUMN_IDS)
-                {
-                    // extract ids of column to include
-                    let ids: Vec<ColumnId> = ids_string
-                        .as_str()
-                        .split(",")
-                        .map(|s| s.parse::<u32>())
-                        .try_collect()?;
-
-                    // retain the columns that are still there
-                    let fields: Vec<TableField> = ids
-                        .iter()
-                        .filter_map(|id| base_table_schema.field_of_column_id(*id).ok().cloned())
-                        .collect();
-
-                    if fields.is_empty() {
-                        return Err(ErrorCode::StorageOther(format!(
-                            "no effective columns found in ATTACH table {}",
-                            table_info.desc
-                        )));
-                    }
-
-                    let mut new_schema = table_info.meta.schema.as_ref().clone();
-                    new_schema.metadata = base_table_schema.metadata.clone();
-                    new_schema.metadata.insert(
-                        FUSE_OPT_KEY_ATTACH_COLUMN_IDS.to_owned(),
-                        ids_string.clone(),
-                    );
-                    new_schema.next_column_id = base_table_schema.next_column_id();
-                    new_schema.fields = fields;
-                    table_info.meta.schema = Arc::new(new_schema);
-                } else {
-                    table_info.meta.schema = Arc::new(base_table_schema);
-                }
+                let schema = Self::project_attached_schema(
+                    &table_info.meta.schema,
+                    &base_table_schema,
+                    &table_info.desc,
+                )?
+                .unwrap_or(base_table_schema);
+                table_info.meta.schema = Arc::new(schema);
 
                 // tweak table/field comments
                 let comments = hint.entity_comments;
@@ -1381,6 +1352,50 @@ impl FuseTable {
             "does not matter".to_string(),
         );
         Ok(())
+    }
+
+    /// Whether `schema` is the schema of an ATTACH table with a column list: the snapshots it
+    /// reads hold columns it does not show, see `project_attached_schema`.
+    pub fn has_attached_column_list(schema: &TableSchema) -> bool {
+        schema.metadata.contains_key(FUSE_OPT_KEY_ATTACH_COLUMN_IDS)
+    }
+
+    /// The schema of an ATTACH table with a column list, `attached_schema`, over a snapshot
+    /// of the source table whose schema is `base_schema`: the listed columns still there, in
+    /// list order. The column list is access control, so every snapshot is read through it.
+    /// `None` when the table attaches all columns.
+    pub(crate) fn project_attached_schema(
+        attached_schema: &TableSchema,
+        base_schema: &TableSchema,
+        table_desc: &str,
+    ) -> Result<Option<TableSchema>> {
+        let Some(ids_string) = attached_schema.metadata.get(FUSE_OPT_KEY_ATTACH_COLUMN_IDS) else {
+            return Ok(None);
+        };
+        let ids: Vec<ColumnId> = ids_string
+            .as_str()
+            .split(",")
+            .map(|s| s.parse::<u32>())
+            .try_collect()?;
+        let fields: Vec<TableField> = ids
+            .iter()
+            .filter_map(|id| base_schema.field_of_column_id(*id).ok().cloned())
+            .collect();
+        if fields.is_empty() {
+            return Err(ErrorCode::StorageOther(format!(
+                "no effective columns found in ATTACH table {table_desc}"
+            )));
+        }
+
+        let mut schema = attached_schema.clone();
+        schema.metadata = base_schema.metadata.clone();
+        schema.metadata.insert(
+            FUSE_OPT_KEY_ATTACH_COLUMN_IDS.to_owned(),
+            ids_string.clone(),
+        );
+        schema.next_column_id = base_schema.next_column_id();
+        schema.fields = fields;
+        Ok(Some(schema))
     }
 
     pub fn get_table_retention_period(&self) -> Option<std::time::Duration> {
@@ -1438,6 +1453,28 @@ impl Table for FuseTable {
         // The `_row_id` of a CHANGES scan does not address blocks of the table snapshot, see
         // `FusePruner::stream_pruning`, so its rows can not be fetched back by row id.
         !self.table_info.is_shared() && self.changes_desc.is_none()
+    }
+
+    fn create_row_fetcher(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        row_id_col_offset: usize,
+        source: &DataSourcePlan,
+        projection: Projection,
+        need_wrap_nullable: bool,
+        cache_policy: CachePolicy,
+        semaphores: databend_common_catalog::row_fetch::RowFetchSemaphores,
+    ) -> Result<databend_common_catalog::row_fetch::RowFetcher> {
+        crate::operations::read::create_fuse_row_fetcher(
+            self,
+            ctx,
+            row_id_col_offset,
+            source,
+            projection,
+            need_wrap_nullable,
+            cache_policy,
+            semaphores,
+        )
     }
 
     fn support_column_projection(&self) -> bool {

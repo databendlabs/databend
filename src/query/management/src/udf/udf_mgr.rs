@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
-use databend_common_functions::is_builtin_function;
 use databend_common_meta_api::crud::create_owned_object;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
 use databend_common_meta_api::kv_pb_api::UpsertPB;
@@ -57,11 +56,7 @@ impl UdfMgr {
         info: UserDefinedFunction,
         replace: bool,
         owner: Option<&str>,
-    ) -> Result<Result<bool, UdfError>, UdfApiError> {
-        if let Err(e) = self.ensure_non_builtin(info.name.as_str()) {
-            return Ok(Err(e));
-        }
-
+    ) -> Result<bool, UdfApiError> {
         let key = UdfIdent::new(&self.tenant, &info.name);
         let object = OwnershipObject::UDF {
             name: info.name.clone(),
@@ -76,7 +71,7 @@ impl UdfMgr {
             &[],
         )
         .await?;
-        Ok(Ok(written))
+        Ok(written)
     }
 
     /// Update a UDF to /tenant/udf-name.
@@ -87,10 +82,6 @@ impl UdfMgr {
         info: UserDefinedFunction,
         seq: MatchSeq,
     ) -> Result<Result<u64, UdfError>, UdfApiError> {
-        if let Err(e) = self.ensure_non_builtin(info.name.as_str()) {
-            return Ok(Err(e));
-        }
-
         let key = UdfIdent::new(&self.tenant, &info.name);
         let req = UpsertPB::update(key, info.clone()).with(seq);
         let res = self.kv_api.upsert_pb(&req).await?;
@@ -171,16 +162,5 @@ impl UdfMgr {
         } else {
             Ok(None)
         }
-    }
-
-    fn ensure_non_builtin(&self, name: &str) -> Result<(), UdfError> {
-        if is_builtin_function(&name.to_lowercase()) {
-            return Err(UdfError::Exists {
-                tenant: self.tenant.tenant_name().to_string(),
-                name: name.to_string(),
-                reason: " It is a builtin function".to_string(),
-            });
-        }
-        Ok(())
     }
 }

@@ -12,6 +12,7 @@ clap = { workspace = true }
 serde = { workspace = true }
 serfig = { workspace = true }
 
+databend-common-base = { workspace = true }
 databend-common-config = { workspace = true }
 databend-common-storage = { workspace = true }
 databend-common-tracing = { workspace = true }

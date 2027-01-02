@@ -17,5 +17,6 @@ mod page;
 mod row_group;
 mod utils;
 
+pub use column::convert_column_statistics;
 pub use page::convert_index_to_column_statistics;
 pub use row_group::collect_row_group_stats;

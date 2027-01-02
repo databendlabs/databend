@@ -45,17 +45,7 @@ impl<'a> CoreExprArena<'a> {
             return Ok(None);
         }
 
-        let functions: &'static databend_common_expression::FunctionRegistry = &BUILTIN_FUNCTIONS;
-        let func_name = if let Some((name, _)) = functions.funcs.get_key_value(func_name) {
-            Some(name.as_str())
-        } else if let Some((name, _)) = functions.factories.get_key_value(func_name) {
-            Some(name.as_str())
-        } else if let Some((alias, _)) = functions.aliases.get_key_value(func_name) {
-            Some(alias.as_str())
-        } else {
-            None
-        };
-        let Some(func_name) = func_name else {
+        let Some(func_name) = BUILTIN_FUNCTIONS.registered_name(func_name) else {
             return Ok(None);
         };
 

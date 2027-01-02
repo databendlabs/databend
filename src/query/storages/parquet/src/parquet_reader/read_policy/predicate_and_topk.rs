@@ -16,11 +16,13 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TopKSorter;
 use parquet::arrow::FieldLevels;
@@ -34,21 +36,26 @@ use super::policy::ReadPolicy;
 use super::policy::ReadPolicyBuilder;
 use super::policy::ReadPolicyImpl;
 use super::utils::check_num_rows;
+use super::utils::evaluate_predicate;
 use super::utils::evaluate_topk;
+use super::utils::narrow_selection;
 use super::utils::read_all;
+use super::utils::selected_rows;
+use super::utils::split_batches;
 use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::parquet_reader::topk::BuiltTopK;
 use crate::parquet_reader::topk::ParquetTopK;
 use crate::parquet_reader::utils::BatchReadPlan;
-use crate::parquet_reader::utils::bitmap_to_boolean_array;
-use crate::parquet_reader::utils::compute_output_read_plan;
+use crate::parquet_reader::utils::compute_output_read_plan_with_virtual_columns;
 use crate::parquet_reader::utils::transform_record_batch;
 use crate::read_schema::ParquetReadSchema;
 
 pub struct PredicateAndTopkPolicyBuilder {
     predicate: Arc<ParquetPredicate>,
     topk: Option<Arc<ParquetTopK>>,
+    /// The predicate and TopK columns.
+    filter_projection: ProjectionMask,
 
     // Remain columns
     remain_projection: ProjectionMask,
@@ -72,7 +79,10 @@ impl PredicateAndTopkPolicyBuilder {
         predicate: &(Arc<ParquetPredicate>, Vec<usize>),
         topk: Option<&BuiltTopK>,
         output_leaves: &[usize],
+        explicit_remain_leaves: Option<Vec<usize>>,
         remain_schema: &TableSchema,
+        remain_virtual_fields: &[VirtualColumnField],
+        func_ctx: FunctionContext,
         output_schema: &TableSchema,
         read_schema: Option<&ParquetReadSchema>,
     ) -> Result<Box<dyn ReadPolicyBuilder>> {
@@ -81,18 +91,22 @@ impl PredicateAndTopkPolicyBuilder {
 
         // Compute projections to read columns for each stage (prefetch and remain).
         let mut prefetch_leaves = predicate_leaves.iter().cloned().collect::<HashSet<_>>();
-        if let Some(topk) = topk {
-            prefetch_leaves.insert(topk.leaf_id);
+        if let Some(leaf_id) = topk.and_then(|t| t.leaf_id) {
+            prefetch_leaves.insert(leaf_id);
         }
-        // Remove prefetch columns
-        // TODO(parquet): reuse inner columns of a nested type.
-        // It's a bit complicated now. We just keep all output leaves if it's inner projection.
-        let remain_leaves = output_leaves
-            .iter()
-            .cloned()
-            .filter(|i| inner_projection || !prefetch_leaves.contains(i))
-            .collect::<Vec<_>>();
+        // Remove prefetch columns (unless explicit_remain_leaves was precomputed for
+        // storage-level virtual columns, where shared Variant metadata leaves in RAM
+        // must remain in `remain_projection` for `VariantArray` struct reconstruction).
+        let remain_leaves = match explicit_remain_leaves {
+            Some(leaves) => leaves,
+            None => output_leaves
+                .iter()
+                .cloned()
+                .filter(|i| inner_projection || !prefetch_leaves.contains(i))
+                .collect::<Vec<_>>(),
+        };
         let remain_projection = ProjectionMask::leaves(schema_desc, remain_leaves);
+        let filter_projection = ProjectionMask::leaves(schema_desc, prefetch_leaves);
 
         // Remain fields will not contain predicate fields.
         // We just need to remove the topk column if it is contained in remain fields.
@@ -130,18 +144,29 @@ impl PredicateAndTopkPolicyBuilder {
             remain_projection.clone(),
             arrow_schema.map(|s| &s.fields),
         )?;
-        let remain_schema = TableSchema::new(remain_fields);
-        let remain_read_plan = Arc::new(compute_output_read_plan(
+        let base_remain_schema = TableSchema::new(remain_fields);
+        let remain_read_plan = Arc::new(compute_output_read_plan_with_virtual_columns(
             schema_desc,
             &remain_projection,
-            &remain_schema,
+            &base_remain_schema,
+            remain_virtual_fields,
+            func_ctx,
             inner_projection,
             read_schema,
             arrow_schema,
         )?);
 
-        let remain_data_schema = Arc::new(DataSchema::from(&remain_schema));
-        let mut src_schema = remain_schema;
+        let mut remain_full_schema = base_remain_schema;
+        for vc in remain_virtual_fields {
+            remain_full_schema.add_internal_field(
+                &vc.name,
+                *vc.data_type.clone(),
+                vc.query_column_id,
+            );
+        }
+
+        let remain_data_schema = Arc::new(DataSchema::from(&remain_full_schema));
+        let mut src_schema = remain_full_schema;
         src_schema.fields.extend(output_prefetched_field);
 
         let src_schema = Arc::new(DataSchema::from(&src_schema));
@@ -150,6 +175,7 @@ impl PredicateAndTopkPolicyBuilder {
         Ok(Box::new(Self {
             predicate: predicate.clone(),
             topk,
+            filter_projection,
             remain_projection,
             remain_field_levels,
             remain_read_plan,
@@ -161,31 +187,26 @@ impl PredicateAndTopkPolicyBuilder {
     }
 }
 
-#[async_trait::async_trait]
 impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
-    async fn fetch_and_build(
+    fn filter_projection(&self) -> Option<&ProjectionMask> {
+        Some(&self.filter_projection)
+    }
+
+    fn filter(
         &self,
-        mut row_group: InMemoryRowGroup<'_>,
-        mut selection: Option<RowSelection>,
+        row_group: &InMemoryRowGroup,
+        selection: &mut Option<RowSelection>,
         sorter: &mut Option<TopKSorter>,
-        batch_size: usize,
-        _filter: Option<Arc<ParquetPredicate>>,
-    ) -> Result<Option<ReadPolicyImpl>> {
-        let mut num_rows = selection
-            .as_ref()
-            .map(|x| x.row_count())
-            .unwrap_or(row_group.row_count());
+    ) -> Result<Option<DataBlock>> {
+        let num_rows = selected_rows(row_group, selection);
         let mut prefetched = DataBlock::new(vec![], num_rows);
 
-        // Fetch topk columns and check if this row group can be filtered out.
+        // Check if this row group can be filtered out by the topk column.
         // Note: we can only check but cannot update the sorter heap because we should evaluate predicate first.
         if let Some((topk, sorter)) = self.topk.as_ref().zip(sorter.as_ref()) {
-            row_group
-                .fetch(topk.projection(), selection.as_ref())
-                .await?;
             let block = read_all(
                 topk.data_schema(),
-                &row_group,
+                row_group,
                 topk.field_levels(),
                 selection.clone(),
                 topk.read_plan(),
@@ -200,88 +221,57 @@ impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
             prefetched.merge_block(block);
         }
 
-        // Evaluate predicate
-        {
-            row_group
-                .fetch(self.predicate.projection(), selection.as_ref())
-                .await?;
-            let block = read_all(
-                &DataSchema::from(self.predicate.schema()),
-                &row_group,
-                self.predicate.field_levels(),
-                selection.clone(),
-                self.predicate.read_plan(),
-                num_rows,
-            )?;
-            let filter = self.predicate.evaluate_block(&block)?;
-            if filter.null_count() == num_rows {
-                // All rows in current row group are filtered out.
-                return Ok(None);
-            }
-            prefetched.merge_block(block);
-            prefetched = prefetched.filter_with_bitmap(&filter)?;
-            let filter = bitmap_to_boolean_array(filter);
-            let sel = RowSelection::from_filters(&[filter]);
-            match selection.as_mut() {
-                Some(selection) => {
-                    *selection = selection.and_then(&sel);
-                }
-                None => {
-                    selection = Some(sel);
-                }
-            }
-            num_rows = prefetched.num_rows();
-        }
+        let Some((block, filter)) = evaluate_predicate(row_group, &self.predicate, selection)?
+        else {
+            return Ok(None);
+        };
+        prefetched.merge_block(block);
+        prefetched = prefetched.filter_with_bitmap(&filter)?;
+        narrow_selection(selection, filter);
 
-        // Evaluate topk
         if let Some((topk, sorter)) = self.topk.as_ref().zip(sorter.as_mut()) {
-            if let Some(block) = evaluate_topk(prefetched, topk, &mut selection, sorter)? {
-                prefetched = block;
-                num_rows = prefetched.num_rows();
-            } else {
-                // All rows are filtered out.
+            let Some(block) = evaluate_topk(prefetched, topk, selection, sorter)? else {
                 return Ok(None);
-            }
+            };
+            prefetched = block;
         }
 
         // Only retain the columns that are needed to be output. Release other columns.
-        let mut needed_columns = Vec::with_capacity(self.output_prefetched_field_indices.len());
-        for index in self.output_prefetched_field_indices.iter() {
-            needed_columns.push(prefetched.columns()[*index].clone());
-        }
-        let prefetched = DataBlock::new(needed_columns, prefetched.num_rows());
+        let needed_columns = self
+            .output_prefetched_field_indices
+            .iter()
+            .map(|index| prefetched.columns()[*index].clone())
+            .collect();
+        Ok(Some(DataBlock::new(needed_columns, prefetched.num_rows())))
+    }
 
-        // Slice the prefetched block by `batch_size`.
-        let mut prefetched_blocks = VecDeque::with_capacity(num_rows.div_ceil(batch_size));
-        if num_rows > batch_size {
-            for i in (0..num_rows).step_by(batch_size) {
-                let end = std::cmp::min(i + batch_size, num_rows);
-                let block = prefetched.slice(i..end);
-                prefetched_blocks.push_back(block);
-            }
-        } else {
-            prefetched_blocks.push_back(prefetched);
-        }
+    fn output_projection(&self) -> &ProjectionMask {
+        &self.remain_projection
+    }
 
-        // Fetch remain columns.
-        row_group
-            .fetch(&self.remain_projection, selection.as_ref())
-            .await?;
+    fn build(
+        &self,
+        row_group: &InMemoryRowGroup,
+        selection: Option<RowSelection>,
+        prefetched: Option<DataBlock>,
+        batch_size: usize,
+    ) -> Result<ReadPolicyImpl> {
+        let prefetched = prefetched
+            .ok_or_else(|| ErrorCode::Internal("the predicate read policy requires its columns"))?;
         let reader = ParquetRecordBatchReader::try_new_with_row_groups(
             &self.remain_field_levels,
-            &row_group,
+            row_group,
             batch_size,
             selection,
         )?;
-
-        Ok(Some(Box::new(PredicateAndTopkPolicy {
-            prefetched: prefetched_blocks,
+        Ok(Box::new(PredicateAndTopkPolicy {
+            prefetched: split_batches(&prefetched, batch_size),
             reader,
             remain_read_plan: self.remain_read_plan.clone(),
             src_schema: self.src_schema.clone(),
             dst_schema: self.dst_schema.clone(),
             remain_schema: self.remain_schema.clone(),
-        })))
+        }))
     }
 }
 

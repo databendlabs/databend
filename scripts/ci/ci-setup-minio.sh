@@ -24,7 +24,7 @@ export AWS_ACCESS_KEY_ID=minioadmin
 export AWS_SECRET_ACCESS_KEY=minioadmin
 export AWS_EC2_METADATA_DISABLED=true
 
-for bucket in testbucket spillbucket backupbucket; do
+for bucket in testbucket spillbucket; do
 	aws --endpoint-url http://127.0.0.1:9900/ s3api head-bucket --bucket "$bucket" 2>/dev/null ||
 		aws --endpoint-url http://127.0.0.1:9900/ s3 mb "s3://$bucket"
 done

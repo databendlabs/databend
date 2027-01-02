@@ -370,8 +370,8 @@ pub(crate) enum ResolvedRef {
     /// their values are equal where the name is bound, and ambiguous
     /// otherwise.
     Items(SmallVec<[SelectItemId; 2]>),
-    /// The parameter, by normalized name, of a lambda around the name.
-    LambdaParam(String),
+    /// The parameter of a lambda around the name, by position.
+    LambdaParam(LambdaParamId),
     /// The parameter of the definition whose body the name is in, such as a
     /// masking policy. What it stands for is given where the definition is
     /// applied.
@@ -390,6 +390,17 @@ impl ParamId {
     pub(crate) fn position(self) -> usize {
         self.0
     }
+}
+
+/// A parameter of a lambda around a name: the lambda `depth` levels out
+/// from the name, 0 for the innermost, and the position `index` in its
+/// parameter list. It refers to the same parameter wherever the expression
+/// is bound, in lambdas of its own or not, and an inner parameter of the same
+/// name shadows an outer one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LambdaParamId {
+    pub(crate) depth: usize,
+    pub(crate) index: usize,
 }
 
 #[derive(Default)]
@@ -891,6 +902,10 @@ impl BindContext {
     /// keys.
     pub fn owns_symbol(&self, index: Symbol) -> bool {
         self.columns.iter().any(|column| column.index == index)
+            || self
+                .bound_internal_columns
+                .values()
+                .any(|&column_index| column_index == index)
             || self.aggregate_info.is_grouping_key_output(index)
     }
 
@@ -1424,10 +1439,7 @@ impl BindContext {
             self.get_internal_column_table_index(column_binding)?
         };
 
-        let (column_index, is_new) = match self
-            .bound_internal_columns
-            .entry((table_index, column_id))
-        {
+        let column_index = match self.bound_internal_columns.entry((table_index, column_id)) {
             btree_map::Entry::Vacant(e) => {
                 let mut metadata = metadata.write();
                 // The column may already be in the metadata without a binding in this
@@ -1440,12 +1452,9 @@ impl BindContext {
                         .add_internal_column(table_index, column_binding.internal_column.clone()),
                 };
                 e.insert(column_index);
-                (column_index, true)
+                column_index
             }
-            btree_map::Entry::Occupied(e) => {
-                let column_index = e.get();
-                (*column_index, false)
-            }
+            btree_map::Entry::Occupied(e) => *e.get(),
         };
 
         let metadata = metadata.read();
@@ -1474,8 +1483,7 @@ impl BindContext {
         .table_index(Some(table_index))
         .build();
 
-        if is_new {
-            debug_assert!(!self.columns.iter().any(|c| c == &column_binding));
+        if !self.columns.iter().any(|c| c.index == column_index) {
             self.columns.push(column_binding.clone());
         }
 

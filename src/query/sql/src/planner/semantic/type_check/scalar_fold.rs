@@ -47,6 +47,7 @@ use databend_common_expression::Expr as EExpr;
 use databend_common_expression::FilterDomain;
 use databend_common_expression::FoldRules;
 use databend_common_expression::FunctionEval;
+use databend_common_expression::FunctionFamily;
 use databend_common_expression::IfPruning;
 use databend_common_expression::RangeConstraint;
 use databend_common_expression::RawExpr;
@@ -341,17 +342,8 @@ where A: TypeCheckAdapter
             column_free,
             evaluable,
         };
-        let raw = RawExpr::FunctionCall {
-            span,
-            name: func_name.to_string(),
-            params: params.to_vec(),
-            args: args
-                .iter()
-                .enumerate()
-                .map(|(index, (scalar, facts))| Self::placeholder(index, scalar, facts))
-                .collect(),
-        };
-        let Ok(checked) = type_check::check(raw, &BUILTIN_FUNCTIONS) else {
+        let family = BUILTIN_FUNCTIONS.family(func_name);
+        let Ok(checked) = self.check_bound_call(span, &family, params, args.iter().copied()) else {
             return unknown;
         };
         match &checked {
@@ -544,22 +536,59 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Represents a child for a one-level type check. Constants and
-    /// column-free children keep their lowered form, so that constant
-    /// coercion and overload ranking see the same arguments as a full
-    /// lowering; any other child becomes a column of its type, keeping an
-    /// explicit cast on top because overload ranking looks at it.
+    /// Overload selection reads the bound child, not the placeholder. Keep
+    /// explicit casts for validators that inspect the pre-fold expression.
+    pub(super) fn check_bound_call<'x>(
+        &self,
+        span: Span,
+        family: &FunctionFamily<'_>,
+        params: &[Scalar],
+        args: impl Iterator<Item = (&'x ScalarExpr, &'x ScalarFacts)> + Clone,
+    ) -> Result<EExpr<usize>> {
+        let validate = self.require_context_independent || self.pre_fold_expr_validator.is_some();
+        let placeholders = args.clone().enumerate().map(|(index, (scalar, facts))| {
+            if validate {
+                Self::placeholder(index, scalar, facts)
+            } else {
+                Self::value_placeholder(index, scalar, facts)
+            }
+        });
+        family.check_raw(span, params, placeholders, |i, _| {
+            let (scalar, facts) = args.clone().nth(i).unwrap();
+            scalar.argument_shape(Some(facts.column_free))
+        })
+    }
+
+    /// Cast checks and context validators may inspect the child's outer cast.
     pub(super) fn placeholder(
         index: usize,
         child: &ScalarExpr,
         facts: &ScalarFacts,
     ) -> RawExpr<usize> {
-        let column = |span: Span, data_type: DataType| RawExpr::ColumnRef {
-            span,
+        if !facts.column_free
+            && let ScalarExpr::CastExpr(cast) = child
+        {
+            return RawExpr::Cast {
+                span: cast.span,
+                is_try: cast.is_try,
+                expr: Box::new(Self::column_placeholder(index, &cast.argument)),
+                dest_type: (*cast.target_type).clone(),
+            };
+        }
+        Self::value_placeholder(index, child, facts)
+    }
+
+    fn column_placeholder(index: usize, child: &ScalarExpr) -> RawExpr<usize> {
+        RawExpr::ColumnRef {
+            span: child.span(),
             id: index,
-            data_type,
+            data_type: child.data_type().into_owned(),
             display_name: format!("#{index}"),
-        };
+        }
+    }
+
+    /// Keep constants for coercion and column-free subtrees for evaluation.
+    fn value_placeholder(index: usize, child: &ScalarExpr, facts: &ScalarFacts) -> RawExpr<usize> {
         match child {
             ScalarExpr::ConstantExpr(constant) => RawExpr::Constant {
                 span: constant.span,
@@ -574,16 +603,7 @@ where A: TypeCheckAdapter
             _ if facts.column_free => child.as_raw_expr_with(&|_: &ColumnBinding| -> usize {
                 unreachable!("a column-free expression has no column reference")
             }),
-            ScalarExpr::CastExpr(cast) => RawExpr::Cast {
-                span: cast.span,
-                is_try: cast.is_try,
-                expr: Box::new(column(
-                    cast.argument.span(),
-                    cast.argument.data_type().into_owned(),
-                )),
-                dest_type: (*cast.target_type).clone(),
-            },
-            _ => column(child.span(), child.data_type().into_owned()),
+            _ => Self::column_placeholder(index, child),
         }
     }
 
@@ -801,19 +821,9 @@ where A: TypeCheckAdapter
                     IfPruning::Keep(indices) => {
                         // Check the shorter call first, so that the arguments
                         // are moved only when it binds.
-                        let raw = RawExpr::FunctionCall {
-                            span,
-                            name: func_name.to_string(),
-                            params: params.clone(),
-                            args: indices
-                                .iter()
-                                .enumerate()
-                                .map(|(index, &arg)| {
-                                    Self::placeholder(index, &args[arg].scalar, &args[arg].facts)
-                                })
-                                .collect(),
-                        };
-                        if type_check::check(raw, &BUILTIN_FUNCTIONS).is_ok() {
+                        let family = BUILTIN_FUNCTIONS.family(func_name);
+                        let kept = indices.iter().map(|&i| (&args[i].scalar, &args[i].facts));
+                        if self.check_bound_call(span, &family, &params, kept).is_ok() {
                             let mut args = args.into_iter().map(Some).collect::<Vec<_>>();
                             let kept = indices
                                 .iter()
@@ -966,6 +976,31 @@ where A: TypeCheckAdapter
             )
             .collect::<Vec<_>>();
 
+        if folded_args.len() == 2 {
+            let pin =
+                BUILTIN_FUNCTIONS
+                    .family(func_name)
+                    .preserve_column_casts(&params, &call.id, [
+                        &folded_args[0].data_type,
+                        &folded_args[1].data_type,
+                    ]);
+            if pin != [false, false] {
+                let [left, right] = <[BoundScalar; 2]>::try_from(folded_args).ok().unwrap();
+                folded_args = vec![
+                    if pin[0] {
+                        self.pin_checked_arg(&call.args[0], left, &arg_facts[0])
+                    } else {
+                        left
+                    },
+                    if pin[1] {
+                        self.pin_checked_arg(&call.args[1], right, &arg_facts[1])
+                    } else {
+                        right
+                    },
+                ];
+            }
+        }
+
         // reorder
         if func_name == "eq"
             && folded_args.len() == 2
@@ -999,6 +1034,29 @@ where A: TypeCheckAdapter
             data_type: return_type,
             facts,
         })
+    }
+
+    /// Materialize the cast that selected this overload so later constant or
+    /// cast substitutions cannot flip the call to a competing overload.
+    fn pin_checked_arg(
+        &self,
+        checked_arg: &EExpr<usize>,
+        arg: BoundScalar,
+        facts: &ArgFacts,
+    ) -> BoundScalar {
+        let dest_type = checked_arg.data_type().clone();
+        if dest_type == arg.data_type {
+            return arg;
+        }
+        let span = checked_arg.span().or(arg.scalar.span());
+        if let Some(value) = &facts.constant
+            && arg.facts.evaluable
+            && self.may_fold(FoldStep::ConstantCast)
+        {
+            return Self::folded_constant_of_type(span, value.clone(), dest_type);
+        }
+        let is_try = matches!(checked_arg, EExpr::Cast(cast) if cast.is_try);
+        self.bound_cast(span, is_try, arg, dest_type)
     }
 
     /// The branch an `if` call always yields. A constant branch is typed as

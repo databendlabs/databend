@@ -43,7 +43,7 @@ statement ok
 DROP TASK IF EXISTS task_parse_logs
 
 statement ok
-CREATE OR REPLACE TASK task_generate_logs
+CREATE TASK task_generate_logs
     WAREHOUSE = 'default'
     SCHEDULE = 2 MINUTE
 AS
@@ -62,7 +62,7 @@ SELECT name FROM system.tasks WHERE name = 'task_generate_logs'
 task_generate_logs
 
 statement ok
-CREATE OR REPLACE TASK task_load_logs
+CREATE TASK task_load_logs
     WAREHOUSE = 'default'
     SCHEDULE = 1 MINUTE
 AS
@@ -82,7 +82,7 @@ SELECT name FROM system.tasks WHERE name = 'task_load_logs'
 task_load_logs
 
 statement ok
-CREATE OR REPLACE TASK task_parse_logs
+CREATE TASK task_parse_logs
     WAREHOUSE = 'default'
     SCHEDULE = 1 MINUTE
     WHEN STREAM_STATUS('citydrive_demo.raw_logs_stream') = TRUE

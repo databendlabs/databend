@@ -1,0 +1,354 @@
+statement ok
+DROP DATABASE IF EXISTS sys_col_stream_db
+
+statement ok
+DROP DATABASE IF EXISTS sys_db_live_active
+
+statement ok
+DROP DATABASE IF EXISTS sys_db_live_orphan
+
+statement ok
+DROP DATABASE IF EXISTS sys_db_drop_active
+
+statement ok
+DROP DATABASE IF EXISTS sys_db_drop_orphan
+
+statement ok
+DROP ROLE IF EXISTS sys_role_active
+
+statement ok
+DROP ROLE IF EXISTS sys_role_orphan
+
+# ============================================================================
+# Part 1: system.columns / information_schema.columns / SHOW COLUMNS
+# - Multi-chunk view binding (> VIEW_CHUNK_SIZE = 16: 20 valid views + 1 broken view)
+# - Complex view SQL shapes (CTE, LEFT JOIN nullability promotion, GROUP BY agg)
+# - Base tables (DEFAULT + COMMENT)
+# - Full 9-column check, empty-projection COUNT(*), partial projection,
+#   NameFilter::for_table LIKE/IN prefilter, LIMIT 0 / single-chunk / multi-chunk early-stop
+# ============================================================================
+
+statement ok
+CREATE DATABASE sys_col_stream_db
+
+statement ok
+CREATE TABLE sys_col_stream_db.base_t1 (
+    id BIGINT NOT NULL DEFAULT 1 COMMENT 'pk_col',
+    label VARCHAR NULL DEFAULT 'init'
+)
+
+statement ok
+CREATE TABLE sys_col_stream_db.base_t2 (
+    k INT NOT NULL,
+    v DOUBLE
+)
+
+statement ok
+CREATE TABLE sys_col_stream_db.ephemeral_src (
+    x INT
+)
+
+# Complex views: CTE, LEFT JOIN (right NOT NULL -> YES), GROUP BY agg
+statement ok
+CREATE VIEW sys_col_stream_db.v_01 AS
+WITH cte AS (SELECT id, upper(label) AS u_label FROM sys_col_stream_db.base_t1)
+SELECT id, u_label FROM cte
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_02 AS
+SELECT t1.id AS lhs_id, t2.k AS rhs_k, t2.v AS rhs_v
+FROM sys_col_stream_db.base_t1 AS t1
+LEFT JOIN sys_col_stream_db.base_t2 AS t2 ON t1.id = t2.k
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_03 AS
+SELECT k, count(*) AS cnt, sum(v) AS total_v
+FROM sys_col_stream_db.base_t2
+GROUP BY k
+
+# Additional views v_04..v_20 so total valid views = 20 (> VIEW_CHUNK_SIZE = 16)
+statement ok
+CREATE VIEW sys_col_stream_db.v_04 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_05 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_06 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_07 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_08 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_09 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_10 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_11 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_12 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_13 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_14 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_15 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_16 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_17 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_18 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_19 AS SELECT id, label FROM sys_col_stream_db.base_t1
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_20 AS SELECT k + 1 AS next_k, v FROM sys_col_stream_db.base_t2
+
+statement ok
+CREATE VIEW sys_col_stream_db.v_broken AS
+SELECT x FROM sys_col_stream_db.ephemeral_src
+
+statement ok
+DROP TABLE sys_col_stream_db.ephemeral_src
+
+# Total columns:
+#   base_t1 (2) + base_t2 (2)
+# + v_01 (2) + v_02 (3) + v_03 (3) + v_04..v_20 (17 * 2 = 34) + v_broken (0)
+# = 46 columns across multiple chunks
+query I
+SELECT count(*) FROM system.columns WHERE database = 'sys_col_stream_db'
+----
+46
+
+query I
+SELECT count(*) FROM information_schema.columns WHERE table_schema = 'sys_col_stream_db'
+----
+46
+
+# Full 9-column fidelity on base table (DEFAULT + COMMENT), CTE view, LEFT JOIN view, and GROUP BY view
+query TTTTTTTTT
+SELECT database, table, name, type, data_type, default_kind, default_expression, is_nullable, comment
+FROM system.columns
+WHERE database = 'sys_col_stream_db' AND table IN ('base_t1', 'v_01', 'v_02', 'v_03', 'v_broken')
+ORDER BY table, name
+----
+sys_col_stream_db base_t1 id Int64 BIGINT DEFAULT 1 NO pk_col
+sys_col_stream_db base_t1 label Nullable(String) VARCHAR DEFAULT 'init' YES (empty)
+sys_col_stream_db v_01 id Int64 BIGINT (empty) (empty) NO (empty)
+sys_col_stream_db v_01 u_label Nullable(String) VARCHAR (empty) (empty) YES (empty)
+sys_col_stream_db v_02 lhs_id Int64 BIGINT (empty) (empty) NO (empty)
+sys_col_stream_db v_02 rhs_k Nullable(Int32) INT (empty) (empty) YES (empty)
+sys_col_stream_db v_02 rhs_v Nullable(Float64) DOUBLE (empty) (empty) YES (empty)
+sys_col_stream_db v_03 cnt UInt64 BIGINT UNSIGNED (empty) (empty) NO (empty)
+sys_col_stream_db v_03 k Int32 INT (empty) (empty) NO (empty)
+sys_col_stream_db v_03 total_v Nullable(Float64) DOUBLE (empty) (empty) YES (empty)
+
+# Single-column projection (8 unprojected constant columns)
+query T
+SELECT name
+FROM system.columns
+WHERE database = 'sys_col_stream_db' AND table = 'v_20'
+ORDER BY name
+----
+next_k
+v
+
+# NameFilter::for_table LIKE prefilter before TableInfo expansion (matches v_10..v_19 = 10 views * 2 cols = 20 cols)
+query I
+SELECT count(*)
+FROM information_schema.columns
+WHERE table_schema = 'sys_col_stream_db' AND table_name LIKE 'v_1%'
+----
+20
+
+query TT
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE table_schema = 'sys_col_stream_db' AND table_name LIKE 'base_%'
+ORDER BY 1, 2
+----
+base_t1 id
+base_t1 label
+base_t2 k
+base_t2 v
+
+# LIMIT 0 (EmptySource), single-chunk LIMIT 5, and multi-chunk LIMIT 38 crossing view batches
+query I
+SELECT count(*) FROM (
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'sys_col_stream_db'
+    LIMIT 0
+)
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'sys_col_stream_db'
+    LIMIT 5
+)
+----
+5
+
+query I
+SELECT count(*) FROM (
+    SELECT table_name, column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'sys_col_stream_db'
+    LIMIT 38
+)
+----
+38
+
+# ============================================================================
+# Part 2: system.databases & system.databases_with_history
+# - Unprojected owner (0 ownership RPCs) vs projected owner (batched RPCs)
+# - Live & dropped databases with active role vs dropped role -> account_admin fallback
+# - Catalog filter pushdown & LIMIT 0 / LIMIT N truncation
+# ============================================================================
+
+statement ok
+CREATE ROLE sys_role_active
+
+statement ok
+CREATE ROLE sys_role_orphan
+
+statement ok
+CREATE DATABASE sys_db_live_active
+
+statement ok
+CREATE DATABASE sys_db_live_orphan
+
+statement ok
+CREATE DATABASE sys_db_drop_active
+
+statement ok
+CREATE DATABASE sys_db_drop_orphan
+
+statement ok
+GRANT OWNERSHIP ON sys_db_live_active.* TO ROLE sys_role_active
+
+statement ok
+GRANT OWNERSHIP ON sys_db_live_orphan.* TO ROLE sys_role_orphan
+
+statement ok
+GRANT OWNERSHIP ON sys_db_drop_active.* TO ROLE sys_role_active
+
+statement ok
+GRANT OWNERSHIP ON sys_db_drop_orphan.* TO ROLE sys_role_orphan
+
+statement ok
+DROP DATABASE sys_db_drop_active
+
+statement ok
+DROP DATABASE sys_db_drop_orphan
+
+statement ok
+DROP ROLE sys_role_orphan
+
+# Unprojected owner path (SHOW DATABASES, information_schema.schemata, COUNT(*))
+query T
+SHOW DATABASES LIKE 'sys_db_%'
+----
+sys_db_live_active
+sys_db_live_orphan
+
+query TT
+SELECT schema_name, schema_owner
+FROM information_schema.schemata
+WHERE schema_name LIKE 'sys_db_%'
+ORDER BY schema_name
+----
+sys_db_live_active default
+sys_db_live_orphan default
+
+query I
+SELECT count(*) FROM system.databases WHERE name LIKE 'sys_db_%'
+----
+2
+
+query I
+SELECT count(*) FROM system.databases_with_history WHERE name LIKE 'sys_db_%'
+----
+4
+
+# Projected owner path (SHOW FULL DATABASES, system.databases, system.databases_with_history)
+query TTT
+SHOW FULL DATABASES LIKE 'sys_db_%'
+----
+default sys_role_active sys_db_live_active
+default account_admin sys_db_live_orphan
+
+query TTB
+SELECT name, owner, dropped_on IS NOT NULL
+FROM system.databases
+WHERE name LIKE 'sys_db_%'
+ORDER BY name
+----
+sys_db_live_active sys_role_active 0
+sys_db_live_orphan account_admin 0
+
+query TTB
+SELECT name, owner, dropped_on IS NOT NULL
+FROM system.databases_with_history
+WHERE name LIKE 'sys_db_%'
+ORDER BY name
+----
+sys_db_drop_active NULL 1
+sys_db_drop_orphan NULL 1
+sys_db_live_active sys_role_active 0
+sys_db_live_orphan account_admin 0
+
+# Catalog filter pushdown & LIMIT 0 / LIMIT 2
+query T
+SELECT name
+FROM system.databases
+WHERE catalog = 'default' AND name LIKE 'sys_db_%'
+ORDER BY name
+----
+sys_db_live_active
+sys_db_live_orphan
+
+query I
+SELECT count(*) FROM system.databases WHERE catalog = 'nonexistent_catalog'
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT name, owner FROM system.databases LIMIT 0)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT name, owner FROM system.databases LIMIT 2)
+----
+2
+
+statement ok
+DROP DATABASE sys_col_stream_db
+
+statement ok
+DROP DATABASE sys_db_live_active
+
+statement ok
+DROP DATABASE sys_db_live_orphan
+
+statement ok
+DROP ROLE sys_role_active

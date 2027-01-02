@@ -16470,12 +16470,14 @@ OptimizeTable(
             quote: None,
             ident_type: None,
         },
-        action: Compact {
-            target: Segment,
-        },
-        limit: Some(
-            10,
-        ),
+        actions: [
+            Compact {
+                target: Segment,
+                limit: Some(
+                    10,
+                ),
+            },
+        ],
     },
 )
 
@@ -16497,9 +16499,393 @@ OptimizeTable(
             quote: None,
             ident_type: None,
         },
-        action: Compact {
-            target: Block,
+        actions: [
+            Compact {
+                target: Block,
+                limit: Some(
+                    10,
+                ),
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t;
+---------- Output ---------
+OPTIMIZE TABLE t
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
         },
+        actions: [],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE db.t REFRESH WHERE c1 > 0 LIMIT 10, COMPACT SEGMENT LIMIT 2, RECLUSTER FINAL WHERE c1 IN (1, 2) LIMIT 3;
+---------- Output ---------
+OPTIMIZE TABLE db.t REFRESH WHERE c1 > 0 LIMIT 10, COMPACT SEGMENT LIMIT 2, RECLUSTER FINAL WHERE c1 IN(1, 2) LIMIT 3
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    15..17,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                18..19,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: All,
+                selection: Some(
+                    BinaryOp {
+                        span: Some(
+                            37..38,
+                        ),
+                        op: Gt,
+                        left: ColumnRef {
+                            span: Some(
+                                34..36,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            34..36,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        right: Literal {
+                            span: Some(
+                                39..40,
+                            ),
+                            value: UInt64(
+                                0,
+                            ),
+                        },
+                    },
+                ),
+                limit: Some(
+                    10,
+                ),
+            },
+            Compact {
+                target: Segment,
+                limit: Some(
+                    2,
+                ),
+            },
+            Recluster {
+                is_final: true,
+                selection: Some(
+                    InList {
+                        span: Some(
+                            101..110,
+                        ),
+                        expr: ColumnRef {
+                            span: Some(
+                                98..100,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            98..100,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        list: [
+                            Literal {
+                                span: Some(
+                                    105..106,
+                                ),
+                                value: UInt64(
+                                    1,
+                                ),
+                            },
+                            Literal {
+                                span: Some(
+                                    108..109,
+                                ),
+                                value: UInt64(
+                                    2,
+                                ),
+                            },
+                        ],
+                        not: false,
+                    },
+                ),
+                limit: Some(
+                    3,
+                ),
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH INDEX;
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH INDEX
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: Index {
+                    names: [],
+                },
+                selection: None,
+                limit: None,
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH INDEX (idx1, idx2);
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH INDEX (idx1, idx2)
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: Index {
+                    names: [
+                        Identifier {
+                            span: Some(
+                                32..36,
+                            ),
+                            name: "idx1",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        Identifier {
+                            span: Some(
+                                38..42,
+                            ),
+                            name: "idx2",
+                            quote: None,
+                            ident_type: None,
+                        },
+                    ],
+                },
+                selection: None,
+                limit: None,
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH STORED COLUMN (s1) WHERE c1 > 0;
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH STORED COLUMN (s1) WHERE c1 > 0
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: StoredColumn {
+                    names: [
+                        Identifier {
+                            span: Some(
+                                40..42,
+                            ),
+                            name: "s1",
+                            quote: None,
+                            ident_type: None,
+                        },
+                    ],
+                },
+                selection: Some(
+                    BinaryOp {
+                        span: Some(
+                            53..54,
+                        ),
+                        op: Gt,
+                        left: ColumnRef {
+                            span: Some(
+                                50..52,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            50..52,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        right: Literal {
+                            span: Some(
+                                55..56,
+                            ),
+                            value: UInt64(
+                                0,
+                            ),
+                        },
+                    },
+                ),
+                limit: None,
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t REFRESH VIRTUAL COLUMN OVERWRITE LIMIT 1;
+---------- Output ---------
+OPTIMIZE TABLE t REFRESH VIRTUAL COLUMN OVERWRITE LIMIT 1
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        actions: [
+            Refresh {
+                target: VirtualColumn {
+                    overwrite: true,
+                },
+                selection: None,
+                limit: Some(
+                    1,
+                ),
+            },
+        ],
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLES REFRESH;
+---------- Output ---------
+OPTIMIZE TABLES REFRESH
+---------- AST ------------
+OptimizeTables(
+    OptimizeTablesStmt {
+        catalog: None,
+        database: None,
+        limit: None,
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLES FROM catalog.db REFRESH LIMIT 10;
+---------- Output ---------
+OPTIMIZE TABLES FROM catalog.db REFRESH LIMIT 10
+---------- AST ------------
+OptimizeTables(
+    OptimizeTablesStmt {
+        catalog: Some(
+            Identifier {
+                span: Some(
+                    21..28,
+                ),
+                name: "catalog",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        database: Some(
+            Identifier {
+                span: Some(
+                    29..31,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
         limit: Some(
             10,
         ),
@@ -17674,47 +18060,49 @@ OptimizeTable(
             quote: None,
             ident_type: None,
         },
-        action: Recluster {
-            is_final: true,
-            selection: Some(
-                BinaryOp {
-                    span: Some(
-                        39..40,
-                    ),
-                    op: Gt,
-                    left: ColumnRef {
+        actions: [
+            Recluster {
+                is_final: true,
+                selection: Some(
+                    BinaryOp {
                         span: Some(
-                            36..38,
+                            39..40,
                         ),
-                        column: ColumnRef {
-                            database: None,
-                            table: None,
-                            column: Name(
-                                Identifier {
-                                    span: Some(
-                                        36..38,
-                                    ),
-                                    name: "c1",
-                                    quote: None,
-                                    ident_type: None,
-                                },
+                        op: Gt,
+                        left: ColumnRef {
+                            span: Some(
+                                36..38,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            36..38,
+                                        ),
+                                        name: "c1",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        right: Literal {
+                            span: Some(
+                                41..42,
+                            ),
+                            value: UInt64(
+                                0,
                             ),
                         },
                     },
-                    right: Literal {
-                        span: Some(
-                            41..42,
-                        ),
-                        value: UInt64(
-                            0,
-                        ),
-                    },
-                },
-            ),
-        },
-        limit: Some(
-            10,
-        ),
+                ),
+                limit: Some(
+                    10,
+                ),
+            },
+        ],
     },
 )
 
