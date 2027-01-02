@@ -128,12 +128,12 @@ impl DiskCachedStorage {
     /// same reason it is not held to the caller's memory limit: a failed allocation would leave
     /// cached copies of deleted objects readable.
     pub async fn evict_objects(&self, paths: &[String]) -> Result<()> {
-        StorageChunkCache::global().evict_objects(&self.op, paths);
-        let Some(disk) = self.disk.clone() else {
-            return Ok(());
-        };
         let task = {
             let _unlimited = LimitMemGuard::enter_unlimited();
+            StorageChunkCache::global().evict_objects(&self.op, paths);
+            let Some(disk) = self.disk.clone() else {
+                return Ok(());
+            };
             let objects: Vec<String> = paths.iter().map(|p| self.object_path(p)).collect();
             databend_common_base::runtime::spawn_blocking(move || {
                 let _unlimited = LimitMemGuard::enter_unlimited();

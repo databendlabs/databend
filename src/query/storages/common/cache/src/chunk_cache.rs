@@ -32,9 +32,11 @@ use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Weak;
 
 use bytes::Bytes;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
+use databend_common_base::runtime::LimitMemGuard;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::ErrorCode;
@@ -47,6 +49,8 @@ use databend_storages_common_io::ReadSettings;
 use lru::LruCache;
 use opendal::Buffer;
 use opendal::Operator;
+use opendal::raw::Access;
+use opendal::raw::AccessorInfo;
 use parking_lot::Mutex;
 
 use crate::CacheFill;
@@ -103,8 +107,13 @@ struct RangeCacheKey {
     end: u64,
 }
 
+struct CachedChunk {
+    backend_info: Weak<AccessorInfo>,
+    bytes: Bytes,
+}
+
 struct ShardState {
-    entries: LruCache<RangeCacheKey, Bytes>,
+    entries: LruCache<RangeCacheKey, CachedChunk>,
     resident_bytes: usize,
     cap_bytes: usize,
 }
@@ -118,27 +127,42 @@ impl ShardState {
         }
     }
 
-    fn get(&mut self, key: &RangeCacheKey) -> Option<Bytes> {
-        self.entries.get(key).cloned()
+    fn get(&mut self, key: &RangeCacheKey, caller_backend: &Arc<AccessorInfo>) -> Option<Bytes> {
+        let matches = self.entries.get(key).map(|entry| {
+            entry
+                .backend_info
+                .upgrade()
+                .filter(|live| Arc::ptr_eq(live, caller_backend))
+                .map(|_| entry.bytes.clone())
+        })?;
+        if matches.is_none()
+            && let Some(stale) = self.entries.pop(key)
+        {
+            self.resident_bytes = self.resident_bytes.saturating_sub(stale.bytes.len());
+        }
+        matches
     }
 
-    fn insert(&mut self, key: RangeCacheKey, value: Bytes) {
+    fn insert(&mut self, key: RangeCacheKey, backend_info: &Arc<AccessorInfo>, value: Bytes) {
         let len = value.len();
         if len == 0 || len > self.cap_bytes || len > MAX_SINGLE_ENTRY_BYTES {
             return;
         }
         if let Some(prev) = self.entries.pop(&key) {
-            self.resident_bytes = self.resident_bytes.saturating_sub(prev.len());
+            self.resident_bytes = self.resident_bytes.saturating_sub(prev.bytes.len());
         }
         while self.resident_bytes + len > self.cap_bytes {
             let Some((_, evicted)) = self.entries.pop_lru() else {
                 self.resident_bytes = 0;
                 break;
             };
-            self.resident_bytes = self.resident_bytes.saturating_sub(evicted.len());
+            self.resident_bytes = self.resident_bytes.saturating_sub(evicted.bytes.len());
         }
         self.resident_bytes += len;
-        self.entries.put(key, value);
+        self.entries.put(key, CachedChunk {
+            backend_info: Arc::downgrade(backend_info),
+            bytes: value,
+        });
     }
 
     fn evict_paths(&mut self, storage_id: &str, paths: &HashSet<&str>) {
@@ -150,7 +174,7 @@ impl ShardState {
             .collect();
         for key in doomed {
             if let Some(removed) = self.entries.pop(&key) {
-                self.resident_bytes = self.resident_bytes.saturating_sub(removed.len());
+                self.resident_bytes = self.resident_bytes.saturating_sub(removed.bytes.len());
             }
         }
     }
@@ -161,7 +185,7 @@ impl ShardState {
                 self.resident_bytes = 0;
                 break;
             };
-            self.resident_bytes = self.resident_bytes.saturating_sub(evicted.len());
+            self.resident_bytes = self.resident_bytes.saturating_sub(evicted.bytes.len());
         }
     }
 }
@@ -205,16 +229,34 @@ impl StorageChunkCache {
         limit_u64.saturating_sub(used) >= required_headroom
     }
 
-    pub fn storage_id(op: &Operator) -> Arc<str> {
-        let info = op.info();
-        let raw_root = info.root();
+    fn backend_identity(op: &Operator) -> (Arc<AccessorInfo>, Arc<str>) {
+        // `AccessDyn::info()` delegates through every `LayeredAccess` (such as per-query
+        // `StorageMetricsLayer`) directly to the leaf storage backend's `Arc<AccessorInfo>`.
+        // Keying on that leaf `Arc` pointer shares cached chunks across per-query layered
+        // `Operator` wrappers of the same cached backend while isolating distinct backends
+        // (e.g. different S3 endpoints or credentials sharing the same bucket and root).
+        let backend_info = op.clone().into_inner().info();
+        let backend_addr = Arc::as_ptr(&backend_info) as usize;
+        let raw_root = backend_info.root();
         let root = raw_root.trim_matches('/');
         let formatted = if root.is_empty() {
-            format!("{}://{}/", info.scheme(), info.name())
+            format!(
+                "{}@{backend_addr:x}://{}/",
+                backend_info.scheme(),
+                backend_info.name()
+            )
         } else {
-            format!("{}://{}/{root}/", info.scheme(), info.name())
+            format!(
+                "{}@{backend_addr:x}://{}/{root}/",
+                backend_info.scheme(),
+                backend_info.name()
+            )
         };
-        Arc::from(formatted)
+        (backend_info, Arc::from(formatted))
+    }
+
+    pub fn storage_id(op: &Operator) -> Arc<str> {
+        Self::backend_identity(op).1
     }
 
     pub fn is_cacheable_operator(op: &Operator) -> bool {
@@ -223,6 +265,7 @@ impl StorageChunkCache {
 
     fn get_exact_key(
         &self,
+        backend_info: &Arc<AccessorInfo>,
         storage_id: &Arc<str>,
         path: &Arc<str>,
         start: u64,
@@ -235,23 +278,27 @@ impl StorageChunkCache {
             end,
         };
         let idx = Self::shard_index(&key);
-        self.shards[idx].lock().get(&key)
+        self.shards[idx].lock().get(&key, backend_info)
     }
 
     fn get_range(
         &self,
+        backend_info: &Arc<AccessorInfo>,
         storage_id: &Arc<str>,
         path: &Arc<str>,
         range: Range<u64>,
     ) -> Option<Bytes> {
-        if let Some(hit) = self.get_exact_key(storage_id, path, range.start, range.end) {
+        if let Some(hit) =
+            self.get_exact_key(backend_info, storage_id, path, range.start, range.end)
+        {
             Profile::record_usize_profile(ProfileStatisticsName::ScanBytesFromDataCache, hit.len());
             return Some(hit);
         }
         // Serve sub-ranges out of a previously cached small whole-object entry (`<= 256 KiB`)
         // zero-copy without issuing a second storage GET.
         if range.end <= SMALL_OBJECT_INLINE_BYTES
-            && let Some(whole) = self.get_exact_key(storage_id, path, 0, WHOLE_OBJECT_END_SENTINEL)
+            && let Some(whole) =
+                self.get_exact_key(backend_info, storage_id, path, 0, WHOLE_OBJECT_END_SENTINEL)
             && (range.end as usize) <= whole.len()
             && range.start <= range.end
         {
@@ -267,6 +314,7 @@ impl StorageChunkCache {
 
     fn put_exact_key(
         &self,
+        backend_info: &Arc<AccessorInfo>,
         storage_id: &Arc<str>,
         path: &Arc<str>,
         start: u64,
@@ -285,14 +333,18 @@ impl StorageChunkCache {
             shard.clear_if_pressured();
             return;
         }
-        shard.insert(key, bytes);
+        shard.insert(key, backend_info, bytes);
     }
 
     /// Evicts any cached ranges belonging to `paths` under `op`.
+    ///
+    /// Runs outside the caller's query memory limit so post-delete/vacuum invalidation never
+    /// panics or leaves deleted bytes readable in RAM when a query is at its memory cap.
     pub fn evict_objects(&self, op: &Operator, paths: &[String]) {
         if paths.is_empty() || !Self::is_cacheable_operator(op) {
             return;
         }
+        let _unlimited = LimitMemGuard::enter_unlimited();
         let storage_id = Self::storage_id(op);
         let normalized: HashSet<&str> = paths.iter().map(|p| p.trim_start_matches('/')).collect();
         for shard in &self.shards {
@@ -316,10 +368,15 @@ impl StorageChunkCache {
             return Ok(buf.to_bytes());
         }
 
-        let storage_id = Self::storage_id(op);
+        let (backend_info, storage_id) = Self::backend_identity(op);
         let path_arc: Arc<str> = Arc::from(normalized);
-        if let Some(hit) = self.get_exact_key(&storage_id, &path_arc, 0, WHOLE_OBJECT_END_SENTINEL)
-            && hit.len() as u64 == file_size
+        if let Some(hit) = self.get_exact_key(
+            &backend_info,
+            &storage_id,
+            &path_arc,
+            0,
+            WHOLE_OBJECT_END_SENTINEL,
+        ) && hit.len() as u64 == file_size
         {
             Profile::record_usize_profile(ProfileStatisticsName::ScanBytesFromDataCache, hit.len());
             return Ok(hit);
@@ -328,9 +385,13 @@ impl StorageChunkCache {
         let flight_key = format!("{storage_id}{normalized}:whole:{file_size}");
         self.whole_file_flight
             .run(&flight_key, async {
-                if let Some(hit) =
-                    self.get_exact_key(&storage_id, &path_arc, 0, WHOLE_OBJECT_END_SENTINEL)
-                    && hit.len() as u64 == file_size
+                if let Some(hit) = self.get_exact_key(
+                    &backend_info,
+                    &storage_id,
+                    &path_arc,
+                    0,
+                    WHOLE_OBJECT_END_SENTINEL,
+                ) && hit.len() as u64 == file_size
                 {
                     Profile::record_usize_profile(
                         ProfileStatisticsName::ScanBytesFromDataCache,
@@ -342,6 +403,7 @@ impl StorageChunkCache {
                 let bytes = buf.to_bytes();
                 if fill.writes() {
                     self.put_exact_key(
+                        &backend_info,
                         &storage_id,
                         &path_arc,
                         0,
@@ -378,7 +440,7 @@ impl StorageChunkCache {
             });
         }
 
-        let storage_id = Self::storage_id(op);
+        let (backend_info, storage_id) = Self::backend_identity(op);
         let path_arc: Arc<str> = Arc::from(normalized);
 
         let mut cached = HashMap::with_capacity(units.len());
@@ -389,7 +451,15 @@ impl StorageChunkCache {
         let whole_opt = units
             .iter()
             .all(|(_, r)| r.end <= SMALL_OBJECT_INLINE_BYTES)
-            .then(|| self.get_exact_key(&storage_id, &path_arc, 0, WHOLE_OBJECT_END_SENTINEL))
+            .then(|| {
+                self.get_exact_key(
+                    &backend_info,
+                    &storage_id,
+                    &path_arc,
+                    0,
+                    WHOLE_OBJECT_END_SENTINEL,
+                )
+            })
             .flatten();
 
         for (id, range) in units {
@@ -403,7 +473,9 @@ impl StorageChunkCache {
                     slice.len(),
                 );
                 cached.insert(*id, slice);
-            } else if let Some(hit) = self.get_range(&storage_id, &path_arc, range.clone()) {
+            } else if let Some(hit) =
+                self.get_range(&backend_info, &storage_id, &path_arc, range.clone())
+            {
                 cached.insert(*id, hit);
             } else {
                 misses.push((*id, range.clone()));
@@ -427,31 +499,50 @@ impl StorageChunkCache {
         let fetched = self
             .units_flight
             .run(&flight_key, async {
-                let fetched =
+                let raw_fetched =
                     MergeIOReader::merge_io_read(io_settings, op.clone(), normalized, &misses)
                         .await?;
-                if fill.writes() {
-                    let single_chunk = fetched.owner_memory.chunks.len() == 1 && misses.len() == 1;
-                    for (id, range) in &misses {
-                        let (chunk_idx, chunk_range) =
-                            fetched.columns_chunk_offsets.get(id).ok_or_else(|| {
-                                ErrorCode::Internal(format!(
-                                    "storage range unit {id} of {normalized} was not read"
-                                ))
-                            })?;
-                        let chunk = fetched.owner_memory.get_chunk(*chunk_idx, normalized)?;
-                        let slice = chunk.slice(chunk_range.clone());
-                        // Copy individual column chunks out of merged multi-chunk buffers before
-                        // caching so retaining one hot column never pins skipped gap bytes in RAM.
-                        let owned = if single_chunk && slice.len() <= MAX_SINGLE_ENTRY_BYTES {
-                            slice.to_bytes()
-                        } else {
-                            Bytes::from(slice.to_vec())
-                        };
-                        self.put_exact_key(&storage_id, &path_arc, range.start, range.end, owned);
-                    }
+                if !fill.writes() {
+                    return Ok(raw_fetched);
                 }
-                Ok(fetched)
+                let single_chunk = raw_fetched.owner_memory.chunks.len() == 1 && misses.len() == 1;
+                let mut detached_chunks = Vec::with_capacity(misses.len());
+                let mut detached_offsets = HashMap::with_capacity(misses.len());
+                for (unit_idx, (id, range)) in misses.iter().enumerate() {
+                    let (chunk_idx, chunk_range) =
+                        raw_fetched.columns_chunk_offsets.get(id).ok_or_else(|| {
+                            ErrorCode::Internal(format!(
+                                "storage range unit {id} of {normalized} was not read"
+                            ))
+                        })?;
+                    let chunk = raw_fetched.owner_memory.get_chunk(*chunk_idx, normalized)?;
+                    let slice = chunk.slice(chunk_range.clone());
+                    // Copy individual column chunks out of merged multi-chunk buffers once and
+                    // reuse the detached `Bytes` in both the RAM cache and `MergeIOReadResult`
+                    // so skipped gap bytes in `raw_fetched` are dropped immediately after I/O.
+                    let owned = if single_chunk && slice.len() <= MAX_SINGLE_ENTRY_BYTES {
+                        slice.to_bytes()
+                    } else {
+                        Bytes::from(slice.to_vec())
+                    };
+                    let unit_len = owned.len();
+                    self.put_exact_key(
+                        &backend_info,
+                        &storage_id,
+                        &path_arc,
+                        range.start,
+                        range.end,
+                        owned.clone(),
+                    );
+                    detached_chunks.push((unit_idx, Buffer::from(owned)));
+                    detached_offsets.insert(*id, (unit_idx, 0..unit_len));
+                }
+                drop(raw_fetched);
+                Ok(MergeIOReadResult::create(
+                    OwnerMemory::create(detached_chunks),
+                    detached_offsets,
+                    location.to_string(),
+                ))
             })
             .await?;
 
@@ -464,7 +555,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use opendal::raw::Access;
     use opendal::raw::Layer;
     use opendal::raw::LayeredAccess;
     use opendal::raw::OpList;
@@ -539,11 +629,12 @@ mod tests {
         let builder = Fs::default().root(dir.path().to_str().unwrap());
         let op = Operator::new(builder).unwrap().finish();
         let cache = StorageChunkCache::with_capacity(NUM_SHARDS * 1024);
-        let storage_id = StorageChunkCache::storage_id(&op);
+        let (backend_info, storage_id) = StorageChunkCache::backend_identity(&op);
         let path: Arc<str> = Arc::from("tbl/data/part0.parquet");
 
         for i in 0..80u64 {
             cache.put_exact_key(
+                &backend_info,
                 &storage_id,
                 &path,
                 i * 512,
@@ -569,7 +660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_per_query_layered_operators_share_cached_chunks() {
+    async fn test_per_query_layered_operators_share_cache_while_distinct_backends_isolate() {
         let dir = tempfile::tempdir().unwrap();
         let payload: Vec<u8> = (0..2048).map(|i| (i % 239) as u8).collect();
         std::fs::write(dir.path().join("block.parquet"), &payload).unwrap();
@@ -586,35 +677,72 @@ mod tests {
         let q2_reads = q2_layer.reads.clone();
         let op_q2 = base_op.layer(q2_layer);
 
+        // Simulate a distinct storage backend instance configured with the exact same root/name
+        // (e.g. a second S3 endpoint sharing bucket + root).
+        let other_layer = CountingLayer::default();
+        let other_reads = other_layer.reads.clone();
+        let distinct_backend_op = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap()
+            .layer(other_layer)
+            .finish();
+
         let cache = StorageChunkCache::with_capacity(16 * 1024 * 1024);
-        let settings = ReadSettings::default();
+        let settings = ReadSettings {
+            max_gap_size: 1024,
+            max_range_size: 4096,
+            parquet_fast_read_bytes: 4096,
+        };
 
         let first = cache
             .read_units(
                 &op_q1,
                 "block.parquet",
-                &[(1, 128..640)],
+                &[(1, 128..384), (2, 1024..1280)],
                 CacheFill::ReadWrite,
                 &settings,
             )
             .await
             .unwrap();
-        assert_eq!(first.unit(1).unwrap().as_ref(), &payload[128..640]);
+        assert_eq!(first.unit(1).unwrap().as_ref(), &payload[128..384]);
+        assert_eq!(first.unit(2).unwrap().as_ref(), &payload[1024..1280]);
+        // Cold merged response must detach individual unit buffers rather than retaining the
+        // intervening 640-byte skipped gap `[384..1024)`.
+        let retained_bytes: usize = first
+            .fetched
+            .owner_memory
+            .chunks
+            .values()
+            .map(|b| b.len())
+            .sum();
+        assert_eq!(retained_bytes, 512);
         assert_eq!(q1_reads.load(Ordering::SeqCst), 1);
 
         let second = cache
             .read_units(
                 &op_q2,
                 "block.parquet",
-                &[(1, 128..640)],
+                &[(1, 128..384), (2, 1024..1280)],
                 CacheFill::ReadWrite,
                 &settings,
             )
             .await
             .unwrap();
-        assert_eq!(second.cached.len(), 1);
-        assert_eq!(second.unit(1).unwrap().as_ref(), &payload[128..640]);
+        assert_eq!(second.cached.len(), 2);
+        assert_eq!(second.unit(1).unwrap().as_ref(), &payload[128..384]);
         assert_eq!(q2_reads.load(Ordering::SeqCst), 0);
+
+        let isolated = cache
+            .read_units(
+                &distinct_backend_op,
+                "block.parquet",
+                &[(1, 128..384)],
+                CacheFill::ReadWrite,
+                &settings,
+            )
+            .await
+            .unwrap();
+        assert!(isolated.cached.is_empty());
+        assert_eq!(other_reads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -641,7 +769,7 @@ mod tests {
             let c = cache.clone();
             let o = op.clone();
             let s = settings;
-            handles.push(tokio::spawn(async move {
+            handles.push(databend_common_base::runtime::spawn(async move {
                 c.read_units(
                     &o,
                     "f.parquet",

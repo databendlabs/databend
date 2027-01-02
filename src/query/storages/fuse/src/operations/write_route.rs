@@ -127,3 +127,128 @@ impl Transform for TransformFuseWriteRoute {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::collections::HashSet;
+
+    use databend_common_expression::ConstantFolder;
+    use databend_common_expression::FromData;
+    use databend_common_expression::RawExpr;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::type_check;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
+    use databend_common_expression::types::UInt64Type;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+
+    use super::*;
+
+    #[test]
+    fn test_fuse_write_route_evaluates_partition_expr_and_fans_out_skew() -> Result<()> {
+        // Partition expression `col(0) % 4` appended at offset 2.
+        let raw_expr = RawExpr::FunctionCall {
+            span: None,
+            name: "modulo".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Number(NumberDataType::UInt64),
+                    display_name: "id".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::UInt64(4)),
+                    data_type: Some(DataType::Number(NumberDataType::UInt64)),
+                },
+            ],
+        };
+        let typed_expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
+        let mod_expr = ConstantFolder::fold(
+            Cow::Owned(typed_expr),
+            &FunctionContext::default(),
+            &BUILTIN_FUNCTIONS,
+        )
+        .0
+        .into_owned();
+
+        let mut router = TransformFuseWriteRoute {
+            partition_eval: Some(BlockOperator::Map {
+                exprs: vec![mod_expr],
+                projections: None,
+            }),
+            partition_key_offsets: Arc::from([2usize]),
+            func_ctx: FunctionContext::default(),
+            tracker: Arc::new(HotPartitionTracker::new_with_ramp_bytes(1024)),
+        };
+
+        // Below ramp (`1 KiB`): equal `id % 4` values map to identical 8-byte route keys, and
+        // input columns stay intact without leaking the evaluated temporary partition expression.
+        let small = DataBlock::new_from_columns(vec![
+            UInt64Type::from_data(vec![1u64, 2, 5, 6]),
+            UInt64Type::from_data(vec![10u64, 20, 50, 60]),
+        ]);
+        let routed = router.transform(small)?;
+        assert_eq!(routed.num_columns(), 3);
+        assert_eq!(routed.num_rows(), 4);
+        let route_col = routed.get_by_offset(2);
+        assert_eq!(route_col.index(0), route_col.index(2));
+        assert_eq!(route_col.index(1), route_col.index(3));
+        assert_ne!(route_col.index(0), route_col.index(1));
+
+        // Exceed `1 KiB` ramp on `id % 4 == 0`: subsequent blocks rotate across salted route keys,
+        // while normal partition `id % 4 == 3` stays pinned to 1 deterministic key across blocks.
+        let hot_ids: Vec<u64> = (0..128u64).map(|i| i * 4).collect();
+        let _ = router.transform(DataBlock::new_from_columns(vec![
+            UInt64Type::from_data(hot_ids),
+            UInt64Type::from_data(vec![42u64; 128]),
+        ]))?;
+
+        let mut hot_keys: HashSet<Vec<u8>> = HashSet::new();
+        let mut cold_keys: HashSet<Vec<u8>> = HashSet::new();
+        for b in 0..4u64 {
+            let probe = router.transform(DataBlock::new_from_columns(vec![
+                UInt64Type::from_data(vec![b * 4]),
+                UInt64Type::from_data(vec![1u64]),
+            ]))?;
+            hot_keys.extend(
+                probe
+                    .get_by_offset(2)
+                    .value()
+                    .as_column()
+                    .unwrap()
+                    .as_binary()
+                    .unwrap()
+                    .iter()
+                    .map(|k| k.to_vec()),
+            );
+
+            let cold_probe = router.transform(DataBlock::new_from_columns(vec![
+                UInt64Type::from_data(vec![b * 4 + 3]),
+                UInt64Type::from_data(vec![1u64]),
+            ]))?;
+            cold_keys.extend(
+                cold_probe
+                    .get_by_offset(2)
+                    .value()
+                    .as_column()
+                    .unwrap()
+                    .as_binary()
+                    .unwrap()
+                    .iter()
+                    .map(|k| k.to_vec()),
+            );
+        }
+        assert!(
+            hot_keys.len() >= 2,
+            "hot partition must fan out across multiple route keys, got {}",
+            hot_keys.len()
+        );
+        assert_eq!(cold_keys.len(), 1);
+        Ok(())
+    }
+}

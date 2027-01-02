@@ -522,58 +522,72 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_fuse_write_route_plan_and_transform() -> anyhow::Result<()> {
+#[test]
+fn test_fuse_write_route_plan() -> databend_common_exception::Result<()> {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use databend_common_catalog::table::Table;
-    use databend_common_expression::FromData;
-    use databend_common_expression::types::UInt64Type;
-    use databend_common_pipeline_transforms::processors::Transform;
+    use databend_common_meta_app::schema::TableIdent;
+    use databend_common_meta_app::schema::TableInfo;
+    use databend_common_meta_app::schema::TableMeta;
+    use databend_common_meta_app::storage::StorageFsConfig;
+    use databend_common_meta_app::storage::StorageParams;
     use databend_common_storages_fuse::FuseTable;
-    use databend_common_storages_fuse::TransformFuseWriteRoute;
-    use databend_query::sessions::TableContextTableAccess;
+    use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
+    use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
+    use databend_storages_common_table_meta::table::OPT_KEY_WRITE_DISTRIBUTION_MODE;
 
-    let fixture = TestFixture::setup().await?;
-    fixture.create_default_database().await?;
-    let db = fixture.default_db_name();
-
-    for (name, ddl) in [
-        (
-            "fuse_hash_part",
-            "PARTITION BY (id % 4) CLUSTER BY (id) WRITE_DISTRIBUTION_MODE='hash'",
-        ),
-        (
-            "fuse_none_part",
-            "PARTITION BY (id % 4) WRITE_DISTRIBUTION_MODE='none'",
-        ),
-        ("fuse_default_part", "PARTITION BY (id % 4)"),
-        ("fuse_unpart", ""),
-    ] {
-        let ctx = fixture.new_query_ctx().await?;
-        execute_command(
-            ctx,
-            &format!("CREATE TABLE {db}.{name}(id UINT64, v UINT64) {ddl}"),
-        )
-        .await?;
-    }
-
-    let load = |name: &'static str| {
-        let fixture = &fixture;
-        let db = db.clone();
-        async move {
-            let ctx = fixture.new_query_ctx().await?;
-            ctx.get_table("default", &db, name).await
+    let build_fuse_table = |name: &str,
+                            partition_by: Option<&str>,
+                            distribution_mode: Option<&str>|
+     -> databend_common_exception::Result<Arc<dyn Table>> {
+        let schema = databend_common_expression::TableSchemaRefExt::create(vec![
+            databend_common_expression::TableField::new(
+                "id",
+                databend_common_expression::TableDataType::Number(NumberDataType::Int32),
+            ),
+            databend_common_expression::TableField::new(
+                "v",
+                databend_common_expression::TableDataType::Number(NumberDataType::Int32),
+            ),
+        ]);
+        let mut options = BTreeMap::new();
+        options.insert(OPT_KEY_DATABASE_ID.to_string(), "1".to_string());
+        if let Some(part) = partition_by {
+            options.insert(OPT_KEY_PARTITION_BY.to_string(), part.to_string());
         }
+        if let Some(mode) = distribution_mode {
+            options.insert(
+                OPT_KEY_WRITE_DISTRIBUTION_MODE.to_string(),
+                mode.to_string(),
+            );
+        }
+        let info = TableInfo {
+            ident: TableIdent::new(1, 1),
+            desc: format!("'default'.'db'.'{name}'"),
+            name: name.to_string(),
+            meta: TableMeta {
+                schema,
+                engine: "FUSE".to_string(),
+                storage_params: Some(StorageParams::Fs(StorageFsConfig::default())),
+                options,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tbl: Box<dyn Table> = FuseTable::try_create(info, None, true)?;
+        Ok(Arc::from(tbl))
     };
-    let hash_tbl = load("fuse_hash_part").await?;
-    let none_tbl = load("fuse_none_part").await?;
-    let default_tbl = load("fuse_default_part").await?;
-    let unpart_tbl = load("fuse_unpart").await?;
+
+    let hash_tbl = build_fuse_table("fuse_hash_part", Some("(id % 4)"), Some("hash"))?;
+    let none_tbl = build_fuse_table("fuse_none_part", Some("(id % 4)"), Some("none"))?;
+    let default_tbl = build_fuse_table("fuse_default_part", Some("(id % 4)"), None)?;
+    let unpart_tbl = build_fuse_table("fuse_unpart", None, None)?;
 
     for (tbl, multi_node, expect_route) in [
         (hash_tbl.clone(), true, true),
-        (hash_tbl.clone(), false, false),
+        (hash_tbl, false, false),
         (none_tbl, true, false),
         (default_tbl, true, false),
         (unpart_tbl, true, false),
@@ -606,28 +620,6 @@ async fn test_fuse_write_route_plan_and_transform() -> anyhow::Result<()> {
             );
         }
     }
-
-    // Verify TransformFuseWriteRoute preserves input columns and routes equal partitions
-    // to identical 8-byte route keys below the hot-partition ramp threshold.
-    let ctx = fixture.new_query_ctx().await?;
-    let table_ctx: Arc<dyn databend_common_catalog::table_context::TableContext> = ctx;
-    let fuse_table = FuseTable::try_from_table(hash_tbl.as_ref())?;
-    let prepared_schema = Arc::new(databend_common_expression::DataSchema::from(
-        &fuse_table.schema().remove_virtual_computed_fields(),
-    ));
-    let mut router = TransformFuseWriteRoute::try_create(table_ctx, fuse_table, prepared_schema)?;
-    let block = DataBlock::new_from_columns(vec![
-        UInt64Type::from_opt_data(vec![Some(1), Some(2), Some(5), Some(6)]),
-        UInt64Type::from_opt_data(vec![Some(10), Some(20), Some(50), Some(60)]),
-    ]);
-    let routed = router.transform(block)?;
-    assert_eq!(routed.num_columns(), 3);
-    assert_eq!(routed.num_rows(), 4);
-    let route_col = routed.get_by_offset(2);
-    // 1 % 4 == 5 % 4, and 2 % 4 == 6 % 4, while 1 % 4 != 2 % 4.
-    assert_eq!(route_col.index(0), route_col.index(2));
-    assert_eq!(route_col.index(1), route_col.index(3));
-    assert_ne!(route_col.index(0), route_col.index(1));
 
     Ok(())
 }

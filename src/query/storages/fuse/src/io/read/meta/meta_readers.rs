@@ -452,3 +452,179 @@ mod thrift_file_meta_read {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use arrow_schema::DataType as ArrowDataType;
+    use arrow_schema::Field as ArrowField;
+    use arrow_schema::Schema as ArrowSchema;
+    use databend_storages_common_cache::kinds::column;
+    use databend_storages_common_io::ReadSettings;
+    use opendal::raw::Access;
+    use opendal::raw::Layer;
+    use opendal::raw::LayeredAccess;
+    use opendal::raw::OpList;
+    use opendal::raw::OpRead;
+    use opendal::raw::OpStat;
+    use opendal::raw::OpWrite;
+    use opendal::raw::RpDelete;
+    use opendal::raw::RpList;
+    use opendal::raw::RpRead;
+    use opendal::raw::RpStat;
+    use opendal::raw::RpWrite;
+    use opendal::services::Fs;
+    use parquet::arrow::ArrowWriter;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct CountingLayer {
+        reads: Arc<AtomicUsize>,
+        stats: Arc<AtomicUsize>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CountingAccessor<A> {
+        inner: A,
+        reads: Arc<AtomicUsize>,
+        stats: Arc<AtomicUsize>,
+    }
+
+    impl<A: Access> Layer<A> for CountingLayer {
+        type LayeredAccess = CountingAccessor<A>;
+
+        fn layer(&self, inner: A) -> Self::LayeredAccess {
+            CountingAccessor {
+                inner,
+                reads: self.reads.clone(),
+                stats: self.stats.clone(),
+            }
+        }
+    }
+
+    impl<A: Access> LayeredAccess for CountingAccessor<A> {
+        type Inner = A;
+        type Reader = A::Reader;
+        type Writer = A::Writer;
+        type Lister = A::Lister;
+        type Deleter = A::Deleter;
+
+        fn inner(&self) -> &Self::Inner {
+            &self.inner
+        }
+
+        async fn read(&self, path: &str, args: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(path, args).await
+        }
+
+        async fn stat(&self, path: &str, args: OpStat) -> opendal::Result<RpStat> {
+            self.stats.fetch_add(1, Ordering::SeqCst);
+            self.inner.stat(path, args).await
+        }
+
+        async fn write(
+            &self,
+            path: &str,
+            args: OpWrite,
+        ) -> opendal::Result<(RpWrite, Self::Writer)> {
+            self.inner.write(path, args).await
+        }
+
+        async fn list(&self, path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
+            self.inner.list(path, args).await
+        }
+
+        async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
+            self.inner.delete().await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_small_sidecar_footer_and_column_slices_share_one_get_across_layered_ops()
+    -> Result<()> {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("uid", ArrowDataType::Int64, false),
+            ArrowField::new("region", ArrowDataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(Int64Array::from_iter_values(0..128)),
+            Arc::new(StringArray::from_iter_values(
+                (0..128).map(|i| if i % 2 == 0 { "us-east" } else { "eu-west" }),
+            )),
+        ])
+        .unwrap();
+        let mut parquet_bytes = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut parquet_bytes, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let file_size = parquet_bytes.len() as u64;
+        assert!(file_size <= databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vb_v2.parquet"), &parquet_bytes).unwrap();
+        let base_op = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
+            .unwrap()
+            .finish();
+
+        // Simulate two separate SQL queries wrapping `base_op` in distinct per-query layers.
+        let q1 = CountingLayer::default();
+        let storage_q1 = DiskCachedStorage::with_disk(base_op.clone().layer(q1.clone()), None);
+
+        let q2 = CountingLayer::default();
+        let storage_q2 = DiskCachedStorage::with_disk(base_op.layer(q2.clone()), None);
+
+        let kind = CacheKind::of::<column::Data>();
+        let meta = thrift_file_meta_read::read_cached_thrift_file_metadata(
+            &storage_q1,
+            kind,
+            "vb_v2.parquet",
+            Some(file_size),
+            CacheFill::ReadWrite,
+        )
+        .await?;
+        assert_eq!(q1.stats.load(Ordering::SeqCst), 0, "expected 0 HEAD calls");
+        assert_eq!(q1.reads.load(Ordering::SeqCst), 1, "expected 1 whole GET");
+
+        let rg = &meta.row_groups()[0];
+        let units: Vec<(u32, std::ops::Range<u64>)> = rg
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let (off, len) = col.byte_range();
+                (idx as u32, off..(off + len))
+            })
+            .collect();
+
+        // Query 2 uses a fresh layered `Operator` wrapper and slices column chunks directly
+        // out of the cached whole-object entry with 0 extra storage GET/HEAD requests.
+        let read = storage_q2
+            .read_units(
+                kind,
+                "vb_v2.parquet",
+                &units,
+                CacheFill::ReadWrite,
+                &ReadSettings::default(),
+            )
+            .await?;
+        assert_eq!(read.cached.len(), 2);
+        for (id, range) in &units {
+            assert_eq!(
+                read.unit(*id).unwrap().as_ref(),
+                &parquet_bytes[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(q2.stats.load(Ordering::SeqCst), 0);
+        assert_eq!(q2.reads.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+}
