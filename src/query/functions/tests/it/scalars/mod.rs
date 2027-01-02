@@ -293,22 +293,18 @@ pub fn run_ast_with_context(file: &mut impl Write, text: impl AsRef<str>, mut ct
 
         let evaluator = Evaluator::new(&block, &ctx.func_ctx, &BUILTIN_FUNCTIONS);
         let result = evaluator.run(&expr);
-        let optimized_result = evaluator.run(&expr);
-        match &result {
-            Ok(result) => assert!(
-                result.semantically_eq(&optimized_result.clone().unwrap()),
-                "{} should eq {}, expr: {}, optimized_expr: {}",
-                result,
-                optimized_result.unwrap(),
-                expr.sql_display(),
-                optimized_expr.sql_display()
-            ),
-            Err(e) => {
-                let optimized_err = optimized_result.unwrap_err();
-                // assert_eq!(e.message(), optimized_err.message());
-                assert_eq!(e.span(), optimized_err.span());
-            }
-        }
+        let optimized_result = evaluator.run(&optimized_expr);
+        let equivalent = match (&result, &optimized_result) {
+            (Ok(original), Ok(optimized)) => original.semantically_eq(optimized),
+            (Err(original), Err(optimized)) => original.span() == optimized.span(),
+            _ => false,
+        };
+        assert!(
+            equivalent,
+            "{text}: {} returned {result:?}, optimized {} returned {optimized_result:?}",
+            expr.sql_display(),
+            optimized_expr.sql_display()
+        );
 
         (
             raw_expr,
@@ -582,7 +578,7 @@ fn check_binary_overload_conflicts() {
         .collect_vec();
     assert_eq!(
         families,
-        ["contains", "get", "minus"],
+        ["get", "minus"],
         "{}",
         conflicts.iter().map(|(_, detail)| detail).join("\n")
     );

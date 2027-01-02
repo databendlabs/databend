@@ -129,16 +129,28 @@ fn assert_checks_as_check_function(function: &LocalFunction, params: &[Scalar], 
     }
 }
 
+#[test]
+fn test_array_contains_decimal_overload() {
+    let array = DataType::Array(Box::new(DataType::Number(NumberDataType::UInt8)));
+    let decimal = DataType::Decimal(DecimalSize::new_unchecked(15, 2));
+    let function = local_fn!("array_contains");
+    for left in [constant(&array), column(0, &array)] {
+        let args = vec![left, column(1, &decimal)];
+        assert_as_check_function(function, args.clone());
+        let expr = function.call(args).unwrap();
+        let call = expr.as_function_call().unwrap();
+        assert_eq!(call.args[1], column(1, &decimal));
+        assert_eq!(call.return_type, DataType::Boolean);
+    }
+}
+
 /// Parity with `check_function` for the temporary `preserve_column` debt in
 /// `check_binary_overload_conflicts`; remove entries as those overloads are fixed.
 #[test]
 fn test_binary_overload_preferences() {
     let index = DataType::Number(NumberDataType::UInt8).wrap_nullable();
-    let decimal = DataType::Decimal(DecimalSize::new_unchecked(15, 2));
-    let array = DataType::Array(Box::new(DataType::Number(NumberDataType::UInt8)));
     for (function, left, right) in [
         (local_fn!("minus"), DataType::Variant, index.clone()),
-        (local_fn!("array_contains"), array, decimal.clone()),
         (local_fn!("get"), DataType::Null, index),
     ] {
         let family = BUILTIN_FUNCTIONS.family(function.name());
@@ -186,14 +198,6 @@ fn test_binary_overload_preferences() {
                     mixed.return_type,
                     DataType::Number(NumberDataType::Int16).wrap_nullable()
                 );
-            }
-            "contains" => {
-                assert_eq!(
-                    both.args[1].data_type(),
-                    &DataType::Number(NumberDataType::Float64)
-                );
-                assert_eq!(mixed.generics, std::slice::from_ref(&decimal));
-                assert_eq!(mixed.return_type, DataType::Boolean);
             }
             "get" => assert_eq!(mixed.return_type, DataType::Null),
             _ => unreachable!(),

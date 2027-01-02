@@ -248,6 +248,18 @@ fn test_contains(file: &mut impl Write) {
     run_ast(file, "false in (false, true)", &[]);
     run_ast(file, "'33' in ('1', '33', '23', '33')", &[]);
     run_ast(file, "contains([1,2,3], 2)", &[]);
+    for expr in [
+        "contains(NULL, NULL)",
+        "array_contains(NULL, NULL)",
+        "contains([1.5::FLOAT64], '1.5')",
+        "array_contains(['1.5'], 2.5::FLOAT64)",
+        "contains([1.5::FLOAT32], '1.5')",
+        "contains([['1.5']], [1.5::FLOAT64])",
+        "contains([parse_json('1')], try_to_int64('1'))",
+        "contains([parse_json('1')], try_to_int64('2'))",
+    ] {
+        run_ast(file, expr, &[]);
+    }
 
     let columns = [
         ("int8_col", Int8Type::from_data(vec![1i8, 2, 7, 8])),
@@ -1066,5 +1078,259 @@ fn test_array_reverse(file: &mut impl Write) {
         file,
         "array_reverse(parse_json('[\"a\", \"b\", \"c\"]'))",
         &[],
+    );
+}
+
+#[test]
+fn test_contains_overload_stability_and_domains() {
+    use std::collections::HashMap;
+
+    use databend_common_column::types::timestamp_tz;
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
+    use databend_common_expression::ConstantFolder;
+    use databend_common_expression::Domain;
+    use databend_common_expression::Expr;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::type_check;
+    use databend_common_expression::types::nullable::NullableDomain;
+    use databend_common_expression::types::timestamp_tz::TimestampTzType;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+    use itertools::Itertools;
+
+    let registry = &*BUILTIN_FUNCTIONS;
+    let u8_ty = DataType::Number(NumberDataType::UInt8);
+    let dec_ty = DataType::Decimal(DecimalSize::new_unchecked(15, 2));
+    let samples = [
+        DataType::Null,
+        DataType::Variant,
+        DataType::Variant.wrap_nullable(),
+        DataType::Boolean,
+        DataType::String,
+        DataType::Binary,
+        DataType::Date,
+        DataType::Timestamp,
+        DataType::TimestampTz,
+        DataType::Number(NumberDataType::Int64),
+        DataType::Number(NumberDataType::UInt64),
+        DataType::Number(NumberDataType::Float32),
+        DataType::Number(NumberDataType::Float64),
+        dec_ty.clone(),
+        dec_ty.clone().wrap_nullable(),
+        DataType::EmptyArray,
+        DataType::EmptyArray.wrap_nullable(),
+        DataType::EmptyMap,
+        u8_ty.clone(),
+        u8_ty.clone().wrap_nullable(),
+        DataType::Array(Box::new(u8_ty.clone().wrap_nullable())),
+        DataType::Array(Box::new(u8_ty.clone())),
+        DataType::Array(Box::new(u8_ty)).wrap_nullable(),
+        DataType::Array(Box::new(dec_ty.clone())),
+        DataType::Array(Box::new(DataType::Null)),
+    ];
+
+    let col_expr = |id: usize, ty: &DataType| {
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id,
+            data_type: ty.clone(),
+            display_name: format!("c{id}"),
+        })
+    };
+    let const_expr = |ty: &DataType| {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::default_value(ty),
+            data_type: ty.clone(),
+        })
+    };
+
+    // 1. Overload selection for `contains` / `array_contains` must depend on argument types
+    //    alone (never switching overload or return type between constant and column operands).
+    let family = registry.family("contains");
+    let auto_cast = registry.get_auto_cast_rules("contains");
+    let dynamic_cast = registry.get_dynamic_cast_rules("contains");
+    for (left, right) in samples.iter().cartesian_product(&samples) {
+        let probe_args = [col_expr(0, left), col_expr(1, right)];
+        let types = [left, right];
+        let candidates = family.candidates(&[], types.into_iter());
+        let matches = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let f = &candidate.1;
+                let checked = type_check::try_check_function(
+                    types.into_iter(),
+                    &f.signature,
+                    auto_cast,
+                    dynamic_cast,
+                    registry,
+                )?;
+                Some((&f.signature, checked.arg_casts))
+            })
+            .collect::<Vec<_>>();
+        if let Some(((first_sig, first_casts), rest)) = matches.split_first() {
+            for (other_sig, other_casts) in rest {
+                for i in 0..2 {
+                    assert!(
+                        !(first_casts[i].dest_type.is_some() && other_casts[i].dest_type.is_none()),
+                        "contains({left}, {right}): {other_sig} avoids cast on arg {} required by {first_sig}",
+                        i + 1
+                    );
+                }
+            }
+        }
+
+        let all_cols =
+            type_check::check_function(None, "contains", &[], probe_args.to_vec(), registry);
+        for args in [
+            vec![const_expr(left), col_expr(1, right)],
+            vec![col_expr(0, left), const_expr(right)],
+            vec![const_expr(left), const_expr(right)],
+        ] {
+            let res = type_check::check_function(None, "contains", &[], args, registry);
+            assert_eq!(res.is_ok(), all_cols.is_ok(), "contains({left}, {right})");
+            if let (Ok(Expr::FunctionCall(a)), Ok(Expr::FunctionCall(b))) = (&all_cols, &res) {
+                assert_eq!(a.id, b.id, "contains({left}, {right})");
+                assert_eq!(a.return_type, b.return_type, "contains({left}, {right})");
+            }
+        }
+    }
+
+    // 2. A NULL array always propagates. A NULL needle only propagates when
+    // the declared array element cannot be NULL.
+    for elem_ty in [dec_ty.clone(), dec_ty.wrap_nullable()] {
+        let arr_ty = DataType::Array(Box::new(elem_ty.clone()));
+        let base_expr = type_check::check_function(
+            None,
+            "contains",
+            &[],
+            vec![col_expr(0, &arr_ty), col_expr(1, &dec_ty)],
+            registry,
+        )
+        .unwrap();
+        let call = base_expr.as_function_call().unwrap();
+        for array in [arr_ty.clone(), arr_ty.wrap_nullable()] {
+            let widened = type_check::check_nullable_arguments(
+                call,
+                vec![col_expr(0, &array), col_expr(1, &dec_ty.wrap_nullable())],
+                registry,
+            )
+            .unwrap();
+            assert_eq!(
+                widened.data_type().is_nullable(),
+                array.is_nullable() || !elem_ty.is_nullable()
+            );
+        }
+    }
+
+    // 3. Domain pruning (`ConstantFolder::fold_with_domain`) must fold disjoint Decimal,
+    //    TimestampTz, and nullable-element ranges to `false`.
+    let func_ctx = FunctionContext::default();
+    let dec_size = DecimalSize::new_unchecked(15, 2);
+    let dec_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(Column::Decimal(DecimalColumn::Decimal64(
+            vec![1000i64, 2000i64].into(),
+            dec_size,
+        ))),
+        data_type: DataType::Array(Box::new(DataType::Decimal(dec_size))),
+    });
+    let dec_expr = type_check::check_function(
+        None,
+        "contains",
+        &[],
+        vec![dec_arr, col_expr(0, &DataType::Decimal(dec_size))],
+        registry,
+    )
+    .unwrap();
+    let disjoint_dec_domain = HashMap::from([(
+        0usize,
+        Domain::Decimal(DecimalDomain::Decimal64(
+            SimpleDomain { min: 10, max: 500 },
+            dec_size,
+        )),
+    )]);
+    let (folded, _) = ConstantFolder::fold_with_domain(
+        std::borrow::Cow::Borrowed(&dec_expr),
+        &disjoint_dec_domain,
+        &func_ctx,
+        registry,
+    );
+    assert_eq!(
+        folded.as_constant().map(|c| &c.scalar),
+        Some(&Scalar::Boolean(false))
+    );
+
+    let tz_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(TimestampTzType::from_data(vec![timestamp_tz::new(
+            10_000, 0,
+        )])),
+        data_type: DataType::Array(Box::new(DataType::TimestampTz)),
+    });
+    let tz_expr = type_check::check_function(
+        None,
+        "contains",
+        &[],
+        vec![tz_arr, col_expr(0, &DataType::TimestampTz)],
+        registry,
+    )
+    .unwrap();
+    let disjoint_tz_domain = HashMap::from([(
+        0usize,
+        Domain::TimestampTz(SimpleDomain {
+            min: timestamp_tz::new(1_000, 8 * 3600),
+            max: timestamp_tz::new(5_000, 8 * 3600),
+        }),
+    )]);
+    let (folded_tz, _) = ConstantFolder::fold_with_domain(
+        std::borrow::Cow::Borrowed(&tz_expr),
+        &disjoint_tz_domain,
+        &func_ctx,
+        registry,
+    );
+    assert_eq!(
+        folded_tz.as_constant().map(|c| &c.scalar),
+        Some(&Scalar::Boolean(false))
+    );
+
+    let nullable_elem_arr = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Array(Int64Type::from_opt_data(vec![Some(100), None, Some(200)])),
+        data_type: DataType::Array(Box::new(
+            DataType::Number(NumberDataType::Int64).wrap_nullable(),
+        )),
+    });
+    let nullable_elem_expr = type_check::check_function(
+        None,
+        "contains",
+        &[],
+        vec![
+            nullable_elem_arr,
+            col_expr(0, &DataType::Number(NumberDataType::Int64).wrap_nullable()),
+        ],
+        registry,
+    )
+    .unwrap();
+    // Non-null runtime domain `{1..=50}` (has_null = false) cannot match `{100..=200} U {NULL}`.
+    let non_null_disjoint = HashMap::from([(
+        0usize,
+        Domain::Nullable(NullableDomain {
+            has_null: false,
+            value: Some(Box::new(Domain::Number(NumberDomain::Int64(
+                SimpleDomain { min: 1, max: 50 },
+            )))),
+        }),
+    )]);
+    let (folded_nullable, _) = ConstantFolder::fold_with_domain(
+        std::borrow::Cow::Borrowed(&nullable_elem_expr),
+        &non_null_disjoint,
+        &func_ctx,
+        registry,
+    );
+    assert_eq!(
+        folded_nullable.as_constant().map(|c| &c.scalar),
+        Some(&Scalar::Boolean(false))
     );
 }

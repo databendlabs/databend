@@ -165,9 +165,10 @@ fn test_parse_json(file: &mut impl Write) {
             r#"true"#,
         ]),
     )]);
+    // Distinct modes keep the parameter a column after constant folding.
     run_ast(file, "parse_json(s, p)", &[
-        ("s", StringType::from_data(vec![r#"{"a":1}"#])),
-        ("p", StringType::from_data(vec!["d"])),
+        ("s", StringType::from_data(vec![r#"{"a":1}"#, r#"{"b":2}"#])),
+        ("p", StringType::from_data(vec!["d", "s"])),
     ]);
 }
 

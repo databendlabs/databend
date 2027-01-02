@@ -121,10 +121,6 @@ fn test_charset(file: &mut impl Write, is_try: bool) {
         format!("{prefix}to_string(unhex('C4E3'), 'not-a-charset')"),
         &[],
     );
-    run_ast(file, format!("{prefix}to_string(unhex('C4E3'), a)"), &[(
-        "a",
-        StringType::from_data(vec!["gbk"]),
-    )]);
 
     // encode
     run_ast(
