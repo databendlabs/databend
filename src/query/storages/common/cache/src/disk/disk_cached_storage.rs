@@ -188,6 +188,14 @@ impl DiskCachedStorage {
         self.disk_for(kind, fill).is_some()
     }
 
+    /// Whether reads with `fill` can admit compressed byte-range chunks into [`StorageChunkCache`].
+    pub fn caches_chunks(&self, fill: CacheFill) -> bool {
+        fill.reads()
+            && fill.writes()
+            && self.chunk_cache.is_enabled()
+            && StorageChunkCache::is_cacheable_operator(&self.op)
+    }
+
     fn disk_for(&self, kind: CacheKind, fill: CacheFill) -> Option<&Arc<DiskCache>> {
         self.disk
             .as_ref()

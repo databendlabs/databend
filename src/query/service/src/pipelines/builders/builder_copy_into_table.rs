@@ -123,6 +123,15 @@ impl PipelineBuilder {
             )?;
         }
 
+        if plan.prepare_only {
+            return Self::fill_and_reorder_columns(
+                ctx,
+                main_pipeline,
+                to_table,
+                plan_required_values_schema.clone(),
+            );
+        }
+
         // append data without commit.
         match plan_write_mode {
             CopyIntoTableMode::Insert { overwrite: _ } => {

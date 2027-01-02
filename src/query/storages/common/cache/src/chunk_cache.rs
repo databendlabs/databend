@@ -272,11 +272,30 @@ impl ShardState {
     }
 }
 
+struct ChunkCacheLimits {
+    pool_cap: usize,
+    column_data_cap: usize,
+    table_data_enabled: bool,
+}
+
+impl ChunkCacheLimits {
+    fn effective_cap(&self) -> usize {
+        if self.table_data_enabled {
+            self.pool_cap.min(self.column_data_cap)
+        } else {
+            0
+        }
+    }
+}
+
 pub struct StorageChunkCache {
     shards: [Mutex<ShardState>; NUM_SHARDS],
     total_resident: AtomicUsize,
     total_cap: AtomicUsize,
-    default_cap: usize,
+    limits: Mutex<ChunkCacheLimits>,
+    default_pool_cap: usize,
+    default_column_data_cap: usize,
+    default_table_data_enabled: bool,
     whole_file_flight: SingleFlight<Bytes>,
     units_flight: SingleFlight<MergeIOReadResult>,
 }
@@ -299,12 +318,29 @@ impl StorageChunkCache {
     }
 
     pub fn with_capacity(total_cap_bytes: usize) -> Self {
-        let per_shard = Self::per_shard_cap(total_cap_bytes);
+        Self::with_limits(total_cap_bytes, usize::MAX, true)
+    }
+
+    pub fn with_limits(
+        pool_cap_bytes: usize,
+        column_data_cap_bytes: usize,
+        table_data_enabled: bool,
+    ) -> Self {
+        let initial = ChunkCacheLimits {
+            pool_cap: pool_cap_bytes,
+            column_data_cap: column_data_cap_bytes,
+            table_data_enabled,
+        };
+        let effective = initial.effective_cap();
+        let per_shard = Self::per_shard_cap(effective);
         Self {
             shards: std::array::from_fn(|_| Mutex::new(ShardState::new(per_shard))),
             total_resident: AtomicUsize::new(0),
-            total_cap: AtomicUsize::new(total_cap_bytes),
-            default_cap: total_cap_bytes,
+            total_cap: AtomicUsize::new(effective),
+            limits: Mutex::new(initial),
+            default_pool_cap: pool_cap_bytes,
+            default_column_data_cap: column_data_cap_bytes,
+            default_table_data_enabled: table_data_enabled,
             whole_file_flight: SingleFlight::default(),
             units_flight: SingleFlight::default(),
         }
@@ -350,11 +386,16 @@ impl StorageChunkCache {
         }
     }
 
-    /// Resizes or disables (`0`) the cache, immediately evicting excess or all entries.
-    pub fn set_capacity(&self, total_cap_bytes: usize) {
+    fn update_limits(&self, mutate: impl FnOnce(&mut ChunkCacheLimits)) {
         let _unlimited = LimitMemGuard::enter_unlimited();
-        self.total_cap.store(total_cap_bytes, Ordering::Relaxed);
-        let per_shard = Self::per_shard_cap(total_cap_bytes);
+        let effective = {
+            let mut limits = self.limits.lock();
+            mutate(&mut limits);
+            let effective = limits.effective_cap();
+            self.total_cap.store(effective, Ordering::Relaxed);
+            effective
+        };
+        let per_shard = Self::per_shard_cap(effective);
         let mut freed_total = 0usize;
         for shard in &self.shards {
             freed_total += shard.lock().set_cap(per_shard);
@@ -364,9 +405,44 @@ impl StorageChunkCache {
         }
     }
 
-    /// Restores the initial capacity configured at construction.
+    /// Resizes or disables (`0`) the pool-level capacity constraint, immediately evicting excess
+    /// or all entries while preserving independent kind constraints.
+    pub fn set_capacity(&self, pool_cap_bytes: usize) {
+        self.set_pool_capacity(pool_cap_bytes);
+    }
+
+    pub fn set_pool_capacity(&self, pool_cap_bytes: usize) {
+        self.update_limits(|l| l.pool_cap = pool_cap_bytes);
+    }
+
+    pub fn set_column_data_capacity(&self, cap_bytes: usize) {
+        self.update_limits(|l| l.column_data_cap = cap_bytes);
+    }
+
+    pub fn restore_default_column_data_capacity(&self) {
+        let default_cap = self.default_column_data_cap;
+        self.update_limits(|l| l.column_data_cap = default_cap);
+    }
+
+    pub fn set_table_data_enabled(&self, enabled: bool) {
+        self.update_limits(|l| l.table_data_enabled = enabled);
+    }
+
+    pub fn restore_default_table_data_enabled(&self) {
+        let default_enabled = self.default_table_data_enabled;
+        self.update_limits(|l| l.table_data_enabled = default_enabled);
+    }
+
+    /// Restores all pool and kind constraints configured at construction.
     pub fn restore_default_capacity(&self) {
-        self.set_capacity(self.default_cap);
+        let pool_cap = self.default_pool_cap;
+        let col_cap = self.default_column_data_cap;
+        let tbl_enabled = self.default_table_data_enabled;
+        self.update_limits(|l| {
+            l.pool_cap = pool_cap;
+            l.column_data_cap = col_cap;
+            l.table_data_enabled = tbl_enabled;
+        });
     }
 
     /// Evicts unpinned compressed chunks under server memory pressure until `relieved()` is true.

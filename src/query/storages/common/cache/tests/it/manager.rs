@@ -916,7 +916,30 @@ async fn test_chunk_cache_follows_set_cache_capacity_and_pressure_reclaim() -> R
 
     manager.set_cache_capacity_arg(column::Array::NAME, "default")?;
     assert!(chunk_cache.is_enabled());
+
+    // Independent pool and kind limits: disabling `memory_cache_column_data` must stay honored
+    // across `pool:data` resizes, and disabling `pool:data` (or `all`) must stay honored across
+    // kind resizes until both constraints allow admission.
+    manager.set_cache_capacity(column::Data::NAME, 0)?;
+    assert!(!chunk_cache.is_enabled());
+    manager.set_cache_capacity("pool:data", 8192)?;
+    assert!(!chunk_cache.is_enabled());
+
+    manager.set_cache_capacity(column::Data::NAME, 4096)?;
+    assert_eq!(chunk_cache.capacity_bytes(), 4096);
+    manager.set_cache_capacity("pool:data", 2048)?;
+    assert_eq!(chunk_cache.capacity_bytes(), 2048);
+
+    manager.set_cache_capacity("pool:data", 0)?;
+    assert!(!chunk_cache.is_enabled());
+    manager.set_cache_capacity(column::Data::NAME, 16384)?;
+    assert!(!chunk_cache.is_enabled());
+
+    manager.set_cache_capacity("pool:data", 8192)?;
+    assert_eq!(chunk_cache.capacity_bytes(), 8192);
     manager.set_cache_capacity("all", 0)?;
+    assert!(!chunk_cache.is_enabled());
+    manager.set_cache_capacity_arg(column::Data::NAME, "default")?;
     assert!(!chunk_cache.is_enabled());
     Ok(())
 }

@@ -231,7 +231,7 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
         pk_schema.clone(),
         pk_bindings,
         pk_schema,
-        pk_table,
+        pk_table.clone(),
         false,
         false,
         TableMetaTimestamps::new(None, Duration::hours(1)),
@@ -253,7 +253,7 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
         append_schema.clone(),
         append_bindings,
         append_schema,
-        append_table,
+        append_table.clone(),
         false,
         false,
         TableMetaTimestamps::new(None, Duration::hours(1)),
@@ -268,6 +268,59 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
         append_text.contains("DistributedInsertSelect"),
         "append plan missing DistributedInsertSelect:\n{append_text}"
     );
+
+    // Fixed-bucket PK Paimon also routes COPY INTO across both cluster and single-node,
+    // while append-only Paimon COPY INTO stays unrouted.
+    let make_paimon_copy = |tbl: &std::sync::Arc<dyn databend_common_catalog::table::Table>| {
+        let arity = tbl.schema().num_fields();
+        let (src, bindings) = dummy_select_plan(arity);
+        let schema = std::sync::Arc::new(databend_common_expression::DataSchema::from(
+            &tbl.schema().remove_virtual_computed_fields(),
+        ));
+        databend_query::physical_plans::CopyIntoTable {
+            meta: PhysicalPlanMeta::new("CopyIntoTable"),
+            required_values_schema: schema.clone(),
+            values_consts: Vec::new(),
+            required_source_schema: schema,
+            write_mode: databend_common_sql::plans::CopyIntoTableMode::Copy,
+            validation_mode: databend_common_sql::plans::ValidationMode::None,
+            stage_table_info: databend_common_catalog::plan::StageTableInfo::default(),
+            table_info: tbl.get_table_info().clone(),
+            project_columns: Some(bindings),
+            source: databend_query::physical_plans::CopyIntoTableSource::Query(src),
+            is_transform: true,
+            prepare_only: false,
+            table_meta_timestamps: TableMetaTimestamps::new(None, Duration::hours(1)),
+        }
+    };
+    let pk_copy_cluster = databend_query::interpreters::wrap_copy_into_table_write_route(
+        make_paimon_copy(&pk_table),
+        pk_table.clone(),
+        true,
+        true,
+    )?;
+    assert!(format_plan(&pk_copy_cluster).contains("TableWriteRoute"));
+    assert_eq!(
+        Exchange::from_physical_plan(&pk_copy_cluster).map(|e| e.kind.clone()),
+        Some(FragmentKind::Merge)
+    );
+
+    let pk_copy_single = databend_query::interpreters::wrap_copy_into_table_write_route(
+        make_paimon_copy(&pk_table),
+        pk_table,
+        true,
+        false,
+    )?;
+    assert!(format_plan(&pk_copy_single).contains("TableWriteRoute"));
+    assert!(Exchange::from_physical_plan(&pk_copy_single).is_none());
+
+    let append_copy = databend_query::interpreters::wrap_copy_into_table_write_route(
+        make_paimon_copy(&append_table),
+        append_table,
+        true,
+        true,
+    )?;
+    assert!(!format_plan(&append_copy).contains("TableWriteRoute"));
 
     Ok(())
 }
@@ -487,8 +540,8 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
 
     for (tbl, multi_node, expect_route) in [
         (part_table.clone(), true, true),
-        (part_table, false, false),
-        (unpart_table, true, false),
+        (part_table.clone(), false, false),
+        (unpart_table.clone(), true, false),
     ] {
         let (select, bindings) = dummy_select_plan(2);
         let schema = select.output_schema()?;
@@ -500,9 +553,9 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
         let plan = build_insert_select_physical_plan(
             input,
             schema.clone(),
-            bindings,
-            schema,
-            tbl,
+            bindings.clone(),
+            schema.clone(),
+            tbl.clone(),
             false,
             false,
             TableMetaTimestamps::new(None, Duration::hours(1)),
@@ -517,6 +570,33 @@ async fn test_iceberg_partitioned_write_route_plan() -> databend_common_exceptio
                 "unexpected TableWriteRoute:\n{text}"
             );
         }
+
+        let copy_node = databend_query::physical_plans::CopyIntoTable {
+            meta: PhysicalPlanMeta::new("CopyIntoTable"),
+            required_values_schema: schema.clone(),
+            values_consts: Vec::new(),
+            required_source_schema: schema,
+            write_mode: databend_common_sql::plans::CopyIntoTableMode::Copy,
+            validation_mode: databend_common_sql::plans::ValidationMode::None,
+            stage_table_info: databend_common_catalog::plan::StageTableInfo::default(),
+            table_info: tbl.get_table_info().clone(),
+            project_columns: Some(bindings),
+            source: databend_query::physical_plans::CopyIntoTableSource::Query(
+                dummy_select_plan(2).0,
+            ),
+            is_transform: true,
+            prepare_only: false,
+            table_meta_timestamps: TableMetaTimestamps::new(None, Duration::hours(1)),
+        };
+        let copy_plan = databend_query::interpreters::wrap_copy_into_table_write_route(
+            copy_node, tbl, true, multi_node,
+        )?;
+        let copy_text = format_plan(&copy_plan);
+        assert_eq!(
+            copy_text.contains("TableWriteRoute"),
+            expect_route,
+            "unexpected Iceberg COPY route plan:\n{copy_text}"
+        );
     }
 
     Ok(())
@@ -619,6 +699,178 @@ fn test_fuse_write_route_plan() -> databend_common_exception::Result<()> {
                 "unexpected TableWriteRoute:\n{text}"
             );
         }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_copy_into_table_write_route_plan() -> databend_common_exception::Result<()> {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use databend_common_catalog::plan::StageTableInfo;
+    use databend_common_catalog::table::Table;
+    use databend_common_expression::DataSchema;
+    use databend_common_meta_app::schema::TableIdent;
+    use databend_common_meta_app::schema::TableInfo;
+    use databend_common_meta_app::schema::TableMeta;
+    use databend_common_meta_app::storage::StorageFsConfig;
+    use databend_common_meta_app::storage::StorageParams;
+    use databend_common_sql::plans::CopyIntoTableMode;
+    use databend_common_sql::plans::ValidationMode;
+    use databend_common_storages_fuse::FuseTable;
+    use databend_query::interpreters::wrap_copy_into_table_write_route;
+    use databend_query::physical_plans::CopyIntoTable;
+    use databend_query::physical_plans::CopyIntoTableSource;
+    use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
+    use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
+    use databend_storages_common_table_meta::table::OPT_KEY_WRITE_DISTRIBUTION_MODE;
+
+    let build_fuse_table = |name: &str,
+                            partition_by: Option<&str>,
+                            distribution_mode: Option<&str>|
+     -> databend_common_exception::Result<Arc<dyn Table>> {
+        let schema = databend_common_expression::TableSchemaRefExt::create(vec![
+            databend_common_expression::TableField::new(
+                "id",
+                databend_common_expression::TableDataType::Number(NumberDataType::Int32),
+            ),
+            databend_common_expression::TableField::new(
+                "v",
+                databend_common_expression::TableDataType::Number(NumberDataType::Int32),
+            ),
+        ]);
+        let mut options = BTreeMap::new();
+        options.insert(OPT_KEY_DATABASE_ID.to_string(), "1".to_string());
+        if let Some(part) = partition_by {
+            options.insert(OPT_KEY_PARTITION_BY.to_string(), part.to_string());
+        }
+        if let Some(mode) = distribution_mode {
+            options.insert(
+                OPT_KEY_WRITE_DISTRIBUTION_MODE.to_string(),
+                mode.to_string(),
+            );
+        }
+        let info = TableInfo {
+            ident: TableIdent::new(1, 1),
+            desc: format!("'default'.'db'.'{name}'"),
+            name: name.to_string(),
+            meta: TableMeta {
+                schema,
+                engine: "FUSE".to_string(),
+                storage_params: Some(StorageParams::Fs(StorageFsConfig::default())),
+                options,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tbl: Box<dyn Table> = FuseTable::try_create(info, None, true)?;
+        Ok(Arc::from(tbl))
+    };
+
+    let make_copy_node = |tbl: &Arc<dyn Table>,
+                          write_mode: CopyIntoTableMode,
+                          sorted_by_cluster_key: bool|
+     -> CopyIntoTable {
+        let arity = tbl.schema().num_fields();
+        let (source_plan, bindings) = dummy_select_plan(arity);
+        let schema = Arc::new(DataSchema::from(
+            &tbl.schema().remove_virtual_computed_fields(),
+        ));
+        let mut stage_table_info = StageTableInfo::default();
+        if sorted_by_cluster_key {
+            stage_table_info.file_sort_keys = Some(vec![RemoteExpr::ColumnRef {
+                span: None,
+                id: "id".to_string(),
+                data_type: DataType::Number(NumberDataType::Int32),
+                display_name: "id".to_string(),
+            }]);
+        }
+        CopyIntoTable {
+            meta: PhysicalPlanMeta::new("CopyIntoTable"),
+            required_values_schema: schema.clone(),
+            values_consts: Vec::new(),
+            required_source_schema: schema,
+            write_mode,
+            validation_mode: ValidationMode::None,
+            stage_table_info,
+            table_info: tbl.get_table_info().clone(),
+            project_columns: Some(bindings),
+            source: CopyIntoTableSource::Query(source_plan),
+            is_transform: true,
+            prepare_only: false,
+            table_meta_timestamps: TableMetaTimestamps::new(None, Duration::hours(1)),
+        }
+    };
+
+    let assert_copy_routed = |plan: &PhysicalPlan, expect_outer_merge: bool| {
+        let insert_plan = if expect_outer_merge {
+            let outer = Exchange::from_physical_plan(plan)
+                .expect("cluster routed COPY must start with Merge Exchange");
+            assert_eq!(outer.kind, FragmentKind::Merge);
+            &outer.input
+        } else {
+            assert!(
+                Exchange::from_physical_plan(plan).is_none(),
+                "single-node routed COPY must not wrap an outer self Merge"
+            );
+            plan
+        };
+        let insert = DistributedInsertSelect::from_physical_plan(insert_plan)
+            .expect("routed COPY writer must be DistributedInsertSelect");
+        assert!(insert.input_prepared);
+        let shuffle = Exchange::from_physical_plan(&insert.input)
+            .expect("DistributedInsertSelect input must be GlobalShuffle");
+        assert_eq!(shuffle.kind, FragmentKind::GlobalShuffle);
+        assert!(!shuffle.allow_adjust_parallelism);
+        let route = TableWriteRoute::from_physical_plan(&shuffle.input)
+            .expect("GlobalShuffle must wrap TableWriteRoute");
+        let copy = CopyIntoTable::from_physical_plan(&route.input)
+            .expect("TableWriteRoute must wrap CopyIntoTable(prepare_only=true)");
+        assert!(copy.prepare_only);
+    };
+
+    let hash_tbl = build_fuse_table("copy_fuse_hash", Some("(id % 4)"), Some("hash"))?;
+    let none_tbl = build_fuse_table("copy_fuse_none", Some("(id % 4)"), Some("none"))?;
+
+    // Distributed COPY INTO and INSERT INTO ... FROM @stage on FUSE WRITE_DISTRIBUTION_MODE='hash'
+    for mode in [CopyIntoTableMode::Copy, CopyIntoTableMode::Insert {
+        overwrite: false,
+    }] {
+        let routed = wrap_copy_into_table_write_route(
+            make_copy_node(&hash_tbl, mode, false),
+            hash_tbl.clone(),
+            true,
+            true,
+        )?;
+        assert_copy_routed(&routed, true);
+    }
+
+    // SORTED_BY_CLUSTER_KEY, single-node, Replace mode, and WRITE_DISTRIBUTION_MODE='none' stay unrouted.
+    for (tbl, mode, sorted, enable_dist, multi_node) in [
+        (hash_tbl.clone(), CopyIntoTableMode::Copy, true, true, true),
+        (
+            hash_tbl.clone(),
+            CopyIntoTableMode::Copy,
+            false,
+            true,
+            false,
+        ),
+        (hash_tbl, CopyIntoTableMode::Replace, false, true, true),
+        (none_tbl, CopyIntoTableMode::Copy, false, true, true),
+    ] {
+        let plan = wrap_copy_into_table_write_route(
+            make_copy_node(&tbl, mode, sorted),
+            tbl,
+            enable_dist,
+            multi_node,
+        )?;
+        let text = format_plan(&plan);
+        assert!(
+            !text.contains("TableWriteRoute"),
+            "unexpected TableWriteRoute:\n{text}"
+        );
     }
 
     Ok(())

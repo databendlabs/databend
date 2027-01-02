@@ -90,7 +90,7 @@ use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
 use crate::stream::DataBlockStream;
 
-fn needs_table_write_route(table: &dyn Table, distributed: bool) -> bool {
+pub(crate) fn needs_table_write_route(table: &dyn Table, distributed: bool) -> bool {
     match StorageTable::from_table(table) {
         StorageTable::Fuse(fuse) => distributed && fuse.use_hash_write_distribution(),
         StorageTable::Iceberg(iceberg) => distributed && iceberg.is_partitioned(),
@@ -99,7 +99,7 @@ fn needs_table_write_route(table: &dyn Table, distributed: bool) -> bool {
     }
 }
 
-fn wrap_table_write_distribution(
+pub(crate) fn wrap_table_write_distribution(
     input: PhysicalPlan,
     table: Arc<dyn Table>,
     distributed: bool,

@@ -127,36 +127,49 @@ impl CacheManager {
         } else {
             Arc::new(LegacyStore::from_config(config, *max_server_memory_usage))
         };
-        let chunk_cap = Self::chunk_cache_default_capacity(config, *max_server_memory_usage);
         Ok(CacheManager::with_chunk_cache(
             store,
             disk,
-            Arc::new(StorageChunkCache::with_capacity(chunk_cap)),
+            Self::build_chunk_cache(config, *max_server_memory_usage),
         ))
     }
 
-    /// Sizes the unpinned compressed byte-range cache (`StorageChunkCache`):
-    /// - Explicit `kind_max_bytes["memory_cache_column_data"]` (`0` disables, `> 0` sets cap) or
-    ///   `kind_max_bytes["memory_cache_table_data"] == 0` takes precedence;
-    /// - When `cache.data_max_ratio > 0`, aligns with the configured `Pool::Data` share;
-    /// - Otherwise (`data_max_ratio == 0`, which `#21099` defaulted to `0` so `SharedStore` does
-    ///   not reserve pinned RAM for *deserialized* Arrow arrays), enables an unpinned compressed
-    ///   chunk budget (`<= max_server_memory_usage / 12`, capped at `4 GiB`) that is reclaimed
-    ///   first under pressure via [`Self::shrink_for_pressure`] and disabled/resized at runtime
-    ///   by [`Self::set_cache_capacity`].
-    fn chunk_cache_default_capacity(config: &CacheConfig, max_server_memory_usage: u64) -> usize {
-        if let Some(&bytes) = config.kind_max_bytes.get(crate::kinds::column::Data::NAME) {
-            return usize::try_from(bytes).unwrap_or(usize::MAX);
-        }
-        if config.kind_max_bytes.get(crate::kinds::column::Array::NAME) == Some(&0) {
-            return 0;
-        }
-        if config.shared_memory_enabled && config.data_max_ratio > 0 && max_server_memory_usage > 0
+    /// Builds the unpinned compressed byte-range cache (`StorageChunkCache`) with independent
+    /// pool and kind constraints:
+    /// - `column_data_cap` follows `kind_max_bytes["memory_cache_column_data"]` (`0` disables,
+    ///   `> 0` caps bytes, `usize::MAX` when unset so pool budget governs);
+    /// - `table_data_enabled` follows `kind_max_bytes["memory_cache_table_data"] != Some(0)`;
+    /// - `pool_cap` aligns with `Pool::Data` when `cache.data_max_ratio > 0`, and otherwise
+    ///   (`data_max_ratio == 0`, which `#21099` defaulted to `0` so `SharedStore` does not
+    ///   reserve pinned RAM for *deserialized* Arrow arrays) enables an unpinned compressed chunk
+    ///   budget (`<= max_server_memory_usage / 12`, capped at `4 GiB`) reclaimed first under
+    ///   pressure via [`Self::shrink_for_pressure`].
+    fn build_chunk_cache(
+        config: &CacheConfig,
+        max_server_memory_usage: u64,
+    ) -> Arc<StorageChunkCache> {
+        let column_data_cap = config
+            .kind_max_bytes
+            .get(crate::kinds::column::Data::NAME)
+            .map_or(usize::MAX, |&bytes| {
+                usize::try_from(bytes).unwrap_or(usize::MAX)
+            });
+        let table_data_enabled =
+            config.kind_max_bytes.get(crate::kinds::column::Array::NAME) != Some(&0);
+        let pool_cap = if config.shared_memory_enabled
+            && config.data_max_ratio > 0
+            && max_server_memory_usage > 0
         {
-            return (max_server_memory_usage as u128 * config.data_max_ratio as u128 / 100)
-                .min(usize::MAX as u128) as usize;
-        }
-        StorageChunkCache::default_capacity_for(max_server_memory_usage)
+            (max_server_memory_usage as u128 * config.data_max_ratio as u128 / 100)
+                .min(usize::MAX as u128) as usize
+        } else {
+            StorageChunkCache::default_capacity_for(max_server_memory_usage)
+        };
+        Arc::new(StorageChunkCache::with_limits(
+            pool_cap,
+            column_data_cap,
+            table_data_enabled,
+        ))
     }
 
     pub fn new(store: Arc<dyn KindStore>, disk: Option<Arc<DiskCache>>) -> Self {
@@ -379,7 +392,7 @@ impl CacheManager {
             Pool::ALL
                 .iter()
                 .try_for_each(|pool| self.store.set_pool_cap(*pool, 0))?;
-            self.chunk_cache.set_capacity(0);
+            self.chunk_cache.set_pool_capacity(0);
             return Ok(());
         }
         if let Some(pool) = name.strip_prefix(POOL_PREFIX) {
@@ -387,20 +400,16 @@ impl CacheManager {
                 .ok_or_else(|| ErrorCode::BadArguments(format!("unknown cache pool '{pool}'")))?;
             self.store.set_pool_cap(pool, capacity)?;
             if pool == Pool::Data {
-                self.chunk_cache.set_capacity(capacity);
+                self.chunk_cache.set_pool_capacity(capacity);
             }
             return Ok(());
         }
         let kind = adjustable_kind(name)?;
         self.store.set_kind_limit(kind, KindLimit::bytes(capacity));
         if kind == CacheKind::of::<crate::kinds::column::Data>() {
-            self.chunk_cache.set_capacity(capacity);
+            self.chunk_cache.set_column_data_capacity(capacity);
         } else if kind == CacheKind::of::<crate::kinds::column::Array>() {
-            if capacity == 0 {
-                self.chunk_cache.set_capacity(0);
-            } else if !self.chunk_cache.is_enabled() {
-                self.chunk_cache.restore_default_capacity();
-            }
+            self.chunk_cache.set_table_data_enabled(capacity > 0);
         }
         Ok(())
     }
@@ -466,10 +475,10 @@ impl CacheManager {
             ErrorCode::Unimplemented("capacity 'default' requires the shared cache backend")
         })?;
         self.store.set_kind_limit(kind, limit);
-        if kind == CacheKind::of::<crate::kinds::column::Data>()
-            || kind == CacheKind::of::<crate::kinds::column::Array>()
-        {
-            self.chunk_cache.restore_default_capacity();
+        if kind == CacheKind::of::<crate::kinds::column::Data>() {
+            self.chunk_cache.restore_default_column_data_capacity();
+        } else if kind == CacheKind::of::<crate::kinds::column::Array>() {
+            self.chunk_cache.restore_default_table_data_enabled();
         }
         Ok(())
     }

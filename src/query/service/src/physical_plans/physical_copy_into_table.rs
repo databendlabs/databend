@@ -17,6 +17,7 @@ use std::any::Any;
 use databend_common_catalog::plan::StageTableInfo;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::Scalar;
@@ -48,6 +49,8 @@ pub struct CopyIntoTable {
     pub project_columns: Option<Vec<ColumnBinding>>,
     pub source: CopyIntoTableSource,
     pub is_transform: bool,
+    #[serde(default)]
+    pub prepare_only: bool,
     pub table_meta_timestamps: TableMetaTimestamps,
 }
 
@@ -66,6 +69,10 @@ impl IPhysicalPlan for CopyIntoTable {
 
     #[recursive::recursive]
     fn output_schema(&self) -> Result<DataSchemaRef> {
+        if self.prepare_only {
+            let table_schema = self.table_info.schema().remove_virtual_computed_fields();
+            return Ok(DataSchema::from(&table_schema).into());
+        }
         Ok(DataSchemaRefExt::create(vec![]))
     }
 
@@ -104,6 +111,7 @@ impl IPhysicalPlan for CopyIntoTable {
                     project_columns: self.project_columns.clone(),
                     source: CopyIntoTableSource::Query(input),
                     is_transform: self.is_transform,
+                    prepare_only: self.prepare_only,
                     table_meta_timestamps: self.table_meta_timestamps,
                 })
             }
@@ -122,6 +130,7 @@ impl IPhysicalPlan for CopyIntoTable {
                     project_columns: self.project_columns.clone(),
                     source: CopyIntoTableSource::Stage(input),
                     is_transform: self.is_transform,
+                    prepare_only: self.prepare_only,
                     table_meta_timestamps: self.table_meta_timestamps,
                 })
             }

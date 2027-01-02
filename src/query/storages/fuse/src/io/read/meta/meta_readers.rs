@@ -355,6 +355,7 @@ mod thrift_file_meta_read {
                 ..=databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES)
                 .contains(&file_size)
             && !storage.uses_disk(kind, fill)
+            && storage.caches_chunks(fill)
         {
             let buffer = storage
                 .read_small_whole(kind, path, file_size, fill)
@@ -486,6 +487,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct CountingLayer {
         reads: Arc<AtomicUsize>,
+        read_bytes: Arc<AtomicUsize>,
         stats: Arc<AtomicUsize>,
     }
 
@@ -493,6 +495,7 @@ mod tests {
     struct CountingAccessor<A> {
         inner: A,
         reads: Arc<AtomicUsize>,
+        read_bytes: Arc<AtomicUsize>,
         stats: Arc<AtomicUsize>,
     }
 
@@ -503,6 +506,7 @@ mod tests {
             CountingAccessor {
                 inner,
                 reads: self.reads.clone(),
+                read_bytes: self.read_bytes.clone(),
                 stats: self.stats.clone(),
             }
         }
@@ -521,6 +525,9 @@ mod tests {
 
         async fn read(&self, path: &str, args: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(sz) = args.range().size() {
+                self.read_bytes.fetch_add(sz as usize, Ordering::SeqCst);
+            }
             self.inner.read(path, args).await
         }
 
@@ -580,7 +587,7 @@ mod tests {
         let storage_q1 = DiskCachedStorage::with_disk(base_op.clone().layer(q1.clone()), None);
 
         let q2 = CountingLayer::default();
-        let storage_q2 = DiskCachedStorage::with_disk(base_op.layer(q2.clone()), None);
+        let storage_q2 = DiskCachedStorage::with_disk(base_op.clone().layer(q2.clone()), None);
 
         let kind = CacheKind::of::<column::Data>();
         let meta = thrift_file_meta_read::read_cached_thrift_file_metadata(
@@ -625,6 +632,56 @@ mod tests {
         }
         assert_eq!(q2.stats.load(Ordering::SeqCst), 0);
         assert_eq!(q2.reads.load(Ordering::SeqCst), 0);
+
+        // When the chunk cache is disabled (or fill does not write), sidecars > 64 KiB must
+        // stick to the 64 KiB tail footer read instead of prefetching and discarding the whole object.
+        let large_batch = RecordBatch::try_new(batch.schema(), vec![
+            Arc::new(Int64Array::from_iter_values(0..4096)),
+            Arc::new(StringArray::from_iter_values(
+                (0..4096).map(|i| format!("payload_{i:024}")),
+            )),
+        ])
+        .unwrap();
+        let mut large_sidecar = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(
+                &mut large_sidecar,
+                large_batch.schema(),
+                Some(
+                    parquet::file::properties::WriterProperties::builder()
+                        .set_compression(parquet::basic::Compression::UNCOMPRESSED)
+                        .build(),
+                ),
+            )
+            .unwrap();
+            writer.write(&large_batch).unwrap();
+            writer.close().unwrap();
+        }
+        let large_size = large_sidecar.len() as u64;
+        assert!(large_size > 64 * 1024);
+        assert!(large_size <= databend_storages_common_cache::SMALL_OBJECT_INLINE_BYTES);
+        std::fs::write(dir.path().join("vb_large.parquet"), &large_sidecar).unwrap();
+
+        let q_disabled = CountingLayer::default();
+        let disabled_cache =
+            Arc::new(databend_storages_common_cache::StorageChunkCache::with_capacity(0));
+        let storage_disabled =
+            DiskCachedStorage::with_caches(base_op.layer(q_disabled.clone()), None, disabled_cache);
+        let _ = thrift_file_meta_read::read_cached_thrift_file_metadata(
+            &storage_disabled,
+            kind,
+            "vb_large.parquet",
+            Some(large_size),
+            CacheFill::ReadWrite,
+        )
+        .await?;
+        assert_eq!(q_disabled.stats.load(Ordering::SeqCst), 0);
+        assert_eq!(q_disabled.reads.load(Ordering::SeqCst), 1);
+        assert!(
+            q_disabled.read_bytes.load(Ordering::SeqCst) <= 64 * 1024,
+            "disabled chunk cache prefetched whole {} B sidecar instead of <=64 KiB footer",
+            q_disabled.read_bytes.load(Ordering::SeqCst)
+        );
         Ok(())
     }
 }
