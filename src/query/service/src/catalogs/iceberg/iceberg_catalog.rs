@@ -20,6 +20,7 @@ use std::sync::Arc;
 use databend_common_ast::ast::Engine;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogCreator;
+use databend_common_catalog::catalog::StagedExternalCtas;
 use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table_args::TableArgs;
@@ -426,6 +427,18 @@ impl Catalog for IcebergCatalog {
             return self.immutable_catalog.create_table(req).await;
         }
         self.iceberg_catalog.create_table(req).await
+    }
+
+    #[async_backtrace::framed]
+    async fn stage_external_ctas(&self, req: CreateTableReq) -> Result<Option<StagedExternalCtas>> {
+        if self
+            .immutable_catalog
+            .exists_database(req.tenant(), req.db_name())
+            .await?
+        {
+            return Ok(None);
+        }
+        self.iceberg_catalog.stage_external_ctas(req).await
     }
 
     #[async_backtrace::framed]

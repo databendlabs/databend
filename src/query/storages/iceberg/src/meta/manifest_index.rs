@@ -27,6 +27,7 @@
 //!   serves `O(log N)` binary-search lookups of per-file column bounds and `partition_spec_id`
 //!   without retaining a separate `HashMap<String, IcebergDataFileMeta>`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -59,16 +60,16 @@ use crate::read::plan::spec_identity_source_ids;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SnapshotManifestEntry {
-    pub path: String,
+    pub relative_path: Box<str>,
     pub file_size_in_bytes: u64,
-    pub partition: Struct,
+    pub partition: Arc<Struct>,
     pub meta: IcebergDataFileMeta,
-    pub deletes: Vec<DeleteTask>,
+    pub deletes: Box<[DeleteTask]>,
     pub first_row_id: Option<i64>,
     pub data_sequence_number: Option<i64>,
 }
 
-fn approx_partition_struct_bytes(partition: &Struct) -> usize {
+pub(crate) fn approx_partition_struct_bytes(partition: &Struct) -> usize {
     partition
         .fields()
         .iter()
@@ -84,7 +85,9 @@ fn approx_partition_struct_bytes(partition: &Struct) -> usize {
 }
 
 impl SnapshotManifestEntry {
-    pub fn approx_mem_bytes(&self) -> usize {
+    /// Approximate per-entry heap + struct bytes excluding shared `Arc<Struct>` partition bytes
+    /// (which `IcebergStatistics` charges once per unique interned partition tuple).
+    pub fn approx_mem_bytes_excluding_partition(&self) -> usize {
         let deletes_bytes: usize = self
             .deletes
             .iter()
@@ -94,8 +97,10 @@ impl SnapshotManifestEntry {
                     + d.equality_ids.capacity() * std::mem::size_of::<i32>()
             })
             .sum();
-        self.meta.approx_mem_bytes(self.path.len())
-            + approx_partition_struct_bytes(&self.partition)
+        self.meta.approx_mem_bytes(self.relative_path.len())
+            + std::mem::size_of::<Box<str>>()
+            + std::mem::size_of::<Arc<Struct>>()
+            + std::mem::size_of::<Box<[DeleteTask]>>()
             + std::mem::size_of::<u64>()
             + std::mem::size_of::<Option<i64>>() * 2
             + deletes_bytes
@@ -104,19 +109,36 @@ impl SnapshotManifestEntry {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SnapshotManifestIndex {
+    path_prefix: Arc<str>,
     entries: Vec<SnapshotManifestEntry>,
     can_direct_plan_unfiltered: bool,
     can_direct_plan_filtered: bool,
 }
 
 impl SnapshotManifestIndex {
+    #[cfg(test)]
     pub fn new(
+        entries: Vec<SnapshotManifestEntry>,
+        can_direct_plan_unfiltered: bool,
+        can_direct_plan_filtered: bool,
+    ) -> Self {
+        Self::new_with_prefix(
+            Arc::from(""),
+            entries,
+            can_direct_plan_unfiltered,
+            can_direct_plan_filtered,
+        )
+    }
+
+    pub fn new_with_prefix(
+        path_prefix: Arc<str>,
         mut entries: Vec<SnapshotManifestEntry>,
         can_direct_plan_unfiltered: bool,
         can_direct_plan_filtered: bool,
     ) -> Self {
-        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        entries.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Self {
+            path_prefix,
             entries,
             can_direct_plan_unfiltered,
             can_direct_plan_filtered: can_direct_plan_unfiltered && can_direct_plan_filtered,
@@ -135,16 +157,30 @@ impl SnapshotManifestIndex {
         &self.entries
     }
 
+    pub fn full_path<'a>(&'a self, entry: &'a SnapshotManifestEntry) -> Cow<'a, str> {
+        if self.path_prefix.is_empty() {
+            Cow::Borrowed(&entry.relative_path)
+        } else {
+            let mut full =
+                String::with_capacity(self.path_prefix.len() + entry.relative_path.len());
+            full.push_str(&self.path_prefix);
+            full.push_str(&entry.relative_path);
+            Cow::Owned(full)
+        }
+    }
+
     pub fn file_id_by_path(&self, path: &str) -> Option<u32> {
+        let rel = path.strip_prefix(self.path_prefix.as_ref())?;
         self.entries
-            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .binary_search_by(|entry| entry.relative_path.as_ref().cmp(rel))
             .ok()
             .and_then(|idx| u32::try_from(idx).ok())
     }
 
     pub fn get_meta(&self, path: &str) -> Option<&IcebergDataFileMeta> {
+        let rel = path.strip_prefix(self.path_prefix.as_ref())?;
         self.entries
-            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .binary_search_by(|entry| entry.relative_path.as_ref().cmp(rel))
             .ok()
             .map(|idx| &self.entries[idx].meta)
     }
@@ -214,13 +250,29 @@ impl SnapshotManifestIndex {
 
         let mut read_rows = 0usize;
         let mut read_bytes = 0usize;
-        let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(self.entries.len());
+        let has_any_pruner = partition_pruner.is_some() || range_pruner.is_some();
+        let init_cap = if has_any_pruner {
+            self.entries.len().min(1024)
+        } else {
+            self.entries.len()
+        };
+        let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(init_cap);
+        let mut partition_decision_cache: HashMap<(i32, usize), bool> = HashMap::new();
 
         for (entry_idx, entry) in self.entries.iter().enumerate() {
-            if let Some(part_pruner) = &partition_pruner
-                && !part_pruner.should_keep(entry.meta.partition_spec_id, &entry.partition)
-            {
-                continue;
+            if let Some(part_pruner) = &partition_pruner {
+                let cache_key = (
+                    entry.meta.partition_spec_id,
+                    Arc::as_ptr(&entry.partition) as usize,
+                );
+                let keep_part = *partition_decision_cache
+                    .entry(cache_key)
+                    .or_insert_with(|| {
+                        part_pruner.should_keep(entry.meta.partition_spec_id, &entry.partition)
+                    });
+                if !keep_part {
+                    continue;
+                }
             }
             if let Some(pruner) = &range_pruner {
                 if entry.meta.record_count == 0 {
@@ -246,13 +298,14 @@ impl SnapshotManifestIndex {
                 .get(&entry.meta.partition_spec_id)
                 .cloned()
                 .unwrap_or_else(|| default_identity_ids.clone());
+            let full_path = self.full_path(entry);
             append_parquet_file_parts(
-                &entry.path,
+                &full_path,
                 entry.file_size_in_bytes,
                 rowgroup_hint_bytes,
                 non_null_fill_ids,
                 entry.meta.to_parquet_file_stats(),
-                entry.deletes.clone(),
+                entry.deletes.to_vec(),
                 Some(file_id),
                 entry.first_row_id,
                 entry.data_sequence_number,
@@ -365,11 +418,12 @@ mod tests {
             3,
         );
 
+        let empty_part = Arc::new(Struct::empty());
         let entries = vec![
             SnapshotManifestEntry {
-                path: "s3://bucket/wh/db/t/data/f2.parquet".to_string(),
+                relative_path: "data/f2.parquet".into(),
                 file_size_in_bytes: 1024,
-                partition: Struct::empty(),
+                partition: empty_part.clone(),
                 meta: IcebergDataFileMeta {
                     partition_spec_id: 0,
                     record_count: 100,
@@ -378,16 +432,17 @@ mod tests {
                         min: Scalar::Number(NumberScalar::Int64(200)),
                         max: Scalar::Number(NumberScalar::Int64(300)),
                         null_count: 0,
-                    }],
+                    }]
+                    .into_boxed_slice(),
                 },
-                deletes: Vec::new(),
+                deletes: Box::new([]),
                 first_row_id: Some(100),
                 data_sequence_number: Some(2),
             },
             SnapshotManifestEntry {
-                path: "s3://bucket/wh/db/t/data/f1.parquet".to_string(),
+                relative_path: "data/f1.parquet".into(),
                 file_size_in_bytes: 1024,
-                partition: Struct::empty(),
+                partition: empty_part.clone(),
                 meta: IcebergDataFileMeta {
                     partition_spec_id: 0,
                     record_count: 100,
@@ -396,33 +451,36 @@ mod tests {
                         min: Scalar::Number(NumberScalar::Int64(1)),
                         max: Scalar::Number(NumberScalar::Int64(50)),
                         null_count: 0,
-                    }],
+                    }]
+                    .into_boxed_slice(),
                 },
-                deletes: Vec::new(),
+                deletes: Box::new([]),
                 first_row_id: Some(0),
                 data_sequence_number: Some(1),
             },
             // File without bounds for `k` must conservatively survive pruning.
             SnapshotManifestEntry {
-                path: "s3://bucket/wh/db/t/data/f3_unbounded.parquet".to_string(),
+                relative_path: "data/f3_unbounded.parquet".into(),
                 file_size_in_bytes: 1024,
-                partition: Struct::empty(),
+                partition: empty_part,
                 meta: IcebergDataFileMeta {
                     partition_spec_id: 0,
                     record_count: 50,
-                    columns: vec![],
+                    columns: Box::new([]),
                 },
-                deletes: Vec::new(),
+                deletes: Box::new([]),
                 first_row_id: Some(200),
                 data_sequence_number: Some(3),
             },
         ];
 
-        let index = SnapshotManifestIndex::new(entries.clone(), true, true);
+        let prefix: Arc<str> = Arc::from("s3://bucket/wh/db/t/");
+        let index =
+            SnapshotManifestIndex::new_with_prefix(prefix.clone(), entries.clone(), true, true);
         assert!(index.can_direct_plan(false));
         assert!(index.can_direct_plan(true));
 
-        let unfiltered_only = SnapshotManifestIndex::new(entries, true, false);
+        let unfiltered_only = SnapshotManifestIndex::new_with_prefix(prefix, entries, true, false);
         assert!(unfiltered_only.can_direct_plan(false));
         assert!(!unfiltered_only.can_direct_plan(true));
         assert_eq!(

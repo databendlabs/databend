@@ -148,6 +148,11 @@ impl GlobalServices {
 
         // 4. cluster discovery init.
         ClusterDiscovery::init(config, version).await?;
+        GlobalInstance::set::<
+            Arc<dyn databend_common_storages_iceberg::IcebergCacheEvictionBroadcaster>,
+        >(Arc::new(
+            crate::servers::flight::v1::actions::ClusterIcebergCacheBroadcaster,
+        ));
 
         SpillsBufferPool::init(&config.spill)?;
         // TODO(xuanwo):

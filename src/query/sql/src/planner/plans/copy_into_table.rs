@@ -205,8 +205,13 @@ impl CopyIntoTablePlan {
             start.elapsed()
         ));
 
+        let is_iceberg_catalog = self.catalog_info.catalog_type()
+            == databend_common_meta_app::schema::CatalogType::Iceberg;
         let (need_copy_file_infos, duplicated) = if options.force {
-            if !options.purge && all_source_file_infos.len() > COPY_MAX_FILES_PER_COMMIT {
+            if !is_iceberg_catalog
+                && !options.purge
+                && all_source_file_infos.len() > COPY_MAX_FILES_PER_COMMIT
+            {
                 return Err(ErrorCode::Internal(format!(
                     "[COPY-PLANNER] {}",
                     COPY_MAX_FILES_COMMIT_MSG

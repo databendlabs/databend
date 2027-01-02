@@ -63,7 +63,7 @@ use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_SCHEMA_EVOLUTION;
 use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
-use databend_storages_common_table_meta::table::is_fuse_backed_engine;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 use parking_lot::RwLock;
 
 use crate::BindContext;
@@ -253,13 +253,16 @@ impl Binder {
             .get_table_info()
             .get_option(OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH, false);
 
+        let engine_kind = StorageEngineKind::from_engine(table.engine());
         let enable_schema_evolution = table
             .get_table_info()
-            .get_option(OPT_KEY_ENABLE_SCHEMA_EVOLUTION, false);
+            .get_option(OPT_KEY_ENABLE_SCHEMA_EVOLUTION, false)
+            || (engine_kind == StorageEngineKind::Iceberg
+                && stmt.options.schema_evolution.is_some());
 
-        // Only FUSE tables keep the load history that COPY uses to skip files loaded before.
-        // Check before listing files: the filter reads that history from the catalog.
-        if !is_fuse_backed_engine(table.engine()) {
+        // FUSE and Iceberg tables persist load history to skip files loaded before; other
+        // engines (e.g. Paimon) require explicit `FORCE = TRUE`.
+        if !engine_kind.supports_copy_load_history() {
             if !stmt.options.force {
                 return Err(ErrorCode::BadArguments(format!(
                     "COPY INTO table {database_name}.{table_name} with engine {} requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before",
@@ -294,7 +297,8 @@ impl Binder {
             .file_format_params
             .check_copy_options(&mut options)?;
 
-        if !(stmt.options.purge && stmt.options.force)
+        if engine_kind.has_copy_files_per_commit_limit()
+            && !(stmt.options.purge && stmt.options.force)
             && stmt.options.max_files > COPY_MAX_FILES_PER_COMMIT
         {
             return Err(ErrorCode::InvalidArgument(format!(

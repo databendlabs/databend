@@ -51,16 +51,17 @@ use iceberg::spec::FormatVersion;
 use roaring::RoaringTreemap;
 
 use super::commit::deserialize_data_files;
-use super::commit::verify_compatible_write_metadata;
 use super::deletion_vector_writer::PreparedDeletionVectors;
+use super::deletion_vector_writer::SupersededDvKey;
 use super::deletion_vector_writer::write_deletion_vector_files;
+use super::occ_rebase::run_occ_rebased_commit;
 use super::position_delete::write_position_delete_files;
 use super::rolling_writer::IcebergDataFileMeta;
 use super::snapshot_commit::allocate_next_snapshot_id;
 use super::snapshot_commit::commit_row_delta;
 use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_table_cache_cluster;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct IcebergRowDeleteMeta {
@@ -430,55 +431,104 @@ impl Processor for IcebergRowDeltaSink {
         let table_name = bound_table.identifier().name().to_string();
 
         GlobalQueryRuntime::run("IcebergRowDeltaSink", async move {
-            let latest_table =
-                IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
-            verify_compatible_write_metadata(&bound_table, &latest_table)?;
-            if latest_table.metadata().current_snapshot_id() != base_snapshot_id {
-                return Err(ErrorCode::Internal(format!(
-                    "Iceberg table '{db_name}.{table_name}' changed concurrently during mutation (expected snapshot {base_snapshot_id:?}, found {:?})",
-                    latest_table.metadata().current_snapshot_id()
-                )));
-            }
             let added_data_files = deserialize_data_files(&bound_table, &data_files_json)?;
-            let next_snapshot_id = allocate_next_snapshot_id(latest_table.metadata());
-            let (added_delete_files, superseded_dvs) = if !has_deletes {
-                (Vec::new(), HashSet::new())
-            } else if latest_table.metadata().format_version() >= FormatVersion::V3 {
-                let PreparedDeletionVectors {
-                    added_delete_files,
-                    superseded_dvs,
-                } = write_deletion_vector_files(
-                    &latest_table,
-                    base_snapshot_id,
-                    next_snapshot_id,
-                    latest_table.metadata().next_sequence_number(),
-                    target_files.as_slice(),
-                    &all_deletes,
-                )
-                .await?;
-                (added_delete_files, superseded_dvs)
-            } else {
-                let files = write_position_delete_files(
-                    &latest_table,
-                    base_snapshot_id,
-                    target_files.as_slice(),
-                    &all_deletes,
-                )
-                .await?;
-                (files, HashSet::new())
-            };
+            let mut mutated_data_paths = HashSet::new();
+            if has_deletes {
+                for (&file_id, bm) in &all_deletes {
+                    if !bm.is_empty()
+                        && let Some(path) = target_files.get(file_id as usize)
+                        && !path.is_empty()
+                    {
+                        mutated_data_paths.insert(path.clone());
+                    }
+                }
+            }
+
+            type CachedDeletes = (
+                Option<i64>,
+                Vec<(i32, iceberg::spec::DataFile)>,
+                HashSet<SupersededDvKey>,
+            );
+            let cached_deletes: Arc<tokio::sync::Mutex<Option<CachedDeletes>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
-            commit_row_delta(
-                latest_table,
-                &committer,
+
+            run_occ_rebased_commit(
+                &bound_table,
                 base_snapshot_id,
-                Some(next_snapshot_id),
-                added_data_files,
-                added_delete_files,
-                superseded_dvs,
+                &mutated_data_paths,
+                false,
+                || {
+                    let ctl = catalog.clone();
+                    let db = db_name.clone();
+                    let tbl = table_name.clone();
+                    async move { IcebergTable::load_iceberg_table(ctl, &db, &tbl).await }
+                },
+                |latest_table| {
+                    let added_data = added_data_files.clone();
+                    let target_files = target_files.clone();
+                    let all_deletes = &all_deletes;
+                    let cached_deletes = cached_deletes.clone();
+                    let committer = &committer;
+                    async move {
+                        let current_snap_id = latest_table.metadata().current_snapshot_id();
+                        let (next_snapshot_id, added_delete_files, superseded_dvs) = if !has_deletes
+                        {
+                            (None, Vec::new(), HashSet::new())
+                        } else {
+                            let mut guard = cached_deletes.lock().await;
+                            if let Some((prealloc, dels, dvs)) = guard.as_ref() {
+                                (*prealloc, dels.clone(), dvs.clone())
+                            } else if latest_table.metadata().format_version() >= FormatVersion::V3
+                            {
+                                let next_id = allocate_next_snapshot_id(latest_table.metadata());
+                                let PreparedDeletionVectors {
+                                    added_delete_files,
+                                    superseded_dvs,
+                                } = write_deletion_vector_files(
+                                    &latest_table,
+                                    current_snap_id,
+                                    next_id,
+                                    latest_table.metadata().next_sequence_number(),
+                                    target_files.as_slice(),
+                                    all_deletes,
+                                )
+                                .await?;
+                                *guard = Some((
+                                    Some(next_id),
+                                    added_delete_files.clone(),
+                                    superseded_dvs.clone(),
+                                ));
+                                (Some(next_id), added_delete_files, superseded_dvs)
+                            } else {
+                                let files = write_position_delete_files(
+                                    &latest_table,
+                                    current_snap_id,
+                                    target_files.as_slice(),
+                                    all_deletes,
+                                )
+                                .await?;
+                                *guard = Some((None, files.clone(), HashSet::new()));
+                                (None, files, HashSet::new())
+                            }
+                        };
+
+                        commit_row_delta(
+                            latest_table,
+                            committer,
+                            current_snap_id,
+                            next_snapshot_id,
+                            added_data,
+                            added_delete_files,
+                            superseded_dvs,
+                            std::collections::HashMap::new(),
+                        )
+                        .await
+                    }
+                },
             )
             .await?;
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok::<(), ErrorCode>(())
         })
         .await?;

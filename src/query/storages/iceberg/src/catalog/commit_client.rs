@@ -35,7 +35,7 @@ use super::aws_commit::commit_glue_table;
 use super::aws_commit::commit_s3tables_table;
 use super::builder::catalog_props;
 use super::builder::ensure_secure_catalog_option;
-use super::rest_catalog::commit_rest_table;
+use super::rest::commit_rest_table;
 
 #[async_trait]
 pub(crate) trait IcebergCommitBackend: Send + Sync {
@@ -243,8 +243,8 @@ mod tests {
     use iceberg::spec::Type as IcebergType;
 
     use super::*;
-    use crate::catalog::rest_catalog::is_unnormalized_v3_rest_metadata_err;
-    use crate::catalog::rest_catalog::parse_normalized_rest_load_table_response;
+    use crate::catalog::rest::is_unnormalized_v3_rest_metadata_err;
+    use crate::catalog::rest::parse_normalized_rest_load_table_response;
 
     #[test]
     fn test_apply_table_updates_upgrades_v2_with_historical_snapshots_to_v3_and_normalizes_rest() {

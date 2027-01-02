@@ -38,29 +38,29 @@ use iceberg::transform::create_transform_function;
 use crate::meta::statistics::parse_datum_bound;
 use crate::meta::statistics::parse_primitive_literal_bound;
 
-/// Maximum data files and retained heap budget (`8 MiB`) per snapshot for cached per-file manifest
-/// bounds, plus a node-wide `128 MiB` cap across all cached snapshots.
-pub(crate) const MAX_INDEXED_FILES_PER_SNAPSHOT: usize = 32_768;
-pub(crate) const MAX_INDEXED_BYTES_PER_SNAPSHOT: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_GLOBAL_FILE_INDEX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum data files (`524,288`) and retained heap budget (`384 MiB`) per snapshot for cached
+/// per-file compact manifest bounds, plus a node-wide `1 GiB` cap across all cached snapshots.
+pub(crate) const MAX_INDEXED_FILES_PER_SNAPSHOT: usize = 524_288;
+pub(crate) const MAX_INDEXED_BYTES_PER_SNAPSHOT: usize = 384 * 1024 * 1024;
+pub(crate) const MAX_GLOBAL_FILE_INDEX_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_STRING_BOUND_BYTES: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct IcebergDataFileMeta {
     pub partition_spec_id: i32,
     pub record_count: u64,
-    pub columns: Vec<ParquetFileColumnBounds>,
+    pub columns: Box<[ParquetFileColumnBounds]>,
 }
 
 impl IcebergDataFileMeta {
     pub fn to_parquet_file_stats(&self) -> Option<ParquetFileStats> {
         (!self.columns.is_empty() && self.record_count > 0).then(|| ParquetFileStats {
             num_rows: self.record_count,
-            columns: self.columns.clone(),
+            columns: self.columns.to_vec(),
         })
     }
 
-    pub fn approx_mem_bytes(&self, path_len: usize) -> usize {
+    pub fn approx_mem_bytes(&self, rel_path_len: usize) -> usize {
         let scalar_extra = |s: &Scalar| match s {
             Scalar::String(v) => v.capacity(),
             Scalar::Binary(v) => v.capacity(),
@@ -75,7 +75,7 @@ impl IcebergDataFileMeta {
                     + scalar_extra(&c.max)
             })
             .sum();
-        path_len + std::mem::size_of::<String>() + std::mem::size_of::<Self>() + cols_bytes
+        rel_path_len + std::mem::size_of::<Self>() + cols_bytes
     }
 }
 
@@ -306,12 +306,21 @@ pub(crate) fn extract_data_file_meta(
     }
 
     columns.sort_unstable_by_key(|c| c.field_id);
+    for col in &mut columns {
+        for s in [&mut col.min, &mut col.max] {
+            match s {
+                Scalar::String(v) if v.capacity() > v.len() => v.shrink_to_fit(),
+                Scalar::Binary(v) if v.capacity() > v.len() => v.shrink_to_fit(),
+                _ => {}
+            }
+        }
+    }
 
     (
         IcebergDataFileMeta {
             partition_spec_id,
             record_count,
-            columns,
+            columns: columns.into_boxed_slice(),
         },
         filter_direct_plan_safe,
     )

@@ -20,8 +20,9 @@ mod database;
 mod mutable_catalog;
 mod policy;
 mod properties;
-mod rest_catalog;
+mod rest;
 mod schema_evolution;
+pub(crate) mod staged_ctas;
 
 pub use mutable_catalog::ICEBERG_CATALOG;
 pub use mutable_catalog::IcebergMutableCatalog;

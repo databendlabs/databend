@@ -101,9 +101,18 @@ enum ChunkTask {
         tables: Vec<Arc<dyn Table>>,
         refresh: bool,
     },
+    ExternalTablesToLoad {
+        catalog: Arc<dyn Catalog>,
+        catalog_name: String,
+        db_name: String,
+        db_id: u64,
+        names: Vec<String>,
+        refresh: bool,
+    },
     ExternalNames {
         catalog_name: String,
         db_name: String,
+        engine: &'static str,
         names: Vec<String>,
     },
 }
@@ -229,22 +238,31 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
         // Fast path for Iceberg/Paimon `SHOW TABLES FROM <catalog>.<db>`.
         if let Some((ext_ctl_name, ext_db_name)) = self.plan.external_show_tables_target(&catalog) {
             let ext_catalog = self.ctx.get_catalog(&ext_ctl_name).await?;
+            let engine = external_catalog_engine_name(ext_catalog.info().catalog_type());
             let all_names = ext_catalog
                 .list_tables_names(&self.tenant, &ext_db_name)
                 .await?;
-            let mut chunks = VecDeque::new();
-            let mut iter = all_names.into_iter();
-            loop {
-                let batch: Vec<String> = iter.by_ref().take(BATCH_SIZE).collect();
-                if batch.is_empty() {
-                    break;
-                }
-                chunks.push_back(ChunkTask::ExternalNames {
-                    catalog_name: ext_ctl_name.clone(),
-                    db_name: ext_db_name.clone(),
-                    names: batch,
-                });
-            }
+            let chunks = databend_common_base::runtime::GlobalQueryRuntime::run(
+                "system.tables::chunk_external_show_names",
+                async move {
+                    let mut chunks = VecDeque::new();
+                    let mut iter = all_names.into_iter();
+                    loop {
+                        let batch: Vec<String> = iter.by_ref().take(BATCH_SIZE).collect();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        chunks.push_back(ChunkTask::ExternalNames {
+                            catalog_name: ext_ctl_name.clone(),
+                            db_name: ext_db_name.clone(),
+                            engine,
+                            names: batch,
+                        });
+                    }
+                    Ok::<_, ErrorCode>(chunks)
+                },
+            )
+            .await?;
             return Ok((
                 RuntimeMeta {
                     visibility: CatalogVisibility::NoCheck,
@@ -337,7 +355,9 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
         db_task: DbTask,
         runtime: &RuntimeMeta,
     ) -> Result<Option<ReadyBatch>> {
-        let mock_table = db_task.catalog.is_external() && self.plan.only_get_name;
+        let is_iceberg_catalog = db_task.catalog.info().catalog_type() == CatalogType::Iceberg;
+        let mock_table = db_task.catalog.is_external()
+            && (self.plan.only_get_name || (is_iceberg_catalog && self.plan.iceberg_metadata_free));
         let default_catalog = db_task.catalog.info().catalog_type() == CatalogType::Default;
 
         // 1. Explicit table name filter path.
@@ -480,13 +500,105 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
             }
         }
 
-        // 3. Full database table listing path (`system`/`information_schema`, `WITH_HISTORY`,
-        // `SharedDatabase`, or external catalogs).
+        // 3. Chunked external-catalog listing path: list lightweight table names first, push down
+        // `NameFilter` (`LIKE` / name predicates) on `GlobalQueryRuntime` before touching object
+        // storage, and either emit zero-IO `ReadyBatch::ExternalNames` chunks (for metadata-free
+        // `mock_table` projections) or load bounded `BATCH_SIZE` chunks via `mget_tables`.
+        if !WITH_HISTORY && db_task.catalog.is_external() {
+            let names = match db_task
+                .catalog
+                .list_tables_names(&self.tenant, &db_task.db_name)
+                .await
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    let msg = format!(
+                        "Failed to list tables in database: {}.{}, {}",
+                        db_task.catalog_name, db_task.db_name, err
+                    );
+                    warn!("{}", msg);
+                    self.ctx.push_warning(msg);
+                    return Ok(None);
+                }
+            };
+            let filtered_names = if let Some(name_filter) = self.name_filter() {
+                name_filter.select_names(&db_task.db_name, names).await
+            } else {
+                names
+            };
+            if filtered_names.is_empty() {
+                return Ok(None);
+            }
+
+            let engine = external_catalog_engine_name(db_task.catalog.info().catalog_type());
+            let (mut first_names, rest_chunks) =
+                crate::util::chunk_external_table_names(filtered_names, BATCH_SIZE).await?;
+
+            if !rest_chunks.is_empty() {
+                let extra: Vec<ChunkTask> = rest_chunks
+                    .into_iter()
+                    .map(|names| {
+                        if mock_table {
+                            ChunkTask::ExternalNames {
+                                catalog_name: db_task.catalog_name.clone(),
+                                db_name: db_task.db_name.clone(),
+                                engine,
+                                names,
+                            }
+                        } else {
+                            ChunkTask::ExternalTablesToLoad {
+                                catalog: db_task.catalog.clone(),
+                                catalog_name: db_task.catalog_name.clone(),
+                                db_name: db_task.db_name.clone(),
+                                db_id: db_task.db_id,
+                                names,
+                                refresh: db_task.refresh,
+                            }
+                        }
+                    })
+                    .collect();
+                self.queue.enqueue_chunks(extra);
+            }
+
+            if mock_table {
+                let claimed = self.queue.claim_rows(first_names.len());
+                if claimed == 0 {
+                    return Ok(None);
+                }
+                first_names.truncate(claimed);
+                return Ok(Some(ReadyBatch::ExternalNames {
+                    catalog_name: db_task.catalog_name,
+                    db_name: db_task.db_name,
+                    engine,
+                    names: first_names,
+                }));
+            }
+
+            let tables = db_task
+                .catalog
+                .mget_tables(&self.tenant, &db_task.db_name, &first_names)
+                .await
+                .unwrap_or_default();
+            return self
+                .split_and_prepare_loaded_tables(
+                    &db_task.catalog_name,
+                    &db_task.db_name,
+                    db_task.db_id,
+                    db_task.refresh,
+                    tables,
+                    runtime,
+                )
+                .await;
+        }
+
+        // 4. Full database table listing path (`system`/`information_schema`, `WITH_HISTORY`,
+        // `SharedDatabase`, or metadata-free external mock tables).
         let listed = Self::list_all_tables_in_db(
             &db_task.catalog,
             &self.tenant,
             &db_task.db_name,
             mock_table,
+            self.name_filter(),
         )
         .await;
         let tables = match listed {
@@ -518,6 +630,7 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
         tenant: &Tenant,
         database_name: &str,
         mock_table: bool,
+        name_filter: Option<NameFilter<'_>>,
     ) -> Result<Vec<Arc<dyn Table>>> {
         if !mock_table {
             if WITH_HISTORY {
@@ -526,26 +639,29 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
                 catalog.list_tables(tenant, database_name).await
             }
         } else {
-            let names = catalog.list_tables_names(tenant, database_name).await?;
-            let engine = match catalog.info().catalog_type() {
-                CatalogType::Default => {
-                    return Err(ErrorCode::Internal(
-                        "Catalog type is Default, can not mock table".to_string(),
-                    ));
-                }
-                CatalogType::Iceberg => "Iceberg",
-                CatalogType::Paimon => "Paimon",
-                CatalogType::Hive => "Hive",
+            let raw_names = catalog.list_tables_names(tenant, database_name).await?;
+            let names: Vec<String> = if let Some(filter) = name_filter {
+                filter.select_names(database_name, raw_names).await
+            } else {
+                raw_names
             };
+            let engine = external_catalog_engine_name(catalog.info().catalog_type());
+            if engine.is_empty() {
+                return Err(ErrorCode::Internal(
+                    "Catalog type is Default, can not mock table".to_string(),
+                ));
+            }
 
+            let now = chrono::Utc::now();
             let mut res = Vec::with_capacity(names.len());
             for name in names {
                 let info = TableInfo {
                     ident: TableIdent::new(0, 0),
-                    desc: format!("'{}'.'{}'", database_name, name),
+                    desc: format!("{database_name}.{name}"),
                     name,
                     meta: TableMeta {
                         engine: engine.to_string(),
+                        created_on: now,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -745,6 +861,15 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
     }
 }
 
+fn external_catalog_engine_name(catalog_type: CatalogType) -> &'static str {
+    match catalog_type {
+        CatalogType::Default => "",
+        CatalogType::Iceberg => "iceberg",
+        CatalogType::Paimon => "PAIMON",
+        CatalogType::Hive => "Hive",
+    }
+}
+
 enum SourceState {
     FetchAsync,
     BuildSync(ReadyBatch),
@@ -924,9 +1049,41 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> Processor
                         )
                     }
                 }
+                CatalogWorkItem::Chunk(ChunkTask::ExternalTablesToLoad {
+                    catalog,
+                    catalog_name,
+                    db_name,
+                    db_id,
+                    names,
+                    refresh,
+                }) => {
+                    let mut tables = catalog
+                        .mget_tables(&self.shared.tenant, &db_name, &names)
+                        .await
+                        .unwrap_or_default();
+                    let claimed = self.shared.queue.claim_rows(tables.len());
+                    if claimed == 0 || tables.is_empty() {
+                        None
+                    } else {
+                        tables.truncate(claimed);
+                        Some(
+                            self.shared
+                                .prepare_ready_tables_batch(
+                                    catalog_name,
+                                    db_name,
+                                    db_id,
+                                    tables,
+                                    refresh,
+                                    &runtime,
+                                )
+                                .await?,
+                        )
+                    }
+                }
                 CatalogWorkItem::Chunk(ChunkTask::ExternalNames {
                     catalog_name,
                     db_name,
+                    engine,
                     mut names,
                 }) => {
                     let claimed = self.shared.queue.claim_rows(names.len());
@@ -937,6 +1094,7 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> Processor
                         Some(ReadyBatch::ExternalNames {
                             catalog_name,
                             db_name,
+                            engine,
                             names,
                         })
                     }

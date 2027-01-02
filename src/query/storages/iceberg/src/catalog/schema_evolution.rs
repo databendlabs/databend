@@ -38,9 +38,10 @@ use iceberg::spec::Transform;
 
 use super::commit_client::CatalogInfoCommitBackend;
 use super::commit_client::IcebergCommitBackend;
+use super::credential::with_refreshing_credentials;
 use crate::IcebergTable;
 use crate::io::IcebergFileIO;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::defaults::evaluate_constant_default_sql;
 use crate::meta::manifest_io::load_manifest_cached;
@@ -386,8 +387,138 @@ impl IcebergTable {
                     ))
                 })?;
             invalidate_table_statistics(table_uuid);
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok(())
+        })
+        .await
+    }
+
+    /// Atomically evolves an Iceberg table's schema during `COPY INTO` when Parquet/NDJSON schema
+    /// inference discovers one or more new nullable columns, committing a single `AddSchema` +
+    /// `SetCurrentSchema(-1)` catalog update and returning the reloaded [`IcebergTable`] with
+    /// authoritative Iceberg field IDs.
+    pub async fn evolve_schema_for_copy(
+        &self,
+        inferred_schema: &databend_common_expression::TableSchema,
+        case_sensitive: bool,
+    ) -> Result<IcebergTable> {
+        let catalog = self.catalog().clone();
+        let catalog_info = self.get_table_info().catalog_info.clone();
+        let bound_uuid = self.table.metadata().uuid();
+        let db_name = self.table.identifier().namespace().to_url_string();
+        let table_name = self.table.identifier().name().to_string();
+        let inferred_fields = inferred_schema.fields().clone();
+
+        GlobalQueryRuntime::run("IcebergTable::evolve_schema_for_copy", async move {
+            let latest = Self::load_iceberg_table(catalog.clone(), &db_name, &table_name).await?;
+            let meta = latest.metadata();
+            if meta.uuid() != bound_uuid {
+                return Err(ErrorCode::UnknownTable(format!(
+                    "Iceberg table '{db_name}.{table_name}' was dropped and recreated concurrently"
+                )));
+            }
+            ensure_parquet_schema_evolution_supported(meta)?;
+
+            let existing_names: std::collections::HashSet<String> = meta
+                .current_schema()
+                .as_struct()
+                .fields()
+                .iter()
+                .map(|f| {
+                    if case_sensitive {
+                        f.name.clone()
+                    } else {
+                        f.name.to_lowercase()
+                    }
+                })
+                .collect();
+
+            let mut working_meta = meta.clone();
+            let mut added_any = false;
+            for field in &inferred_fields {
+                let norm = if case_sensitive {
+                    field.name().clone()
+                } else {
+                    field.name().to_lowercase()
+                };
+                if existing_names.contains(&norm) {
+                    continue;
+                }
+                let mut nullable_field = field.clone();
+                nullable_field.data_type = nullable_field.data_type.wrap_nullable();
+                if let Some(next_schema) = evolve_schema_add_column(
+                    &working_meta,
+                    &nullable_field,
+                    None,
+                    &IcebergAddColumnPosition::End,
+                    true,
+                )? {
+                    working_meta = working_meta
+                        .into_builder(None)
+                        .add_schema(next_schema)
+                        .map_err(|e| {
+                            ErrorCode::AlterTableError(format!(
+                                "Failed to stage COPY INTO Iceberg schema evolution: {e:?}"
+                            ))
+                        })?
+                        .set_current_schema(-1)
+                        .map_err(|e| {
+                            ErrorCode::AlterTableError(format!(
+                                "Failed to set current schema during COPY INTO evolution: {e:?}"
+                            ))
+                        })?
+                        .build()
+                        .map_err(|e| {
+                            ErrorCode::AlterTableError(format!(
+                                "Failed to build evolved Iceberg metadata: {e:?}"
+                            ))
+                        })?
+                        .metadata;
+                    added_any = true;
+                }
+            }
+
+            if !added_any {
+                return Self::from_iceberg_table(
+                    catalog,
+                    catalog_info,
+                    &db_name,
+                    &table_name,
+                    latest,
+                );
+            }
+
+            ensure_live_snapshot_files_are_parquet(&latest).await?;
+            let final_schema = working_meta.current_schema().as_ref().clone();
+            let requirements = vec![
+                TableRequirement::UuidMatch { uuid: meta.uuid() },
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: meta.current_schema_id(),
+                },
+                TableRequirement::LastAssignedFieldIdMatch {
+                    last_assigned_field_id: meta.last_column_id(),
+                },
+            ];
+            let updates = vec![
+                TableUpdate::AddSchema {
+                    schema: final_schema,
+                },
+                TableUpdate::SetCurrentSchema { schema_id: -1 },
+            ];
+            let committer = CatalogInfoCommitBackend(catalog_info.clone());
+            let committed = committer
+                .commit_updates(&latest, requirements, updates)
+                .await
+                .map_err(|err| {
+                    ErrorCode::AlterTableError(format!(
+                        "Failed to commit COPY INTO Iceberg schema evolution on '{db_name}.{table_name}': {}",
+                        err.message()
+                    ))
+                })?;
+            invalidate_table_statistics(meta.uuid());
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
+            let refreshed = with_refreshing_credentials(catalog.clone(), committed)?;
+            Self::from_iceberg_table(catalog, catalog_info, &db_name, &table_name, refreshed)
         })
         .await
     }

@@ -17,6 +17,8 @@ pub(crate) mod arrow_convert;
 pub(crate) mod commit;
 pub(crate) mod compact;
 pub(crate) mod deletion_vector_writer;
+pub(crate) mod expire;
+pub(crate) mod occ_rebase;
 pub(crate) mod parquet_file_writer;
 pub(crate) mod partition_batch;
 pub(crate) mod position_delete;

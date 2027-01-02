@@ -30,7 +30,7 @@ use iceberg::spec::TableProperties;
 use super::commit_client::CatalogInfoCommitBackend;
 use super::commit_client::IcebergCommitBackend;
 use crate::IcebergTable;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::lineage::FORMAT_VERSION_PROP;
 use crate::meta::lineage::format_version_number;
@@ -213,7 +213,7 @@ impl IcebergTable {
                     ))
                 })?;
             invalidate_table_statistics(table_uuid);
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok(())
         })
         .await

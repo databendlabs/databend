@@ -17,11 +17,15 @@ use std::any::Any;
 use databend_common_catalog::plan::StageTableInfo;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::Scalar;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_pipeline_transforms::TransformPipelineHelper;
+use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_sql::ColumnBinding;
+use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::plans::CopyIntoTableMode;
 use databend_common_sql::plans::ValidationMode;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -33,6 +37,16 @@ use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 use crate::sessions::TableContext;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CopyIntoTablePhase {
+    #[default]
+    All,
+    PrepareOnly,
+    WriteFromRouted {
+        strip_route_key: bool,
+    },
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CopyIntoTable {
@@ -49,6 +63,8 @@ pub struct CopyIntoTable {
     pub source: CopyIntoTableSource,
     pub is_transform: bool,
     pub table_meta_timestamps: TableMetaTimestamps,
+    #[serde(default)]
+    pub phase: CopyIntoTablePhase,
 }
 
 #[typetag::serde]
@@ -66,7 +82,14 @@ impl IPhysicalPlan for CopyIntoTable {
 
     #[recursive::recursive]
     fn output_schema(&self) -> Result<DataSchemaRef> {
-        Ok(DataSchemaRefExt::create(vec![]))
+        match self.phase {
+            CopyIntoTablePhase::PrepareOnly => Ok(std::sync::Arc::new(DataSchema::from(
+                &self.table_info.schema().remove_virtual_computed_fields(),
+            ))),
+            CopyIntoTablePhase::All | CopyIntoTablePhase::WriteFromRouted { .. } => {
+                Ok(DataSchemaRefExt::create(vec![]))
+            }
+        }
     }
 
     fn children<'a>(&'a self) -> Box<dyn Iterator<Item = &'a PhysicalPlan> + 'a> {
@@ -105,6 +128,7 @@ impl IPhysicalPlan for CopyIntoTable {
                     source: CopyIntoTableSource::Query(input),
                     is_transform: self.is_transform,
                     table_meta_timestamps: self.table_meta_timestamps,
+                    phase: self.phase,
                 })
             }
             CopyIntoTableSource::Stage(_) => {
@@ -123,6 +147,7 @@ impl IPhysicalPlan for CopyIntoTable {
                     source: CopyIntoTableSource::Stage(input),
                     is_transform: self.is_transform,
                     table_meta_timestamps: self.table_meta_timestamps,
+                    phase: self.phase,
                 })
             }
         }
@@ -132,6 +157,42 @@ impl IPhysicalPlan for CopyIntoTable {
         let to_table = builder
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
+
+        if let CopyIntoTablePhase::WriteFromRouted { strip_route_key } = self.phase {
+            let CopyIntoTableSource::Query(input) = &self.source else {
+                unreachable!("WriteFromRouted always wraps a routed physical plan");
+            };
+            input.build_pipeline(builder)?;
+            if strip_route_key {
+                let num_input_columns = input.output_schema()?.num_fields();
+                let target_cols = to_table
+                    .schema()
+                    .remove_virtual_computed_fields()
+                    .num_fields();
+                let projection: Vec<usize> = (0..target_cols).collect();
+                let func_ctx = builder.func_ctx.clone();
+                builder.main_pipeline.add_transformer(move || {
+                    CompoundBlockOperator::new(
+                        vec![BlockOperator::Project {
+                            projection: projection.clone(),
+                        }],
+                        func_ctx.clone(),
+                        num_input_columns,
+                    )
+                });
+            }
+            PipelineBuilder::build_table_write_layout(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                to_table.clone(),
+            )?;
+            to_table.append_data(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                self.table_meta_timestamps,
+            )?;
+            return Ok(());
+        }
 
         // SORTED_BY_CLUSTER_KEY: the read and append pipelines of every node preserve each file's
         // order.

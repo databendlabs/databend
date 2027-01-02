@@ -190,34 +190,105 @@ impl<'a> NameFilter<'a> {
         db_name: &str,
         tables: Vec<(String, u64)>,
     ) -> Vec<(String, u64)> {
-        if tables.is_empty() {
-            return tables;
-        }
-        let rows = tables.len();
-        let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
-        let block = DataBlock::new(
-            vec![
-                BlockEntry::new_const_column_arg::<StringType>(db_name.to_string(), rows),
-                StringType::from_data(names).into(),
-            ],
-            rows,
-        );
-        let table_column = self.table_column;
-        let column_index = |name: &str| match name {
-            "database" => Some(0),
-            col if col == table_column => Some(1),
-            _ => None,
-        };
-        match prefilter_rows(self.filter, block, column_index, self.func_ctx).await {
-            Some(selection) => tables
-                .into_iter()
-                .enumerate()
-                .filter(|(row, _)| selection.get(*row))
-                .map(|(_, table)| table)
-                .collect(),
-            None => tables,
-        }
+        self.filter_by_name(db_name, tables, |(name, _)| name.as_str())
+            .await
     }
+
+    pub(crate) async fn select_names(&self, db_name: &str, names: Vec<String>) -> Vec<String> {
+        self.filter_by_name(db_name, names, String::as_str).await
+    }
+
+    async fn filter_by_name<T, F>(&self, db_name: &str, items: Vec<T>, name_fn: F) -> Vec<T>
+    where
+        T: Send + 'static,
+        F: Fn(&T) -> &str + Send + 'static,
+    {
+        if items.is_empty() {
+            return items;
+        }
+        let mut parts = Vec::new();
+        conjuncts(self.filter, &mut parts);
+        let table_column = self.table_column;
+        let exprs: Vec<Expr> = parts
+            .into_iter()
+            .filter(|part| part.is_deterministic(&BUILTIN_FUNCTIONS))
+            .filter_map(|part| {
+                part.clone()
+                    .project_column_ref(|name| match name.as_str() {
+                        "database" => Ok(0),
+                        col if col == table_column => Ok(1),
+                        _ => Err(ErrorCode::Internal("column not in the block")),
+                    })
+                    .ok()
+            })
+            .collect();
+        if exprs.is_empty() {
+            return items;
+        }
+        let db_name = db_name.to_string();
+        let func_ctx = self.func_ctx.clone();
+        GlobalQueryRuntime::run("system::NameFilter::filter_by_name", async move {
+            let rows = items.len();
+            let names: Vec<&str> = items.iter().map(&name_fn).collect();
+            let block = DataBlock::new(
+                vec![
+                    BlockEntry::new_const_column_arg::<StringType>(db_name, rows),
+                    StringType::from_data(names).into(),
+                ],
+                rows,
+            );
+            let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+            let mut selection: Option<MutableBitmap> = None;
+            for expr in &exprs {
+                let Ok(value) = evaluator.run(expr) else {
+                    continue;
+                };
+                let accepted =
+                    FilterHelpers::filter_to_bitmap(FilterHelpers::decode_predicate(value), rows);
+                selection = Some(match selection {
+                    None => accepted,
+                    Some(selected) => selected & &accepted.freeze(),
+                });
+            }
+            Ok::<_, ErrorCode>(match selection {
+                Some(sel) => items
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(row, _)| sel.get(*row))
+                    .map(|(_, item)| item)
+                    .collect(),
+                None => items,
+            })
+        })
+        .boxed()
+        .await
+        .unwrap_or_default()
+    }
+}
+
+/// Splits an external-catalog table name list into an immediate head chunk and deferred chunks
+/// on `GlobalQueryRuntime` so `100K+` string moves never run inside a `GlobalIORuntime` poll.
+pub(crate) async fn chunk_external_table_names(
+    mut names: Vec<String>,
+    chunk_size: usize,
+) -> Result<(Vec<String>, Vec<Vec<String>>)> {
+    if names.len() <= chunk_size {
+        return Ok((names, Vec::new()));
+    }
+    GlobalQueryRuntime::run("system::chunk_external_table_names", async move {
+        let rest = names.split_off(chunk_size);
+        let mut chunks = Vec::with_capacity(rest.len().div_ceil(chunk_size));
+        let mut iter = rest.into_iter();
+        loop {
+            let chunk: Vec<String> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        Ok((names, chunks))
+    })
+    .await
 }
 
 /// Whether the scan reads `column` of `schema`.

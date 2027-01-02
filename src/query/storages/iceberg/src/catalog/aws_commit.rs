@@ -15,6 +15,7 @@
 //! AWS Glue and AWS S3 Tables atomic metadata CAS commits and Glue v2/v3 table creation.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use aws_config::BehaviorVersion;
 use aws_config::Region;
@@ -324,16 +325,15 @@ fn iceberg_type_to_glue_hive_type(ty: &IcebergType) -> String {
     }
 }
 
-/// Creates an Iceberg v2/v3 table in AWS Glue Catalog (supporting `PrimitiveType::Variant` and
-/// `Timestamptz` / `TimestamptzNs`, which `iceberg-catalog-glue` 0.8 rejects during Hive
-/// `StorageDescriptor` column synthesis).
-pub(super) async fn create_glue_table(
+/// Prepares a staged AWS Glue Iceberg `Table` (`TableMetadata`, `metadata_location`, and `FileIO`)
+/// without writing `metadata.json` or calling Glue `create_table` yet.
+pub(crate) async fn prepare_glue_table_creation(
     catalog: &dyn iceberg::Catalog,
     info: &CatalogInfo,
     glue: &IcebergGlueCatalogOption,
     namespace: &NamespaceIdent,
     mut creation: TableCreation,
-) -> Result<iceberg::table::Table> {
+) -> Result<(iceberg::table::Table, HashMap<String, String>)> {
     let opt = IcebergCatalogOption::Glue(glue.clone());
     let allow_insecure = StorageSecurityRegistry::allow_insecure();
     ensure_secure_catalog_option(&opt, allow_insecure).map_err(|err| {
@@ -377,13 +377,36 @@ pub(super) async fn create_glue_table(
         .with_props(glue_file_io_props(&glue.address, &props))
         .build()
         .map_err(|e| ErrorCode::Internal(format!("Failed to build Glue FileIO: {e:?}")))?;
+
+    let ident = TableIdent::new(NamespaceIdent::new(db_name), table_name);
+    let staged = iceberg::table::Table::builder()
+        .identifier(ident)
+        .metadata(Arc::new(metadata))
+        .metadata_location(metadata_location)
+        .file_io(file_io)
+        .build()
+        .map_err(|e| ErrorCode::Internal(format!("Failed to build staged Glue table: {e:?}")))?;
+    Ok((staged, props))
+}
+
+/// Writes `staged`'s metadata JSON to object storage and registers the table in AWS Glue.
+pub(crate) async fn publish_glue_created_table(
+    catalog: &dyn iceberg::Catalog,
+    glue: &IcebergGlueCatalogOption,
+    props: &HashMap<String, String>,
+    staged: &iceberg::table::Table,
+) -> Result<iceberg::table::Table> {
+    let metadata = staged.metadata();
+    let metadata_location = staged
+        .metadata_location()
+        .ok_or_else(|| ErrorCode::Internal("Staged Glue table missing metadata_location"))?
+        .to_string();
     metadata
-        .write_to(&file_io, &metadata_location)
+        .write_to(staged.file_io(), &metadata_location)
         .await
         .map_err(|e| ErrorCode::Internal(format!("Failed to write Glue metadata JSON: {e:?}")))?;
 
-    let glue_cols = build_glue_columns(&metadata)?;
-
+    let glue_cols = build_glue_columns(metadata)?;
     let mut params = metadata.properties().clone();
     let description = params.remove("comment");
     params.insert("table_type".to_string(), "ICEBERG".to_string());
@@ -393,8 +416,10 @@ pub(super) async fn create_glue_table(
         .location(metadata.location().to_string())
         .set_columns(Some(glue_cols))
         .build();
+    let db_name = staged.identifier().namespace().to_url_string();
+    let table_name = staged.identifier().name();
     let mut table_input_builder = TableInput::builder()
-        .name(&table_name)
+        .name(table_name)
         .table_type("EXTERNAL_TABLE")
         .storage_descriptor(sd)
         .set_parameters(Some(params));
@@ -405,7 +430,7 @@ pub(super) async fn create_glue_table(
         .build()
         .map_err(|e| ErrorCode::Internal(format!("Failed to build Glue TableInput: {e:?}")))?;
 
-    let sdk_cfg = create_aws_sdk_config(&props, &glue.address).await;
+    let sdk_cfg = create_aws_sdk_config(props, &glue.address).await;
     let client = aws_sdk_glue::Client::new(&sdk_cfg);
     let mut create_req = client
         .create_table()
@@ -419,11 +444,25 @@ pub(super) async fn create_glue_table(
         .await
         .map_err(|e| ErrorCode::Internal(format!("Glue create_table failed: {e:?}")))?;
 
-    let ident = TableIdent::new(NamespaceIdent::new(db_name), table_name);
     catalog
-        .load_table(&ident)
+        .load_table(staged.identifier())
         .await
         .map_err(|e| ErrorCode::Internal(format!("Failed to load created Glue table: {e:?}")))
+}
+
+/// Creates an Iceberg v2/v3 table in AWS Glue Catalog (supporting `PrimitiveType::Variant` and
+/// `Timestamptz` / `TimestamptzNs`, which `iceberg-catalog-glue` 0.8 rejects during Hive
+/// `StorageDescriptor` column synthesis).
+pub(super) async fn create_glue_table(
+    catalog: &dyn iceberg::Catalog,
+    info: &CatalogInfo,
+    glue: &IcebergGlueCatalogOption,
+    namespace: &NamespaceIdent,
+    creation: TableCreation,
+) -> Result<iceberg::table::Table> {
+    let (staged, props) =
+        prepare_glue_table_creation(catalog, info, glue, namespace, creation).await?;
+    publish_glue_created_table(catalog, glue, &props, &staged).await
 }
 
 #[cfg(test)]

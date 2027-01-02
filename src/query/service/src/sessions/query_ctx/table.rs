@@ -250,11 +250,17 @@ impl TableContextCopy for QueryContext {
             .get_enable_purge_duplicated_files_in_copy()?;
 
         let tenant = self.get_tenant();
+        let expire_hours = self.get_settings().get_load_file_metadata_expire_hours()?;
         let catalog = self.get_catalog(catalog_name).await?;
         let table = catalog
             .get_table(&tenant, database_name, table_name)
             .await?;
         let table_id = table.get_id();
+        let has_file_cap =
+            databend_storages_common_table_meta::table::StorageEngineKind::from_engine(
+                table.engine(),
+            )
+            .has_copy_files_per_commit_limit();
 
         let mut result_size: usize = 0;
         let max_files = max_files.unwrap_or(usize::MAX);
@@ -274,15 +280,20 @@ impl TableContextCopy for QueryContext {
                     }
                 })
                 .collect::<Vec<_>>();
-            let req = GetTableCopiedFileReq {
-                table_id,
-                files: files.clone(),
-            };
             let start_request = Instant::now();
-            let copied_files = catalog
-                .get_table_copied_file_info(&tenant, database_name, req)
-                .await?
-                .file_info;
+            let copied_files =
+                if let Some(engine_copied) = table.get_copied_files(&files, expire_hours).await? {
+                    engine_copied
+                } else {
+                    let req = GetTableCopiedFileReq {
+                        table_id,
+                        files: files.clone(),
+                    };
+                    catalog
+                        .get_table_copied_file_info(&tenant, database_name, req)
+                        .await?
+                        .file_info
+                };
 
             metrics_inc_copy_filter_out_copied_files_request_milliseconds(
                 Instant::now().duration_since(start_request).as_millis() as u64,
@@ -297,7 +308,7 @@ impl TableContextCopy for QueryContext {
                             duplicated_files,
                         });
                     }
-                    if result_size > COPY_MAX_FILES_PER_COMMIT {
+                    if has_file_cap && result_size > COPY_MAX_FILES_PER_COMMIT {
                         return Err(ErrorCode::Internal(format!(
                             "{}",
                             COPY_MAX_FILES_COMMIT_MSG

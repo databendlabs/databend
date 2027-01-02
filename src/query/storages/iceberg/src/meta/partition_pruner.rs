@@ -30,6 +30,7 @@ use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::NumberScalar;
 use iceberg::spec::Datum;
 use iceberg::spec::Literal;
+use iceberg::spec::ManifestFile;
 use iceberg::spec::PartitionSpec;
 use iceberg::spec::PrimitiveLiteral;
 use iceberg::spec::PrimitiveType;
@@ -40,16 +41,18 @@ use iceberg::spec::Transform;
 use iceberg::spec::Type as IcebergType;
 use iceberg::transform::create_transform_function;
 
+use super::manifest_pruner::eval_manifest_expr;
 use crate::read::predicate::decimal_datum;
 
-struct SpecFieldBinding {
-    partition_pos: usize,
-    transform: Transform,
-    source_type: PrimitiveType,
+pub(super) struct SpecFieldBinding {
+    pub(super) partition_pos: usize,
+    pub(super) transform: Transform,
+    pub(super) source_type: PrimitiveType,
+    pub(super) partition_type: Option<PrimitiveType>,
 }
 
-struct CompiledSpecPruner {
-    by_col_name: HashMap<String, Vec<SpecFieldBinding>>,
+pub(super) struct CompiledSpecPruner {
+    pub(super) by_col_name: HashMap<String, Vec<SpecFieldBinding>>,
 }
 
 /// Evaluates a filter expression conservatively (`false` = proven disjoint, `true` = keep)
@@ -109,6 +112,19 @@ impl IcebergPartitionPruner {
         };
         eval_expr(&self.filter, spec_pruner, partition)
     }
+
+    /// Evaluates the pushed-down filter against a `ManifestFile`'s partition `FieldSummary`
+    /// bounds (`contains_null`, `lower_bound`, `upper_bound`) so fallback scan planners can skip
+    /// entire disjoint manifests before downloading or decoding Avro.
+    pub fn should_keep_manifest(&self, mf: &ManifestFile) -> bool {
+        let (Some(spec_pruner), Some(summaries)) = (
+            self.specs.get(&mf.partition_spec_id),
+            mf.partitions.as_deref(),
+        ) else {
+            return true;
+        };
+        eval_manifest_expr(&self.filter, spec_pruner, summaries)
+    }
 }
 
 fn compile_spec(
@@ -127,6 +143,14 @@ fn compile_spec(
         if create_transform_function(&part_field.transform).is_err() {
             continue;
         }
+        let partition_type = part_field
+            .transform
+            .result_type(&IcebergType::Primitive(source_type.clone()))
+            .ok()
+            .and_then(|ty| match ty {
+                IcebergType::Primitive(p) => Some(p),
+                _ => None,
+            });
         by_col_name
             .entry(col_name.clone())
             .or_default()
@@ -134,12 +158,13 @@ fn compile_spec(
                 partition_pos: pos,
                 transform: part_field.transform,
                 source_type: source_type.clone(),
+                partition_type,
             });
     }
     (!by_col_name.is_empty()).then_some(CompiledSpecPruner { by_col_name })
 }
 
-fn is_order_preserving(transform: Transform) -> bool {
+pub(super) fn is_order_preserving(transform: Transform) -> bool {
     matches!(
         transform,
         Transform::Identity
@@ -415,7 +440,7 @@ fn eval_cmp_binding(
     }
 }
 
-fn compare_primitive_literals(
+pub(super) fn compare_primitive_literals(
     lhs: &PrimitiveLiteral,
     rhs: &PrimitiveLiteral,
 ) -> Option<std::cmp::Ordering> {
@@ -445,7 +470,7 @@ fn micros_to_nanos_inclusive_range(ts_us: i64) -> Option<(i64, i64)> {
     Some((low, high))
 }
 
-fn scalar_to_source_datum_range(
+pub(super) fn scalar_to_source_datum_range(
     scalar: &Scalar,
     source_type: &PrimitiveType,
 ) -> Option<(Datum, Datum)> {

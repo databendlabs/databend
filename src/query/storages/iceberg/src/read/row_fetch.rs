@@ -135,7 +135,7 @@ impl SnapshotFileLookup {
                     .cloned()
                     .unwrap_or_else(|| default_identity_ids.clone());
                 Ok(IcebergRowFetchFileEntry {
-                    path: entry.path.clone(),
+                    path: index.full_path(entry).into_owned(),
                     compressed_size: entry.file_size_in_bytes,
                     non_null_fill_ids,
                 })

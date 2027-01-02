@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use databend_common_catalog::catalog::Catalog;
+use databend_common_catalog::catalog::StagedExternalCtas;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
@@ -47,9 +48,11 @@ use super::commit_client::CatalogInfoCommitBackend;
 use super::commit_client::IcebergCommitBackend;
 use super::credential::with_refreshing_credentials;
 use super::mutable_catalog::IcebergMutableCatalog;
+use super::staged_ctas::stage_iceberg_ctas;
 use crate::IcebergTable;
 use crate::meta::cache::current_cache_mutation_epoch;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_database_cache_cluster;
+use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::invalidate_table_statistics;
 use crate::meta::cache::table_cache_key;
 use crate::meta::cache::try_iceberg_table_cache_reader;
@@ -84,6 +87,11 @@ impl IcebergDatabase {
 
         Self { ctl, info, ident }
     }
+    pub(crate) async fn stage_ctas(&self, req: CreateTableReq) -> Result<StagedExternalCtas> {
+        let catalog = self.ctl.iceberg_catalog()?;
+        let catalog_info = self.ctl.info();
+        stage_iceberg_ctas(catalog, catalog_info, &self.ident, self.name(), req).await
+    }
 }
 
 #[async_trait]
@@ -117,7 +125,8 @@ impl Database for IcebergDatabase {
 
     #[async_backtrace::framed]
     async fn trigger_use(&self) -> Result<()> {
-        let _ = self.list_tables().await?;
+        // `get_database` already verified namespace existence; never eagerly load all tables on `USE`
+        // so `USE <db>` runs in O(1) with 0 S3 `metadata.json` reads even on 100K–1M table schemas.
         Ok(())
     }
 
@@ -125,33 +134,21 @@ impl Database for IcebergDatabase {
     async fn refresh_table(&self, table_name: &str) -> Result<()> {
         let catalog = self.ctl.iceberg_catalog()?;
         let info = self.ctl.info();
-        if let Some(reader) = try_iceberg_table_cache_reader(catalog.clone(), info.clone()) {
+        let table =
+            IcebergTable::load_iceberg_table(catalog.clone(), self.name(), table_name).await?;
+        invalidate_table_statistics(table.metadata().uuid());
+        evict_table_cache_cluster(&info, self.name(), table_name).await;
+        if let Some(reader) = try_iceberg_table_cache_reader(catalog, info.clone()) {
             let cache_key = table_cache_key(&info, self.name(), table_name);
             reader.refresh(&cache_key).await?;
-            return Ok(());
         }
-        let table = IcebergTable::load_iceberg_table(catalog, self.name(), table_name).await?;
-        invalidate_table_statistics(table.metadata().uuid());
         Ok(())
     }
 
     #[async_backtrace::framed]
     async fn refresh_database(&self) -> Result<()> {
-        let table_names = self
-            .ctl
-            .iceberg_catalog()?
-            .list_tables(&self.ident)
-            .await
-            .map_err(|err| {
-                ErrorCode::UnknownException(format!("Iceberg list tables failed: {err:?}"))
-            })?;
-
-        let concurrency = TABLE_LOAD_CONCURRENCY.min(table_names.len()).max(1);
-        stream::iter(table_names)
-            .map(|ident| async move { self.refresh_table(&ident.name).await })
-            .buffer_unordered(concurrency)
-            .try_collect::<Vec<_>>()
-            .await?;
+        let info = self.ctl.info();
+        evict_database_cache_cluster(&info, self.name()).await;
         Ok(())
     }
 
@@ -211,10 +208,18 @@ impl Database for IcebergDatabase {
                 ErrorCode::UnknownException(format!("Iceberg list tables failed: {err:?}"))
             })?;
 
-        Ok(table_names
-            .into_iter()
-            .map(|table_name| table_name.name)
-            .collect())
+        if table_names.len() > 2048 {
+            databend_common_base::runtime::GlobalQueryRuntime::run(
+                "IcebergDatabase::extract_table_names",
+                async move { Ok(table_names.into_iter().map(|t| t.name).collect()) },
+            )
+            .await
+        } else {
+            Ok(table_names
+                .into_iter()
+                .map(|table_name| table_name.name)
+                .collect())
+        }
     }
 
     #[async_backtrace::framed]
@@ -329,7 +334,7 @@ impl Database for IcebergDatabase {
                 )
                 .await?;
         }
-        evict_table_cache(&catalog_info, self.name(), req.table_name());
+        evict_table_cache_cluster(&catalog_info, self.name(), req.table_name()).await;
         Ok(CreateTableReply {
             table_id: 0,
             table_id_seq: Some(0),
@@ -353,13 +358,13 @@ impl Database for IcebergDatabase {
             ))
         }) {
             if req.if_exists {
-                evict_table_cache(&info, self.name(), &req.table_name);
+                evict_table_cache_cluster(&info, self.name(), &req.table_name).await;
                 Ok(DropTableReply {})
             } else {
                 Err(err)
             }
         } else {
-            evict_table_cache(&info, self.name(), &req.table_name);
+            evict_table_cache_cluster(&info, self.name(), &req.table_name).await;
             Ok(DropTableReply {})
         }
     }

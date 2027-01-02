@@ -30,7 +30,9 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
+use async_trait::async_trait;
 use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
@@ -47,6 +49,8 @@ use databend_storages_common_cache::TTLValue;
 use databend_storages_common_cache::kinds;
 use lru::LruCache;
 use parking_lot::Mutex;
+use serde::Deserialize;
+use serde::Serialize;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
@@ -57,9 +61,51 @@ use crate::catalog::credential::vended_credential_refresh_at;
 use crate::read::file_stats::MAX_GLOBAL_FILE_INDEX_BYTES;
 
 const SNAPSHOT_STATS_CACHE_CAPACITY: usize = 4096;
-const TABLE_CACHE_TTL: Duration = Duration::from_secs(600);
+const DATABASE_EPOCH_CACHE_CAPACITY: usize = 16_384;
+const NAMESPACE_EXISTS_CACHE_CAPACITY: usize = 16_384;
+/// Short table-pointer TTL (`5s`) so Multi-Cluster reader warehouses and external Iceberg writers
+/// (e.g. Databricks Predictive Optimization / Spark) become visible within seconds without manual
+/// `REFRESH CACHE`, while immutable `(table_uuid, snapshot_id, schema_id)` statistics and manifest
+/// indexes stay cached across table-pointer reloads with zero S3 manifest re-reads.
+const TABLE_CACHE_TTL: Duration = Duration::from_secs(5);
+const NAMESPACE_EXISTS_TTL: Duration = Duration::from_secs(5);
 pub(crate) const SEP_STR: &str = "\u{001f}";
 static ICEBERG_CACHE_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NEXT_DATABASE_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+static DATABASE_CACHE_EPOCHS: LazyLock<Mutex<LruCache<String, u64>>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(DATABASE_EPOCH_CACHE_CAPACITY).expect("non-zero capacity"),
+    ))
+});
+
+static NAMESPACE_EXISTS_CACHE: LazyLock<Mutex<LruCache<String, Instant>>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(NAMESPACE_EXISTS_CACHE_CAPACITY).expect("non-zero capacity"),
+    ))
+});
+
+/// Cluster-internal Flight RPC payload for invalidating Iceberg table/database cache entries on
+/// all peer nodes in the same MPP query cluster immediately after a DDL, DML, compaction, or
+/// `REFRESH CACHE` statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IcebergCacheEviction {
+    Table {
+        catalog_scope: String,
+        database_name: String,
+        table_name: String,
+    },
+    Database {
+        catalog_scope: String,
+        database_name: String,
+    },
+}
+
+/// Registered at `databend-query` startup to broadcast [`IcebergCacheEviction`]s to peer nodes.
+#[async_trait]
+pub trait IcebergCacheEvictionBroadcaster: Send + Sync {
+    async fn broadcast(&self, eviction: IcebergCacheEviction);
+}
 
 /// Monotonic generation bumped on every local Iceberg DDL/DML cache eviction so concurrent
 /// in-flight misses that started before an eviction never leave a pre-mutation table cached.
@@ -152,9 +198,46 @@ pub(crate) fn catalog_cache_scope(info: &CatalogInfo) -> String {
     )
 }
 
+fn database_scope_key(catalog_scope: &str, database_name: &str) -> String {
+    format!("{catalog_scope}{SEP_STR}{database_name}")
+}
+
+fn current_database_epoch(catalog_scope: &str, database_name: &str) -> u64 {
+    let key = database_scope_key(catalog_scope, database_name);
+    DATABASE_CACHE_EPOCHS.lock().get(&key).copied().unwrap_or(0)
+}
+
+fn table_cache_key_from_scope(
+    catalog_scope: &str,
+    database_name: &str,
+    table_name: &str,
+) -> String {
+    let db_epoch = current_database_epoch(catalog_scope, database_name);
+    format!("{catalog_scope}:{db_epoch}{SEP_STR}{database_name}{SEP_STR}{table_name}")
+}
+
 pub(crate) fn table_cache_key(info: &CatalogInfo, database_name: &str, table_name: &str) -> String {
     let catalog_scope = catalog_cache_scope(info);
-    format!("{catalog_scope}{SEP_STR}{database_name}{SEP_STR}{table_name}")
+    table_cache_key_from_scope(&catalog_scope, database_name, table_name)
+}
+
+pub(crate) fn lookup_fresh_namespace_exists(info: &CatalogInfo, database_name: &str) -> bool {
+    let key = database_scope_key(&catalog_cache_scope(info), database_name);
+    let mut guard = NAMESPACE_EXISTS_CACHE.lock();
+    if let Some(&expires_at) = guard.get(&key) {
+        if Instant::now() < expires_at {
+            return true;
+        }
+        guard.pop(&key);
+    }
+    false
+}
+
+pub(crate) fn record_namespace_exists(info: &CatalogInfo, database_name: &str) {
+    let key = database_scope_key(&catalog_cache_scope(info), database_name);
+    NAMESPACE_EXISTS_CACHE
+        .lock()
+        .put(key, Instant::now() + NAMESPACE_EXISTS_TTL);
 }
 
 fn parse_table_cache_key(cache_key: &str) -> Result<(&str, &str)> {
@@ -207,21 +290,82 @@ pub(crate) fn try_iceberg_table_cache_reader(
     ))
 }
 
-/// Immediately evicts `(info, database_name, table_name)` from `memory_cache_iceberg_table`
-/// (and invalidates any cached snapshot statistics for its UUID) after a local DDL or DML change.
-pub(crate) fn evict_table_cache(info: &CatalogInfo, database_name: &str, table_name: &str) {
+/// Applies a table or database cache eviction locally on this node.
+pub fn apply_local_iceberg_cache_eviction(eviction: &IcebergCacheEviction) {
     ICEBERG_CACHE_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let Some(manager) = GlobalInstance::try_get::<Arc<CacheManager>>() else {
-        return;
-    };
-    let cache = manager.cache::<kinds::iceberg::Table>();
-    let key = table_cache_key(info, database_name, table_name);
-    if let Some(entry) = cache.lookup(&key)
-        && let Ok(iceberg_tbl) = IcebergTable::try_from_table(entry.table().as_ref())
-    {
-        invalidate_table_statistics(iceberg_tbl.iceberg_table().metadata().uuid());
+    match eviction {
+        IcebergCacheEviction::Table {
+            catalog_scope,
+            database_name,
+            table_name,
+        } => {
+            let Some(manager) = GlobalInstance::try_get::<Arc<CacheManager>>() else {
+                return;
+            };
+            let cache = manager.cache::<kinds::iceberg::Table>();
+            let key = table_cache_key_from_scope(catalog_scope, database_name, table_name);
+            if let Some(entry) = cache.lookup(&key)
+                && let Ok(iceberg_tbl) = IcebergTable::try_from_table(entry.table().as_ref())
+            {
+                invalidate_table_statistics(iceberg_tbl.iceberg_table().metadata().uuid());
+            }
+            cache.evict(&key);
+        }
+        IcebergCacheEviction::Database {
+            catalog_scope,
+            database_name,
+        } => {
+            let db_key = database_scope_key(catalog_scope, database_name);
+            NAMESPACE_EXISTS_CACHE.lock().pop(&db_key);
+            let next_epoch = NEXT_DATABASE_CACHE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            DATABASE_CACHE_EPOCHS.lock().put(db_key, next_epoch);
+        }
     }
-    cache.evict(&key);
+}
+
+/// Immediately evicts `(info, database_name, table_name)` from the local node's cache.
+#[cfg(test)]
+pub(crate) fn evict_table_cache(info: &CatalogInfo, database_name: &str, table_name: &str) {
+    let eviction = IcebergCacheEviction::Table {
+        catalog_scope: catalog_cache_scope(info),
+        database_name: database_name.to_string(),
+        table_name: table_name.to_string(),
+    };
+    apply_local_iceberg_cache_eviction(&eviction);
+}
+
+/// Evicts `(info, database_name, table_name)` locally AND synchronously broadcasts eviction across
+/// all peer nodes in the same query cluster so subsequent reads routed to any coordinator node
+/// observe `0 ms` read-after-write consistency.
+pub(crate) async fn evict_table_cache_cluster(
+    info: &CatalogInfo,
+    database_name: &str,
+    table_name: &str,
+) {
+    let eviction = IcebergCacheEviction::Table {
+        catalog_scope: catalog_cache_scope(info),
+        database_name: database_name.to_string(),
+        table_name: table_name.to_string(),
+    };
+    apply_local_iceberg_cache_eviction(&eviction);
+    if let Some(broadcaster) = GlobalInstance::try_get::<Arc<dyn IcebergCacheEvictionBroadcaster>>()
+    {
+        broadcaster.broadcast(eviction).await;
+    }
+}
+
+/// Atomically invalidates all cached tables in `(info, database_name)` in `O(1)` locally and across
+/// all peer nodes in the same query cluster.
+pub(crate) async fn evict_database_cache_cluster(info: &CatalogInfo, database_name: &str) {
+    let eviction = IcebergCacheEviction::Database {
+        catalog_scope: catalog_cache_scope(info),
+        database_name: database_name.to_string(),
+    };
+    apply_local_iceberg_cache_eviction(&eviction);
+    if let Some(broadcaster) = GlobalInstance::try_get::<Arc<dyn IcebergCacheEvictionBroadcaster>>()
+    {
+        broadcaster.broadcast(eviction).await;
+    }
 }
 
 /// Fast non-network lookup for a non-expired cached [`IcebergTable`] in `memory_cache_iceberg_table`,
@@ -517,6 +661,16 @@ mod tests {
         let epoch_before = current_cache_mutation_epoch();
         evict_table_cache(&info_a, "db1", "tbl1");
         assert!(current_cache_mutation_epoch() > epoch_before);
+
+        // Database-level O(1) epoch bump rotates cache keys for `db1` without affecting `db2`.
+        let key_db1_before = table_cache_key(&info_a, "db1", "tbl1");
+        let key_db2_before = table_cache_key(&info_a, "db2", "tbl1");
+        apply_local_iceberg_cache_eviction(&IcebergCacheEviction::Database {
+            catalog_scope: catalog_cache_scope(&info_a),
+            database_name: "db1".to_string(),
+        });
+        assert_ne!(table_cache_key(&info_a, "db1", "tbl1"), key_db1_before);
+        assert_eq!(table_cache_key(&info_a, "db2", "tbl1"), key_db2_before);
         Ok(())
     }
 

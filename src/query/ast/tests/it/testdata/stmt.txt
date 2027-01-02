@@ -16900,6 +16900,7 @@ VACUUM TABLE t
 ---------- AST ------------
 VacuumTable(
     VacuumTableStmt {
+        catalog: None,
         database: None,
         table: Identifier {
             span: Some(
@@ -16920,6 +16921,7 @@ VACUUM TABLE db.t
 ---------- AST ------------
 VacuumTable(
     VacuumTableStmt {
+        catalog: None,
         database: Some(
             Identifier {
                 span: Some(
@@ -20585,6 +20587,7 @@ VACUUM TABLE t
 ---------- AST ------------
 VacuumTable(
     VacuumTableStmt {
+        catalog: None,
         database: None,
         table: Identifier {
             span: Some(
@@ -20605,6 +20608,7 @@ VACUUM TABLE db.t
 ---------- AST ------------
 VacuumTable(
     VacuumTableStmt {
+        catalog: None,
         database: Some(
             Identifier {
                 span: Some(

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalQueryRuntime;
@@ -34,7 +35,9 @@ use databend_common_storages_parquet::ParquetFilePart;
 use databend_common_storages_parquet::ParquetFileStats;
 use databend_common_storages_parquet::ParquetPart;
 use databend_storages_common_stage::SingleFilePartition;
+use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::stream;
 use iceberg::spec::DataContentType;
 use iceberg::spec::DataFileFormat;
 use iceberg::spec::FormatVersion;
@@ -158,7 +161,13 @@ pub(crate) async fn plan_read_partitions(
     let plan_fut = async move {
         let has_nanos_part = table_has_nanos_partition_spec(table.metadata());
         let mut preloaded_v3_ctx = if has_nanos_part {
-            let ctx = load_fallback_v3_file_context(&table, snapshot_id).await?;
+            let ctx = load_fallback_v3_file_context(
+                &table,
+                snapshot_id,
+                fallback_partition_pruner.as_ref(),
+                None,
+            )
+            .await?;
             ctx.0
                 .values()
                 .all(|m| m.file_format == DataFileFormat::Parquet)
@@ -244,7 +253,17 @@ pub(crate) async fn plan_read_partitions(
         } else if let Some(ctx) = preloaded_v3_ctx.take() {
             Some(ctx)
         } else if table.metadata().format_version() >= FormatVersion::V3 {
-            Some(load_fallback_v3_file_context(&table, snapshot_id).await?)
+            let surviving_paths: HashSet<&str> =
+                tasks.iter().map(|t| t.data_file_path.as_str()).collect();
+            Some(
+                load_fallback_v3_file_context(
+                    &table,
+                    snapshot_id,
+                    fallback_partition_pruner.as_ref(),
+                    Some(&surviving_paths),
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -437,21 +456,46 @@ async fn resolve_tasks_identity_source_ids(
         };
         let mut file_spec_ids: HashMap<String, i32> = HashMap::new();
         if let Some(snapshot) = snapshot {
-            let ice_file_io =
-                IcebergFileIO::new(table.file_io().clone(), table.metadata().location());
-            let manifest_list = load_manifest_list_with_io(table, snapshot, &ice_file_io).await?;
-            for manifest_file in manifest_list.entries() {
-                if manifest_file.content != ManifestContentType::Data {
-                    continue;
-                }
-                let manifest =
-                    load_manifest_cached(&ice_file_io, table.file_io(), manifest_file).await?;
-                for entry in manifest.entries() {
-                    if entry.is_alive() {
-                        file_spec_ids.insert(
-                            entry.file_path().to_string(),
-                            manifest_file.partition_spec_id,
-                        );
+            let ice_file_io = Arc::new(IcebergFileIO::new(
+                table.file_io().clone(),
+                table.metadata().location(),
+            ));
+            let manifest_list =
+                load_manifest_list_with_io(table, snapshot, ice_file_io.as_ref()).await?;
+            let data_manifests: Vec<_> = manifest_list
+                .entries()
+                .iter()
+                .filter(|mf| mf.content == ManifestContentType::Data)
+                .cloned()
+                .collect();
+            if !data_manifests.is_empty() {
+                let needed_paths: HashSet<&str> = resolved
+                    .iter()
+                    .zip(tasks.iter())
+                    .filter_map(|(slot, t)| slot.is_none().then_some(t.data_file_path.as_str()))
+                    .collect();
+                let concurrency = 32usize.min(data_manifests.len()).max(1);
+                let file_io = table.file_io().clone();
+                let mut stream = stream::iter(data_manifests)
+                    .map(|manifest_file| {
+                        let ice_file_io = ice_file_io.clone();
+                        let file_io = file_io.clone();
+                        async move {
+                            let manifest = load_manifest_cached(
+                                ice_file_io.as_ref(),
+                                &file_io,
+                                &manifest_file,
+                            )
+                            .await?;
+                            Ok::<_, ErrorCode>((manifest_file.partition_spec_id, manifest))
+                        }
+                    })
+                    .buffer_unordered(concurrency);
+                while let Some((spec_id, manifest)) = stream.try_next().await? {
+                    for entry in manifest.entries() {
+                        if entry.is_alive() && needed_paths.contains(entry.file_path()) {
+                            file_spec_ids.insert(entry.file_path().to_string(), spec_id);
+                        }
                     }
                 }
             }
@@ -499,7 +543,11 @@ struct FallbackV3FileMeta {
 async fn load_fallback_v3_file_context(
     table: &iceberg::table::Table,
     snapshot_id: Option<i64>,
+    partition_pruner: Option<&IcebergPartitionPruner>,
+    surviving_paths: Option<&HashSet<&str>>,
 ) -> Result<(HashMap<String, FallbackV3FileMeta>, SnapshotDeleteIndex)> {
+    const FALLBACK_MANIFEST_CONCURRENCY: usize = 32;
+
     let metadata = table.metadata();
     let snapshot = match snapshot_id {
         Some(id) => metadata.snapshot_by_id(id),
@@ -508,13 +556,43 @@ async fn load_fallback_v3_file_context(
     let Some(snapshot) = snapshot else {
         return Ok((HashMap::new(), SnapshotDeleteIndex::default()));
     };
-    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), table.metadata().location());
-    let manifest_list = load_manifest_list_with_io(table, snapshot, &ice_file_io).await?;
-    let mut file_map = HashMap::new();
+    let ice_file_io = Arc::new(IcebergFileIO::new(
+        table.file_io().clone(),
+        table.metadata().location(),
+    ));
+    let manifest_list = load_manifest_list_with_io(table, snapshot, ice_file_io.as_ref()).await?;
+    let selected_manifests: Vec<_> = manifest_list
+        .entries()
+        .iter()
+        .filter(|mf| {
+            mf.content == ManifestContentType::Deletes
+                || partition_pruner.is_none_or(|p| p.should_keep_manifest(mf))
+        })
+        .cloned()
+        .collect();
+    if selected_manifests.is_empty() {
+        return Ok((HashMap::new(), SnapshotDeleteIndex::default()));
+    }
+
+    let mut file_map = HashMap::with_capacity(surviving_paths.map_or(0, HashSet::len));
     let mut delete_index = SnapshotDeleteIndex::default();
-    for mf in manifest_list.entries() {
-        let manifest = load_manifest_cached(&ice_file_io, table.file_io(), mf).await?;
-        let lineage = resolve_manifest_entries_lineage(mf, manifest.entries());
+    let concurrency = FALLBACK_MANIFEST_CONCURRENCY
+        .min(selected_manifests.len())
+        .max(1);
+    let file_io = table.file_io().clone();
+    let mut stream = stream::iter(selected_manifests)
+        .map(|mf| {
+            let ice_file_io = ice_file_io.clone();
+            let file_io = file_io.clone();
+            async move {
+                let manifest = load_manifest_cached(ice_file_io.as_ref(), &file_io, &mf).await?;
+                Ok::<_, ErrorCode>((mf, manifest))
+            }
+        })
+        .buffer_unordered(concurrency);
+
+    while let Some((mf, manifest)) = stream.try_next().await? {
+        let lineage = resolve_manifest_entries_lineage(&mf, manifest.entries());
         for (entry, resolved) in manifest.entries().iter().zip(lineage) {
             let Some((first_row_id, data_seq)) = resolved else {
                 continue;
@@ -528,7 +606,7 @@ async fn load_fallback_v3_file_context(
                     data_seq,
                     entry.data_file(),
                 )?;
-            } else {
+            } else if surviving_paths.is_none_or(|paths| paths.contains(entry.file_path())) {
                 file_map.insert(entry.file_path().to_string(), FallbackV3FileMeta {
                     file_format: entry.data_file().file_format(),
                     record_count: entry.data_file().record_count(),
@@ -548,6 +626,8 @@ pub(crate) async fn load_snapshot_sorted_parquet_files(
     table: &iceberg::table::Table,
     snapshot_id: Option<i64>,
 ) -> Result<Vec<(String, u64, Vec<i32>)>> {
+    const FALLBACK_MANIFEST_CONCURRENCY: usize = 32;
+
     let metadata = table.metadata();
     let snapshot = match snapshot_id {
         Some(id) => metadata.snapshot_by_id(id),
@@ -561,16 +641,40 @@ pub(crate) async fn load_snapshot_sorted_parquet_files(
         .map(|spec| (spec.spec_id(), spec_identity_source_ids(spec)))
         .collect();
     let default_identity_ids = spec_identity_source_ids(metadata.default_partition_spec());
-    let ice_file_io = IcebergFileIO::new(table.file_io().clone(), table.metadata().location());
-    let manifest_list = load_manifest_list_with_io(table, snapshot, &ice_file_io).await?;
+    let ice_file_io = Arc::new(IcebergFileIO::new(
+        table.file_io().clone(),
+        table.metadata().location(),
+    ));
+    let manifest_list = load_manifest_list_with_io(table, snapshot, ice_file_io.as_ref()).await?;
+    let data_manifests: Vec<_> = manifest_list
+        .entries()
+        .iter()
+        .filter(|mf| mf.content == ManifestContentType::Data)
+        .cloned()
+        .collect();
+    if data_manifests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let concurrency = FALLBACK_MANIFEST_CONCURRENCY
+        .min(data_manifests.len())
+        .max(1);
+    let file_io = table.file_io().clone();
+    let mut stream = stream::iter(data_manifests)
+        .map(|mf| {
+            let ice_file_io = ice_file_io.clone();
+            let file_io = file_io.clone();
+            async move {
+                let manifest = load_manifest_cached(ice_file_io.as_ref(), &file_io, &mf).await?;
+                Ok::<_, ErrorCode>((mf.partition_spec_id, manifest))
+            }
+        })
+        .buffer_unordered(concurrency);
+
     let mut files = Vec::new();
-    for mf in manifest_list.entries() {
-        if mf.content != ManifestContentType::Data {
-            continue;
-        }
-        let manifest = load_manifest_cached(&ice_file_io, table.file_io(), mf).await?;
+    while let Some((spec_id, manifest)) = stream.try_next().await? {
         let non_null_ids = spec_ids_map
-            .get(&mf.partition_spec_id)
+            .get(&spec_id)
             .cloned()
             .unwrap_or_else(|| default_identity_ids.clone());
         for entry in manifest.entries() {

@@ -64,7 +64,7 @@ pub fn connection_opt(sep: &'static str) -> impl FnMut(Input) -> IResult<(String
     move |i| {
         let string_options = map(
             rule! {
-                #ident ~ ^#match_text(sep) ~ ^#literal_string
+                #ident_or_string_ident ~ ^#match_text(sep) ~ ^#literal_string
             },
             |(k, _, v)| (k.to_string().to_lowercase(), v),
         );

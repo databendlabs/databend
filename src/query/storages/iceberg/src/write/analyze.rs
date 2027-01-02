@@ -43,7 +43,7 @@ use uuid::Uuid;
 use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::catalog::commit_client::IcebergCommitBackend;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::invalidate_table_statistics;
 
 pub const APACHE_DATASKETCHES_THETA_V1: &str = "apache-datasketches-theta-v1";
@@ -315,7 +315,7 @@ impl IcebergTable {
                 .commit_updates(&latest, requirements, updates)
                 .await?;
             invalidate_table_statistics(bound_uuid);
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok(())
         })
         .await

@@ -261,10 +261,23 @@ fn ensure_default_credentials(
     if !services.contains(&StorageService::Azure) {
         return Ok(());
     }
-    // The Azure credentials OpenDAL uses as given: a SAS token, a shared key
-    // with its account name, or a client secret with its tenant and
-    // authority host.
+    // The Azure credentials OpenDAL uses as given: a SAS token (generic or
+    // host-scoped for the table location host), a shared key with its account
+    // name, or a client secret with its tenant and authority host.
+    let location_host = location
+        .and_then(|loc| url::Url::parse(loc).ok())
+        .and_then(|u| u.host_str().map(str::to_string));
+    let has_host_scoped_sas = location_host.as_deref().is_some_and(|th| {
+        props.iter().any(|(k, v)| {
+            !v.is_empty()
+                && k.strip_prefix("adls.sas-token.")
+                    .or_else(|| k.strip_prefix("azure.sas-token."))
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(th))
+        })
+    });
     let azure_explicit = has(ADLS_SAS_TOKEN)
+        || has("azure.sas-token")
+        || has_host_scoped_sas
         || (has(ADLS_ACCOUNT_NAME) && has(ADLS_ACCOUNT_KEY))
         || [
             ADLS_CLIENT_ID,
@@ -387,6 +400,10 @@ impl StoragePolicyCatalog {
     fn checked(&self, table: Table) -> iceberg::Result<Table> {
         checked_table(table, self.allow_insecure)
             .map_err(|err| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, err.message()))
+    }
+
+    pub(crate) fn check_staged_table(&self, table: Table) -> Result<Table> {
+        checked_table(table, self.allow_insecure)
     }
 }
 
@@ -695,11 +712,19 @@ mod tests {
         client_with_authority.push((ADLS_AUTHORITY_HOST, "https://login.microsoftonline.com"));
         for explicit in [
             &[(ADLS_SAS_TOKEN, "sv=token")][..],
+            &[("adls.sas-token.myaccount.dfs.example.com", "sv=vended")][..],
             &[(ADLS_ACCOUNT_NAME, "myaccount"), (ADLS_ACCOUNT_KEY, "key")],
             &client_with_authority,
         ] {
             check("abfss", custom, explicit).unwrap();
         }
+        assert_rejected(
+            check("abfss", custom, &[(
+                "adls.sas-token.other.dfs.example.com",
+                "sv=wrong_host",
+            )]),
+            "iceberg location `abfss://fs@myaccount.dfs.example.com/warehouse/t` without explicit credentials",
+        );
         let authority = "https://login.example.com";
         assert_rejected(
             check("abfss", AZURE_TABLE, &[(ADLS_AUTHORITY_HOST, authority)]),

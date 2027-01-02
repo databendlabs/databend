@@ -1,0 +1,208 @@
+statement ok
+DROP CATALOG IF EXISTS ctl_phase2_suite;
+
+statement ok
+CREATE CATALOG ctl_phase2_suite
+TYPE=ICEBERG
+CONNECTION=(
+    'type'='rest',
+    'uri'='http://127.0.0.1:8181',
+    'warehouse'='s3://iceberg-tpch/',
+    's3.region'='us-east-1',
+    's3.endpoint'='http://127.0.0.1:9002'
+);
+
+statement ok
+USE CATALOG ctl_phase2_suite;
+
+statement ok
+CREATE DATABASE IF NOT EXISTS db_phase2_suite;
+
+statement ok
+USE db_phase2_suite;
+
+statement ok
+DROP TABLE IF EXISTS t_failed_ctas;
+
+statement ok
+DROP TABLE IF EXISTS t_victim;
+
+statement ok
+DROP TABLE IF EXISTS t_copy_evo;
+
+# ============================================================================
+# 1. Atomic Staged CTAS & Non-Destructive CREATE OR REPLACE TABLE AS SELECT
+# ============================================================================
+
+# Failed mid-query CTAS must not publish an empty zombie table in the catalog.
+statement error
+CREATE TABLE t_failed_ctas
+PROPERTIES ('format-version' = '3')
+AS SELECT number::INT AS id, (100 / (number::INT - 2)) AS bad FROM numbers(5);
+
+query T
+SHOW TABLES FROM db_phase2_suite LIKE 't_failed_ctas';
+----
+
+statement ok
+CREATE TABLE t_victim (id INT, label VARCHAR)
+PROPERTIES ('format-version' = '3', 'write.parquet.compression-codec' = 'zstd');
+
+statement ok
+INSERT INTO t_victim VALUES (1, 'orig_a'), (2, 'orig_b');
+
+# Failed mid-query CREATE OR REPLACE TABLE AS SELECT must preserve 100% of the existing table.
+statement error
+CREATE OR REPLACE TABLE t_victim
+AS SELECT number::INT AS id, to_string(100 / (number::INT - 2)) AS label FROM numbers(5);
+
+query IT
+SELECT id, label FROM t_victim ORDER BY id;
+----
+1 orig_a
+2 orig_b
+
+# Succeeded CREATE OR REPLACE TABLE AS SELECT atomically swaps to the new schema and data.
+statement ok
+CREATE OR REPLACE TABLE t_victim
+PROPERTIES ('format-version' = '3')
+AS SELECT (number::INT + 10) AS id, 'replaced_' || to_string(number) AS tag FROM numbers(3);
+
+query IT
+SELECT id, tag FROM t_victim ORDER BY id;
+----
+10 replaced_0
+11 replaced_1
+12 replaced_2
+
+# ============================================================================
+# 2. COPY INTO Snapshot-Atomic Idempotency, TRUNCATE Reset, Schema Evolution,
+#    SET/UNSET PROPERTIES, and OPTIMIZE TABLE <ctl>.<db>.<tbl> PURGE
+# ============================================================================
+
+statement ok
+USE CATALOG default;
+
+statement ok
+CREATE OR REPLACE STAGE stg_ice_phase2;
+
+statement ok
+COPY INTO @stg_ice_phase2/p1/
+FROM (SELECT 1::INT AS id, 'a'::VARCHAR AS name UNION ALL SELECT 2::INT AS id, 'b'::VARCHAR AS name)
+FILE_FORMAT = (TYPE = PARQUET) SINGLE = TRUE;
+
+statement ok
+COPY INTO @stg_ice_phase2/p2_evolved/
+FROM (SELECT 3::INT AS id, 'c'::VARCHAR AS name, 300::BIGINT AS bonus)
+FILE_FORMAT = (TYPE = PARQUET) SINGLE = TRUE;
+
+statement ok
+COPY INTO @stg_ice_phase2/j3_evolved/
+FROM (SELECT 4::INT AS id, 'd'::VARCHAR AS name, 400::BIGINT AS bonus, 'vip'::VARCHAR AS tier)
+FILE_FORMAT = (TYPE = NDJSON) SINGLE = TRUE;
+
+statement ok
+USE CATALOG ctl_phase2_suite;
+
+statement ok
+USE db_phase2_suite;
+
+statement ok
+CREATE TABLE t_copy_evo (id INT, name VARCHAR)
+PARTITION BY (id)
+PROPERTIES (
+    'format-version' = '3',
+    'enable_schema_evolution' = 'true',
+    'write.parquet.compression-codec' = 'zstd'
+);
+
+# 1st COPY INTO (default FORCE = FALSE) loads the file and records snapshot-linked load history.
+statement ok
+COPY INTO t_copy_evo FROM @stg_ice_phase2/p1/ FILE_FORMAT = (TYPE = PARQUET);
+
+query IT
+SELECT id, name FROM t_copy_evo ORDER BY id;
+----
+1 a
+2 b
+
+# 2nd COPY INTO (default FORCE = FALSE) skips already-loaded files idempotently.
+statement ok
+COPY INTO t_copy_evo FROM @stg_ice_phase2/p1/ FILE_FORMAT = (TYPE = PARQUET);
+
+query I
+SELECT count(*) FROM t_copy_evo;
+----
+2
+
+# TRUNCATE TABLE commits a replace-all boundary so subsequent COPY INTO reloads cleanly.
+statement ok
+TRUNCATE TABLE t_copy_evo;
+
+query I
+SELECT count(*) FROM t_copy_evo;
+----
+0
+
+statement ok
+COPY INTO t_copy_evo FROM @stg_ice_phase2/p1/ FILE_FORMAT = (TYPE = PARQUET);
+
+# COPY INTO Parquet + NDJSON with new columns evolves Iceberg table schema automatically.
+statement ok
+COPY INTO t_copy_evo FROM @stg_ice_phase2/p2_evolved/ FILE_FORMAT = (TYPE = PARQUET);
+
+statement ok
+COPY INTO t_copy_evo FROM @stg_ice_phase2/j3_evolved/ FILE_FORMAT = (TYPE = NDJSON);
+
+query ITIT
+SELECT id, name, bonus, tier FROM t_copy_evo ORDER BY id;
+----
+1 a NULL NULL
+2 b NULL NULL
+3 c 300 NULL
+4 d 400 vip
+
+# SET PROPERTIES / UNSET PROPERTIES with single-quoted Iceberg property keys + OPTIMIZE PURGE.
+statement ok
+ALTER TABLE t_copy_evo SET PROPERTIES (
+    'history.expire.max-snapshot-age-ms' = '0',
+    'history.expire.min-snapshots-to-keep' = '1'
+);
+
+statement ok
+ALTER TABLE t_copy_evo UNSET PROPERTIES ('write.parquet.compression-codec');
+
+statement ok
+OPTIMIZE TABLE ctl_phase2_suite.db_phase2_suite.t_copy_evo PURGE;
+
+query I
+SELECT count(*) FROM iceberg_snapshot('db_phase2_suite', 't_copy_evo');
+----
+1
+
+query ITIT
+SELECT id, name, bonus, tier FROM t_copy_evo ORDER BY id;
+----
+1 a NULL NULL
+2 b NULL NULL
+3 c 300 NULL
+4 d 400 vip
+
+# Cleanup
+statement ok
+DROP TABLE t_copy_evo;
+
+statement ok
+DROP TABLE t_victim;
+
+statement ok
+DROP DATABASE db_phase2_suite;
+
+statement ok
+USE CATALOG default;
+
+statement ok
+DROP STAGE stg_ice_phase2;
+
+statement ok
+DROP CATALOG ctl_phase2_suite;

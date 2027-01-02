@@ -52,8 +52,7 @@ impl VendedExpiry {
         now_system: SystemTime,
         now_instant: Instant,
     ) -> Option<Self> {
-        let expires_raw = property(props, "expires-at-ms")
-            .or_else(|| property(props, "oauth2.token-expires-at"))?;
+        let expires_raw = expiry_property(props)?;
         let expires_at_ms = expires_raw.parse::<u64>().ok()?;
         let expires_at_system = UNIX_EPOCH.checked_add(Duration::from_millis(expires_at_ms))?;
         let remaining = expires_at_system
@@ -104,8 +103,34 @@ impl VendedAwsCredential {
 
 fn has_vended_gcs_credential(props: &HashMap<String, String>) -> bool {
     (props.contains_key("gcs.oauth2.token") || props.contains_key("gcs.token"))
-        && (property(props, "expires-at-ms").is_some()
-            || property(props, "oauth2.token-expires-at").is_some())
+        && expiry_property(props).is_some()
+}
+
+fn has_vended_azure_credential(props: &HashMap<String, String>) -> bool {
+    let has_sas = props.iter().any(|(k, v)| {
+        !v.is_empty()
+            && (k == "adls.sas-token"
+                || k == "azure.sas-token"
+                || k.starts_with("adls.sas-token.")
+                || k.starts_with("azure.sas-token."))
+    });
+    has_sas && expiry_property(props).is_some()
+}
+
+fn expiry_property(props: &HashMap<String, String>) -> Option<&str> {
+    property(props, "expires-at-ms")
+        .or_else(|| property(props, "oauth2.token-expires-at"))
+        .or_else(|| property(props, "expiration-time"))
+        .or_else(|| {
+            props
+                .iter()
+                .find(|(key, val)| {
+                    !val.is_empty()
+                        && (key.starts_with("adls.sas-token-expires-at-ms.")
+                            || key.starts_with("azure.sas-token-expires-at-ms."))
+                })
+                .map(|(_, value)| value.as_str())
+        })
 }
 
 fn property<'a>(props: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
@@ -234,7 +259,8 @@ pub(crate) fn build_iceberg_file_io(
     let now_sys = SystemTime::now();
     let now_inst = Instant::now();
     let has_vended = VendedAwsCredential::from_props(&props, now_sys, now_inst).is_some()
-        || has_vended_gcs_credential(&props);
+        || has_vended_gcs_credential(&props)
+        || has_vended_azure_credential(&props);
     if !has_vended {
         return base;
     }
@@ -389,6 +415,23 @@ mod tests {
         let gcs_expiry = VendedExpiry::from_props(&gcs_props, now_system, now_instant).unwrap();
         assert_eq!(
             gcs_expiry.refresh_at.duration_since(now_instant),
+            Duration::from_secs(3_300)
+        );
+
+        let adls_props = HashMap::from([
+            (
+                "adls.sas-token.myaccount.dfs.core.windows.net".to_string(),
+                "sv=2022-11-02&sig=xyz".to_string(),
+            ),
+            (
+                "adls.sas-token-expires-at-ms.myaccount.dfs.core.windows.net".to_string(),
+                "4600000".to_string(),
+            ),
+        ]);
+        assert!(has_vended_azure_credential(&adls_props));
+        let adls_expiry = VendedExpiry::from_props(&adls_props, now_system, now_instant).unwrap();
+        assert_eq!(
+            adls_expiry.refresh_at.duration_since(now_instant),
             Duration::from_secs(3_300)
         );
     }

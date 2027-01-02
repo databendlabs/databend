@@ -25,6 +25,7 @@ use super::quote::QuotedString;
 use crate::Span;
 use crate::ast::quote::QuotedIdent;
 use crate::parser::token::is_ident_token;
+use crate::parser::token::is_unquoted_ident_token;
 
 // Identifier of table name or column name.
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
@@ -294,6 +295,14 @@ pub(crate) fn write_comma_separated_map(
     Ok(())
 }
 
+fn format_option_map_key(f: &mut Formatter, key: &str) -> std::fmt::Result {
+    if key.starts_with('"') || key.starts_with('`') || is_unquoted_ident_token(key) {
+        write!(f, "{key}")
+    } else {
+        write!(f, "{}", QuotedIdent(key, '"'))
+    }
+}
+
 /// Write input map items into `field_a='x', field_b='y'`
 pub(crate) fn write_comma_separated_string_map(
     f: &mut Formatter,
@@ -303,7 +312,8 @@ pub(crate) fn write_comma_separated_string_map(
         if i > 0 {
             write!(f, ", ")?;
         }
-        write!(f, "{k} = {}", QuotedString(v.to_string(), '\''))?;
+        format_option_map_key(f, &k.to_string())?;
+        write!(f, " = {}", QuotedString(v.to_string(), '\''))?;
     }
     Ok(())
 }
@@ -317,7 +327,8 @@ pub(crate) fn write_space_separated_string_map(
         if i > 0 {
             write!(f, " ")?;
         }
-        write!(f, "{k} = {}", QuotedString(v.to_string(), '\''))?;
+        format_option_map_key(f, &k.to_string())?;
+        write!(f, " = {}", QuotedString(v.to_string(), '\''))?;
     }
     Ok(())
 }

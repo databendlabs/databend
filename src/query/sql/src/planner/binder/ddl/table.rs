@@ -2243,15 +2243,16 @@ impl Binder {
         _bind_context: &mut BindContext,
         stmt: &VacuumTableStmt,
     ) -> Result<Plan> {
-        let database = stmt
-            .database
-            .as_ref()
-            .map(|database| normalize_identifier(database, &self.name_resolution_ctx).name)
-            .unwrap_or_else(|| self.ctx.get_current_database());
-        let table = normalize_identifier(&stmt.table, &self.name_resolution_ctx).name;
+        let VacuumTableStmt {
+            catalog,
+            database,
+            table,
+        } = stmt;
+        let (catalog, database, table) =
+            self.normalize_object_identifier_triple(catalog, database, table);
 
         Ok(Plan::VacuumTable(Box::new(VacuumTablePlan {
-            catalog: self.ctx.get_current_catalog(),
+            catalog,
             database,
             table,
         })))

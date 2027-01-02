@@ -1,12 +1,10 @@
->>>> COPY INTO iceberg_copy_into.t FROM 's3://testbucket/iceberg_copy_into/csv/' connection=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900') FILE_FORMAT = (TYPE = CSV)
-Error: QueryFailed: [1006]COPY INTO table iceberg_copy_into.t with engine iceberg requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before
-<<<<
->>>> COPY INTO iceberg_copy_into.t FROM 's3://testbucket/iceberg_copy_into/csv/' connection=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900') FILE_FORMAT = (TYPE = CSV) PURGE = TRUE
-Error: QueryFailed: [1006]COPY INTO table iceberg_copy_into.t with engine iceberg requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before
-<<<<
 f1.csv	2	0	NULL	NULL
 f2.csv	1	0	NULL	NULL
 new snapshots: 1
+1	a
+2	b
+3	c
+new snapshots on idempotent retry: 0
 1	a
 2	b
 3	c

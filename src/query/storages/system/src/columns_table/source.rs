@@ -89,6 +89,13 @@ enum ChunkTask {
         db_name: String,
         tables: Vec<Arc<dyn Table>>,
     },
+    ExternalNamesToLoad {
+        catalog: Arc<dyn Catalog>,
+        catalog_name: String,
+        db_name: String,
+        db_id: u64,
+        names: Vec<String>,
+    },
     Views {
         db_name: String,
         views: Vec<Arc<dyn Table>>,
@@ -329,8 +336,60 @@ impl ColumnsScanShared {
             }
         }
 
-        // 3. Full database table listing path (`system`, `information_schema`, `SharedDatabase`,
-        // or external catalogs).
+        // 3. Chunked external-catalog table-name path (`Iceberg`, `Paimon`): pre-filter by
+        // `NameFilter` and load `TABLE_CHUNK_SIZE` chunks via `mget_tables` so `LIMIT` and `LIKE`
+        // queries over 100K–1M external tables never download every `metadata.json` upfront.
+        if db_task.catalog.is_external() {
+            let names = match db_task
+                .catalog
+                .list_tables_names(&self.tenant, &db_task.db_name)
+                .await
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    warn!(
+                        "Failed to list table names in database {}: {}",
+                        db_task.db_name, err
+                    );
+                    return Ok(None);
+                }
+            };
+            let filtered_names = if let Some(name_filter) = self.name_filter() {
+                name_filter.select_names(&db_task.db_name, names).await
+            } else {
+                names
+            };
+            if filtered_names.is_empty() {
+                return Ok(None);
+            }
+            let (first_names, rest_chunks) =
+                crate::util::chunk_external_table_names(filtered_names, TABLE_CHUNK_SIZE).await?;
+            if !rest_chunks.is_empty() {
+                let extra: Vec<ChunkTask> = rest_chunks
+                    .into_iter()
+                    .map(|names| ChunkTask::ExternalNamesToLoad {
+                        catalog: db_task.catalog.clone(),
+                        catalog_name: db_task.catalog_name.clone(),
+                        db_name: db_task.db_name.clone(),
+                        db_id: db_task.db_id,
+                        names,
+                    })
+                    .collect();
+                self.queue.enqueue_chunks(extra);
+            }
+            return self
+                .process_external_names_chunk(
+                    db_task.catalog,
+                    db_task.catalog_name,
+                    db_task.db_name,
+                    db_task.db_id,
+                    first_names,
+                    runtime,
+                )
+                .await;
+        }
+
+        // 4. Full database table listing path (`system`, `information_schema`, or `SharedDatabase`).
         let tables = match db_task
             .catalog
             .list_tables(&self.tenant, &db_task.db_name)
@@ -406,6 +465,30 @@ impl ColumnsScanShared {
         };
 
         self.split_and_resolve_tables(&catalog, &catalog_name, &db_name, tables, runtime)
+            .await
+    }
+
+    async fn process_external_names_chunk(
+        &self,
+        catalog: Arc<dyn Catalog>,
+        catalog_name: String,
+        db_name: String,
+        db_id: u64,
+        names: Vec<String>,
+        runtime: &RuntimeMeta,
+    ) -> Result<Option<ReadyColumnsBatch>> {
+        let tables = match catalog.mget_tables(&self.tenant, &db_name, &names).await {
+            Ok(t) => t,
+            Err(err) => {
+                warn!("Failed to get tables in database {}: {}", db_name, err);
+                return Ok(None);
+            }
+        };
+        let visible = runtime
+            .visibility
+            .filter_loaded_tables(&catalog_name, &db_name, db_id, TableInfoFilter::All, tables)
+            .await?;
+        self.split_and_resolve_tables(&catalog, &catalog_name, &db_name, visible, runtime)
             .await
     }
 
@@ -836,6 +919,24 @@ impl Processor for ColumnsTableSource {
                 }) => {
                     self.shared
                         .resolve_non_view_chunk(&catalog, &catalog_name, &db_name, tables, &runtime)
+                        .await?
+                }
+                CatalogWorkItem::Chunk(ChunkTask::ExternalNamesToLoad {
+                    catalog,
+                    catalog_name,
+                    db_name,
+                    db_id,
+                    names,
+                }) => {
+                    self.shared
+                        .process_external_names_chunk(
+                            catalog,
+                            catalog_name,
+                            db_name,
+                            db_id,
+                            names,
+                            &runtime,
+                        )
                         .await?
                 }
                 CatalogWorkItem::Chunk(ChunkTask::Views { db_name, views }) => {
