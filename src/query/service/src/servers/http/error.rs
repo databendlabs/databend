@@ -98,6 +98,7 @@ impl ResponseError for HttpErrorCode {
         }
         match self.error_code.code() {
             ErrorCode::AUTHENTICATE_FAILURE | ErrorCode::UNKNOWN_USER => StatusCode::UNAUTHORIZED,
+            ErrorCode::ILLEGAL_USER => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

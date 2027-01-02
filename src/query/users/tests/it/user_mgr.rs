@@ -19,9 +19,12 @@ use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_config::MetaServiceCache;
 use databend_common_exception::ErrorCode;
+use databend_common_meta_api::kv_pb_api::KVPbApi;
+use databend_common_meta_api::kv_pb_api::UpsertPB;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::PasswordHashMethod;
+use databend_common_meta_app::principal::TenantUserIdent;
 use databend_common_meta_app::principal::UserGrantSet;
 use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
@@ -36,6 +39,70 @@ use databend_common_users::builtin::BuiltIn;
 use databend_common_version::BUILD_INFO;
 use databend_meta_client::RpcClientConf;
 use pretty_assertions::assert_eq;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_existing_user_above_name_limit() -> anyhow::Result<()> {
+    let thread = std::thread::current();
+    databend_common_base::base::GlobalInstance::init_testing(thread.name().unwrap());
+    GlobalConfig::init(&InnerConfig::default(), &BUILD_INFO)?;
+    let tenant = Tenant::new_literal("test");
+    let users = UserApiProvider::try_create_simple(RpcClientConf::empty(), &tenant).await?;
+
+    let legacy = UserInfo::new(&"名".repeat(86), "%", AuthInfo::None);
+    let identity = legacy.identity();
+    // An upgraded tenant can contain an account that new DDL can no longer create.
+    let key = TenantUserIdent::new(tenant.clone(), identity.clone());
+    users
+        .get_meta_store_client()
+        .upsert_pb(&UpsertPB::insert(key, legacy))
+        .await?;
+    let before = users.get_meta_user(&tenant, identity.clone()).await?;
+    let replacement = UserInfo::new(&identity.username, &identity.hostname, AuthInfo::JWT);
+    for option in [CreateOption::Create, CreateOption::CreateIfNotExists] {
+        let result = users
+            .create_user(&tenant, replacement.clone(), &option)
+            .await;
+        if option == CreateOption::Create {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::USER_ALREADY_EXISTS);
+        } else {
+            result?;
+        }
+    }
+    assert_eq!(
+        users.get_meta_user(&tenant, identity.clone()).await?.seq,
+        before.seq
+    );
+
+    users
+        .create_user(&tenant, replacement.clone(), &CreateOption::CreateOrReplace)
+        .await?;
+    assert_eq!(
+        users.get_user(&tenant, identity.clone()).await?.auth_info,
+        AuthInfo::JWT
+    );
+    users.drop_user(&tenant, identity.clone(), false).await?;
+
+    for option in [
+        CreateOption::Create,
+        CreateOption::CreateIfNotExists,
+        CreateOption::CreateOrReplace,
+    ] {
+        let err = users
+            .create_user(&tenant, replacement.clone(), &option)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ILLEGAL_USER);
+    }
+    assert_eq!(
+        users
+            .get_meta_user(&tenant, identity)
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::UNKNOWN_USER
+    );
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_user_manager() -> anyhow::Result<()> {
