@@ -81,7 +81,7 @@ inventory::submit! {
 }
 
 impl QuantileTDigestWeightedBuilder {
-    fn create_median(build: MultiArgBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_median(build: MultiArgBuildContext<'_>) -> Result<AggregateCallRef> {
         if !build.params().is_empty() {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects no parameters",
@@ -297,7 +297,7 @@ impl QuantileTDigestWeightedResult<ArrayType<Float64Type>> for QuantileTDigestSt
 }
 
 impl QuantileTDigestWeightedBuilder {
-    fn create(build: MultiArgBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: MultiArgBuildContext<'_>) -> Result<AggregateCallRef> {
         let value_type = build.args_type()[0].clone();
         let weight_type = build.args_type()[1].clone();
         let display_name = build.name().to_string();
@@ -323,7 +323,7 @@ impl QuantileTDigestWeightedBuilder {
     }
 
     fn create_typed<V, W>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
         levels: Vec<f64>,
     ) -> Result<AggregateCallRef>
     where
@@ -344,7 +344,7 @@ impl QuantileTDigestWeightedBuilder {
     }
 
     fn create_result<V, W, R>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
         return_type: DataType,
         levels: Vec<f64>,
     ) -> Result<AggregateCallRef>

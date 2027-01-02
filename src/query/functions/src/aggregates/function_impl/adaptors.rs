@@ -52,9 +52,7 @@ pub(super) use array_collect::ArrayCollectState;
 pub(super) use combinator::Combinator;
 pub(super) use combinator::IfCombinator;
 pub(super) use combinator::MultiArgDistinctCombinator;
-pub(super) use combinator::PlainCombinator;
 pub(super) use combinator::StateCombinator;
-pub(super) use combinator::UnaryDistinctCombinator;
 pub(super) use merge_combinator::LegacySignatureResolver;
 pub(super) use multi_arg_distinct::RowUniqEval;
 pub(super) use multi_arg_distinct::RowUniqSet;
@@ -116,27 +114,27 @@ pub(super) fn try_for_each_selected<T>(
 }
 
 /// Builds an implementation while retaining the complete external call contract.
-pub(super) struct UnaryBuildContext<'a, C> {
+pub(super) struct UnaryBuildContext<'a> {
     // Keep the complete call unchanged when adapting implementation inputs.
     call: RawAggregateCall<'a>,
     metadata: AggregateMetadata,
-    combinator: C,
+    combinator: Combinator,
     input_type: DataType,
     state_settings: AggregateStateSettings,
 }
 
-pub(super) struct MultiArgBuildContext<'a, C> {
+pub(super) struct MultiArgBuildContext<'a> {
     call: RawAggregateCall<'a>,
     metadata: AggregateMetadata,
-    combinator: C,
+    combinator: Combinator,
     input_types: Vec<DataType>,
     state_settings: AggregateStateSettings,
 }
 
-pub(super) struct DirectBuildContext<'a, C> {
+pub(super) struct DirectBuildContext<'a> {
     call: RawAggregateCall<'a>,
     metadata: AggregateMetadata,
-    combinator: C,
+    combinator: Combinator,
     // Includes nullable types when the implementation handles NULL itself.
     input_types: &'a [DataType],
     state_settings: AggregateStateSettings,
@@ -157,13 +155,12 @@ pub(crate) struct StateCombinatorPlan {
     pub(crate) nullable_input_result_flag: bool,
 }
 
-pub(super) type UnaryBuildFn<C> = for<'a> fn(UnaryBuildContext<'a, C>) -> Result<AggregateCallRef>;
+pub(super) type UnaryBuildFn = for<'a> fn(UnaryBuildContext<'a>) -> Result<AggregateCallRef>;
 
-pub(super) type MultiArgBuildFn<C> =
-    for<'a> fn(MultiArgBuildContext<'a, C>) -> Result<AggregateCallRef>;
+pub(super) type MultiArgBuildFn =
+    for<'a> fn(MultiArgBuildContext<'a>) -> Result<AggregateCallRef>;
 
-pub(super) type DirectBuildFn<C> =
-    for<'a> fn(DirectBuildContext<'a, C>) -> Result<AggregateCallRef>;
+pub(super) type DirectBuildFn = for<'a> fn(DirectBuildContext<'a>) -> Result<AggregateCallRef>;
 
 fn state_at<T>(state: AggrState<'_>, index: usize) -> &mut T
 where T: Send + 'static {

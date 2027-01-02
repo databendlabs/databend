@@ -18,20 +18,30 @@ use std::ops::BitAnd;
 use std::ops::BitOr;
 use std::ops::BitXor;
 use std::str::FromStr;
+use std::sync::Arc;
 
+use databend_common_expression::Column;
+use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::Scalar;
+use databend_common_expression::ScalarFunction;
+use databend_common_expression::ScalarFunctionDomain;
 use databend_common_expression::serialize::read_decimal_with_size;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMBER_CLASSES;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
 use databend_common_expression::types::ALL_UNSIGNED_INTEGER_TYPES;
+use databend_common_expression::types::AnyType;
 use databend_common_expression::types::Bitmap;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::NumberClass;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::SimpleDomain;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::nullable::NullableColumn;
@@ -47,7 +57,6 @@ use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::with_integer_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_expression::with_number_mapped_type_without_64;
-use databend_common_expression::with_unsigned_integer_mapped_type;
 use databend_functions_scalar_decimal::register_decimal_to_float;
 use databend_functions_scalar_decimal::register_decimal_to_int;
 use databend_functions_scalar_decimal::register_decimal_to_string;
@@ -75,115 +84,204 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_number_to_number(registry);
 }
 
-macro_rules! register_bitwise_and {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_and",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)).bitand(AsPrimitive::<i64>::as_(b)),
-        );
-    };
+#[derive(Clone, Copy)]
+enum BitwiseBinaryOp {
+    And,
+    Or,
+    Xor,
+    ShiftLeft,
+    ShiftRight,
 }
 
-macro_rules! register_bitwise_or {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_or",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)).bitor(AsPrimitive::<i64>::as_(b)),
-        );
-    };
+#[derive(Clone, Copy)]
+struct BitwiseBinaryEval {
+    op: BitwiseBinaryOp,
 }
 
-macro_rules! register_bitwise_xor {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_xor",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)).bitxor(AsPrimitive::<i64>::as_(b)),
-        );
+fn integer_scalar_to_i64(scalar: &Scalar) -> i64 {
+    let Scalar::Number(num) = scalar else {
+        unreachable!("bitwise operation expects integer scalar, got {scalar:?}")
     };
-}
-
-macro_rules! register_bitwise_shift_left {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_shift_left",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)) << (AsPrimitive::<u64>::as_(b)),
-        );
-    };
-}
-
-macro_rules! register_bitwise_shift_right {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_shift_right",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)) >> (AsPrimitive::<u64>::as_(b)),
-        );
-    };
-}
-
-macro_rules! register_bitwise_operation {
-    ( $lt:ty, $rt:ty, $registry:expr) => {{
-        register_bitwise_and!($lt, $rt, $registry);
+    match *num {
+        NumberScalar::UInt8(v) => v as i64,
+        NumberScalar::UInt16(v) => v as i64,
+        NumberScalar::UInt32(v) => v as i64,
+        NumberScalar::UInt64(v) => v as i64,
+        NumberScalar::Int8(v) => v as i64,
+        NumberScalar::Int16(v) => v as i64,
+        NumberScalar::Int32(v) => v as i64,
+        NumberScalar::Int64(v) => v,
+        other => unreachable!("bitwise operation expects integer scalar, got {other:?}"),
     }
-    {
-        register_bitwise_or!($lt, $rt, $registry);
-    }
-    {
-        register_bitwise_xor!($lt, $rt, $registry);
-    }};
 }
 
-macro_rules! register_bitwise_shift {
-    ( $lt:ty, $rt:ty, $registry:expr) => {{
-        register_bitwise_shift_left!($lt, $rt, $registry);
+fn integer_scalar_to_u64(scalar: &Scalar) -> u64 {
+    let Scalar::Number(num) = scalar else {
+        unreachable!("shift operation expects unsigned integer scalar, got {scalar:?}")
+    };
+    match *num {
+        NumberScalar::UInt8(v) => v as u64,
+        NumberScalar::UInt16(v) => v as u64,
+        NumberScalar::UInt32(v) => v as u64,
+        NumberScalar::UInt64(v) => v,
+        other => unreachable!("shift operation expects unsigned integer scalar, got {other:?}"),
     }
-    {
-        register_bitwise_shift_right!($lt, $rt, $registry);
-    }};
+}
+
+fn integer_column_to_i64<'a>(col: &'a Column) -> std::borrow::Cow<'a, [i64]> {
+    let Column::Number(num) = col else {
+        unreachable!("bitwise operation expects integer column, got {}", col.data_type())
+    };
+    match num {
+        NumberColumn::Int64(b) => std::borrow::Cow::Borrowed(b.as_slice()),
+        NumberColumn::UInt8(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as i64).collect()),
+        NumberColumn::UInt16(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as i64).collect()),
+        NumberColumn::UInt32(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as i64).collect()),
+        NumberColumn::UInt64(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as i64).collect()),
+        NumberColumn::Int8(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as i64).collect()),
+        NumberColumn::Int16(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as i64).collect()),
+        NumberColumn::Int32(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as i64).collect()),
+        other => unreachable!("bitwise operation expects integer column, got {other:?}"),
+    }
+}
+
+fn unsigned_column_to_u64<'a>(col: &'a Column) -> std::borrow::Cow<'a, [u64]> {
+    let Column::Number(num) = col else {
+        unreachable!("shift operation expects unsigned column, got {}", col.data_type())
+    };
+    match num {
+        NumberColumn::UInt64(b) => std::borrow::Cow::Borrowed(b.as_slice()),
+        NumberColumn::UInt8(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as u64).collect()),
+        NumberColumn::UInt16(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as u64).collect()),
+        NumberColumn::UInt32(b) => std::borrow::Cow::Owned(b.iter().map(|&v| v as u64).collect()),
+        other => unreachable!("shift operation expects unsigned column, got {other:?}"),
+    }
+}
+
+fn eval_i64_binary(
+    lhs: &Value<AnyType>,
+    rhs: &Value<AnyType>,
+    op: impl Fn(i64, i64) -> i64,
+) -> Value<AnyType> {
+    match (lhs, rhs) {
+        (Value::Scalar(a), Value::Scalar(b)) => Value::Scalar(Scalar::Number(NumberScalar::Int64(
+            op(integer_scalar_to_i64(a), integer_scalar_to_i64(b)),
+        ))),
+        (Value::Scalar(a), Value::Column(b)) => {
+            let a = integer_scalar_to_i64(a);
+            let b = integer_column_to_i64(b);
+            let out: Vec<i64> = b.iter().map(|&b| op(a, b)).collect();
+            Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+        }
+        (Value::Column(a), Value::Scalar(b)) => {
+            let a = integer_column_to_i64(a);
+            let b = integer_scalar_to_i64(b);
+            let out: Vec<i64> = a.iter().map(|&a| op(a, b)).collect();
+            Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+        }
+        (Value::Column(a), Value::Column(b)) => {
+            let a = integer_column_to_i64(a);
+            let b = integer_column_to_i64(b);
+            let out: Vec<i64> = a.iter().zip(b.iter()).map(|(&a, &b)| op(a, b)).collect();
+            Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+        }
+    }
+}
+
+fn eval_shift_binary(
+    lhs: &Value<AnyType>,
+    rhs: &Value<AnyType>,
+    op: impl Fn(i64, u64) -> i64,
+) -> Value<AnyType> {
+    match (lhs, rhs) {
+        (Value::Scalar(a), Value::Scalar(b)) => Value::Scalar(Scalar::Number(NumberScalar::Int64(
+            op(integer_scalar_to_i64(a), integer_scalar_to_u64(b)),
+        ))),
+        (Value::Scalar(a), Value::Column(b)) => {
+            let a = integer_scalar_to_i64(a);
+            let b = unsigned_column_to_u64(b);
+            let out: Vec<i64> = b.iter().map(|&b| op(a, b)).collect();
+            Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+        }
+        (Value::Column(a), Value::Scalar(b)) => {
+            let a = integer_column_to_i64(a);
+            let b = integer_scalar_to_u64(b);
+            let out: Vec<i64> = a.iter().map(|&a| op(a, b)).collect();
+            Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+        }
+        (Value::Column(a), Value::Column(b)) => {
+            let a = integer_column_to_i64(a);
+            let b = unsigned_column_to_u64(b);
+            let out: Vec<i64> = a.iter().zip(b.iter()).map(|(&a, &b)| op(a, b)).collect();
+            Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+        }
+    }
+}
+
+impl ScalarFunction for BitwiseBinaryEval {
+    fn eval(&self, args: &[Value<AnyType>], _ctx: &mut EvalContext) -> Value<AnyType> {
+        match self.op {
+            BitwiseBinaryOp::And => eval_i64_binary(&args[0], &args[1], i64::bitand),
+            BitwiseBinaryOp::Or => eval_i64_binary(&args[0], &args[1], i64::bitor),
+            BitwiseBinaryOp::Xor => eval_i64_binary(&args[0], &args[1], i64::bitxor),
+            BitwiseBinaryOp::ShiftLeft => eval_shift_binary(&args[0], &args[1], |a, b| a << b),
+            BitwiseBinaryOp::ShiftRight => eval_shift_binary(&args[0], &args[1], |a, b| a >> b),
+        }
+    }
+}
+
+fn register_bitwise_binary(
+    registry: &mut FunctionRegistry,
+    name: &str,
+    left: NumberDataType,
+    right: NumberDataType,
+    op: BitwiseBinaryOp,
+    full_domain: &Arc<dyn ScalarFunctionDomain>,
+) {
+    let eval = BitwiseBinaryEval { op };
+    registry
+        .scalar_builder(name)
+        .erased_passthrough_nullable(
+            vec![DataType::Number(left), DataType::Number(right)],
+            DataType::Number(NumberDataType::Int64),
+            Arc::clone(full_domain),
+            Box::new(eval),
+            Box::new(eval),
+        )
+        .register();
 }
 
 pub fn register_binary_arithmetic(registry: &mut FunctionRegistry) {
+    let full_domain: Arc<dyn ScalarFunctionDomain> = Arc::new(FunctionDomain::<AnyType>::Full);
+
     // register bitwise operation : AND/OR/XOR
-    for left in ALL_INTEGER_TYPES {
-        for right in ALL_INTEGER_TYPES {
-            with_integer_mapped_type!(|L| match left {
-                NumberDataType::L => with_integer_mapped_type!(|R| match right {
-                    NumberDataType::R => {
-                        register_bitwise_operation!(L, R, registry);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
+    for &left in ALL_INTEGER_TYPES {
+        for &right in ALL_INTEGER_TYPES {
+            register_bitwise_binary(registry, "bit_and", left, right, BitwiseBinaryOp::And, &full_domain);
+            register_bitwise_binary(registry, "bit_or", left, right, BitwiseBinaryOp::Or, &full_domain);
+            register_bitwise_binary(registry, "bit_xor", left, right, BitwiseBinaryOp::Xor, &full_domain);
         }
     }
 
     // register shift operation : shift left/shift right
-    for left in ALL_INTEGER_TYPES {
-        for right in ALL_UNSIGNED_INTEGER_TYPES {
-            with_integer_mapped_type!(|L| match left {
-                NumberDataType::L => with_unsigned_integer_mapped_type!(|R| match right {
-                    NumberDataType::R => {
-                        register_bitwise_shift!(L, R, registry);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
+    for &left in ALL_INTEGER_TYPES {
+        for &right in ALL_UNSIGNED_INTEGER_TYPES {
+            register_bitwise_binary(
+                registry,
+                "bit_shift_left",
+                left,
+                right,
+                BitwiseBinaryOp::ShiftLeft,
+                &full_domain,
+            );
+            register_bitwise_binary(
+                registry,
+                "bit_shift_right",
+                left,
+                right,
+                BitwiseBinaryOp::ShiftRight,
+                &full_domain,
+            );
         }
     }
 }

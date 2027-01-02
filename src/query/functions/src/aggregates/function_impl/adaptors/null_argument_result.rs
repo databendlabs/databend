@@ -28,13 +28,13 @@ pub(crate) fn try_create_null_argument_result_function(
     request: RawAggregateCall<'_>,
     call_metadata: AggregateMetadata,
 ) -> Result<AggregateCallRef> {
-    create_with_combinator(request, call_metadata, PlainCombinator, 0)
+    create_with_combinator(request, call_metadata, Combinator::Plain, 0)
 }
 
 pub(super) fn create_with_combinator(
     request: RawAggregateCall<'_>,
     call_metadata: AggregateMetadata,
-    combinator: impl Combinator,
+    combinator: Combinator,
     state_version: u64,
 ) -> Result<AggregateCallRef> {
     let (data_type, result) = call_metadata.null_argument_result.value();

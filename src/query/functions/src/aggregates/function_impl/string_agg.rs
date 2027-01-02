@@ -213,7 +213,7 @@ impl StringAggBuilder {
         .then(DistinctRoute::<true>::direct(StringAggBuilder::create))
     }
 
-    fn create(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         let value_type = build.args_type()[0].remove_nullable();
         let delimiter = if build.params().len() == 1 {
             build.params()[0].as_string().unwrap().clone()
@@ -253,7 +253,7 @@ impl StringAggBuilder {
     }
 
     fn create_instance<T>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
         delimiter: String,
     ) -> Result<AggregateCallRef>
     where

@@ -55,15 +55,15 @@ pub(crate) fn aggregate_state_data_type(
     })))
 }
 
-pub(crate) struct StateEval<I> {
-    nested: I,
+pub(crate) struct StateEval {
+    nested: Box<dyn AggregateEval>,
     strip_nullable_input: bool,
     nullable_input_result_flag: bool,
 }
 
-impl<I> StateEval<I> {
+impl StateEval {
     pub(crate) fn new(
-        nested: I,
+        nested: Box<dyn AggregateEval>,
         strip_nullable_input: bool,
         nullable_input_result_flag: bool,
     ) -> Self {
@@ -116,9 +116,7 @@ impl<I> StateEval<I> {
     }
 }
 
-impl<I> AggregateEval for StateEval<I>
-where I: AggregateEval
-{
+impl AggregateEval for StateEval {
     fn init_state(&self, state: AggrState<'_>) {
         if self.nullable_input_result_flag {
             *Self::nullable_input_flag(state) = 0;

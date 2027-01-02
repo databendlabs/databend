@@ -45,9 +45,8 @@ pub(crate) fn remove_serialized_input_rows_flag(
 /// other. Keep this compatibility detail out of the nested aggregate evaluator.
 /// `enabled` must match the extra flag in the state description; the builder
 /// controls both; semantically required flags are independent of the setting.
-pub(super) struct InputRowsEval<I> {
-    nested: I,
-    enabled: bool,
+pub(super) struct InputRowsEval {
+    nested: Box<dyn AggregateEval>,
 }
 
 // Flag storage and column handling do not depend on the nested evaluator.
@@ -55,132 +54,110 @@ fn input_rows_flag(state: AggrState<'_>) -> &mut u8 {
     state_at(state, state.loc.len() - 1)
 }
 
-impl<I> InputRowsEval<I> {
-    pub(super) fn new(nested: I, enabled: bool) -> Self {
-        Self { nested, enabled }
+impl InputRowsEval {
+    pub(super) fn new(nested: Box<dyn AggregateEval>) -> Self {
+        Self { nested }
     }
 
-    fn inner_state<'a>(&self, state: AggrState<'a>) -> AggrState<'a> {
-        if self.enabled {
-            state.remove_last_loc()
-        } else {
-            state
-        }
+    fn inner_state<'a>(state: AggrState<'a>) -> AggrState<'a> {
+        state.remove_last_loc()
     }
 
-    fn inner_states<'a>(&self, states: AggregateStateSet<'a>) -> AggregateStateSet<'a> {
-        if self.enabled {
-            states.without_last_loc()
-        } else {
-            states
-        }
+    fn inner_states<'a>(states: AggregateStateSet<'a>) -> AggregateStateSet<'a> {
+        states.without_last_loc()
     }
 }
 
-impl<I: AggregateEval> AggregateEval for InputRowsEval<I> {
+impl AggregateEval for InputRowsEval {
     fn init_state(&self, state: AggrState<'_>) {
-        if self.enabled {
-            *input_rows_flag(state) = 0;
-        }
-        self.nested.init_state(self.inner_state(state));
+        *input_rows_flag(state) = 0;
+        self.nested.init_state(Self::inner_state(state));
     }
 
     fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
         let rows = input.columns.num_rows();
-        if self.enabled && rows > 0 && input.validity.is_none_or(|v| v.null_count() != rows) {
+        if rows > 0 && input.validity.is_none_or(|v| v.null_count() != rows) {
             *input_rows_flag(input.state) = 1;
         }
         self.nested.accumulate(AccumulateInput {
-            state: self.inner_state(input.state),
+            state: Self::inner_state(input.state),
             ..input
         })
     }
 
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
-        if self.enabled {
-            input.states.mark_last_flag(input.validity)?;
-        }
+        input.states.mark_last_flag(input.validity)?;
         self.nested.accumulate_keys(AccumulateKeysInput {
-            states: self.inner_states(input.states),
+            states: Self::inner_states(input.states),
             ..input
         })
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
-        if self.enabled {
-            *input_rows_flag(input.state) = 1;
-        }
+        *input_rows_flag(input.state) = 1;
         self.nested.accumulate_row(AccumulateRowInput {
-            state: self.inner_state(input.state),
+            state: Self::inner_state(input.state),
             ..input
         })
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
-        if !self.enabled {
-            return self.nested.serialize(input);
-        }
         let (builders, flag) = input.builders.split_at_mut(input.builders.len() - 1);
         input.states.serialize_last_flag(&mut flag[0])?;
         self.nested.serialize(SerializeInput {
-            states: self.inner_states(input.states),
+            states: Self::inner_states(input.states),
             builders,
         })
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        if !self.enabled {
-            return self.nested.merge_serialized(input);
-        }
         let flag_field = serialized_field_count(input.state) - 1;
         let filter = combined_serialized_flag_filter(input.state, input.filter, flag_field);
         input.states.mark_last_flag(filter.as_ref())?;
         let state = project_serialized_fields(input.state, 0, flag_field);
         self.nested.merge_serialized(MergeSerializedInput {
-            states: self.inner_states(input.states),
+            states: Self::inner_states(input.states),
             state: &state,
             filter: filter.as_ref(),
         })
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
-        if self.enabled {
-            if *input_rows_flag(input.rhs) == 0 {
-                return Ok(());
-            }
-            *input_rows_flag(input.state) = 1;
+        if *input_rows_flag(input.rhs) == 0 {
+            return Ok(());
         }
+        *input_rows_flag(input.state) = 1;
         self.nested.merge_states(MergeStatesInput {
-            state: self.inner_state(input.state),
-            rhs: self.inner_state(input.rhs),
+            state: Self::inner_state(input.state),
+            rhs: Self::inner_state(input.rhs),
         })
     }
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         // Preserve the legacy outer OrNull flag: when no input rows arrived,
         // return NULL without finalizing the native nullable kernel.
-        if self.enabled && *input_rows_flag(input.state) == 0 {
+        if *input_rows_flag(input.state) == 0 {
             input.builder.push(ScalarRef::Null);
             return Ok(());
         }
         self.nested.merge_result(MergeResultInput {
-            state: self.inner_state(input.state),
+            state: Self::inner_state(input.state),
             ..input
         })
     }
 
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
-        if self.enabled && *input_rows_flag(input.state) == 0 {
+        if *input_rows_flag(input.state) == 0 {
             input.builder.push(ScalarRef::Null);
             return Ok(());
         }
         self.nested.merge_result_read_only(MergeResultInput {
-            state: self.inner_state(input.state),
+            state: Self::inner_state(input.state),
             ..input
         })
     }
 
     unsafe fn drop_state(&self, state: AggrState<'_>) {
-        unsafe { self.nested.drop_state(self.inner_state(state)) }
+        unsafe { self.nested.drop_state(Self::inner_state(state)) }
     }
 }

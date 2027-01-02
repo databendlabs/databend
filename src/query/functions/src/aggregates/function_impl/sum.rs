@@ -787,7 +787,7 @@ impl UnaryState<IntervalType, IntervalType> for AggregateIntervalSumState {
 }
 
 impl SumBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
 
         #[rustfmt::skip]
@@ -844,7 +844,7 @@ impl SumBuilder {
         function
     }
 
-    fn create_distinct(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_distinct(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
 
         #[rustfmt::skip]
@@ -899,7 +899,7 @@ impl SumBuilder {
         function
     }
 
-    fn create_zero(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_zero(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         if build.arg_type().remove_nullable() != NumberType::<u64>::data_type() {
             return Err(ErrorCode::InvalidArgument(format!(
                 "Invalid argument type for {}, must be uint64",

@@ -39,7 +39,6 @@ use super::AggregateStateDescription;
 use super::AggregateStateSet;
 use super::AggregateStateSettings;
 use super::ArgumentsPattern;
-use super::Combinator;
 use super::EXECUTION_ONLY_STATE_VERSION;
 use super::FunctionInputLayout;
 use super::MergeResultInput;
@@ -109,39 +108,38 @@ enum StateMigration {
     DropInputRowsFlag,
 }
 
-impl Combinator for MergeCombinator {
-    fn with_state_settings(mut self, settings: AggregateStateSettings) -> Self {
+impl MergeCombinator {
+    pub(crate) fn with_state_settings(mut self, settings: AggregateStateSettings) -> Self {
         self.state_settings = settings;
         self
     }
 
-    fn create<const ORDERED: bool>(
+    pub(crate) fn create_boxed(
         self,
+        ordered: bool,
         signature: AggregateSignature,
-        _metadata: AggregateMetadata,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
-        if ORDERED && !signature.order_by.is_empty() {
+        if ordered && !signature.order_by.is_empty() {
             let (input_types, order_by) = super::sort_combinator::sort_runtime_inputs(
                 &signature.args_type,
                 &signature.order_by,
             );
             let state = super::sort_combinator::sort_state_description(&state);
-            let eval = super::sort_combinator::SortEval::new(eval, input_types, order_by);
+            let eval =
+                Box::new(super::sort_combinator::SortEval::from_boxed(eval, input_types, order_by));
             self.finish(signature, state, eval)
         } else {
             self.finish(signature, state, eval)
         }
     }
-}
 
-impl MergeCombinator {
     fn finish(
         mut self,
         nested_signature: AggregateSignature,
         state: AggregateStateDescription,
-        eval: impl AggregateEval,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         let state_type = StateSerdeType::new(state.serde_items().to_vec()).data_type();
         let argument_type = self.signature.args_type[0].remove_nullable();
@@ -468,13 +466,13 @@ fn persist_params(params: &[Scalar]) -> Result<Vec<AggregateFunctionParam>> {
         .collect()
 }
 
-struct MergeEval<I> {
-    nested: I,
+struct MergeEval {
+    nested: Box<dyn AggregateEval>,
     returns_state: bool,
     migration: Option<StateMigration>,
 }
 
-impl<I> MergeEval<I> {
+impl MergeEval {
     fn physical_input(&self, entry: &BlockEntry) -> (BlockEntry, Option<Bitmap>) {
         let validity = column_merge_validity(entry, None);
         let entry = entry.clone().remove_nullable();
@@ -493,7 +491,7 @@ impl<I> MergeEval<I> {
     }
 }
 
-impl<I: AggregateEval> AggregateEval for MergeEval<I> {
+impl AggregateEval for MergeEval {
     fn init_state(&self, state: AggrState<'_>) {
         self.nested.init_state(state)
     }

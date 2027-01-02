@@ -417,7 +417,7 @@ impl JsonObjectAggBuilder {
         }
     }
 
-    fn create(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         let key_type = build.args_type()[0].remove_nullable();
         if key_type != DataType::String {
             return Err(ErrorCode::BadDataValueType(format!(

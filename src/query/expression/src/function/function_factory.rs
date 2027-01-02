@@ -52,6 +52,16 @@ impl ScalarFunctionDomain for Box<dyn ScalarFunctionDomain> {
     fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
         (**self).domain_eval(ctx, domains)
     }
+
+    fn into_boxed(self) -> Box<dyn ScalarFunctionDomain> {
+        self
+    }
+}
+
+impl ScalarFunctionDomain for Arc<dyn ScalarFunctionDomain> {
+    fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
+        (**self).domain_eval(ctx, domains)
+    }
 }
 
 impl<F> ScalarFunction for F
@@ -69,6 +79,10 @@ impl ScalarFunction for Box<dyn ScalarFunction> {
 
     fn accepts_encoded_args(&self) -> bool {
         (**self).accepts_encoded_args()
+    }
+
+    fn into_boxed(self) -> Box<dyn ScalarFunction> {
+        self
     }
 }
 
@@ -92,9 +106,10 @@ impl Function {
     pub fn passthrough_nullable(self) -> Self {
         let Function { signature, eval } = self;
         let (calc_domain, derive_stat, eval) = eval.into_scalar().unwrap();
-        Function::with_passthrough_nullable(signature, calc_domain, eval, derive_stat, true)
+        Function::with_passthrough_nullable_boxed(signature, calc_domain, eval, derive_stat, true)
     }
 
+    #[inline]
     pub fn with_passthrough_nullable(
         signature: FunctionSignature,
         calc_domain: impl ScalarFunctionDomain,
@@ -102,12 +117,28 @@ impl Function {
         derive_stat: Option<Box<dyn ScalarFunctionStat>>,
         is_nullable: bool,
     ) -> Self {
+        Self::with_passthrough_nullable_boxed(
+            signature,
+            calc_domain.into_boxed(),
+            eval.into_boxed(),
+            derive_stat,
+            is_nullable,
+        )
+    }
+
+    pub fn with_passthrough_nullable_boxed(
+        signature: FunctionSignature,
+        calc_domain: Box<dyn ScalarFunctionDomain>,
+        eval: Box<dyn ScalarFunction>,
+        derive_stat: Option<Box<dyn ScalarFunctionStat>>,
+        is_nullable: bool,
+    ) -> Self {
         if !is_nullable {
             return Self {
                 signature,
                 eval: FunctionEval::Scalar {
-                    calc_domain: Box::new(calc_domain),
-                    eval: Box::new(eval),
+                    calc_domain,
+                    eval,
                     derive_stat,
                 },
             };
@@ -206,11 +237,15 @@ impl Function {
     }
 }
 
-pub struct PassthroughNullableDomain<T>(pub T, pub DataType);
+pub struct PassthroughNullableDomain(pub Box<dyn ScalarFunctionDomain>, pub DataType);
 
-impl<T> ScalarFunctionDomain for PassthroughNullableDomain<T>
-where T: ScalarFunctionDomain
-{
+impl PassthroughNullableDomain {
+    pub fn new(inner: impl ScalarFunctionDomain, return_type: DataType) -> Self {
+        Self(inner.into_boxed(), return_type)
+    }
+}
+
+impl ScalarFunctionDomain for PassthroughNullableDomain {
     fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
         let mut args_has_null = false;
         let mut args_domain = Vec::with_capacity(domains.len());
@@ -257,13 +292,17 @@ fn expand_full(domain: FunctionDomain<AnyType>, return_type: &DataType) -> Funct
     }
 }
 
-/// The nullable variant of the function `T`, whose return type is `DataType`: the call runs for
+/// The nullable variant of a scalar function whose return type is `DataType`: the call runs for
 /// the rows where no argument is NULL, and the result is NULL where an argument is.
-pub struct PassthroughNullable<T>(pub T, pub DataType);
+pub struct PassthroughNullable(pub Box<dyn ScalarFunction>, pub DataType);
 
-impl<T> ScalarFunction for PassthroughNullable<T>
-where T: ScalarFunction
-{
+impl PassthroughNullable {
+    pub fn new(inner: impl ScalarFunction, return_type: DataType) -> Self {
+        Self(inner.into_boxed(), return_type)
+    }
+}
+
+impl ScalarFunction for PassthroughNullable {
     fn eval<'a>(&self, args: &[Value<AnyType>], ctx: &mut EvalContext<'a>) -> Value<AnyType> {
         // The validity of the column arguments, `None` if all arguments are scalars. The bitmap
         // of the first column is shared, and a second column ANDs into a new one.

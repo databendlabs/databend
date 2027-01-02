@@ -750,7 +750,7 @@ impl BitmapBuilder {
     }
 
     fn create_bitmap<const OP_TYPE: u8, const RESULT_TYPE: u8>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         let data_type = &build.args_type()[0];
         if data_type != &DataType::Bitmap {
@@ -805,7 +805,7 @@ impl BitmapBuilder {
     }
 
     fn create_intersect_count(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         if !(1..=32).contains(&build.params().len()) {
             return Err(ErrorCode::BadArguments(format!(
@@ -862,7 +862,7 @@ impl BitmapBuilder {
     }
 
     fn create_group_bitmap(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         if !build.params().is_empty() {
             return Err(ErrorCode::BadArguments(format!(
@@ -894,7 +894,7 @@ impl BitmapBuilder {
     }
 
     fn create_nullable_instance<I, R>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
     ) -> Result<AggregateCallRef>
     where
         I: AggregateEval + Default,
@@ -907,7 +907,7 @@ impl BitmapBuilder {
     }
 
     fn create_raw_instance<I, R>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
     ) -> Result<AggregateCallRef>
     where
         I: AggregateEval + Default,
@@ -926,7 +926,7 @@ impl BitmapBuilder {
     }
 
     fn create_intersect_count_instance<T>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
         filter_values: Vec<T::Scalar>,
     ) -> Result<AggregateCallRef>
     where

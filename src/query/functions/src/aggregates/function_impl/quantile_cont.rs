@@ -87,7 +87,7 @@ inventory::submit! {
 }
 
 impl QuantileContBuilder {
-    fn create_median(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_median(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         if !build.params().is_empty() {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects no parameters",
@@ -546,7 +546,7 @@ where
 }
 
 impl QuantileContBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let display_name = build.name().to_string();
         let levels = get_levels(build.params())?;
@@ -594,7 +594,7 @@ impl QuantileContBuilder {
     }
 
     fn create_number_typed<I, R>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
         levels: Vec<f64>,
     ) -> Result<AggregateCallRef>
@@ -613,7 +613,7 @@ impl QuantileContBuilder {
     }
 
     fn create_decimal_typed<I, R>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
         levels: Vec<f64>,
     ) -> Result<AggregateCallRef>
@@ -632,7 +632,7 @@ impl QuantileContBuilder {
     }
 
     fn create_typed<I, R, S>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         state: AggregateStateDescription,
         return_type: DataType,
         levels: Vec<f64>,

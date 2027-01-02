@@ -108,7 +108,7 @@ impl UniqBuilder {
     }
 
     pub(super) fn create(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         if build.args_type().len() > 1 {
             return build.create(
@@ -139,7 +139,7 @@ impl UniqBuilder {
 
 impl UniqBuilder {
     fn create_set<S: UniqSet>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         let arg_type = build.args_type()[0].remove_nullable();
         let state =

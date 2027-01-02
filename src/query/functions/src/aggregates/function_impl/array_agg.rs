@@ -595,13 +595,13 @@ impl ArrayAggBuilder {
         }
     }
 
-    fn create(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.args_type()[0].clone();
         let not_null_type = data_type.remove_nullable();
         let return_type = DataType::Array(Box::new(not_null_type.clone()));
 
         fn simple<V>(
-            build: DirectBuildContext<'_, impl Combinator>,
+            build: DirectBuildContext<'_>,
             return_type: DataType,
         ) -> Result<AggregateCallRef>
         where
@@ -679,7 +679,7 @@ impl ArrayAggBuilder {
     }
 
     fn create_instance<T, State>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
         return_type: DataType,
     ) -> Result<AggregateCallRef>
     where

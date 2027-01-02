@@ -14,18 +14,19 @@
 
 use std::alloc::Layout;
 use std::hash::Hash;
-use std::marker::PhantomData;
 
 use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
+use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
+use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
-use databend_common_expression::ColumnBuilder;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::Scalar;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
@@ -35,7 +36,10 @@ use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::ValueType;
+use databend_common_expression::utils::column_merge_validity;
+use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_number_mapped_type;
+use simple_hll::Hasher as HllHasher;
 use simple_hll::HyperLogLog;
 
 use super::AggregateRegistration;
@@ -81,152 +85,370 @@ impl ApproxCountDistinctBuilder {
     };
 }
 
-pub struct ApproxCountDistinctState<const P: usize, T>
-where T: ValueType
-{
-    hll: HyperLogLog<P>,
-    _p: PhantomData<fn(T)>,
+macro_rules! dispatch_hll {
+    ($hll:expr, |$inner:ident| $body:expr) => {
+        match $hll {
+            Hll::P14($inner) => $body,
+            Hll::P13($inner) => $body,
+            Hll::P12($inner) => $body,
+            Hll::P11($inner) => $body,
+            Hll::P10($inner) => $body,
+            Hll::P9($inner) => $body,
+            Hll::P8($inner) => $body,
+            Hll::P7($inner) => $body,
+            Hll::P6($inner) => $body,
+            Hll::P5($inner) => $body,
+            Hll::P4($inner) => $body,
+        }
+    };
 }
 
-impl<const P: usize, T> Default for ApproxCountDistinctState<P, T>
-where T: ValueType
-{
-    fn default() -> Self {
-        Self {
-            hll: HyperLogLog::default(),
-            _p: PhantomData,
+enum Hll {
+    P4(HyperLogLog<4>),
+    P5(HyperLogLog<5>),
+    P6(HyperLogLog<6>),
+    P7(HyperLogLog<7>),
+    P8(HyperLogLog<8>),
+    P9(HyperLogLog<9>),
+    P10(HyperLogLog<10>),
+    P11(HyperLogLog<11>),
+    P12(HyperLogLog<12>),
+    P13(HyperLogLog<13>),
+    P14(HyperLogLog<14>),
+}
+
+impl Hll {
+    fn new(p: u8) -> Self {
+        match p {
+            4 => Self::P4(HyperLogLog::default()),
+            5 => Self::P5(HyperLogLog::default()),
+            6 => Self::P6(HyperLogLog::default()),
+            7 => Self::P7(HyperLogLog::default()),
+            8 => Self::P8(HyperLogLog::default()),
+            9 => Self::P9(HyperLogLog::default()),
+            10 => Self::P10(HyperLogLog::default()),
+            11 => Self::P11(HyperLogLog::default()),
+            12 => Self::P12(HyperLogLog::default()),
+            13 => Self::P13(HyperLogLog::default()),
+            14 => Self::P14(HyperLogLog::default()),
+            _ => unreachable!(),
         }
+    }
+
+    #[inline]
+    fn add_hash(&mut self, hash: u64) {
+        dispatch_hll!(self, |h| h.add_hash(hash));
+    }
+
+    fn add_hashes(&mut self, hashes: &[u64]) {
+        dispatch_hll!(self, |h| {
+            for &hash in hashes {
+                h.add_hash(hash);
+            }
+        });
+    }
+
+    fn merge(&mut self, rhs: &Self) {
+        match (self, rhs) {
+            (Self::P14(l), Self::P14(r)) => l.merge(r),
+            (Self::P13(l), Self::P13(r)) => l.merge(r),
+            (Self::P12(l), Self::P12(r)) => l.merge(r),
+            (Self::P11(l), Self::P11(r)) => l.merge(r),
+            (Self::P10(l), Self::P10(r)) => l.merge(r),
+            (Self::P9(l), Self::P9(r)) => l.merge(r),
+            (Self::P8(l), Self::P8(r)) => l.merge(r),
+            (Self::P7(l), Self::P7(r)) => l.merge(r),
+            (Self::P6(l), Self::P6(r)) => l.merge(r),
+            (Self::P5(l), Self::P5(r)) => l.merge(r),
+            (Self::P4(l), Self::P4(r)) => l.merge(r),
+            _ => unreachable!("HLL precision mismatch"),
+        }
+    }
+
+    fn count(&self) -> u64 {
+        dispatch_hll!(self, |h| h.count() as u64)
+    }
+
+    fn serialize_into(&self, data: &mut Vec<u8>) -> Result<()> {
+        dispatch_hll!(self, |h| {
+            BorshSerialize::serialize(h, data)?;
+        });
+        Ok(())
+    }
+
+    fn merge_serialized(&mut self, mut data: &[u8]) -> Result<()> {
+        dispatch_hll!(self, |h| {
+            let rhs = HyperLogLog::deserialize_reader(&mut data)?;
+            h.merge(&rhs);
+        });
+        Ok(())
     }
 }
 
-impl<const P: usize, T> ApproxCountDistinctState<P, T>
-where
-    T: ValueType,
-    T::Scalar: Hash,
-{
+/// Non-generic HyperLogLog state shared across all input types and precisions so
+/// `approx_count_distinct` does not instantiate the `P x DataType x MAYBE_NULL` product.
+pub struct ApproxCountDistinctState {
+    hll: Hll,
+}
+
+impl ApproxCountDistinctState {
     pub fn state_description() -> AggregateStateDescription {
         AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<Self>())], vec![
             StateSerdeItem::Binary(None),
         ])
         .with_manual_drop(true)
     }
-
-    fn add(&mut self, value: T::ScalarRef<'_>) {
-        self.hll.add_object(&T::to_owned_scalar(value));
-    }
-
-    fn merge_state(&mut self, rhs: &Self) {
-        self.hll.merge(&rhs.hll);
-    }
 }
 
-impl<const P: usize, T> UnaryState<T, UInt64Type> for ApproxCountDistinctState<P, T>
+#[inline]
+fn hll_hash_value<T: ?Sized + Hash>(value: &T) -> u64 {
+    <ahash::AHasher as HllHasher>::hll_hash(value)
+}
+
+fn hash_typed_into_hll<T>(entry: &BlockEntry, validity: Option<&Bitmap>, state: &mut Hll)
 where
     T: ValueType,
     T::Scalar: Hash,
 {
-    type FunctionInfo = ();
-
-    fn init(_function_info: &Self::FunctionInfo) -> Self {
-        Self::default()
+    const CHUNK: usize = 1024;
+    let mut hashes = [0u64; CHUNK];
+    let mut len = 0usize;
+    let view = entry.downcast::<T>().unwrap();
+    with_column_view_iter!(T, &view, |iter| {
+        for_each_selected(iter, validity, |value| {
+            hashes[len] = hll_hash_value(&T::to_owned_scalar(value));
+            len += 1;
+            if len == CHUNK {
+                state.add_hashes(&hashes);
+                len = 0;
+            }
+        });
+    });
+    if len > 0 {
+        state.add_hashes(&hashes[..len]);
     }
+}
 
-    fn add(&mut self, value: T::ScalarRef<'_>, _function_info: &Self::FunctionInfo) -> Result<()> {
-        self.add(value);
-        Ok(())
+fn hash_string_into_hll(entry: &BlockEntry, validity: Option<&Bitmap>, state: &mut Hll) {
+    const CHUNK: usize = 1024;
+    let mut hashes = [0u64; CHUNK];
+    let mut len = 0usize;
+    let view = entry.downcast::<StringType>().unwrap();
+    with_column_view_iter!(StringType, &view, |iter| {
+        for_each_selected(iter, validity, |value| {
+            hashes[len] = hll_hash_value(value);
+            len += 1;
+            if len == CHUNK {
+                state.add_hashes(&hashes);
+                len = 0;
+            }
+        });
+    });
+    if len > 0 {
+        state.add_hashes(&hashes[..len]);
     }
+}
 
-    fn merge(&mut self, rhs: &Self) -> Result<()> {
-        self.merge_state(rhs);
-        Ok(())
-    }
+fn hash_typed_keys<T>(
+    entry: &BlockEntry,
+    validity: Option<&Bitmap>,
+    states: &AggregateStateSet<'_>,
+) -> Result<()>
+where
+    T: ValueType,
+    T::Scalar: Hash,
+{
+    let view = entry.downcast::<T>().unwrap();
+    with_column_view_iter!(T, &view, |iter| {
+        states.for_each_state_value::<ApproxCountDistinctState, _>(
+            iter,
+            validity,
+            |state, value| {
+                state.hll.add_hash(hll_hash_value(&T::to_owned_scalar(value)));
+            },
+        )
+    })
+}
 
-    fn merge_result(
-        &mut self,
-        mut builder: <UInt64Type as ValueType>::ColumnBuilderMut<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        builder.push_item(self.hll.count() as u64);
-        Ok(())
-    }
+fn hash_string_keys(
+    entry: &BlockEntry,
+    validity: Option<&Bitmap>,
+    states: &AggregateStateSet<'_>,
+) -> Result<()> {
+    let view = entry.downcast::<StringType>().unwrap();
+    with_column_view_iter!(StringType, &view, |iter| {
+        states.for_each_state_value::<ApproxCountDistinctState, _>(
+            iter,
+            validity,
+            |state, value| {
+                state.hll.add_hash(hll_hash_value(value));
+            },
+        )
+    })
+}
 
-    fn serialize(
+fn hash_single_row(entry: &BlockEntry, arg_type: &DataType, row: usize) -> u64 {
+    with_number_mapped_type!(|NUM_TYPE| match arg_type {
+        DataType::Number(NumberDataType::NUM_TYPE) => {
+            let view = entry.downcast::<NumberType<NUM_TYPE>>().unwrap();
+            hll_hash_value(&view.index(row).unwrap())
+        }
+        DataType::String => {
+            let view = entry.downcast::<StringType>().unwrap();
+            hll_hash_value(view.index(row).unwrap())
+        }
+        DataType::Date => {
+            let view = entry.downcast::<DateType>().unwrap();
+            hll_hash_value(&view.index(row).unwrap())
+        }
+        DataType::Timestamp => {
+            let view = entry.downcast::<TimestampType>().unwrap();
+            hll_hash_value(&view.index(row).unwrap())
+        }
+        _ => {
+            let view = entry.downcast::<AnyType>().unwrap();
+            hll_hash_value(&view.index(row).unwrap().to_owned())
+        }
+    })
+}
+
+struct ApproxCountDistinctEval {
+    p: u8,
+    arg_type: DataType,
+    maybe_null: bool,
+}
+
+impl ApproxCountDistinctEval {
+    fn prepare_column(
         &self,
-        builder: &mut ColumnBuilder,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let binary_builder = builder.as_binary_mut().unwrap();
-        BorshSerialize::serialize(&self.hll, &mut binary_builder.data)?;
-        binary_builder.commit_row();
+        entry: &BlockEntry,
+        validity: Option<&Bitmap>,
+    ) -> (BlockEntry, Option<Bitmap>) {
+        if self.maybe_null {
+            let validity = column_merge_validity(entry, validity.cloned());
+            (
+                entry.clone().remove_nullable(),
+                Bitmap::map_all_sets_to_none(validity),
+            )
+        } else {
+            (entry.clone(), validity.cloned())
+        }
+    }
+}
+
+impl AggregateEval for ApproxCountDistinctEval {
+    fn init_state(&self, state: AggrState<'_>) {
+        state.write(|| ApproxCountDistinctState {
+            hll: Hll::new(self.p),
+        });
+    }
+
+    fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
+        let (entry, validity) = self.prepare_column(&input.columns[0], input.validity);
+        let state = &mut input.state.get::<ApproxCountDistinctState>().hll;
+        with_number_mapped_type!(|NUM_TYPE| match &self.arg_type {
+            DataType::Number(NumberDataType::NUM_TYPE) => {
+                hash_typed_into_hll::<NumberType<NUM_TYPE>>(&entry, validity.as_ref(), state);
+            }
+            DataType::String => hash_string_into_hll(&entry, validity.as_ref(), state),
+            DataType::Date => hash_typed_into_hll::<DateType>(&entry, validity.as_ref(), state),
+            DataType::Timestamp => {
+                hash_typed_into_hll::<TimestampType>(&entry, validity.as_ref(), state);
+            }
+            _ => hash_typed_into_hll::<AnyType>(&entry, validity.as_ref(), state),
+        });
         Ok(())
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
-        let rhs = HyperLogLog::<P>::deserialize_reader(&mut data)?;
-        self.hll.merge(&rhs);
+    fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
+        let (entry, validity) = self.prepare_column(&input.columns[0], input.validity);
+        with_number_mapped_type!(|NUM_TYPE| match &self.arg_type {
+            DataType::Number(NumberDataType::NUM_TYPE) => {
+                hash_typed_keys::<NumberType<NUM_TYPE>>(&entry, validity.as_ref(), &input.states)
+            }
+            DataType::String => hash_string_keys(&entry, validity.as_ref(), &input.states),
+            DataType::Date => hash_typed_keys::<DateType>(&entry, validity.as_ref(), &input.states),
+            DataType::Timestamp => {
+                hash_typed_keys::<TimestampType>(&entry, validity.as_ref(), &input.states)
+            }
+            _ => hash_typed_keys::<AnyType>(&entry, validity.as_ref(), &input.states),
+        })
+    }
+
+    fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
+        let (entry, validity) = self.prepare_column(&input.columns[0], None);
+        if validity
+            .as_ref()
+            .is_some_and(|v| !v.get(input.row).unwrap())
+        {
+            return Ok(());
+        }
+        let hash = hash_single_row(&entry, &self.arg_type, input.row);
+        input
+            .state
+            .get::<ApproxCountDistinctState>()
+            .hll
+            .add_hash(hash);
         Ok(())
+    }
+
+    fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
+        let binary_builder = input.builders[0].as_binary_mut().unwrap();
+        input
+            .states
+            .try_for_each_state::<ApproxCountDistinctState>(None, |state| {
+                state.hll.serialize_into(&mut binary_builder.data)?;
+                binary_builder.commit_row();
+                Ok(())
+            })
+    }
+
+    fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        try_merge_serialized_field::<ApproxCountDistinctState, BinaryType>(
+            input,
+            |state, data| state.hll.merge_serialized(data),
+        )
+    }
+
+    fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
+        let state = input.state.get::<ApproxCountDistinctState>();
+        let rhs = input.rhs.get::<ApproxCountDistinctState>();
+        state.hll.merge(&rhs.hll);
+        Ok(())
+    }
+
+    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
+        let mut builder = UInt64Type::downcast_builder(input.builder);
+        let count = input.state.get::<ApproxCountDistinctState>().hll.count();
+        builder.push_item(count);
+        Ok(())
+    }
+
+    unsafe fn drop_state(&self, state: AggrState<'_>) {
+        let state = state.get::<ApproxCountDistinctState>();
+        unsafe { std::ptr::drop_in_place(state) };
     }
 }
 
 impl ApproxCountDistinctBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
-        let mut p = 14;
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
+        let mut p = 14u64;
         if !build.params().is_empty() {
             let error_rate = Self::extract_f64_param(build.params()[0].clone())?;
             p = ((1.04f64 / error_rate).log2() * 2.0).ceil() as u64;
             p = p.clamp(4, 14);
         }
 
-        let data_type = build.arg_type().clone();
-        match p {
-            4 => Self::create_templated::<4>(build, &data_type),
-            5 => Self::create_templated::<5>(build, &data_type),
-            6 => Self::create_templated::<6>(build, &data_type),
-            7 => Self::create_templated::<7>(build, &data_type),
-            8 => Self::create_templated::<8>(build, &data_type),
-            9 => Self::create_templated::<9>(build, &data_type),
-            10 => Self::create_templated::<10>(build, &data_type),
-            11 => Self::create_templated::<11>(build, &data_type),
-            12 => Self::create_templated::<12>(build, &data_type),
-            13 => Self::create_templated::<13>(build, &data_type),
-            14 => Self::create_templated::<14>(build, &data_type),
-            _ => unreachable!(),
-        }
-    }
-
-    fn create_templated<const P: usize>(
-        build: UnaryBuildContext<'_, impl Combinator>,
-        data_type: &DataType,
-    ) -> Result<AggregateCallRef> {
-        with_number_mapped_type!(|NUM_TYPE| match data_type {
-            DataType::Number(NumberDataType::NUM_TYPE) => {
-                Self::create_instance::<P, NumberType<NUM_TYPE>>(build)
-            }
-            DataType::String => Self::create_instance::<P, StringType>(build),
-            DataType::Date => Self::create_instance::<P, DateType>(build),
-            DataType::Timestamp => Self::create_instance::<P, TimestampType>(build),
-            _ => Self::create_instance::<P, AnyType>(build),
-        })
-    }
-
-    fn create_instance<const P: usize, T>(
-        build: UnaryBuildContext<'_, impl Combinator>,
-    ) -> Result<AggregateCallRef>
-    where
-        T: ValueType,
-        T::Scalar: Hash,
-    {
-        build.create_unary::<ApproxCountDistinctState<P, T>, T, UInt64Type>(
+        let arg_type = build.arg_type().clone();
+        let maybe_null = build.is_nullable_input();
+        build.create_eval(
             UInt64Type::data_type(),
-            ApproxCountDistinctState::<P, T>::state_description(),
-            (),
+            ApproxCountDistinctState::state_description(),
+            ApproxCountDistinctEval {
+                p: p as u8,
+                arg_type,
+                maybe_null,
+            },
         )
     }
 

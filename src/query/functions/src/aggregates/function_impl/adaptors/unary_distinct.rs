@@ -48,17 +48,16 @@ pub(crate) struct UnaryDistinctEval<S, const SKIP_NULLS: bool> {
 /// Finish composition in each set-type branch. Returning a boxed DISTINCT
 /// evaluator here would introduce another dispatch layer just to cross this
 /// helper boundary and hide its concrete type from the remaining combinators.
-pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool, C: Combinator>(
-    combinator: C,
+pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool>(
+    combinator: Combinator,
     signature: AggregateSignature,
     metadata: AggregateMetadata,
-    nested: impl AggregateEval,
+    nested: Box<dyn AggregateEval>,
     state: &AggregateStateDescription,
     arg_type: DataType,
 ) -> Result<AggregateCallRef> {
-    let nested: Box<dyn AggregateEval> = Box::new(nested);
-    fn create<S: DistinctSet, const SKIP_NULLS: bool, C: Combinator>(
-        combinator: C,
+    fn create<S: DistinctSet, const SKIP_NULLS: bool>(
+        combinator: Combinator,
         signature: AggregateSignature,
         metadata: AggregateMetadata,
         nested: Box<dyn AggregateEval>,
@@ -79,24 +78,24 @@ pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool, C: Combinator>(
     }
     with_number_mapped_type!(|NUM| match arg_type.remove_nullable() {
         DataType::Number(NumberDataType::NUM) =>
-            create::<TypedUniqSet<NumberType<NUM>>, SKIP_NULLS, C>(
+            create::<TypedUniqSet<NumberType<NUM>>, SKIP_NULLS>(
                 combinator, signature, metadata, nested, state, arg_type
             ),
-        DataType::Date => create::<TypedUniqSet<DateType>, SKIP_NULLS, C>(
+        DataType::Date => create::<TypedUniqSet<DateType>, SKIP_NULLS>(
             combinator, signature, metadata, nested, state, arg_type
         ),
-        DataType::Timestamp => create::<TypedUniqSet<TimestampType>, SKIP_NULLS, C>(
+        DataType::Timestamp => create::<TypedUniqSet<TimestampType>, SKIP_NULLS>(
             combinator, signature, metadata, nested, state, arg_type
         ),
-        DataType::String => create::<StringDistinctSet, SKIP_NULLS, C>(
+        DataType::String => create::<StringDistinctSet, SKIP_NULLS>(
             combinator, signature, metadata, nested, state, arg_type
         ),
         DataType::Decimal(size) => with_decimal_mapped_type!(|DECIMAL| match size.data_kind() {
-            DecimalDataKind::DECIMAL => create::<DecimalUniqSet<DECIMAL>, SKIP_NULLS, C>(
+            DecimalDataKind::DECIMAL => create::<DecimalUniqSet<DECIMAL>, SKIP_NULLS>(
                 combinator, signature, metadata, nested, state, arg_type
             ),
         }),
-        _ => create::<ScalarUniqSet, SKIP_NULLS, C>(
+        _ => create::<ScalarUniqSet, SKIP_NULLS>(
             combinator, signature, metadata, nested, state, arg_type
         ),
     })

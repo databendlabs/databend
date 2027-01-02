@@ -61,14 +61,32 @@ fn build_signature(request: &RawAggregateCall<'_>, return_type: DataType) -> Agg
     }
 }
 
-impl<'a, C> UnaryBuildContext<'a, C>
-where C: Combinator
-{
+fn create_with_optional_input_rows<const ORDERED: bool>(
+    combinator: Combinator,
+    signature: AggregateSignature,
+    metadata: AggregateMetadata,
+    state: AggregateStateDescription,
+    eval: impl AggregateEval,
+    input_rows_flag: bool,
+) -> Result<AggregateCallRef> {
+    if input_rows_flag {
+        combinator.create::<ORDERED>(
+            signature,
+            metadata,
+            state,
+            InputRowsEval::new(Box::new(eval)),
+        )
+    } else {
+        combinator.create::<ORDERED>(signature, metadata, state, eval)
+    }
+}
+
+impl<'a> UnaryBuildContext<'a> {
     pub(super) fn new(
         request: RawAggregateCall<'a>,
         input_types: &'a [DataType],
         metadata: AggregateMetadata,
-        combinator: C,
+        combinator: Combinator,
     ) -> Result<Self> {
         let [arg_type] = input_types else {
             return Err(ErrorCode::BadArguments(format!(
@@ -104,6 +122,41 @@ where C: Combinator
         &self.input_type
     }
 
+    pub(crate) fn is_nullable_input(&self) -> bool {
+        self.call.args_type[0].is_nullable_or_null()
+    }
+
+    pub(crate) fn create_eval(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: impl AggregateEval,
+    ) -> Result<AggregateCallRef> {
+        let state = with_selected_version(state, self.state_settings);
+        let input_rows_flag =
+            return_type.is_nullable() && self.state_settings.preserve_nullable_input_rows_flag;
+        let state = if input_rows_flag {
+            state.with_null_flag()
+        } else {
+            state
+        };
+        let combinator = if input_rows_flag {
+            self.combinator.with_native_null_input()
+        } else {
+            self.combinator
+        }
+        .with_state_settings(self.state_settings);
+        let signature = build_signature(&self.call, return_type);
+        create_with_optional_input_rows::<false>(
+            combinator,
+            signature,
+            self.metadata,
+            state,
+            eval,
+            input_rows_flag,
+        )
+    }
+
     pub(crate) fn create_unary<S, I, R>(
         self,
         return_type: DataType,
@@ -137,20 +190,24 @@ where C: Combinator
         if signature.args_type[0].is_nullable_or_null() {
             let eval =
                 UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, true>::new(function_info.into()));
-            combinator.create::<false>(
+            create_with_optional_input_rows::<false>(
+                combinator,
                 signature,
                 self.metadata,
                 state,
-                InputRowsEval::new(eval, input_rows_flag),
+                eval,
+                input_rows_flag,
             )
         } else {
             let eval =
                 UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, false>::new(function_info.into()));
-            combinator.create::<false>(
+            create_with_optional_input_rows::<false>(
+                combinator,
                 signature,
                 self.metadata,
                 state,
-                InputRowsEval::new(eval, input_rows_flag),
+                eval,
+                input_rows_flag,
             )
         }
     }
@@ -180,8 +237,14 @@ where C: Combinator
         };
         let state = with_selected_version(state, self.state_settings);
         let combinator = self.combinator.with_state_settings(self.state_settings);
-        let eval = InputRowsEval::new(eval, input_rows_flag);
-        combinator.create::<false>(signature, self.metadata, state, eval)
+        create_with_optional_input_rows::<false>(
+            combinator,
+            signature,
+            self.metadata,
+            state,
+            eval,
+            input_rows_flag,
+        )
     }
 
     pub(crate) fn create_unary_or_null_with_eval<I, R, U>(
@@ -206,10 +269,15 @@ where C: Combinator
             state
         };
         let state = with_selected_version(state, self.state_settings);
-        let eval = InputRowsEval::new(eval, input_rows_flag);
-        self.combinator
-            .with_state_settings(self.state_settings)
-            .create::<false>(signature, self.metadata, state, eval)
+        let combinator = self.combinator.with_state_settings(self.state_settings);
+        create_with_optional_input_rows::<false>(
+            combinator,
+            signature,
+            self.metadata,
+            state,
+            eval,
+            input_rows_flag,
+        )
     }
 
     pub(crate) fn create_unary_distinct_or_null<S, I, R>(
@@ -226,7 +294,7 @@ where C: Combinator
         let state = with_selected_version(state, self.state_settings);
         let signature = build_signature(&self.call, return_type);
         let distinct_args_type = vec![self.input_type.clone()];
-        super::create_unary_distinct_or_null_aggregate_function::<S, I, R, _>(
+        super::create_unary_distinct_or_null_aggregate_function::<S, I, R>(
             self.combinator,
             signature,
             self.metadata,
@@ -237,14 +305,12 @@ where C: Combinator
     }
 }
 
-impl<'a, C> MultiArgBuildContext<'a, C>
-where C: Combinator
-{
+impl<'a> MultiArgBuildContext<'a> {
     pub(super) fn new(
         request: RawAggregateCall<'a>,
         input_types: &'a [DataType],
         metadata: AggregateMetadata,
-        combinator: C,
+        combinator: Combinator,
         state_settings: AggregateStateSettings,
     ) -> Self {
         let input_types = input_types.iter().map(DataType::remove_nullable).collect();
@@ -289,25 +355,24 @@ where C: Combinator
             state
         };
         let state = with_selected_version(state, self.state_settings);
-        self.combinator
-            .with_state_settings(self.state_settings)
-            .create::<false>(
-                signature,
-                self.metadata,
-                state,
-                InputRowsEval::new(MultiArgOrNullEval::new(eval), input_rows_flag),
-            )
+        let combinator = self.combinator.with_state_settings(self.state_settings);
+        create_with_optional_input_rows::<false>(
+            combinator,
+            signature,
+            self.metadata,
+            state,
+            MultiArgOrNullEval::new(eval),
+            input_rows_flag,
+        )
     }
 }
 
-impl<'a, C> DirectBuildContext<'a, C>
-where C: Combinator
-{
+impl<'a> DirectBuildContext<'a> {
     pub(super) fn new(
         request: RawAggregateCall<'a>,
         input_types: &'a [DataType],
         metadata: AggregateMetadata,
-        combinator: C,
+        combinator: Combinator,
         state_settings: AggregateStateSettings,
     ) -> Self {
         Self {
@@ -366,11 +431,13 @@ where C: Combinator
             .combinator
             .with_native_null_input()
             .with_state_settings(self.state_settings);
-        combinator.create::<false>(
+        create_with_optional_input_rows::<false>(
+            combinator,
             build_signature(&self.call, return_type),
             self.metadata,
             state,
-            InputRowsEval::new(eval, enabled),
+            eval,
+            enabled,
         )
     }
 
@@ -395,14 +462,15 @@ where C: Combinator
             state
         };
         let signature = build_signature(&self.call, return_type);
-        self.combinator
-            .with_state_settings(self.state_settings)
-            .create::<true>(
-                signature,
-                self.metadata,
-                state,
-                InputRowsEval::new(eval, input_rows_flag),
-            )
+        let combinator = self.combinator.with_state_settings(self.state_settings);
+        create_with_optional_input_rows::<true>(
+            combinator,
+            signature,
+            self.metadata,
+            state,
+            eval,
+            input_rows_flag,
+        )
     }
 }
 
@@ -415,7 +483,7 @@ mod tests {
     use crate::aggregates::function_impl::adaptors::*;
     use crate::aggregates::function_impl::sum::AggregateSumUInt64State;
 
-    fn build_probe<C: Combinator>(build: UnaryBuildContext<'_, C>) -> Result<AggregateCallRef> {
+    fn build_probe(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         // The implementation sees one non-null input while the complete call
         // retains its nullable argument and, for IF, its condition argument.
         assert_eq!(build.arg_type(), &UInt64Type::data_type());

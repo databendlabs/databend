@@ -190,7 +190,7 @@ impl<const IS_AND: bool> UnaryState<BooleanType, BooleanType> for AggregateBoole
 
 impl BooleanBuilder {
     fn create<const IS_AND: bool>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         debug_assert_eq!(build.arg_type(), &DataType::Boolean);
         build.create_unary_or_null::<AggregateBooleanState<IS_AND>, BooleanType, BooleanType>(

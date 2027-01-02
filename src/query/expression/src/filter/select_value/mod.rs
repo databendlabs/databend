@@ -43,6 +43,39 @@ impl Selector<'_> {
         self.select_type_values_cmp_lr::<T, T>(op, left, right, validity, buffers, has_false)
     }
 
+    pub(super) fn select_type_values_cmp_fn<T: AccessType>(
+        &self,
+        op: &SelectOp,
+        left: Value<AnyType>,
+        right: Value<AnyType>,
+        validity: Option<Bitmap>,
+        buffers: SelectionBuffers,
+        has_false: bool,
+    ) -> Result<usize> {
+        self.select_type_values_cmp_lr_fn::<T, T>(op, left, right, validity, buffers, has_false)
+    }
+
+    pub(super) fn select_type_values_cmp_lr_fn<L, R>(
+        &self,
+        op: &SelectOp,
+        left: Value<AnyType>,
+        right: Value<AnyType>,
+        validity: Option<Bitmap>,
+        buffers: SelectionBuffers,
+        has_false: bool,
+    ) -> Result<usize>
+    where
+        L: AccessType,
+        R: for<'a> AccessType<ScalarRef<'a> = L::ScalarRef<'a>>,
+    {
+        let cmp: fn(L::ScalarRef<'_>, L::ScalarRef<'_>) -> bool = with_mapped_cmp_method!(|OP| match op {
+            SelectOp::OP => L::OP,
+        });
+        self.select_type_values::<L, R, fn(L::ScalarRef<'_>, L::ScalarRef<'_>) -> bool>(
+            cmp, left, right, validity, buffers, has_false,
+        )
+    }
+
     pub(super) fn select_type_values_cmp_lr<L, R>(
         &self,
         op: &SelectOp,

@@ -330,7 +330,7 @@ where T: Decimal + std::ops::AddAssign
 }
 
 impl AvgBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let display_name = build.name().to_string();
 
@@ -370,7 +370,7 @@ impl AvgBuilder {
     }
 
     fn create_number<S, I>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         sum_type: DataType,
     ) -> Result<AggregateCallRef>
     where
@@ -387,7 +387,7 @@ impl AvgBuilder {
     }
 
     fn create_decimal<S, T>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
         function_info: DecimalAvgData,
     ) -> Result<AggregateCallRef>
@@ -404,7 +404,7 @@ impl AvgBuilder {
     }
 
     fn create_instance<S, I, R>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
         state: AggregateStateDescription,
         function_info: Arc<S::FunctionInfo>,

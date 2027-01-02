@@ -788,16 +788,16 @@ impl ArrayMovingBuilder {
         .then(StateRoute::direct(ArrayMovingBuilder::create_sum))
     }
 
-    fn create_avg(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_avg(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         Self::create(build, ArrayMovingKind::Avg)
     }
 
-    fn create_sum(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_sum(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         Self::create(build, ArrayMovingKind::Sum)
     }
 
     fn create(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
         kind: ArrayMovingKind,
     ) -> Result<AggregateCallRef> {
         if build.params().len() > 1 {
@@ -838,7 +838,7 @@ impl ArrayMovingBuilder {
     }
 
     fn create_number<I, S>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
         kind: ArrayMovingKind,
         window_size: Option<usize>,
     ) -> Result<AggregateCallRef>
@@ -866,7 +866,7 @@ impl ArrayMovingBuilder {
     }
 
     fn create_decimal<T>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
         kind: ArrayMovingKind,
         input_size: DecimalSize,
         window_size: Option<usize>,
@@ -896,7 +896,7 @@ impl ArrayMovingBuilder {
     }
 
     fn create_instance<State>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
         info: ArrayMovingInfo,
         serialized_type: DataType,
     ) -> Result<AggregateCallRef>

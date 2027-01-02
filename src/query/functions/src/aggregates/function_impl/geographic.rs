@@ -715,7 +715,7 @@ where O: GeoAggOp
 }
 
 impl GeographicBuilder {
-    fn create_agg<O>(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef>
+    fn create_agg<O>(build: DirectBuildContext<'_>) -> Result<AggregateCallRef>
     where O: GeoAggOp {
         Self::validate_request(&build)?;
 
@@ -727,7 +727,7 @@ impl GeographicBuilder {
     }
 
     fn create_collect<O>(
-        build: DirectBuildContext<'_, impl Combinator>,
+        build: DirectBuildContext<'_>,
     ) -> Result<AggregateCallRef>
     where O: GeoAggOp {
         Self::validate_request(&build)?;
@@ -739,7 +739,7 @@ impl GeographicBuilder {
         )
     }
 
-    fn validate_request(build: &DirectBuildContext<'_, impl Combinator>) -> Result<()> {
+    fn validate_request(build: &DirectBuildContext<'_>) -> Result<()> {
         if !build.params().is_empty() {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects no parameters",

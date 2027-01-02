@@ -363,7 +363,7 @@ impl MinMaxAnyBuilder {
     }
 
     fn create<const CMP_TYPE: u8>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let need_drop = need_manual_drop_state(&data_type);
@@ -421,7 +421,7 @@ impl MinMaxAnyBuilder {
     }
 
     fn create_instance<T, const CMP_TYPE: u8>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
         need_manual_drop: bool,
     ) -> Result<AggregateCallRef>

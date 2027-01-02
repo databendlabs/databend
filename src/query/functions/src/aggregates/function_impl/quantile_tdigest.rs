@@ -84,7 +84,7 @@ inventory::submit! {
 }
 
 impl QuantileTDigestBuilder {
-    fn create_median(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_median(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         if !build.params().is_empty() {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects no parameters",
@@ -486,7 +486,7 @@ where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>
 }
 
 impl QuantileTDigestBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let display_name = build.name().to_string();
         let levels = get_levels(build.params())?;
@@ -512,7 +512,7 @@ impl QuantileTDigestBuilder {
     }
 
     fn create_typed<I>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         levels: Vec<f64>,
     ) -> Result<AggregateCallRef>
     where
@@ -530,7 +530,7 @@ impl QuantileTDigestBuilder {
     }
 
     fn create_result<I, R>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
         levels: Vec<f64>,
     ) -> Result<AggregateCallRef>

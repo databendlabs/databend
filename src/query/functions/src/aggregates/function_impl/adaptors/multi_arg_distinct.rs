@@ -125,7 +125,7 @@ struct MultiArgDistinctEval {
 pub(super) fn create_multi_arg_distinct(
     signature: AggregateSignature,
     metadata: AggregateMetadata,
-    nested: impl AggregateEval,
+    nested: Box<dyn AggregateEval>,
     state: AggregateStateDescription,
     args_type: Vec<DataType>,
 ) -> Result<AggregateCallRef> {
@@ -135,14 +135,11 @@ pub(super) fn create_multi_arg_distinct(
     let state = AggregateStateDescription::new(fields, vec![RowUniqSet::serde_item()])
         .with_manual_drop(true)
         .with_state_version(state_version);
-    PlainCombinator.create::<false>(
+    Combinator::Plain.create::<false>(
         signature,
         metadata,
         state,
-        MultiArgSkipNullEval::new(MultiArgDistinctEval {
-            nested: Box::new(nested),
-            args_type,
-        }),
+        MultiArgSkipNullEval::new(MultiArgDistinctEval { nested, args_type }),
     )
 }
 

@@ -348,7 +348,7 @@ impl UnaryEval<StringType, AnyType> for MarkovTrainEval {
 }
 
 impl MarkovTrainBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         if *build.arg_type() != DataType::String {
             return Err(ErrorCode::BadDataValueType(format!(
                 "{} does not support type '{:?}', must be string type",

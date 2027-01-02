@@ -338,16 +338,16 @@ macro_rules! create_moment_function {
 }
 
 impl MomentsBuilder {
-    fn create_skewness(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_skewness(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         create_moment_function!(AggregateSkewnessState, build)
     }
 
-    fn create_kurtosis(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_kurtosis(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         create_moment_function!(AggregateKurtosisState, build)
     }
 
     fn create_instance<S, I>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
     ) -> Result<AggregateCallRef>
     where
         S: MomentState + UnaryState<I, Float64Type, FunctionInfo = ()>,

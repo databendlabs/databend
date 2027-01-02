@@ -212,7 +212,7 @@ fn large_and_comparable(a: u64, b: u64) -> bool {
 
 impl CovarianceBuilder {
     fn create<const TYPE: u8>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         let left_type = build.args_type()[0].clone();
         let right_type = build.args_type()[1].clone();
@@ -242,7 +242,7 @@ impl CovarianceBuilder {
     }
 
     fn create_instance<const TYPE: u8, L, R>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+        build: MultiArgBuildContext<'_>,
     ) -> Result<AggregateCallRef>
     where
         L: AccessType,

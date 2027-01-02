@@ -22,17 +22,21 @@ use databend_common_expression::utils::column_merge_validity;
 
 use super::*;
 
-pub type MultiArgSkipNullEval<I> = MultiArgNullableEval<I, false, false>;
-pub type MultiArgOrNullEval<I> = MultiArgNullableEval<I, true, true>;
+pub type MultiArgSkipNullEval = MultiArgNullableEval<false, false>;
+pub type MultiArgOrNullEval = MultiArgNullableEval<true, true>;
 
-pub struct MultiArgNullableEval<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> {
-    nested: I,
+pub struct MultiArgNullableEval<const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> {
+    nested: Box<dyn AggregateEval>,
 }
 
-impl<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool>
-    MultiArgNullableEval<I, RESULT_NULL, FULL_NULL_FILTER>
+impl<const RESULT_NULL: bool, const FULL_NULL_FILTER: bool>
+    MultiArgNullableEval<RESULT_NULL, FULL_NULL_FILTER>
 {
-    pub fn new(nested: I) -> Self {
+    pub fn new(nested: impl AggregateEval) -> Self {
+        Self::from_boxed(Box::new(nested))
+    }
+
+    pub fn from_boxed(nested: Box<dyn AggregateEval>) -> Self {
         Self { nested }
     }
 
@@ -102,9 +106,8 @@ impl<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool>
     }
 }
 
-impl<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> AggregateEval
-    for MultiArgNullableEval<I, RESULT_NULL, FULL_NULL_FILTER>
-where I: AggregateEval
+impl<const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> AggregateEval
+    for MultiArgNullableEval<RESULT_NULL, FULL_NULL_FILTER>
 {
     fn init_state(&self, state: AggrState<'_>) {
         if RESULT_NULL {

@@ -23,17 +23,17 @@ use databend_common_expression::utils::column_merge_validity;
 
 use super::*;
 
-pub(crate) struct IfEval<I> {
-    nested: I,
+pub(crate) struct IfEval {
+    nested: Box<dyn AggregateEval>,
     condition_index: usize,
     nested_args_count: usize,
     always_false: bool,
     strip_nullable_input: bool,
 }
 
-impl<I> IfEval<I> {
+impl IfEval {
     pub(crate) fn new(
-        nested: I,
+        nested: Box<dyn AggregateEval>,
         condition_index: usize,
         nested_args_count: usize,
         always_false: bool,
@@ -103,9 +103,7 @@ impl<I> IfEval<I> {
     }
 }
 
-impl<I> AggregateEval for IfEval<I>
-where I: AggregateEval
-{
+impl AggregateEval for IfEval {
     fn init_state(&self, state: AggrState<'_>) {
         self.nested.init_state(state)
     }

@@ -276,7 +276,7 @@ where
 
 impl StddevBuilder {
     fn create_for_type<const TYPE: u8>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
     ) -> Result<AggregateCallRef> {
         let display_name = build.name();
         let data_type = build.arg_type().clone();
@@ -302,7 +302,7 @@ impl StddevBuilder {
     }
 
     fn create<const TYPE: u8, I>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
     ) -> Result<AggregateCallRef>
     where
         AggregateStddevState<TYPE>: UnaryState<I, NullableType<Float64Type>, FunctionInfo = ()>,

@@ -204,8 +204,8 @@ where
     }
 }
 
-pub(crate) fn create_unary_distinct_or_null_aggregate_function<S, I, R, C>(
-    combinator: C,
+pub(crate) fn create_unary_distinct_or_null_aggregate_function<S, I, R>(
+    combinator: Combinator,
     signature: AggregateSignature,
     metadata: AggregateMetadata,
     state: AggregateStateDescription,
@@ -216,36 +216,19 @@ where
     S: UnaryState<I, R>,
     I: AccessType,
     R: ValueType,
-    C: Combinator,
 {
     debug_assert_eq!(distinct_args_type.len(), 1);
-    let nested = UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, false>::new(Arc::new(
-        function_info,
-    )));
-    create_unary_distinct::<false, _>(
-        DistinctOrNullCombinator(combinator),
+    let nested = Box::new(UnaryEvalAdapter::new(
+        UnaryStateEval::<S, I, R, false>::new(Arc::new(function_info)),
+    ));
+    create_unary_distinct::<false>(
+        Combinator::DistinctOrNull(Box::new(combinator)),
         signature,
         metadata,
         nested,
         &state,
         distinct_args_type[0].clone(),
     )
-}
-
-struct DistinctOrNullCombinator<C>(C);
-
-impl<C: Combinator> Combinator for DistinctOrNullCombinator<C> {
-    fn create<const ORDERED: bool>(
-        self,
-        signature: AggregateSignature,
-        metadata: AggregateMetadata,
-        state: AggregateStateDescription,
-        eval: impl AggregateEval,
-    ) -> Result<AggregateCallRef> {
-        let state = state.with_null_flag();
-        let eval = MultiArgSkipNullEval::new(MultiArgOrNullEval::new(eval));
-        self.0.create::<ORDERED>(signature, metadata, state, eval)
-    }
 }
 
 impl<I, R, U> AggregateEval for UnaryEvalAdapter<I, R, U>

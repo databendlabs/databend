@@ -35,13 +35,11 @@ use super::MultiArgBuildContext;
 use super::MultiArgBuildFn;
 use super::MultiArgDistinctCombinator;
 use super::NullInput;
-use super::PlainCombinator;
 use super::RawAggregateCall;
 use super::StateCombinator;
 use super::StateCombinatorPlan;
 use super::UnaryBuildContext;
 use super::UnaryBuildFn;
-use super::UnaryDistinctCombinator;
 use super::merge_combinator;
 use super::merge_combinator::MergeCombinator;
 use super::state_combinator;
@@ -203,13 +201,13 @@ impl DirectRouteContext<'_, '_> {
     }
 }
 
-enum RouteBuild<C> {
-    Unary(UnaryBuildFn<C>),
-    MultiArg(MultiArgBuildFn<C>),
-    Direct(DirectBuildFn<C>),
+enum RouteBuild {
+    Unary(UnaryBuildFn),
+    MultiArg(MultiArgBuildFn),
+    Direct(DirectBuildFn),
 }
 
-impl<C: Combinator> RouteBuild<C> {
+impl RouteBuild {
     fn null_argument_mode(&self) -> NullArgumentMode {
         match self {
             Self::MultiArg(_) => NullArgumentMode::Any,
@@ -222,7 +220,7 @@ impl<C: Combinator> RouteBuild<C> {
         request: RawAggregateCall<'a>,
         input_types: &'a [DataType],
         metadata: AggregateMetadata,
-        combinator: C,
+        combinator: Combinator,
         settings: AggregateStateSettings,
     ) -> Result<AggregateCallRef> {
         match self {
@@ -270,7 +268,7 @@ fn null_argument_result(
     super::null_argument_result::create_with_combinator(
         request.clone(),
         *metadata,
-        PlainCombinator,
+        Combinator::Plain,
         settings.state_version,
     )
     .map(Some)
@@ -287,12 +285,12 @@ fn strip_suffix_ignore_ascii_case<'a>(name: &'a str, suffix: &str) -> Option<&'a
 
 pub(crate) struct MergeRoute {
     returns_state: bool,
-    build: RouteBuild<MergeCombinator>,
+    build: RouteBuild,
     legacy_signature_resolver: Option<LegacySignatureResolver>,
 }
 
 impl MergeRoute {
-    pub(crate) fn new(returns_state: bool, build: DirectBuildFn<MergeCombinator>) -> Self {
+    pub(crate) fn new(returns_state: bool, build: DirectBuildFn) -> Self {
         Self {
             returns_state,
             build: RouteBuild::Direct(build),
@@ -300,7 +298,7 @@ impl MergeRoute {
         }
     }
 
-    pub(crate) fn unary(returns_state: bool, build: UnaryBuildFn<MergeCombinator>) -> Self {
+    pub(crate) fn unary(returns_state: bool, build: UnaryBuildFn) -> Self {
         Self {
             returns_state,
             build: RouteBuild::Unary(build),
@@ -308,7 +306,7 @@ impl MergeRoute {
         }
     }
 
-    pub(crate) fn multi_arg(returns_state: bool, build: MultiArgBuildFn<MergeCombinator>) -> Self {
+    pub(crate) fn multi_arg(returns_state: bool, build: MultiArgBuildFn) -> Self {
         Self {
             returns_state,
             build: RouteBuild::MultiArg(build),
@@ -367,7 +365,7 @@ impl RouteNode for MergeRoute {
                 distinct: false,
                 order_by,
             };
-            let combinator = MergeCombinator {
+            let combinator = Combinator::Merge(MergeCombinator {
                 signature: AggregateSignature {
                     name: request.name.to_string(),
                     params: request.params.to_vec(),
@@ -379,7 +377,7 @@ impl RouteNode for MergeRoute {
                 metadata: self.metadata(context.metadata),
                 returns_state: self.returns_state,
                 state_settings: context.state_settings,
-            };
+            });
             let has_null_argument = match null_argument_mode {
                 NullArgumentMode::Only => matches!(args_type, [DataType::Null]),
                 NullArgumentMode::Any => args_type.iter().any(DataType::is_null),
@@ -416,11 +414,11 @@ impl RouteNode for MergeRoute {
 pub(crate) struct PlainRoute {
     validate: Option<DirectRouteValidateFn>,
     hidden: bool,
-    build: RouteBuild<PlainCombinator>,
+    build: RouteBuild,
 }
 
 impl PlainRoute {
-    pub(crate) fn new(build: DirectBuildFn<PlainCombinator>) -> Self {
+    pub(crate) fn new(build: DirectBuildFn) -> Self {
         Self {
             validate: None,
             hidden: false,
@@ -428,7 +426,7 @@ impl PlainRoute {
         }
     }
 
-    pub(crate) fn unary(build: UnaryBuildFn<PlainCombinator>) -> Self {
+    pub(crate) fn unary(build: UnaryBuildFn) -> Self {
         Self {
             validate: None,
             hidden: false,
@@ -436,7 +434,7 @@ impl PlainRoute {
         }
     }
 
-    pub(crate) fn multi_arg(build: MultiArgBuildFn<PlainCombinator>) -> Self {
+    pub(crate) fn multi_arg(build: MultiArgBuildFn) -> Self {
         Self {
             validate: None,
             hidden: false,
@@ -485,7 +483,7 @@ impl RouteNode for PlainRoute {
             request,
             args_type,
             metadata,
-            PlainCombinator,
+            Combinator::Plain,
             context.state_settings,
         )?;
         Ok(Some(function))
@@ -494,25 +492,25 @@ impl RouteNode for PlainRoute {
 
 pub(crate) struct IfRoute {
     metadata: Option<AggregateMetadata>,
-    build: RouteBuild<IfCombinator>,
+    build: RouteBuild,
 }
 
 impl IfRoute {
-    pub(crate) fn direct(build: DirectBuildFn<IfCombinator>) -> Self {
+    pub(crate) fn direct(build: DirectBuildFn) -> Self {
         Self {
             metadata: None,
             build: RouteBuild::Direct(build),
         }
     }
 
-    pub(crate) fn unary(build: UnaryBuildFn<IfCombinator>) -> Self {
+    pub(crate) fn unary(build: UnaryBuildFn) -> Self {
         Self {
             metadata: None,
             build: RouteBuild::Unary(build),
         }
     }
 
-    pub(crate) fn multi_arg(build: MultiArgBuildFn<IfCombinator>) -> Self {
+    pub(crate) fn multi_arg(build: MultiArgBuildFn) -> Self {
         Self {
             metadata: None,
             build: RouteBuild::MultiArg(build),
@@ -587,12 +585,12 @@ impl RouteNode for IfRoute {
             request,
             &args_type,
             metadata,
-            IfCombinator {
+            Combinator::If(IfCombinator {
                 nested_args_type: args_type.clone(),
                 condition_index,
                 always_false: condition_type.is_null(),
                 strip_nullable_input: !native_null_input,
-            },
+            }),
             context.state_settings,
         )?;
         Ok(Some(function))
@@ -602,11 +600,11 @@ impl RouteNode for IfRoute {
 pub(crate) struct StateRoute {
     arguments: Option<ArgumentsPattern>,
     metadata: Option<AggregateMetadata>,
-    build: RouteBuild<StateCombinator>,
+    build: RouteBuild,
 }
 
 impl StateRoute {
-    pub(crate) fn direct(build: DirectBuildFn<StateCombinator>) -> Self {
+    pub(crate) fn direct(build: DirectBuildFn) -> Self {
         Self {
             arguments: None,
             metadata: None,
@@ -614,7 +612,7 @@ impl StateRoute {
         }
     }
 
-    pub(crate) fn unary(build: UnaryBuildFn<StateCombinator>) -> Self {
+    pub(crate) fn unary(build: UnaryBuildFn) -> Self {
         Self {
             arguments: None,
             metadata: None,
@@ -622,7 +620,7 @@ impl StateRoute {
         }
     }
 
-    pub(crate) fn multi_arg(build: MultiArgBuildFn<StateCombinator>) -> Self {
+    pub(crate) fn multi_arg(build: MultiArgBuildFn) -> Self {
         Self {
             arguments: None,
             metadata: None,
@@ -700,7 +698,7 @@ impl RouteNode for StateRoute {
             request,
             input_types,
             metadata,
-            StateCombinator { plan: state_plan },
+            Combinator::State(StateCombinator { plan: state_plan }),
             context.state_settings,
         )?;
         Ok(Some(function))
@@ -708,23 +706,23 @@ impl RouteNode for StateRoute {
 }
 
 pub(crate) struct DistinctAliasRoute {
-    build: RouteBuild<PlainCombinator>,
+    build: RouteBuild,
 }
 
 impl DistinctAliasRoute {
-    pub(crate) fn direct(build: DirectBuildFn<PlainCombinator>) -> Self {
+    pub(crate) fn direct(build: DirectBuildFn) -> Self {
         Self {
             build: RouteBuild::Direct(build),
         }
     }
 
-    pub(crate) fn unary(build: UnaryBuildFn<PlainCombinator>) -> Self {
+    pub(crate) fn unary(build: UnaryBuildFn) -> Self {
         Self {
             build: RouteBuild::Unary(build),
         }
     }
 
-    pub(crate) fn multi_arg(build: MultiArgBuildFn<PlainCombinator>) -> Self {
+    pub(crate) fn multi_arg(build: MultiArgBuildFn) -> Self {
         Self {
             build: RouteBuild::MultiArg(build),
         }
@@ -761,7 +759,7 @@ impl RouteNode for DistinctAliasRoute {
             request,
             args_type,
             metadata,
-            PlainCombinator,
+            Combinator::Plain,
             context.state_settings,
         )?;
         Ok(Some(function))
@@ -769,22 +767,22 @@ impl RouteNode for DistinctAliasRoute {
 }
 
 pub(crate) struct DistinctRoute<const SKIP_NULLS: bool> {
-    build: DistinctRouteBuild<SKIP_NULLS>,
+    build: DistinctRouteBuild,
 }
 
-enum DistinctRouteBuild<const SKIP_NULLS: bool> {
-    Unary(RouteBuild<UnaryDistinctCombinator<SKIP_NULLS>>),
-    MultiArg(RouteBuild<MultiArgDistinctCombinator>),
+enum DistinctRouteBuild {
+    Unary(RouteBuild),
+    MultiArg(RouteBuild),
 }
 
 impl<const SKIP_NULLS: bool> DistinctRoute<SKIP_NULLS> {
-    pub(crate) fn direct(build: DirectBuildFn<UnaryDistinctCombinator<SKIP_NULLS>>) -> Self {
+    pub(crate) fn direct(build: DirectBuildFn) -> Self {
         Self {
             build: DistinctRouteBuild::Unary(RouteBuild::Direct(build)),
         }
     }
 
-    pub(crate) fn unary(build: UnaryBuildFn<UnaryDistinctCombinator<SKIP_NULLS>>) -> Self {
+    pub(crate) fn unary(build: UnaryBuildFn) -> Self {
         Self {
             build: DistinctRouteBuild::Unary(RouteBuild::Unary(build)),
         }
@@ -792,7 +790,7 @@ impl<const SKIP_NULLS: bool> DistinctRoute<SKIP_NULLS> {
 }
 
 impl DistinctRoute<true> {
-    pub(crate) fn multi_arg(build: MultiArgBuildFn<MultiArgDistinctCombinator>) -> Self {
+    pub(crate) fn multi_arg(build: MultiArgBuildFn) -> Self {
         Self {
             build: DistinctRouteBuild::MultiArg(RouteBuild::MultiArg(build)),
         }
@@ -854,7 +852,8 @@ impl<const SKIP_NULLS: bool> RouteNode for DistinctRoute<SKIP_NULLS> {
                     request,
                     &args_type,
                     metadata,
-                    UnaryDistinctCombinator {
+                    Combinator::UnaryDistinct {
+                        skip_nulls: SKIP_NULLS,
                         arg_type: arg_type.clone(),
                     },
                     context.state_settings,
@@ -864,9 +863,9 @@ impl<const SKIP_NULLS: bool> RouteNode for DistinctRoute<SKIP_NULLS> {
                 request,
                 &args_type,
                 metadata,
-                MultiArgDistinctCombinator {
+                Combinator::MultiArgDistinct(MultiArgDistinctCombinator {
                     args_type: args_type.clone(),
-                },
+                }),
                 context.state_settings,
             )?,
         };
