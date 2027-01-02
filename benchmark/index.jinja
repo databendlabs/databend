@@ -657,13 +657,17 @@
                         }
                     }
 
+                    if (used_queries === 0) return null;
                     total_query_times[idx] = total_duration;
-                    return used_queries ? Math.exp(accumulator / used_queries) : 1;
+                    return Math.exp(accumulator / used_queries);
                 });
                 document.getElementById('time-or-size').innerText = 'time';
             }
 
-            const sorted_indices = [...summaries.keys()].sort((a, b) => summaries[a] - summaries[b]);
+            const sorted_indices = [...summaries.keys()];
+            if (summaries.some(ratio => ratio !== null)) {
+                sorted_indices.sort((a, b) => summaries[a] - summaries[b]);
+            }
             const max_ratio = summaries[sorted_indices[sorted_indices.length - 1]];
 
             sorted_indices.map(idx => {
@@ -694,12 +698,12 @@
                 td_name.appendChild(document.createTextNode(': '));
 
                 const ratio = summaries[idx];
-                const percentage = summaries[idx] / max_ratio * 100;
 
                 let td_number = document.createElement('td');
                 td_number.className = 'summary-number';
 
-                const text = selectors.metric == 'load' ? (elem.load_time ? `${Math.round(elem.load_time)}s (×${ratio.toFixed(2)})` : 'stateless')
+                const text = ratio === null ? 'N/A'
+                    : selectors.metric == 'load' ? (elem.load_time ? `${Math.round(elem.load_time)}s (×${ratio.toFixed(2)})` : 'stateless')
                     : selectors.metric == 'size' ? `${(elem.data_size / 1024 / 1024 / 1024).toFixed(2)} GiB (×${ratio.toFixed(2)})`
                         : `${total_query_times[idx].toFixed(2)}s (×${ratio.toFixed(2)})`;
 
@@ -708,12 +712,12 @@
                 let td_bar = document.createElement('td');
                 td_bar.className = 'summary-bar-cell';
 
-                let bar = document.createElement('div');
-
-                bar.className = `summary-bar`;
-                bar.style.width = `${percentage}%`;
-
-                td_bar.appendChild(bar);
+                if (ratio !== null) {
+                    let bar = document.createElement('div');
+                    bar.className = 'summary-bar';
+                    bar.style.width = `${ratio / max_ratio * 100}%`;
+                    td_bar.appendChild(bar);
+                }
 
                 tr.appendChild(td_name);
                 tr.appendChild(td_bar);
@@ -845,14 +849,17 @@
 
                 sorted_indices.map(idx => {
                     const total_time = total_query_times[idx];
-                    const ratio = min_total_time === 0
-                        ? (total_time + constant_time_add) / constant_time_add
-                        : total_time / min_total_time;
-
                     let td = document.createElement('td');
-                    td.appendChild(document.createTextNode(`${total_time.toFixed(2)}s (×${ratio.toFixed(2)})`));
+                    if (total_time === null) {
+                        td.textContent = 'N/A';
+                    } else if (min_total_time === 0) {
+                        td.textContent = `${total_time.toFixed(2)}s (N/A)`;
+                    } else {
+                        const ratio = total_time / min_total_time;
+                        td.textContent = `${total_time.toFixed(2)}s (×${ratio.toFixed(2)})`;
+                        colorize(td, ratio);
+                    }
 
-                    colorize(td, ratio);
                     tr.appendChild(td);
                 });
 
