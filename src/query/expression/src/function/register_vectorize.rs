@@ -214,9 +214,11 @@ pub fn vectorize_2_arg<I1: AccessType, I2: AccessType, O: ReturnType>(
     + Sync,
 ) -> impl VectorizedFn2<I1, I2, O> {
     move |arg1, arg2, ctx| match (arg1, arg2) {
-        (Value::Scalar(arg1), Value::Scalar(arg2)) => {
-            Value::Scalar(func(I1::to_scalar_ref(&arg1), I2::to_scalar_ref(&arg2), ctx))
-        }
+        (Value::Scalar(arg1), Value::Scalar(arg2)) => Value::Scalar(func(
+            I1::to_scalar_ref(&arg1),
+            I2::to_scalar_ref(&arg2),
+            ctx,
+        )),
         (Value::Scalar(arg1), Value::Column(arg2)) => {
             let generics = ctx.generics;
             let iter = I2::iter_column(&arg2).map(|arg2| func(I1::to_scalar_ref(&arg1), arg2, ctx));

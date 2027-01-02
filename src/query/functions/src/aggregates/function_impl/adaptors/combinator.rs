@@ -183,7 +183,9 @@ impl Combinator {
             Self::State(combinator) => {
                 combinator.create_boxed(ordered, signature, call_metadata, state, eval)
             }
-            Self::Merge(combinator) => combinator.create_boxed(ordered, signature, call_metadata, state, eval),
+            Self::Merge(combinator) => {
+                combinator.create_boxed(ordered, signature, call_metadata, state, eval)
+            }
             Self::UnaryDistinct {
                 skip_nulls,
                 arg_type,

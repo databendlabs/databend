@@ -346,9 +346,7 @@ impl MomentsBuilder {
         create_moment_function!(AggregateKurtosisState, build)
     }
 
-    fn create_instance<S, I>(
-        build: UnaryBuildContext<'_>,
-    ) -> Result<AggregateCallRef>
+    fn create_instance<S, I>(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef>
     where
         S: MomentState + UnaryState<I, Float64Type, FunctionInfo = ()>,
         I: AccessType,

@@ -304,13 +304,19 @@ fn register_fused_bitwise<L, R, Op>(
 {
     let (args_type, col_scalar, scalar_col) = if swapped {
         (
-            vec![DataType::Number(R::data_type()), DataType::Number(L::data_type())],
+            vec![
+                DataType::Number(R::data_type()),
+                DataType::Number(L::data_type()),
+            ],
             bitwise_col_scalar::<R, Op> as fn(&Column, &Scalar) -> Column,
             bitwise_scalar_col::<L, Op> as fn(&Scalar, &Column) -> Column,
         )
     } else {
         (
-            vec![DataType::Number(L::data_type()), DataType::Number(R::data_type())],
+            vec![
+                DataType::Number(L::data_type()),
+                DataType::Number(R::data_type()),
+            ],
             bitwise_col_scalar::<L, Op> as fn(&Column, &Scalar) -> Column,
             bitwise_scalar_col::<R, Op> as fn(&Scalar, &Column) -> Column,
         )
@@ -353,7 +359,10 @@ fn register_fused_shift<L, R, Op>(
     registry
         .scalar_builder(name)
         .erased_passthrough_nullable(
-            vec![DataType::Number(L::data_type()), DataType::Number(R::data_type())],
+            vec![
+                DataType::Number(L::data_type()),
+                DataType::Number(R::data_type()),
+            ],
             DataType::Number(NumberDataType::Int64),
             Arc::clone(full_domain),
             Box::new(eval),
@@ -369,13 +378,32 @@ pub fn register_binary_arithmetic(registry: &mut FunctionRegistry) {
     for &left in ALL_INTEGER_TYPES {
         for &right in ALL_INTEGER_TYPES {
             let swapped = int_type_rank(left) > int_type_rank(right);
-            let (canon_l, canon_r) = if swapped { (right, left) } else { (left, right) };
+            let (canon_l, canon_r) = if swapped {
+                (right, left)
+            } else {
+                (left, right)
+            };
             with_integer_mapped_type!(|L| match canon_l {
                 NumberDataType::L => with_integer_mapped_type!(|R| match canon_r {
                     NumberDataType::R => {
-                        register_fused_bitwise::<L, R, BitAndOp>(registry, "bit_and", swapped, &full_domain);
-                        register_fused_bitwise::<L, R, BitOrOp>(registry, "bit_or", swapped, &full_domain);
-                        register_fused_bitwise::<L, R, BitXorOp>(registry, "bit_xor", swapped, &full_domain);
+                        register_fused_bitwise::<L, R, BitAndOp>(
+                            registry,
+                            "bit_and",
+                            swapped,
+                            &full_domain,
+                        );
+                        register_fused_bitwise::<L, R, BitOrOp>(
+                            registry,
+                            "bit_or",
+                            swapped,
+                            &full_domain,
+                        );
+                        register_fused_bitwise::<L, R, BitXorOp>(
+                            registry,
+                            "bit_xor",
+                            swapped,
+                            &full_domain,
+                        );
                     }
                     _ => unreachable!(),
                 }),
@@ -390,8 +418,16 @@ pub fn register_binary_arithmetic(registry: &mut FunctionRegistry) {
             with_integer_mapped_type!(|L| match left {
                 NumberDataType::L => with_integer_mapped_type!(|R| match right {
                     NumberDataType::R => {
-                        register_fused_shift::<L, R, ShiftLeftOp>(registry, "bit_shift_left", &full_domain);
-                        register_fused_shift::<L, R, ShiftRightOp>(registry, "bit_shift_right", &full_domain);
+                        register_fused_shift::<L, R, ShiftLeftOp>(
+                            registry,
+                            "bit_shift_left",
+                            &full_domain,
+                        );
+                        register_fused_shift::<L, R, ShiftRightOp>(
+                            registry,
+                            "bit_shift_right",
+                            &full_domain,
+                        );
                     }
                     _ => unreachable!(),
                 }),

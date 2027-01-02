@@ -511,13 +511,8 @@ impl QuantileTDigestBuilder {
         })
     }
 
-    fn create_typed<I>(
-        build: UnaryBuildContext<'_>,
-        levels: Vec<f64>,
-    ) -> Result<AggregateCallRef>
-    where
-        for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>,
-    {
+    fn create_typed<I>(build: UnaryBuildContext<'_>, levels: Vec<f64>) -> Result<AggregateCallRef>
+    where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64> {
         if levels.len() > 1 {
             Self::create_result::<I, ArrayType<Float64Type>>(
                 build,

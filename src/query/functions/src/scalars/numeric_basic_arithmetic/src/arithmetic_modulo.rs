@@ -179,11 +179,7 @@ where
 }
 
 pub trait ModuloScalarKernel<L: Number, O: Number>: Number {
-    fn rem_col_scalar(
-        left: &[L],
-        other: Self,
-        ctx: &mut EvalContext,
-    ) -> Buffer<O>
+    fn rem_col_scalar(left: &[L], other: Self, ctx: &mut EvalContext) -> Buffer<O>
     where
         L: AsPrimitive<Self>,
         Self: AsPrimitive<O> + Rem<Output = Self> + ModuloValue,
@@ -288,17 +284,15 @@ macro_rules! impl_rem_scalar {
             $t: AsPrimitive<O>,
             O: Number,
         {
-            fn rem_col_scalar(
-                left: &[L],
-                other: Self,
-                ctx: &mut EvalContext,
-            ) -> Buffer<O> {
+            fn rem_col_scalar(left: &[L], other: Self, ctx: &mut EvalContext) -> Buffer<O> {
                 if other == 0 {
                     set_mod_zero_all(ctx);
                     return vec![O::default(); left.len()].into();
                 }
                 let reduced_rem = $strength_reduce::new(other);
-                left.iter().map(|&v| (v.as_() % reduced_rem).as_()).collect()
+                left.iter()
+                    .map(|&v| (v.as_() % reduced_rem).as_())
+                    .collect()
             }
         }
 

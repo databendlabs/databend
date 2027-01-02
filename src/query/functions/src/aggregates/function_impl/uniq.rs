@@ -107,9 +107,7 @@ impl UniqBuilder {
         }
     }
 
-    pub(super) fn create(
-        build: DirectBuildContext<'_>,
-    ) -> Result<AggregateCallRef> {
+    pub(super) fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         if build.args_type().len() > 1 {
             return build.create(
                 UInt64Type::data_type(),
@@ -138,9 +136,7 @@ impl UniqBuilder {
 }
 
 impl UniqBuilder {
-    fn create_set<S: UniqSet>(
-        build: DirectBuildContext<'_>,
-    ) -> Result<AggregateCallRef> {
+    fn create_set<S: UniqSet>(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         let arg_type = build.args_type()[0].remove_nullable();
         let state =
             AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<S>())], vec![

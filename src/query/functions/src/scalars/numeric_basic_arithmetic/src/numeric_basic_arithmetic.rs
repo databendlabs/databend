@@ -27,10 +27,10 @@ use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarFunction;
 use databend_common_expression::ScalarFunctionDomain;
-use databend_common_expression::function_stat::ScalarFunctionStat;
 use databend_common_expression::Value;
 use databend_common_expression::arithmetics_type::ResultTypeOfBinary;
 use databend_common_expression::arithmetics_type::ResultTypeOfUnary;
+use databend_common_expression::function_stat::ScalarFunctionStat;
 use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::NdvEstimate;
 use databend_common_expression::stat_distribution::OwnedDistribution;
@@ -40,7 +40,6 @@ use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
-use databend_common_expression::types::number::Buffer;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
@@ -53,6 +52,7 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::SimpleDomain;
 use databend_common_expression::types::nullable::NullableDomain;
+use databend_common_expression::types::number::Buffer;
 use databend_common_expression::vectorize_2_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_expression::with_float_mapped_type;
@@ -179,36 +179,46 @@ where
 
 fn cast_number_domain<O: num_traits::NumCast>(domain: &NumberDomain) -> Option<(O, O)> {
     match domain {
-        NumberDomain::UInt8(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::UInt16(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::UInt32(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::UInt64(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::Int8(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::Int16(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::Int32(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::Int64(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::Float32(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
-        NumberDomain::Float64(d) => {
-            Some((num_traits::cast::cast(d.min)?, num_traits::cast::cast(d.max)?))
-        }
+        NumberDomain::UInt8(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::UInt16(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::UInt32(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::UInt64(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::Int8(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::Int16(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::Int32(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::Int64(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::Float32(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
+        NumberDomain::Float64(d) => Some((
+            num_traits::cast::cast(d.min)?,
+            num_traits::cast::cast(d.max)?,
+        )),
     }
 }
 
@@ -335,12 +345,16 @@ fn eval_arith_domain_typed<O: Number + ResultTypeOfUnary>(
         let (ln, lm) = cast_number_domain::<O>(lhs)?;
         let (rn, rm) = cast_number_domain::<O>(rhs)?;
         match op {
-            ArithDomainOp::Plus => {
-                Some(domain_or_full([ln, lm, rn, rm], ln.checked_add(rn)?, lm.checked_add(rm)?))
-            }
-            ArithDomainOp::Minus => {
-                Some(domain_or_full([ln, lm, rn, rm], ln.checked_sub(rm)?, lm.checked_sub(rn)?))
-            }
+            ArithDomainOp::Plus => Some(domain_or_full(
+                [ln, lm, rn, rm],
+                ln.checked_add(rn)?,
+                lm.checked_add(rm)?,
+            )),
+            ArithDomainOp::Minus => Some(domain_or_full(
+                [ln, lm, rn, rm],
+                ln.checked_sub(rm)?,
+                lm.checked_sub(rn)?,
+            )),
             ArithDomainOp::Multiply => {
                 let x = lm.checked_mul(rm)?;
                 let y = lm.checked_mul(rn)?;
@@ -529,10 +543,7 @@ fn eval_modulo_domain_erased(
     })
 }
 
-fn normalize_number_domain(
-    domain: FunctionDomain<AnyType>,
-    out: NumberDataType,
-) -> Option<Domain> {
+fn normalize_number_domain(domain: FunctionDomain<AnyType>, out: NumberDataType) -> Option<Domain> {
     match domain {
         FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_) => None,
         FunctionDomain::Full => Some(with_number_mapped_type!(|O| match out {

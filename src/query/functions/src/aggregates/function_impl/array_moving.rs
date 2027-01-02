@@ -796,10 +796,7 @@ impl ArrayMovingBuilder {
         Self::create(build, ArrayMovingKind::Sum)
     }
 
-    fn create(
-        build: DirectBuildContext<'_>,
-        kind: ArrayMovingKind,
-    ) -> Result<AggregateCallRef> {
+    fn create(build: DirectBuildContext<'_>, kind: ArrayMovingKind) -> Result<AggregateCallRef> {
         if build.params().len() > 1 {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects at most one parameter",

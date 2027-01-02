@@ -483,9 +483,7 @@ where for<'a> &'a [T]: ArgMinMax + ArgMinMaxMasked + NaNArgMinMax + NaNArgMinMax
 }
 
 impl ArgMinMaxBuilder {
-    fn create<const CMP_TYPE: u8>(
-        build: MultiArgBuildContext<'_>,
-    ) -> Result<AggregateCallRef> {
+    fn create<const CMP_TYPE: u8>(build: MultiArgBuildContext<'_>) -> Result<AggregateCallRef> {
         let arg_type = build.args_type()[0].clone();
         let value_type = build.args_type()[1].clone();
         match &value_type {
@@ -700,7 +698,8 @@ mod tests {
             ScalarRef::String("first")
         );
         let winner = state.data.as_ref().unwrap().0;
-        let tie_args = BlockEntry::Const(Scalar::String("later tie".to_owned()), DataType::String, 2);
+        let tie_args =
+            BlockEntry::Const(Scalar::String("later tie".to_owned()), DataType::String, 2);
         state.add_batch(&tie_args, ColumnView::Const(winner, 2), None);
         assert_eq!(
             state.data.as_ref().unwrap().1.as_scalar_ref(),
@@ -754,9 +753,13 @@ mod tests {
         T: Number + BorshSerialize + BorshDeserialize,
         for<'a> NumberType<T>: ExtremeValue<Column = Buffer<T>, Scalar = T, ScalarRef<'a> = T>,
     {
-        let expected = generic_extreme_row::<T, CMP>(values, validity)
-            .map(|row| Scalar::Number(databend_common_expression::types::NumberScalar::Int64(row as i64)));
-        let args: BlockEntry = Int64Type::from_data((0..values.len() as i64).collect::<Vec<_>>()).into();
+        let expected = generic_extreme_row::<T, CMP>(values, validity).map(|row| {
+            Scalar::Number(databend_common_expression::types::NumberScalar::Int64(
+                row as i64,
+            ))
+        });
+        let args: BlockEntry =
+            Int64Type::from_data((0..values.len() as i64).collect::<Vec<_>>()).into();
         let view = ColumnView::<NumberType<T>>::Column(values.to_vec().into());
         let mut state = ArgMinMaxState::<NumberType<T>, CMP>::default();
         state.add_batch(&args, view, validity);

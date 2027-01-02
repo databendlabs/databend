@@ -402,10 +402,9 @@ impl AggregateEval for ApproxCountDistinctEval {
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        try_merge_serialized_field::<ApproxCountDistinctState, BinaryType>(
-            input,
-            |state, data| state.hll.merge_serialized(data),
-        )
+        try_merge_serialized_field::<ApproxCountDistinctState, BinaryType>(input, |state, data| {
+            state.hll.merge_serialized(data)
+        })
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {

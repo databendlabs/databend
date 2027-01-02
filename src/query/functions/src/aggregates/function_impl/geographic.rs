@@ -726,9 +726,7 @@ impl GeographicBuilder {
         )
     }
 
-    fn create_collect<O>(
-        build: DirectBuildContext<'_>,
-    ) -> Result<AggregateCallRef>
+    fn create_collect<O>(build: DirectBuildContext<'_>) -> Result<AggregateCallRef>
     where O: GeoAggOp {
         Self::validate_request(&build)?;
 

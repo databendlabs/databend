@@ -28,7 +28,11 @@ pub fn register_integer_basic_arithmetic(registry: &mut FunctionRegistry) {
     for &left in ALL_INTEGER_TYPES {
         for &right in ALL_INTEGER_TYPES {
             let swapped = number_type_rank(left) > number_type_rank(right);
-            let (canon_l, canon_r) = if swapped { (right, left) } else { (left, right) };
+            let (canon_l, canon_r) = if swapped {
+                (right, left)
+            } else {
+                (left, right)
+            };
             with_integer_mapped_type!(|CL| match canon_l {
                 NumberDataType::CL => with_integer_mapped_type!(|CR| match canon_r {
                     NumberDataType::CR => {

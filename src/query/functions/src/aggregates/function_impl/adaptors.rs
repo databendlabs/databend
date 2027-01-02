@@ -157,8 +157,7 @@ pub(crate) struct StateCombinatorPlan {
 
 pub(super) type UnaryBuildFn = for<'a> fn(UnaryBuildContext<'a>) -> Result<AggregateCallRef>;
 
-pub(super) type MultiArgBuildFn =
-    for<'a> fn(MultiArgBuildContext<'a>) -> Result<AggregateCallRef>;
+pub(super) type MultiArgBuildFn = for<'a> fn(MultiArgBuildContext<'a>) -> Result<AggregateCallRef>;
 
 pub(super) type DirectBuildFn = for<'a> fn(DirectBuildContext<'a>) -> Result<AggregateCallRef>;
 

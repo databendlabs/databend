@@ -211,9 +211,7 @@ fn large_and_comparable(a: u64, b: u64) -> bool {
 }
 
 impl CovarianceBuilder {
-    fn create<const TYPE: u8>(
-        build: MultiArgBuildContext<'_>,
-    ) -> Result<AggregateCallRef> {
+    fn create<const TYPE: u8>(build: MultiArgBuildContext<'_>) -> Result<AggregateCallRef> {
         let left_type = build.args_type()[0].clone();
         let right_type = build.args_type()[1].clone();
         let display_name = build.name().to_string();

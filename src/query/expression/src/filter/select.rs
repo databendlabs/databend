@@ -53,9 +53,7 @@ use crate::with_number_mapped_type;
 fn into_i32_value(value: Value<AnyType>) -> Value<AnyType> {
     match value {
         Value::Scalar(Scalar::Date(v)) => Value::Scalar(Scalar::Number(NumberScalar::Int32(v))),
-        Value::Column(Column::Date(col)) => {
-            Value::Column(Column::Number(NumberColumn::Int32(col)))
-        }
+        Value::Column(Column::Date(col)) => Value::Column(Column::Number(NumberColumn::Int32(col))),
         other => other,
     }
 }
@@ -244,8 +242,8 @@ impl Selector<'_> {
                         ),
                     DecimalDataKind::Decimal128 | DecimalDataKind::Decimal256 => self
                         .select_type_values_cmp_lr_fn::<Decimal64As128Type, Decimal128Type>(
-                            op, left, right, validity, buffers, has_false,
-                        ),
+                        op, left, right, validity, buffers, has_false,
+                    ),
                 }
             }
             (DecimalDataType::Decimal128(size), DecimalDataType::Decimal64(_)) => {
@@ -257,8 +255,8 @@ impl Selector<'_> {
                         ),
                     DecimalDataKind::Decimal128 | DecimalDataKind::Decimal256 => self
                         .select_type_values_cmp_lr_fn::<Decimal64As128Type, Decimal128Type>(
-                            &op, right, left, validity, buffers, has_false,
-                        ),
+                        &op, right, left, validity, buffers, has_false,
+                    ),
                 }
             }
 
@@ -270,8 +268,8 @@ impl Selector<'_> {
                         ),
                     DecimalDataKind::Decimal128 | DecimalDataKind::Decimal256 => self
                         .select_type_values_cmp_lr_fn::<Decimal64As256Type, Decimal256Type>(
-                            op, left, right, validity, buffers, has_false,
-                        ),
+                        op, left, right, validity, buffers, has_false,
+                    ),
                 }
             }
             (DecimalDataType::Decimal256(size), DecimalDataType::Decimal64(_)) => {
@@ -283,8 +281,8 @@ impl Selector<'_> {
                         ),
                     DecimalDataKind::Decimal128 | DecimalDataKind::Decimal256 => self
                         .select_type_values_cmp_lr_fn::<Decimal64As256Type, Decimal256Type>(
-                            &op, right, left, validity, buffers, has_false,
-                        ),
+                        &op, right, left, validity, buffers, has_false,
+                    ),
                 }
             }
 
@@ -292,8 +290,8 @@ impl Selector<'_> {
                 match size.data_kind() {
                     DecimalDataKind::Decimal64 | DecimalDataKind::Decimal128 => self
                         .select_type_values_cmp_lr_fn::<Decimal128Type, Decimal256As128Type>(
-                            op, left, right, validity, buffers, has_false,
-                        ),
+                        op, left, right, validity, buffers, has_false,
+                    ),
                     DecimalDataKind::Decimal256 => self
                         .select_type_values_cmp_lr_fn::<Decimal128As256Type, Decimal256Type>(
                             op, left, right, validity, buffers, has_false,
@@ -305,8 +303,8 @@ impl Selector<'_> {
                 match size.data_kind() {
                     DecimalDataKind::Decimal64 | DecimalDataKind::Decimal128 => self
                         .select_type_values_cmp_lr_fn::<Decimal128Type, Decimal256As128Type>(
-                            &op, right, left, validity, buffers, has_false,
-                        ),
+                        &op, right, left, validity, buffers, has_false,
+                    ),
                     DecimalDataKind::Decimal256 => self
                         .select_type_values_cmp_lr_fn::<Decimal128As256Type, Decimal256Type>(
                             &op, right, left, validity, buffers, has_false,

@@ -195,10 +195,7 @@ impl WindowFunnelBuilder {
         })
     }
 
-    fn create_instance<T>(
-        build: DirectBuildContext<'_>,
-        window: u64,
-    ) -> Result<AggregateCallRef>
+    fn create_instance<T>(build: DirectBuildContext<'_>, window: u64) -> Result<AggregateCallRef>
     where
         T: ArgType,
         T::Scalar: Number

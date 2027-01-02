@@ -362,9 +362,7 @@ impl MinMaxAnyBuilder {
             .then(DistinctAliasRoute::unary(Self::create::<CMP_TYPE>))
     }
 
-    fn create<const CMP_TYPE: u8>(
-        build: UnaryBuildContext<'_>,
-    ) -> Result<AggregateCallRef> {
+    fn create<const CMP_TYPE: u8>(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let need_drop = need_manual_drop_state(&data_type);
 

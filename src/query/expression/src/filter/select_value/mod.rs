@@ -68,9 +68,10 @@ impl Selector<'_> {
         L: AccessType,
         R: for<'a> AccessType<ScalarRef<'a> = L::ScalarRef<'a>>,
     {
-        let cmp: fn(L::ScalarRef<'_>, L::ScalarRef<'_>) -> bool = with_mapped_cmp_method!(|OP| match op {
-            SelectOp::OP => L::OP,
-        });
+        let cmp: fn(L::ScalarRef<'_>, L::ScalarRef<'_>) -> bool =
+            with_mapped_cmp_method!(|OP| match op {
+                SelectOp::OP => L::OP,
+            });
         self.select_type_values::<L, R, fn(L::ScalarRef<'_>, L::ScalarRef<'_>) -> bool>(
             cmp, left, right, validity, buffers, has_false,
         )
