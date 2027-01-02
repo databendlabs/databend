@@ -352,6 +352,23 @@ pub trait Table: Sync + Send {
         Ok(())
     }
 
+    /// Whether distributed `COPY INTO` should shuffle prepared blocks by partition route key across
+    /// cluster nodes before writing target data files.
+    fn requires_distributed_copy_shuffle(&self) -> bool {
+        false
+    }
+
+    /// Commits a storage-engine-managed schema evolution prior to `COPY INTO` data ingestion, or
+    /// returns `Ok(None)` when the caller manages `TableInfo` schema updates directly.
+    #[async_backtrace::framed]
+    async fn evolve_schema_for_copy(
+        &self,
+        _new_schema: &TableSchema,
+        _case_sensitive: bool,
+    ) -> Result<Option<Arc<dyn Table>>> {
+        Ok(None)
+    }
+
     /// Looks up already-ingested stage files for `COPY INTO` deduplication when the storage engine
     /// manages load history directly (e.g. snapshot-atomic Iceberg copy history sidecars), or
     /// `Ok(None)` when the catalog's `get_table_copied_file_info` API should be used.

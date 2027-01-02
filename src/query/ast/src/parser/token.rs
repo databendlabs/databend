@@ -2131,6 +2131,12 @@ pub fn is_ident_token(name: &str) -> bool {
     single_token_kind(name) == Some(TokenKind::Ident)
 }
 
+/// Whether `name`, written unquoted, is parsed by `ident` as a single unquoted identifier
+/// (either an `Ident` token or a non-reserved keyword such as `consume` or `compression`).
+pub fn is_unquoted_ident_token(name: &str) -> bool {
+    word_token_kind(name).is_some_and(|kind| !kind.is_reserved_ident(false))
+}
+
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
     TokenKind::iter()
         .filter(TokenKind::is_keyword)

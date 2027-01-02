@@ -21,6 +21,9 @@
 //! - `GET`-based `namespace_exists` / `table_exists` avoiding `HEAD` incompatibilities.
 //! - Atomic `CommitTableRequest` execution (including `stage-create: true` + `AssertCreate`).
 
+mod session;
+mod wire;
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -39,106 +42,25 @@ use iceberg::TableIdent;
 use iceberg::TableRequirement;
 use iceberg::TableUpdate;
 use iceberg::io::FileIO;
-use iceberg::spec::Schema;
-use iceberg::spec::SortOrder;
-use iceberg::spec::TableMetadata;
-use iceberg::spec::UnboundPartitionSpec;
 use iceberg_catalog_rest::CommitTableRequest;
 use iceberg_catalog_rest::CommitTableResponse;
 use reqwest::StatusCode;
-use serde::Deserialize;
-use serde::Serialize;
 
-use super::commit_client::normalize_v3_metadata_json;
-use super::rest_session::ResolvedRestConfig;
-use super::rest_session::RestSessionManager;
-use super::rest_session::get_or_create_rest_session;
-
-#[derive(Deserialize)]
-pub(super) struct NormalizedLoadTableResult {
-    #[serde(rename = "metadata-location")]
-    pub metadata_location: Option<String>,
-    pub metadata: TableMetadata,
-    #[serde(default)]
-    pub config: Option<HashMap<String, String>>,
-}
-
-#[derive(Deserialize)]
-struct PaginatedListNamespacesResponse {
-    #[serde(default)]
-    namespaces: Vec<NamespaceIdent>,
-    #[serde(rename = "next-page-token", alias = "nextPageToken", default)]
-    next_page_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PaginatedListTablesResponse {
-    #[serde(default)]
-    identifiers: Vec<TableIdent>,
-    #[serde(rename = "next-page-token", alias = "nextPageToken", default)]
-    next_page_token: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct NamespaceWire {
-    namespace: NamespaceIdent,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    properties: HashMap<String, String>,
-}
-
-#[derive(Serialize)]
-struct UpdateNamespacePropsWire {
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    updates: HashMap<String, String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-struct CreateTableWire {
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    location: Option<String>,
-    schema: Schema,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    partition_spec: Option<UnboundPartitionSpec>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    write_order: Option<SortOrder>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stage_create: Option<bool>,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    properties: HashMap<String, String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-struct RegisterTableWire {
-    name: String,
-    metadata_location: String,
-}
-
-#[derive(Serialize)]
-struct RenameTableWire {
-    source: TableIdent,
-    destination: TableIdent,
-}
-
-pub(super) fn parse_normalized_rest_load_table_response(
-    mut body_json: serde_json::Value,
-) -> Result<NormalizedLoadTableResult> {
-    if let Some(meta_json) = body_json.get_mut("metadata") {
-        normalize_v3_metadata_json(meta_json);
-    }
-    serde_json::from_value(body_json)
-        .map_err(|e| ErrorCode::Internal(format!("Iceberg REST load_table parse failed: {e}")))
-}
-
+use self::session::ResolvedRestConfig;
+use self::session::RestSessionManager;
+use self::session::get_or_create_rest_session;
+use self::wire::CreateTableWire;
+use self::wire::NamespaceWire;
+pub(crate) use self::wire::NormalizedLoadTableResult;
+use self::wire::PaginatedListNamespacesResponse;
+use self::wire::PaginatedListTablesResponse;
+use self::wire::RegisterTableWire;
+use self::wire::RenameTableWire;
+use self::wire::UpdateNamespacePropsWire;
 #[cfg(test)]
-pub(super) fn is_unnormalized_v3_rest_metadata_err(err: &IcebergError) -> bool {
-    let detail = format!("{err:?}");
-    detail.contains("TableMetadataEnum")
-        || detail.contains("first-row-id")
-        || detail.contains("added-rows")
-}
+pub(crate) use self::wire::is_unnormalized_v3_rest_metadata_err;
+pub(crate) use self::wire::parse_normalized_rest_load_table_response;
+use super::commit_client::normalize_v3_metadata_json;
 
 fn to_iceberg_err(err: ErrorCode) -> IcebergError {
     let kind = match err.code() {
@@ -779,12 +701,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let server = tokio::spawn(async move {
+        let server = databend_common_base::runtime::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                tokio::spawn(async move {
+                databend_common_base::runtime::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     if n == 0 {

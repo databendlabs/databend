@@ -195,6 +195,17 @@ impl StorageEngineKind {
             Self::FuseBacked | Self::Iceberg | Self::Paimon | Self::ExternalFile
         )
     }
+
+    /// Whether the storage engine persists `COPY INTO` load history so default `FORCE = FALSE`
+    /// deduplicates already-ingested stage files across retries.
+    pub fn supports_copy_load_history(self) -> bool {
+        matches!(self, Self::FuseBacked | Self::Iceberg)
+    }
+
+    /// Whether `COPY INTO` enforces Meta KV's per-commit `COPY_MAX_FILES_PER_COMMIT` (`1,000`) cap.
+    pub fn has_copy_files_per_commit_limit(self) -> bool {
+        !matches!(self, Self::Iceberg)
+    }
 }
 
 /// Table engines that have been removed from Databend but may still be

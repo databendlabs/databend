@@ -18,6 +18,7 @@ pub(crate) mod defaults;
 pub(crate) mod lineage;
 pub(crate) mod manifest_index;
 pub(crate) mod manifest_io;
+pub(crate) mod manifest_pruner;
 pub(crate) mod ndv;
 pub(crate) mod partition_pruner;
 pub(crate) mod schema;

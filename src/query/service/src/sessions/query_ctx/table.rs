@@ -256,7 +256,11 @@ impl TableContextCopy for QueryContext {
             .get_table(&tenant, database_name, table_name)
             .await?;
         let table_id = table.get_id();
-        let is_iceberg = table.engine().eq_ignore_ascii_case("iceberg");
+        let has_file_cap =
+            databend_storages_common_table_meta::table::StorageEngineKind::from_engine(
+                table.engine(),
+            )
+            .has_copy_files_per_commit_limit();
 
         let mut result_size: usize = 0;
         let max_files = max_files.unwrap_or(usize::MAX);
@@ -304,7 +308,7 @@ impl TableContextCopy for QueryContext {
                             duplicated_files,
                         });
                     }
-                    if !is_iceberg && result_size > COPY_MAX_FILES_PER_COMMIT {
+                    if has_file_cap && result_size > COPY_MAX_FILES_PER_COMMIT {
                         return Err(ErrorCode::Internal(format!(
                             "{}",
                             COPY_MAX_FILES_COMMIT_MSG

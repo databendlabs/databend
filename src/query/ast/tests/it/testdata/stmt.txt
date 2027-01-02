@@ -4947,7 +4947,7 @@ UseDatabase {
 ---------- Input ----------
 create catalog ctl type=hive connection=(url='<hive-meta-store>' thrift_protocol='binary' warehouse='default');
 ---------- Output ---------
-CREATE CATALOG ctl TYPE=HIVE CONNECTION = ( thrift_protocol = 'binary', "url" = '<hive-meta-store>', "warehouse" = 'default' )
+CREATE CATALOG ctl TYPE=HIVE CONNECTION = ( thrift_protocol = 'binary', url = '<hive-meta-store>', warehouse = 'default' )
 ---------- AST ------------
 CreateCatalog(
     CreateCatalogStmt {
@@ -5277,7 +5277,7 @@ CreateDatabase(
 ---------- Input ----------
 CREATE TABLE `t3`(a int not null, b int not null, c int not null) bloom_index_columns='a,b,c' COMPRESSION='zstd' STORAGE_FORMAT='native';
 ---------- Output ---------
-CREATE TABLE `t3` (a Int32 NOT NULL, b Int32 NOT NULL, c Int32 NOT NULL) bloom_index_columns = 'a,b,c' "compression" = 'zstd' storage_format = 'native'
+CREATE TABLE `t3` (a Int32 NOT NULL, b Int32 NOT NULL, c Int32 NOT NULL) bloom_index_columns = 'a,b,c' compression = 'zstd' storage_format = 'native'
 ---------- AST ------------
 CreateTable(
     CreateTableStmt {
@@ -21041,7 +21041,7 @@ Query(
 ---------- Input ----------
 CREATE TABLE t (a INT COMMENT 'col comment') COMMENT='Comment types type speedily \' \\\\ \'\' Fun!';
 ---------- Output ---------
-CREATE TABLE t (a Int32 COMMENT 'col comment') "comment" = 'Comment types type speedily \' \\\\ \'\' Fun!'
+CREATE TABLE t (a Int32 COMMENT 'col comment') comment = 'Comment types type speedily \' \\\\ \'\' Fun!'
 ---------- AST ------------
 CreateTable(
     CreateTableStmt {
@@ -29954,7 +29954,7 @@ CreateDynamicTable(
 ---------- Input ----------
 CREATE DYNAMIC TABLE dt INITIALIZE = ON_CREATE AS SELECT id FROM a
 ---------- Output ---------
-CREATE DYNAMIC TABLE dt "initialize" = 'ON_CREATE' AS SELECT id FROM a
+CREATE DYNAMIC TABLE dt initialize = 'ON_CREATE' AS SELECT id FROM a
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -30065,7 +30065,7 @@ CREATE OR REPLACE DYNAMIC TABLE db.MyDynamic LIKE t
 AS
     SELECT * FROM t
 ---------- Output ---------
-CREATE OR REPLACE DYNAMIC TABLE db.MyDynamic LIKE t TARGET_LAG = 10 SECOND WAREHOUSE = 'MyWarehouse' "comment" = 'This is test dynamic table' AS SELECT * FROM t
+CREATE OR REPLACE DYNAMIC TABLE db.MyDynamic LIKE t TARGET_LAG = 10 SECOND WAREHOUSE = 'MyWarehouse' comment = 'This is test dynamic table' AS SELECT * FROM t
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -30190,7 +30190,7 @@ CREATE DYNAMIC TABLE IF NOT EXISTS db.MyDynamic (a int, b string)
 AS
     SELECT * FROM t
 ---------- Output ---------
-CREATE DYNAMIC TABLE IF NOT EXISTS db.MyDynamic (a Int32, b STRING) TARGET_LAG = 600 SECOND WAREHOUSE = 'MyWarehouse' "comment" = 'This is test dynamic table' AS SELECT * FROM t
+CREATE DYNAMIC TABLE IF NOT EXISTS db.MyDynamic (a Int32, b STRING) TARGET_LAG = 600 SECOND WAREHOUSE = 'MyWarehouse' comment = 'This is test dynamic table' AS SELECT * FROM t
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -30341,7 +30341,7 @@ CREATE DYNAMIC TABLE db.MyDynamic (a int, b string)
 AS
     SELECT c, d FROM t
 ---------- Output ---------
-CREATE DYNAMIC TABLE db.MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = 36000 SECOND "comment" = 'This is test dynamic table' storage_format = 'native' AS SELECT c, d FROM t
+CREATE DYNAMIC TABLE db.MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = 36000 SECOND comment = 'This is test dynamic table' storage_format = 'native' AS SELECT c, d FROM t
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -31035,7 +31035,7 @@ CreateDynamicTable(
 ---------- Input ----------
 CREATE TASK IF NOT EXISTS MyTask1 WAREHOUSE = 'MyWarehouse' SCHEDULE = 15 MINUTE SUSPEND_TASK_AFTER_NUM_FAILURES = 3 ERROR_INTEGRATION = 'notification_name' COMMENT = 'This is test task 1' DATABASE = 'target', TIMEZONE = 'America/Los Angeles' AS SELECT * FROM MyTable1
 ---------- Output ---------
-CREATE TASK IF NOT EXISTS MyTask1 WAREHOUSE = 'MyWarehouse' SCHEDULE = 900 SECOND SUSPEND_TASK_AFTER_NUM_FAILURES = 3 ERROR_INTEGRATION = 'notification_name' COMMENTS = 'This is test task 1' "database" = 'target', "timezone" = 'America/Los Angeles' AS SELECT * FROM MyTable1
+CREATE TASK IF NOT EXISTS MyTask1 WAREHOUSE = 'MyWarehouse' SCHEDULE = 900 SECOND SUSPEND_TASK_AFTER_NUM_FAILURES = 3 ERROR_INTEGRATION = 'notification_name' COMMENTS = 'This is test task 1' database = 'target', timezone = 'America/Los Angeles' AS SELECT * FROM MyTable1
 ---------- AST ------------
 CreateTask(
     CreateTaskStmt {
@@ -31395,7 +31395,7 @@ CreateTask(
 ---------- Input ----------
 CREATE TASK IF NOT EXISTS MyTask1 DATABASE = 'target', TIMEZONE = 'America/Los Angeles'  AS VACUUM TABLE t
 ---------- Output ---------
-CREATE TASK IF NOT EXISTS MyTask1 "database" = 'target', "timezone" = 'America/Los Angeles' AS VACUUM TABLE t
+CREATE TASK IF NOT EXISTS MyTask1 database = 'target', timezone = 'America/Los Angeles' AS VACUUM TABLE t
 ---------- AST ------------
 CreateTask(
     CreateTaskStmt {
@@ -31430,7 +31430,7 @@ CREATE TASK IF NOT EXISTS MyTask1 DATABASE = 'target', TIMEZONE = 'America/Los A
     commit;
     END
 ---------- Output ---------
-CREATE TASK IF NOT EXISTS MyTask1 "database" = 'target', "timezone" = 'America/Los Angeles' AS BEGIN
+CREATE TASK IF NOT EXISTS MyTask1 database = 'target', timezone = 'America/Los Angeles' AS BEGIN
 BEGIN;
 INSERT INTO t VALUES ('a;');
 DELETE FROM t WHERE c = ';';
@@ -32133,7 +32133,7 @@ AlterTask(
 ---------- Input ----------
 ALTER TASK MyTask1 SET DATABASE='newDB', TIMEZONE='America/Los_Angeles'
 ---------- Output ---------
-ALTER TASK MyTask1 SET "database" = 'newDB', "timezone" = 'America/Los_Angeles'
+ALTER TASK MyTask1 SET database = 'newDB', timezone = 'America/Los_Angeles'
 ---------- AST ------------
 AlterTask(
     AlterTaskStmt {

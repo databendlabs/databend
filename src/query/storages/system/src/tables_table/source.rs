@@ -531,54 +531,32 @@ impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool>
             }
 
             let engine = external_catalog_engine_name(db_task.catalog.info().catalog_type());
-            let catalog_ref = db_task.catalog.clone();
-            let ctl_name = db_task.catalog_name.clone();
-            let db_name = db_task.db_name.clone();
-            let db_id = db_task.db_id;
-            let refresh = db_task.refresh;
+            let (mut first_names, rest_chunks) =
+                crate::util::chunk_external_table_names(filtered_names, BATCH_SIZE).await?;
 
-            let (mut first_names, extra) = databend_common_base::runtime::GlobalQueryRuntime::run(
-                "system.tables::chunk_external_names",
-                async move {
-                    let mut first = filtered_names;
-                    let rest = if first.len() > BATCH_SIZE {
-                        first.split_off(BATCH_SIZE)
-                    } else {
-                        Vec::new()
-                    };
-                    let mut extra = Vec::new();
-                    if !rest.is_empty() {
-                        let mut iter = rest.into_iter();
-                        loop {
-                            let chunk: Vec<String> = iter.by_ref().take(BATCH_SIZE).collect();
-                            if chunk.is_empty() {
-                                break;
+            if !rest_chunks.is_empty() {
+                let extra: Vec<ChunkTask> = rest_chunks
+                    .into_iter()
+                    .map(|names| {
+                        if mock_table {
+                            ChunkTask::ExternalNames {
+                                catalog_name: db_task.catalog_name.clone(),
+                                db_name: db_task.db_name.clone(),
+                                engine,
+                                names,
                             }
-                            if mock_table {
-                                extra.push(ChunkTask::ExternalNames {
-                                    catalog_name: ctl_name.clone(),
-                                    db_name: db_name.clone(),
-                                    engine,
-                                    names: chunk,
-                                });
-                            } else {
-                                extra.push(ChunkTask::ExternalTablesToLoad {
-                                    catalog: catalog_ref.clone(),
-                                    catalog_name: ctl_name.clone(),
-                                    db_name: db_name.clone(),
-                                    db_id,
-                                    names: chunk,
-                                    refresh,
-                                });
+                        } else {
+                            ChunkTask::ExternalTablesToLoad {
+                                catalog: db_task.catalog.clone(),
+                                catalog_name: db_task.catalog_name.clone(),
+                                db_name: db_task.db_name.clone(),
+                                db_id: db_task.db_id,
+                                names,
+                                refresh: db_task.refresh,
                             }
                         }
-                    }
-                    Ok::<_, ErrorCode>((first, extra))
-                },
-            )
-            .await?;
-
-            if !extra.is_empty() {
+                    })
+                    .collect();
                 self.queue.enqueue_chunks(extra);
             }
 

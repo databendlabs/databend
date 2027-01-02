@@ -414,16 +414,10 @@ impl CreateTableInterpreter {
             },
         };
 
-        let insert_interpreter = if self.plan.engine == Engine::DynamicTable {
-            InsertInterpreter::try_create_refresh(self.ctx.clone(), insert_plan, table_id)
-        } else {
-            InsertInterpreter::try_create(self.ctx.clone(), insert_plan)
-        };
-        let pipeline_result = match insert_interpreter {
-            Ok(interpreter) => interpreter.execute2().await,
-            Err(e) => Err(e),
-        };
-        let mut pipeline = match pipeline_result {
+        let mut pipeline = match self
+            .run_ctas_insert_pipeline(insert_plan, Some(table_id))
+            .await
+        {
             Ok(pipeline) => pipeline,
             Err(e) => {
                 if let Some(prefix) = &temp_prefix {
@@ -441,15 +435,6 @@ impl CreateTableInterpreter {
         let db_name = self.plan.database.clone();
         let table_name = self.plan.table.clone();
 
-        let query_ctx = self.ctx.clone();
-        pipeline
-            .main_pipeline
-            .set_on_finished(always_callback(move |_: &ExecutionInfo| {
-                hook_clear_m_cte_temp_table(&query_ctx)?;
-                hook_vacuum_temp_files(&query_ctx)?;
-                hook_disk_temp_dir(&query_ctx)?;
-                Ok(())
-            }));
         // Add a callback to restore table visibility upon successful insert pipeline completion.
         // As there might be previous on_finish callbacks(e.g. refresh/compact/re-cluster hooks) which
         // depend on the table being visible, this callback is added at the beginning of the on_finish
@@ -528,6 +513,30 @@ impl CreateTableInterpreter {
         Ok(pipeline)
     }
 
+    async fn run_ctas_insert_pipeline(
+        &self,
+        insert_plan: Insert,
+        dynamic_table_id: Option<u64>,
+    ) -> Result<PipelineBuildResult> {
+        let insert_interpreter = match (self.plan.engine, dynamic_table_id) {
+            (Engine::DynamicTable, Some(table_id)) => {
+                InsertInterpreter::try_create_refresh(self.ctx.clone(), insert_plan, table_id)?
+            }
+            _ => InsertInterpreter::try_create(self.ctx.clone(), insert_plan)?,
+        };
+        let mut pipeline = insert_interpreter.execute2().await?;
+        let query_ctx = self.ctx.clone();
+        pipeline
+            .main_pipeline
+            .set_on_finished(always_callback(move |_: &ExecutionInfo| {
+                hook_clear_m_cte_temp_table(&query_ctx)?;
+                hook_vacuum_temp_files(&query_ctx)?;
+                hook_disk_temp_dir(&query_ctx)?;
+                Ok(())
+            }));
+        Ok(pipeline)
+    }
+
     async fn execute_staged_external_ctas(
         &self,
         catalog: Arc<dyn Catalog>,
@@ -570,76 +579,40 @@ impl CreateTableInterpreter {
             },
         };
 
-        let drop_rollback = |ctl: Arc<dyn Catalog>,
-                             tenant: databend_common_meta_app::tenant::Tenant,
-                             db: String,
-                             tbl: String,
-                             engine: String| async move {
-            let _ = ctl
-                .drop_table_by_id(DropTableByIdReq {
-                    if_exists: true,
-                    tenant,
-                    tb_id: 0,
-                    table_name: tbl,
-                    db_id: 0,
-                    db_name: db,
-                    engine,
-                    temp_prefix: String::new(),
-                })
-                .await;
-            Ok::<(), ErrorCode>(())
+        let drop_req = DropTableByIdReq {
+            if_exists: true,
+            tenant: self.ctx.get_tenant(),
+            tb_id: 0,
+            table_name: self.plan.table.clone(),
+            db_id: 0,
+            db_name: self.plan.database.clone(),
+            engine: target_engine,
+            temp_prefix: String::new(),
         };
 
-        let tenant = self.ctx.get_tenant();
-        let db_name = self.plan.database.clone();
-        let table_name = self.plan.table.clone();
-
-        let pipeline_result = match InsertInterpreter::try_create(self.ctx.clone(), insert_plan) {
-            Ok(interpreter) => interpreter.execute2().await,
-            Err(e) => Err(e),
-        };
-        let mut pipeline = match pipeline_result {
+        let mut pipeline = match self.run_ctas_insert_pipeline(insert_plan, None).await {
             Ok(p) => p,
             Err(e) => {
                 if rollback_drop_on_error {
-                    let _ =
-                        drop_rollback(catalog, tenant, db_name, table_name, target_engine).await;
+                    let _ = catalog.drop_table_by_id(drop_req).await;
                 }
                 return Err(e);
             }
         };
 
-        let query_ctx = self.ctx.clone();
-        pipeline
-            .main_pipeline
-            .set_on_finished(always_callback(move |_: &ExecutionInfo| {
-                hook_clear_m_cte_temp_table(&query_ctx)?;
-                hook_vacuum_temp_files(&query_ctx)?;
-                hook_disk_temp_dir(&query_ctx)?;
-                Ok(())
-            }));
-
         if rollback_drop_on_error {
-            let ctl = catalog.clone();
-            let db_rb = db_name.clone();
-            let tbl_rb = table_name.clone();
             pipeline
                 .main_pipeline
                 .set_on_finished(always_callback(move |info: &ExecutionInfo| {
                     if info.res.is_err() {
-                        let _ = GlobalIORuntime::instance().block_on(drop_rollback(
-                            ctl,
-                            tenant,
-                            db_rb,
-                            tbl_rb,
-                            target_engine,
-                        ));
+                        let _ = GlobalIORuntime::instance()
+                            .block_on(catalog.drop_table_by_id(drop_req));
                     }
                     Ok(())
                 }));
         }
 
-        let qualified_table_name = format!("{db_name}.{table_name}");
+        let qualified_table_name = format!("{}.{}", self.plan.database, self.plan.table);
         pipeline
             .main_pipeline
             .lift_on_finished(move |info: &ExecutionInfo| {

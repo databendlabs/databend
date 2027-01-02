@@ -2225,6 +2225,24 @@ pub fn literal_string(i: Input) -> IResult<String> {
     )(i)
 }
 
+/// Parses an option or property key written either as an identifier (`type`, `"format-version"`)
+/// or as a single-quoted string literal (`'type'`, `'format-version'`), preserving unquoted
+/// formatting whenever the key is a valid unquoted identifier or non-reserved keyword.
+pub fn ident_or_string_ident(i: Input) -> IResult<Identifier> {
+    alt((
+        ident,
+        map(consumed(literal_string), |(span, raw)| {
+            let span = transform_span(span.tokens);
+            if is_unquoted_ident_token(&raw) {
+                Identifier::from_name(span, raw)
+            } else {
+                Identifier::from_name_with_quoted(span, raw, Some('"'))
+            }
+        }),
+    ))
+    .parse(i)
+}
+
 pub fn literal_string_eq_ignore_case(s: &str) -> impl FnMut(Input) -> IResult<()> + '_ {
     move |i| {
         map_res(rule! { LiteralString }, |token| {

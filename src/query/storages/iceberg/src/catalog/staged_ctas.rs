@@ -70,7 +70,7 @@ use super::commit_client::IcebergCommitBackend;
 use super::commit_client::apply_table_updates;
 use super::credential::with_refreshing_credentials;
 use super::policy::StoragePolicyCatalog;
-use super::rest_catalog::stage_create_rest_table;
+use super::rest::stage_create_rest_table;
 use crate::IcebergTable;
 use crate::meta::lineage::resolve_create_format_version;
 use crate::meta::schema::build_table_creation_option;
@@ -210,6 +210,81 @@ fn shift_sort_order_for_replace(
         .map_err(|e| ErrorCode::Internal(format!("Invalid CTAS replace sort order: {e:?}")))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagedRestPresence {
+    /// Server honored `stage-create: true`; table is not yet published.
+    DeferredAssertCreate,
+    /// Server ignored `stage-create: true` and published our exact table UUID immediately.
+    CreatedImmediatelyByUs,
+    /// Another concurrent writer already created a different table with the same name.
+    ConcurrentForeignTable,
+}
+
+fn classify_staged_rest_presence(
+    staged_uuid: uuid::Uuid,
+    loaded: Option<&iceberg::table::Table>,
+) -> StagedRestPresence {
+    match loaded {
+        None => StagedRestPresence::DeferredAssertCreate,
+        Some(tbl) if tbl.metadata().uuid() == staged_uuid => {
+            StagedRestPresence::CreatedImmediatelyByUs
+        }
+        Some(_) => StagedRestPresence::ConcurrentForeignTable,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_metadata_definition_updates(
+    assign_uuid: Option<uuid::Uuid>,
+    format_upgrade: Option<iceberg::spec::FormatVersion>,
+    schema: IcebergSchema,
+    unbound_spec: UnboundPartitionSpec,
+    sort_order: SortOrder,
+    location: Option<String>,
+    removals: Vec<String>,
+    mut properties: HashMap<String, String>,
+    snapshot: Option<iceberg::spec::Snapshot>,
+) -> Vec<TableUpdate> {
+    let mut updates = Vec::new();
+    if let Some(uuid) = assign_uuid {
+        updates.push(TableUpdate::AssignUuid { uuid });
+    }
+    if let Some(format_version) = format_upgrade {
+        updates.push(TableUpdate::UpgradeFormatVersion { format_version });
+    }
+    updates.push(TableUpdate::AddSchema { schema });
+    updates.push(TableUpdate::SetCurrentSchema { schema_id: -1 });
+    updates.push(TableUpdate::AddSpec { spec: unbound_spec });
+    updates.push(TableUpdate::SetDefaultSpec { spec_id: -1 });
+    if sort_order.is_unsorted() {
+        updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: 0 });
+    } else {
+        updates.push(TableUpdate::AddSortOrder { sort_order });
+        updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: -1 });
+    }
+    if let Some(location) = location {
+        updates.push(TableUpdate::SetLocation { location });
+    }
+    if !removals.is_empty() {
+        updates.push(TableUpdate::RemoveProperties { removals });
+    }
+    properties.remove("format-version");
+    if !properties.is_empty() {
+        updates.push(TableUpdate::SetProperties {
+            updates: properties,
+        });
+    }
+    if let Some(snapshot) = snapshot {
+        let snap_id = snapshot.snapshot_id();
+        updates.push(TableUpdate::AddSnapshot { snapshot });
+        updates.push(TableUpdate::SetSnapshotRef {
+            ref_name: MAIN_BRANCH.to_string(),
+            reference: SnapshotReference::new(snap_id, SnapshotRetention::branch(None, None, None)),
+        });
+    }
+    updates
+}
+
 fn attach_ctas_plan(table: &mut IcebergTable, plan: &IcebergCtasPlan) -> Result<()> {
     let encoded = serde_json::to_string(plan)?;
     table.insert_engine_option(ICEBERG_CTAS_PLAN_OPT.to_string(), encoded);
@@ -333,36 +408,17 @@ pub(crate) async fn stage_iceberg_ctas(
             .cloned()
             .collect();
 
-        let mut stage_updates = Vec::new();
-        if target_format > existing_meta.format_version() {
-            stage_updates.push(TableUpdate::UpgradeFormatVersion {
-                format_version: target_format,
-            });
-        }
-        stage_updates.push(TableUpdate::AddSchema {
-            schema: shifted_schema,
-        });
-        stage_updates.push(TableUpdate::SetCurrentSchema { schema_id: -1 });
-        stage_updates.push(TableUpdate::AddSpec {
-            spec: shifted_unbound_spec,
-        });
-        stage_updates.push(TableUpdate::SetDefaultSpec { spec_id: -1 });
-        if shifted_sort_order.is_unsorted() {
-            stage_updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: 0 });
-        } else {
-            stage_updates.push(TableUpdate::AddSortOrder {
-                sort_order: shifted_sort_order,
-            });
-            stage_updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: -1 });
-        }
-        if !removals.is_empty() {
-            stage_updates.push(TableUpdate::RemoveProperties { removals });
-        }
-        if !clean_props.is_empty() {
-            stage_updates.push(TableUpdate::SetProperties {
-                updates: clean_props,
-            });
-        }
+        let stage_updates = build_metadata_definition_updates(
+            None,
+            (target_format > existing_meta.format_version()).then_some(target_format),
+            shifted_schema,
+            shifted_unbound_spec,
+            shifted_sort_order,
+            None,
+            removals,
+            clean_props,
+            None,
+        );
 
         let evolved = apply_table_updates(&existing_tbl, &[], stage_updates)?;
         let mut builder = iceberg::table::Table::builder()
@@ -407,9 +463,19 @@ pub(crate) async fn stage_iceberg_ctas(
             let checked = policy_ctl.check_staged_table(staged_raw)?;
             let refreshed = with_refreshing_credentials(catalog.clone(), checked)?;
 
-            // Check whether the REST server truly honored `stage-create: true` (table not yet
-            // visible via `load_table`) or created the table immediately.
-            let server_created_immediately = catalog.load_table(&table_ident).await.is_ok();
+            // Verify whether the REST server honored `stage-create: true`, published our exact
+            // table UUID immediately, or raced with a concurrent table creation.
+            let loaded_after = catalog.load_table(&table_ident).await.ok();
+            let presence =
+                classify_staged_rest_presence(refreshed.metadata().uuid(), loaded_after.as_ref());
+            if presence == StagedRestPresence::ConcurrentForeignTable {
+                return match req.create_option {
+                    CreateOption::CreateIfNotExists => Ok(StagedExternalCtas::AlreadyExistsSkip),
+                    _ => Err(ErrorCode::TableAlreadyExists(format!(
+                        "Table '{db_name}.{table_name_str}' was created concurrently"
+                    ))),
+                };
+            }
             let mut staged_ice_table = IcebergTable::from_iceberg_table(
                 catalog,
                 catalog_info,
@@ -417,12 +483,12 @@ pub(crate) async fn stage_iceberg_ctas(
                 &table_name_str,
                 refreshed,
             )?;
-            if !server_created_immediately {
+            if presence == StagedRestPresence::DeferredAssertCreate {
                 attach_ctas_plan(&mut staged_ice_table, &IcebergCtasPlan::RestAssertCreate)?;
             }
             Ok(StagedExternalCtas::Staged {
                 table_info: Box::new(staged_ice_table.get_table_info().clone()),
-                rollback_drop_on_error: server_created_immediately,
+                rollback_drop_on_error: presence == StagedRestPresence::CreatedImmediatelyByUs,
             })
         }
         CatalogOption::Iceberg(IcebergCatalogOption::Glue(glue)) => {
@@ -516,49 +582,17 @@ pub(crate) async fn commit_staged_ctas(
             )
             .await?;
 
-            let unbound_spec =
-                UnboundPartitionSpec::from(meta.default_partition_spec().as_ref().clone());
-            let sort_order = meta.default_sort_order().as_ref().clone();
-
-            let mut updates = vec![
-                TableUpdate::AssignUuid { uuid: meta.uuid() },
-                TableUpdate::UpgradeFormatVersion {
-                    format_version: meta.format_version(),
-                },
-                TableUpdate::AddSchema {
-                    schema: meta.current_schema().as_ref().clone(),
-                },
-                TableUpdate::SetCurrentSchema { schema_id: -1 },
-                TableUpdate::AddSpec { spec: unbound_spec },
-                TableUpdate::SetDefaultSpec { spec_id: -1 },
-            ];
-            if sort_order.is_unsorted() {
-                updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: 0 });
-            } else {
-                updates.push(TableUpdate::AddSortOrder { sort_order });
-                updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: -1 });
-            }
-            updates.push(TableUpdate::SetLocation {
-                location: meta.location().to_string(),
-            });
-            let mut clean_props = meta.properties().clone();
-            clean_props.remove("format-version");
-            if !clean_props.is_empty() {
-                updates.push(TableUpdate::SetProperties {
-                    updates: clean_props,
-                });
-            }
-            if let Some(snapshot) = snapshot_opt {
-                let snap_id = snapshot.snapshot_id();
-                updates.push(TableUpdate::AddSnapshot { snapshot });
-                updates.push(TableUpdate::SetSnapshotRef {
-                    ref_name: MAIN_BRANCH.to_string(),
-                    reference: SnapshotReference::new(
-                        snap_id,
-                        SnapshotRetention::branch(None, None, None),
-                    ),
-                });
-            }
+            let updates = build_metadata_definition_updates(
+                Some(meta.uuid()),
+                Some(meta.format_version()),
+                meta.current_schema().as_ref().clone(),
+                UnboundPartitionSpec::from(meta.default_partition_spec().as_ref().clone()),
+                meta.default_sort_order().as_ref().clone(),
+                Some(meta.location().to_string()),
+                Vec::new(),
+                meta.properties().clone(),
+                snapshot_opt,
+            );
 
             let committed = committer
                 .commit_updates(staged_table, vec![TableRequirement::NotExist], updates)
@@ -642,33 +676,6 @@ pub(crate) async fn commit_staged_ctas(
             )
             .await?;
 
-            let mut updates = Vec::new();
-            if target_meta.format_version() > latest_existing.metadata().format_version() {
-                updates.push(TableUpdate::UpgradeFormatVersion {
-                    format_version: target_meta.format_version(),
-                });
-            }
-            updates.push(TableUpdate::AddSchema {
-                schema: target_meta.current_schema().as_ref().clone(),
-            });
-            updates.push(TableUpdate::SetCurrentSchema { schema_id: -1 });
-
-            let target_spec: &PartitionSpec = target_meta.default_partition_spec().as_ref();
-            updates.push(TableUpdate::AddSpec {
-                spec: UnboundPartitionSpec::from(target_spec.clone()),
-            });
-            updates.push(TableUpdate::SetDefaultSpec { spec_id: -1 });
-
-            let target_order = target_meta.default_sort_order().as_ref().clone();
-            if target_order.is_unsorted() {
-                updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: 0 });
-            } else {
-                updates.push(TableUpdate::AddSortOrder {
-                    sort_order: target_order,
-                });
-                updates.push(TableUpdate::SetDefaultSortOrder { sort_order_id: -1 });
-            }
-
             let mut target_props = target_meta.properties().clone();
             target_props.remove("format-version");
             let removals: Vec<String> = previous_property_keys
@@ -678,25 +685,19 @@ pub(crate) async fn commit_staged_ctas(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            if !removals.is_empty() {
-                updates.push(TableUpdate::RemoveProperties { removals });
-            }
-            if !target_props.is_empty() {
-                updates.push(TableUpdate::SetProperties {
-                    updates: target_props,
-                });
-            }
-            if let Some(snapshot) = snapshot_opt {
-                let snap_id = snapshot.snapshot_id();
-                updates.push(TableUpdate::AddSnapshot { snapshot });
-                updates.push(TableUpdate::SetSnapshotRef {
-                    ref_name: MAIN_BRANCH.to_string(),
-                    reference: SnapshotReference::new(
-                        snap_id,
-                        SnapshotRetention::branch(None, None, None),
-                    ),
-                });
-            }
+            let target_spec: &PartitionSpec = target_meta.default_partition_spec().as_ref();
+            let updates = build_metadata_definition_updates(
+                None,
+                (target_meta.format_version() > latest_existing.metadata().format_version())
+                    .then_some(target_meta.format_version()),
+                target_meta.current_schema().as_ref().clone(),
+                UnboundPartitionSpec::from(target_spec.clone()),
+                target_meta.default_sort_order().as_ref().clone(),
+                None,
+                removals,
+                target_props,
+                snapshot_opt,
+            );
 
             let requirements = vec![
                 TableRequirement::UuidMatch {
@@ -767,7 +768,7 @@ mod tests {
             .build()
             .unwrap();
         let base_meta = TableMetadataBuilder::new(
-            old_schema,
+            old_schema.clone(),
             PartitionSpec::unpartition_spec(),
             SortOrder::unsorted_order(),
             "memory:///wh/db/t".to_string(),
@@ -793,5 +794,37 @@ mod tests {
             .metadata;
         assert_eq!(meta.last_column_id(), 12);
         assert_eq!(meta.default_partition_spec().fields()[0].source_id, 11);
+
+        // Concurrent table with a different UUID must never be classified as owned by this CTAS.
+        let other_meta = TableMetadataBuilder::new(
+            old_schema,
+            PartitionSpec::unpartition_spec(),
+            SortOrder::unsorted_order(),
+            "memory:///wh/db/t".to_string(),
+            FormatVersion::V3,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        let other_tbl = iceberg::table::Table::builder()
+            .identifier(TableIdent::from_strs(["db", "t"]).unwrap())
+            .metadata(Arc::new(other_meta))
+            .file_io(iceberg::io::FileIOBuilder::new("memory").build().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            classify_staged_rest_presence(meta.uuid(), None),
+            StagedRestPresence::DeferredAssertCreate
+        );
+        assert_eq!(
+            classify_staged_rest_presence(other_tbl.metadata().uuid(), Some(&other_tbl)),
+            StagedRestPresence::CreatedImmediatelyByUs
+        );
+        assert_eq!(
+            classify_staged_rest_presence(meta.uuid(), Some(&other_tbl)),
+            StagedRestPresence::ConcurrentForeignTable
+        );
     }
 }

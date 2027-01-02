@@ -46,6 +46,27 @@ const STATS_COLUMN_NAMES: &[&str] = &[
     "number_of_blocks",
 ];
 
+/// `system.tables` columns derivable directly from an Iceberg catalog table-name listing without
+/// downloading `metadata.json` (`created_on`, `updated_on`, `comment`, `table_option`, `owner`,
+/// `total_columns`, and statistics columns require loading table metadata).
+const ICEBERG_LIST_DERIVABLE_COLUMNS: &[&str] = &[
+    "catalog",
+    "database",
+    "database_id",
+    "name",
+    "table_id",
+    "engine",
+    "engine_full",
+    "cluster_by",
+    "is_transient",
+    "is_attach",
+    "dropped_on",
+    "table_type",
+    "is_external",
+    "storage_param",
+    "view_query",
+];
+
 pub(super) struct TablesScanPlan {
     pub needed_cols: Vec<bool>,
     pub projection_empty: bool,
@@ -75,7 +96,6 @@ impl TablesScanPlan {
 
         let name_field_index = schema.index_of("name").ok();
         let owner_field_index = schema.index_of("owner").ok();
-        let total_columns_field_index = schema.index_of("total_columns").ok();
         let stats_field_indexes: HashSet<usize> = STATS_COLUMN_NAMES
             .iter()
             .filter_map(|col| schema.index_of(col).ok())
@@ -168,9 +188,10 @@ impl TablesScanPlan {
 
         let get_owner_field = owner_field_index.is_some_and(|idx| needed_cols[idx]);
         let get_stats = WITHOUT_VIEW && stats_field_indexes.into_iter().any(|idx| needed_cols[idx]);
-        let get_total_columns = total_columns_field_index.is_some_and(|idx| needed_cols[idx]);
-        let iceberg_metadata_free =
-            !WITH_HISTORY && WITHOUT_VIEW && !get_stats && !get_total_columns;
+        let only_list_derivable_cols = schema.fields().iter().enumerate().all(|(idx, f)| {
+            !needed_cols[idx] || ICEBERG_LIST_DERIVABLE_COLUMNS.contains(&f.name().as_str())
+        });
+        let iceberg_metadata_free = !WITH_HISTORY && WITHOUT_VIEW && only_list_derivable_cols;
 
         Ok(Self {
             needed_cols,

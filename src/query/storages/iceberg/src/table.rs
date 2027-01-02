@@ -442,6 +442,21 @@ impl Table for IcebergTable {
         Ok(())
     }
 
+    fn requires_distributed_copy_shuffle(&self) -> bool {
+        self.is_partitioned()
+    }
+
+    #[async_backtrace::framed]
+    async fn evolve_schema_for_copy(
+        &self,
+        new_schema: &databend_common_expression::TableSchema,
+        case_sensitive: bool,
+    ) -> Result<Option<Arc<dyn Table>>> {
+        let evolved =
+            IcebergTable::evolve_schema_for_copy(self, new_schema, case_sensitive).await?;
+        Ok(Some(Arc::new(evolved)))
+    }
+
     #[async_backtrace::framed]
     async fn get_copied_files(
         &self,

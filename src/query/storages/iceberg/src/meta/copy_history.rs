@@ -137,6 +137,13 @@ pub(crate) async fn write_copy_history_sidecar(
     Ok(Some(sidecar_path))
 }
 
+fn is_missing_sidecar_error(err: &iceberg::Error) -> bool {
+    let detail = format!("{err:?}");
+    (detail.contains("NotFound") || detail.contains("NoSuchKey") || detail.contains("404"))
+        && !detail.contains("AccessDenied")
+        && !detail.contains("PermissionDenied")
+}
+
 async fn load_copy_history_sidecar(
     table: &iceberg::table::Table,
     sidecar_path: &str,
@@ -156,9 +163,14 @@ async fn load_copy_history_sidecar(
                 "Corrupted Iceberg copy history sidecar '{sidecar_path}': {err:?}"
             )));
         }
-        Err(_) => {
+        Err(err) if is_missing_sidecar_error(&err) => {
             // If an external tool cleaned up an old sidecar file, treat its entries as expired.
             return Ok(Arc::new(BTreeMap::new()));
+        }
+        Err(err) => {
+            return Err(ErrorCode::StorageOther(format!(
+                "Failed to read Iceberg copy history sidecar '{sidecar_path}': {err:?}"
+            )));
         }
     };
     let parsed: IcebergCopyHistorySidecar = serde_json::from_slice(&raw).map_err(|e| {
@@ -252,6 +264,26 @@ pub(crate) async fn lookup_copied_files_for_table(
         }
     }
     Ok(matched)
+}
+
+/// Ensures that none of the files in `req` have already been ingested by a concurrent `COPY INTO`
+/// commit when `req.insert_if_not_exists` (`FORCE = FALSE`) is active.
+pub(crate) async fn ensure_no_duplicate_copied_files(
+    table: &iceberg::table::Table,
+    req: &UpsertTableCopiedFileReq,
+    expire_hours: u64,
+) -> Result<()> {
+    if !req.insert_if_not_exists || req.file_info.is_empty() {
+        return Ok(());
+    }
+    let candidate_files: Vec<String> = req.file_info.keys().cloned().collect();
+    let existing = lookup_copied_files_for_table(table, &candidate_files, expire_hours).await?;
+    if let Some(dup_file) = existing.keys().next() {
+        return Err(ErrorCode::BadArguments(format!(
+            "Iceberg COPY INTO aborted because source file '{dup_file}' was already committed concurrently (FORCE = FALSE)"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -393,5 +425,29 @@ mod tests {
             .await
             .unwrap();
         assert!(found2.is_empty());
+
+        // `ensure_no_duplicate_copied_files` rejects concurrent duplicate files when
+        // `insert_if_not_exists` is true (`FORCE = FALSE`) and allows `FORCE = TRUE`.
+        let err = ensure_no_duplicate_copied_files(&tbl1, &req1, 24)
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("f1.parquet"));
+        let mut force_req = req1.clone();
+        force_req.insert_if_not_exists = false;
+        ensure_no_duplicate_copied_files(&tbl1, &force_req, 24)
+            .await
+            .unwrap();
+
+        // Non-missing storage errors (e.g. `PermissionDenied` / `AccessDenied`) must fail closed.
+        let perm_err = iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "PermissionDenied (persistent) at read: 403 AccessDenied",
+        );
+        assert!(!is_missing_sidecar_error(&perm_err));
+        let not_found_err = iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "NotFound (persistent) at read: 404 NoSuchKey",
+        );
+        assert!(is_missing_sidecar_error(&not_found_err));
     }
 }

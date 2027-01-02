@@ -25,6 +25,7 @@ use super::quote::QuotedString;
 use crate::Span;
 use crate::ast::quote::QuotedIdent;
 use crate::parser::token::is_ident_token;
+use crate::parser::token::is_unquoted_ident_token;
 
 // Identifier of table name or column name.
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
@@ -295,7 +296,7 @@ pub(crate) fn write_comma_separated_map(
 }
 
 fn format_option_map_key(f: &mut Formatter, key: &str) -> std::fmt::Result {
-    if key.starts_with('"') || key.starts_with('`') || is_ident_token(key) {
+    if key.starts_with('"') || key.starts_with('`') || is_unquoted_ident_token(key) {
         write!(f, "{key}")
     } else {
         write!(f, "{}", QuotedIdent(key, '"'))

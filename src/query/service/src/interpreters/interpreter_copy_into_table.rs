@@ -25,7 +25,6 @@ use databend_common_ast::ast::CopySchemaEvolutionOptions;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::StageTableInfo;
-use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_compress::CompressAlgorithm;
 use databend_common_compress::DecompressDecoder;
@@ -34,6 +33,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
+use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FromData;
 use databend_common_expression::RemoteDefaultExpr;
 use databend_common_expression::RemoteExpr;
@@ -58,12 +58,12 @@ use databend_common_storage::StageFileInfo;
 use databend_common_storage::init_stage_operator;
 use databend_common_storage::parquet::infer_schema_with_extension;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_iceberg::IcebergTable;
 use databend_common_storages_paimon::PaimonTable;
 use databend_common_storages_parquet::read_metas_in_parallel_for_copy;
 use databend_query_storage_stage_support::StageTable;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use itertools::Itertools;
 use log::debug;
@@ -315,115 +315,49 @@ impl CopyIntoTableInterpreter {
         let mut required_values_schema = plan.required_values_schema.clone();
         let mut required_source_schema = plan.required_source_schema.clone();
         if let Some(schema) = &new_schema {
-            if table_info.engine().eq_ignore_ascii_case("iceberg") {
-                let catalog = self
-                    .ctx
-                    .get_catalog(plan.catalog_info.catalog_name())
-                    .await?;
-                let current_tbl = catalog.get_table_by_info(&table_info)?;
-                let ice_tbl = IcebergTable::try_from_table(current_tbl.as_ref())?;
-                let case_sensitive = plan
-                    .stage_table_info
-                    .copy_into_table_options
-                    .column_match_mode
-                    == Some(ColumnMatchMode::CaseSensitive);
-                let evolved_ice_tbl = ice_tbl
-                    .evolve_schema_for_copy(schema.as_ref(), case_sensitive)
-                    .await?;
-                table_info = evolved_ice_tbl.get_table_info().clone();
-                let authoritative_schema = table_info.schema();
-                new_schema = Some(authoritative_schema.clone());
-                let data_schema: DataSchema = authoritative_schema.as_ref().into();
-                required_source_schema = Arc::new(data_schema);
-                required_values_schema = required_source_schema.clone();
+            let catalog = self
+                .ctx
+                .get_catalog(plan.catalog_info.catalog_name())
+                .await?;
+            let current_tbl = catalog.get_table_by_info(&table_info)?;
+            let case_sensitive = plan
+                .stage_table_info
+                .copy_into_table_options
+                .column_match_mode
+                == Some(ColumnMatchMode::CaseSensitive);
+            let effective_schema = if let Some(evolved_tbl) = current_tbl
+                .evolve_schema_for_copy(schema.as_ref(), case_sensitive)
+                .await?
+            {
+                table_info = evolved_tbl.get_table_info().clone();
+                let authoritative = table_info.schema();
+                new_schema = Some(authoritative.clone());
+                authoritative
             } else {
                 table_info.meta.schema = schema.clone();
-                let data_schema: DataSchema = schema.into();
-                required_source_schema = Arc::new(data_schema);
-                required_values_schema = required_source_schema.clone();
-            }
+                schema.clone()
+            };
+            let data_schema: DataSchema = effective_schema.as_ref().into();
+            required_source_schema = Arc::new(data_schema);
+            required_values_schema = required_source_schema.clone();
         }
 
-        let is_partitioned_iceberg = table_info.engine().eq_ignore_ascii_case("iceberg")
+        let requires_shuffle = enable_distributed
             && self
                 .ctx
                 .build_table_by_table_info(&table_info, None)
-                .ok()
-                .and_then(|t| {
-                    IcebergTable::try_from_table(t.as_ref())
-                        .ok()
-                        .map(|i| i.is_partitioned())
-                })
-                .unwrap_or(false);
+                .is_ok_and(|t| t.requires_distributed_copy_shuffle());
 
-        let mut root = if enable_distributed && is_partitioned_iceberg {
-            let prepare_plan = PhysicalPlan::new(CopyIntoTable {
-                required_values_schema: required_values_schema.clone(),
-                values_consts: plan.values_consts.clone(),
-                required_source_schema: required_source_schema.clone(),
-                stage_table_info: plan.stage_table_info.clone(),
-                table_info: table_info.clone(),
-                write_mode: plan.write_mode,
-                validation_mode: plan.validation_mode.clone(),
-                project_columns,
-                source,
-                is_transform: plan.is_transform,
-                table_meta_timestamps,
-                phase: CopyIntoTablePhase::PrepareOnly,
-                meta: PhysicalPlanMeta::new("CopyIntoTable"),
-            });
-            let routed = PhysicalPlan::new(TableWriteRoute::try_create(
-                prepare_plan,
-                table_info.clone(),
-            )?);
-            let key = RemoteExpr::ColumnRef {
-                span: None,
-                id: routed.output_schema()?.num_fields() - 1,
-                data_type: DataType::Binary,
-                display_name: WRITE_ROUTE_KEY_NAME.to_string(),
-            };
-            let shuffled = PhysicalPlan::new(Exchange {
-                input: routed,
-                kind: FragmentKind::GlobalShuffle,
-                keys: vec![key],
-                allow_adjust_parallelism: false,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            });
-            PhysicalPlan::new(CopyIntoTable {
-                required_values_schema,
-                values_consts: Vec::new(),
-                required_source_schema,
-                stage_table_info: plan.stage_table_info.clone(),
-                table_info,
-                write_mode: plan.write_mode,
-                validation_mode: plan.validation_mode.clone(),
-                project_columns: None,
-                source: CopyIntoTableSource::Query(shuffled),
-                is_transform: plan.is_transform,
-                table_meta_timestamps,
-                phase: CopyIntoTablePhase::WriteFromRouted {
-                    strip_route_key: true,
-                },
-                meta: PhysicalPlanMeta::new("CopyIntoTable"),
-            })
-        } else {
-            PhysicalPlan::new(CopyIntoTable {
-                required_values_schema,
-                values_consts: plan.values_consts.clone(),
-                required_source_schema,
-                stage_table_info: plan.stage_table_info.clone(),
-                table_info,
-                write_mode: plan.write_mode,
-                validation_mode: plan.validation_mode.clone(),
-                project_columns,
-                source,
-                is_transform: plan.is_transform,
-                table_meta_timestamps,
-                phase: CopyIntoTablePhase::All,
-                meta: PhysicalPlanMeta::new("CopyIntoTable"),
-            })
-        };
+        let mut root = Self::build_copy_physical_plan(
+            plan,
+            table_info,
+            required_values_schema,
+            required_source_schema,
+            project_columns,
+            source,
+            table_meta_timestamps,
+            requires_shuffle,
+        )?;
 
         if enable_distributed {
             root = PhysicalPlan::new(Exchange {
@@ -440,6 +374,87 @@ impl CopyIntoTableInterpreter {
         root.adjust_plan_id(&mut next_plan_id);
 
         Ok((root, update_stream_meta_reqs, new_schema))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_copy_physical_plan(
+        plan: &CopyIntoTablePlan,
+        table_info: TableInfo,
+        required_values_schema: DataSchemaRef,
+        required_source_schema: DataSchemaRef,
+        project_columns: Option<Vec<databend_common_sql::ColumnBinding>>,
+        source: CopyIntoTableSource,
+        table_meta_timestamps: TableMetaTimestamps,
+        requires_shuffle: bool,
+    ) -> Result<PhysicalPlan> {
+        if !requires_shuffle {
+            return Ok(PhysicalPlan::new(CopyIntoTable {
+                required_values_schema,
+                values_consts: plan.values_consts.clone(),
+                required_source_schema,
+                stage_table_info: plan.stage_table_info.clone(),
+                table_info,
+                write_mode: plan.write_mode,
+                validation_mode: plan.validation_mode.clone(),
+                project_columns,
+                source,
+                is_transform: plan.is_transform,
+                table_meta_timestamps,
+                phase: CopyIntoTablePhase::All,
+                meta: PhysicalPlanMeta::new("CopyIntoTable"),
+            }));
+        }
+
+        let prepare_plan = PhysicalPlan::new(CopyIntoTable {
+            required_values_schema: required_values_schema.clone(),
+            values_consts: plan.values_consts.clone(),
+            required_source_schema: required_source_schema.clone(),
+            stage_table_info: plan.stage_table_info.clone(),
+            table_info: table_info.clone(),
+            write_mode: plan.write_mode,
+            validation_mode: plan.validation_mode.clone(),
+            project_columns,
+            source,
+            is_transform: plan.is_transform,
+            table_meta_timestamps,
+            phase: CopyIntoTablePhase::PrepareOnly,
+            meta: PhysicalPlanMeta::new("CopyIntoTable"),
+        });
+        let routed = PhysicalPlan::new(TableWriteRoute::try_create(
+            prepare_plan,
+            table_info.clone(),
+        )?);
+        let key = RemoteExpr::ColumnRef {
+            span: None,
+            id: routed.output_schema()?.num_fields() - 1,
+            data_type: DataType::Binary,
+            display_name: WRITE_ROUTE_KEY_NAME.to_string(),
+        };
+        let shuffled = PhysicalPlan::new(Exchange {
+            input: routed,
+            kind: FragmentKind::GlobalShuffle,
+            keys: vec![key],
+            allow_adjust_parallelism: false,
+            ignore_exchange: false,
+            meta: PhysicalPlanMeta::new("Exchange"),
+        });
+        Ok(PhysicalPlan::new(CopyIntoTable {
+            required_values_schema,
+            values_consts: Vec::new(),
+            required_source_schema,
+            stage_table_info: plan.stage_table_info.clone(),
+            table_info,
+            write_mode: plan.write_mode,
+            validation_mode: plan.validation_mode.clone(),
+            project_columns: None,
+            source: CopyIntoTableSource::Query(shuffled),
+            is_transform: plan.is_transform,
+            table_meta_timestamps,
+            phase: CopyIntoTablePhase::WriteFromRouted {
+                strip_route_key: true,
+            },
+            meta: PhysicalPlanMeta::new("CopyIntoTable"),
+        }))
     }
 
     async fn infer_schema(
@@ -955,38 +970,39 @@ impl CopyIntoTableInterpreter {
         // Commit.
         {
             let mut table_info = to_table.get_table_info().clone();
+            let engine_kind = StorageEngineKind::from_engine(to_table.engine());
             if let Some(new_schema) = new_schema {
-                if is_fuse_backed_engine(to_table.engine()) {
-                    let fuse_table = FuseTable::try_from_table(to_table.as_ref())?;
-                    let base_snapshot = fuse_table.read_table_snapshot().await?;
-                    prev_snapshot_id = base_snapshot.snapshot_id().map(|(id, _)| id);
+                match engine_kind {
+                    StorageEngineKind::FuseBacked => {
+                        let fuse_table = FuseTable::try_from_table(to_table.as_ref())?;
+                        let base_snapshot = fuse_table.read_table_snapshot().await?;
+                        prev_snapshot_id = base_snapshot.snapshot_id().map(|(id, _)| id);
 
-                    table_info.meta.fill_field_comments();
-                    while table_info.meta.field_comments.len() < new_schema.fields.len() {
-                        table_info.meta.field_comments.push("".to_string());
+                        table_info.meta.fill_field_comments();
+                        while table_info.meta.field_comments.len() < new_schema.fields.len() {
+                            table_info.meta.field_comments.push("".to_string());
+                        }
+                        table_info.meta.schema = new_schema;
+                        to_table = FuseTable::create_and_refresh_table_info(
+                            table_info,
+                            ctx.get_settings().get_s3_storage_class()?,
+                        )?
+                        .into();
                     }
-                    table_info.meta.schema = new_schema;
-                    to_table = FuseTable::create_and_refresh_table_info(
-                        table_info,
-                        ctx.get_settings().get_s3_storage_class()?,
-                    )?
-                    .into();
-                } else if to_table.engine().eq_ignore_ascii_case("iceberg") {
-                    // Reload the post-evolution IcebergTable directly from the catalog rather than
-                    // QueryContext's per-query `tables_refs` cache so `IcebergCommitSink` binds to
-                    // the newly committed `current-schema-id`.
-                    let catalog = ctx.get_catalog(plan.catalog_info.catalog_name()).await?;
-                    to_table = catalog
-                        .get_table(&ctx.get_tenant(), &plan.database_name, &plan.table_name)
-                        .await?;
+                    StorageEngineKind::Iceberg => {
+                        // Reload the post-evolution table directly from the catalog rather than
+                        // QueryContext's per-query `tables_refs` cache so `IcebergCommitSink`
+                        // binds to the newly committed `current-schema-id`.
+                        let catalog = ctx.get_catalog(plan.catalog_info.catalog_name()).await?;
+                        to_table = catalog
+                            .get_table(&ctx.get_tenant(), &plan.database_name, &plan.table_name)
+                            .await?;
+                    }
+                    _ => {}
                 }
             }
 
-            // FUSE and Iceberg tables persist COPY load history (FUSE in Meta KV, Iceberg in
-            // snapshot-atomic object-storage sidecars).
-            let copied_files_meta_req = if is_fuse_backed_engine(to_table.engine())
-                || to_table.engine().eq_ignore_ascii_case("iceberg")
-            {
+            let copied_files_meta_req = if engine_kind.supports_copy_load_history() {
                 PipelineBuilder::build_upsert_copied_files_to_meta_req(
                     ctx.clone(),
                     to_table.as_ref(),

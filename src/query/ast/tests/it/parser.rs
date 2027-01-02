@@ -2807,6 +2807,7 @@ fn test_iceberg_single_quoted_properties_uri_and_three_part_vacuum_roundtrip() {
     let cases = [
         "CREATE CATALOG ctl TYPE = ICEBERG CONNECTION = ('type' = 'rest', 'uri' = 'https://example.com/api/2.1/unity-catalog/iceberg-rest', 'warehouse' = 'main', 'oauth2-server-uri' = 'https://example.com/oidc/v1/token')",
         "CREATE TABLE ctl.db.t (id BIGINT, dt DATE) PROPERTIES ('format-version' = '3', 'write.parquet.compression-codec' = 'zstd')",
+        "CREATE TABLE ctl.db.t (id BIGINT, dt DATE) PROPERTIES (\"format-version\" = '3', \"write.parquet.compression-codec\" = 'zstd')",
         "ALTER TABLE ctl.db.t SET PROPERTIES ('format-version' = '3', 'history.expire.max-snapshot-age-ms' = '0')",
         "ALTER TABLE ctl.db.t UNSET PROPERTIES ('write.parquet.compression-codec')",
         "OPTIMIZE TABLE ctl.db.t PURGE",
@@ -2823,5 +2824,21 @@ fn test_iceberg_single_quoted_properties_uri_and_three_part_vacuum_roundtrip() {
             stmt2.to_string(),
             "roundtrip mismatch for: {sql}\nformatted: {formatted}"
         );
+    }
+
+    // Legacy unquoted non-reserved keyword options must keep their exact unquoted Display format.
+    for (input, expected) in [
+        (
+            "SELECT * FROM customer WITH (consume = 'true') AS s",
+            "SELECT * FROM customer WITH (consume = 'true') AS s",
+        ),
+        (
+            "CREATE TABLE t3 (a INT) COMPRESSION = 'zstd'",
+            "CREATE TABLE t3 (a Int32) compression = 'zstd'",
+        ),
+    ] {
+        let tokens = tokenize_sql(input).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        assert_eq!(stmt.to_string(), expected);
     }
 }

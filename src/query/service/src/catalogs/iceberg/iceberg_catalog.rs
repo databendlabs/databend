@@ -522,13 +522,11 @@ impl Catalog for IcebergCatalog {
     #[async_backtrace::framed]
     async fn get_table_copied_file_info(
         &self,
-        tenant: &Tenant,
-        db_name: &str,
-        req: GetTableCopiedFileReq,
+        _tenant: &Tenant,
+        _db_name: &str,
+        _req: GetTableCopiedFileReq,
     ) -> Result<GetTableCopiedFileReply> {
-        self.iceberg_catalog
-            .get_table_copied_file_info(tenant, db_name, req)
-            .await
+        unimplemented!()
     }
 
     #[async_backtrace::framed]

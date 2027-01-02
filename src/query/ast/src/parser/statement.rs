@@ -3812,35 +3812,15 @@ pub fn mutation_source(i: Input) -> IResult<MutationSource> {
 }
 
 pub fn unset_source(i: Input) -> IResult<Vec<Identifier>> {
-    let string_ident = map(consumed(literal_string), |(span, raw)| {
-        let span = transform_span(span.tokens);
-        if is_ident_token(&raw) {
-            Identifier::from_name(span, raw)
-        } else {
-            Identifier::from_name_with_quoted(span, raw, Some('"'))
-        }
-    });
-    let unset_target = alt((ident, string_ident));
-    let unset_target_for_list = alt((
-        ident,
-        map(consumed(literal_string), |(span, raw)| {
-            let span = transform_span(span.tokens);
-            if is_ident_token(&raw) {
-                Identifier::from_name(span, raw)
-            } else {
-                Identifier::from_name_with_quoted(span, raw, Some('"'))
-            }
-        }),
-    ));
     let var = map(
         rule! {
-            #unset_target
+            #ident_or_string_ident
         },
         |variable| vec![variable],
     );
     let vars = map(
         rule! {
-            "(" ~ ^#comma_separated_list1(unset_target_for_list) ~ ")"
+            "(" ~ ^#comma_separated_list1(ident_or_string_ident) ~ ")"
         },
         |(_, variables, _)| variables,
     );
@@ -6165,18 +6145,15 @@ pub fn table_option(i: Input) -> IResult<BTreeMap<String, String>> {
 }
 
 pub fn set_table_option(i: Input) -> IResult<BTreeMap<String, String>> {
-    let opt_key = alt((map(ident, |k| k.name), literal_string));
     let option = map(
         rule! {
-           #opt_key ~ "=" ~ #option_to_string
+           #ident_or_string_ident ~ "=" ~ #option_to_string
         },
-        |(k, _, v)| (k, v),
+        |(k, _, v)| (k.name.to_lowercase(), v),
     );
 
     map(comma_separated_list1(option), |opts| {
-        opts.into_iter()
-            .map(|(k, v)| (k.to_lowercase(), v))
-            .collect()
+        opts.into_iter().collect()
     })
     .parse(i)
 }

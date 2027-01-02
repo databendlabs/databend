@@ -568,9 +568,7 @@ impl Catalog for IcebergMutableCatalog {
         _db_name: &str,
         _req: GetTableCopiedFileReq,
     ) -> Result<GetTableCopiedFileReply> {
-        Ok(GetTableCopiedFileReply {
-            file_info: std::collections::BTreeMap::new(),
-        })
+        unimplemented!()
     }
 
     #[async_backtrace::framed]

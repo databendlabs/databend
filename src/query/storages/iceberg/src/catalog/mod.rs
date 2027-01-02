@@ -20,8 +20,7 @@ mod database;
 mod mutable_catalog;
 mod policy;
 mod properties;
-mod rest_catalog;
-mod rest_session;
+mod rest;
 mod schema_evolution;
 pub(crate) mod staged_ctas;
 

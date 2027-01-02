@@ -755,7 +755,10 @@ pub(crate) async fn commit_row_delta(
     superseded_dvs: HashSet<SupersededDvKey>,
     extra_summary_props: HashMap<String, String>,
 ) -> Result<iceberg::table::Table> {
-    if added_data_files.is_empty() && added_delete_files.is_empty() {
+    if added_data_files.is_empty()
+        && added_delete_files.is_empty()
+        && extra_summary_props.is_empty()
+    {
         return Ok(table);
     }
 
@@ -828,10 +831,9 @@ pub(crate) async fn commit_row_delta(
     }
 
     let operation = match (added_data_files.is_empty(), added_delete_files.is_empty()) {
-        (false, true) => Operation::Append,
+        (false, true) | (true, true) => Operation::Append,
         (true, false) => Operation::Delete,
         (false, false) => Operation::Overwrite,
-        (true, true) => unreachable!("checked non-empty above"),
     };
 
     if !added_data_files.is_empty() {

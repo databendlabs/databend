@@ -63,7 +63,7 @@ use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_SCHEMA_EVOLUTION;
 use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
-use databend_storages_common_table_meta::table::is_fuse_backed_engine;
+use databend_storages_common_table_meta::table::StorageEngineKind;
 use parking_lot::RwLock;
 
 use crate::BindContext;
@@ -253,15 +253,16 @@ impl Binder {
             .get_table_info()
             .get_option(OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH, false);
 
-        let is_iceberg = table.engine().eq_ignore_ascii_case("iceberg");
+        let engine_kind = StorageEngineKind::from_engine(table.engine());
         let enable_schema_evolution = table
             .get_table_info()
             .get_option(OPT_KEY_ENABLE_SCHEMA_EVOLUTION, false)
-            || (is_iceberg && stmt.options.schema_evolution.is_some());
+            || (engine_kind == StorageEngineKind::Iceberg
+                && stmt.options.schema_evolution.is_some());
 
         // FUSE and Iceberg tables persist load history to skip files loaded before; other
         // engines (e.g. Paimon) require explicit `FORCE = TRUE`.
-        if !is_fuse_backed_engine(table.engine()) && !is_iceberg {
+        if !engine_kind.supports_copy_load_history() {
             if !stmt.options.force {
                 return Err(ErrorCode::BadArguments(format!(
                     "COPY INTO table {database_name}.{table_name} with engine {} requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before",
@@ -296,7 +297,7 @@ impl Binder {
             .file_format_params
             .check_copy_options(&mut options)?;
 
-        if !is_iceberg
+        if engine_kind.has_copy_files_per_commit_limit()
             && !(stmt.options.purge && stmt.options.force)
             && stmt.options.max_files > COPY_MAX_FILES_PER_COMMIT
         {

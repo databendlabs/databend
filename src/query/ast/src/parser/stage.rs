@@ -25,7 +25,6 @@ use crate::ast::FileFormatValue;
 use crate::ast::FileLocation;
 use crate::ast::SelectStageOption;
 use crate::ast::UriLocation;
-use crate::ast::quote::QuotedIdent;
 use crate::parser::ErrorKind;
 use crate::parser::common::*;
 use crate::parser::copy::literal_string_or_variable;
@@ -63,21 +62,11 @@ pub fn parameter_to_string(i: Input) -> IResult<String> {
 
 pub fn connection_opt(sep: &'static str) -> impl FnMut(Input) -> IResult<(String, String)> {
     move |i| {
-        let ident_key = map(ident, |k| k.to_string().to_lowercase());
-        let string_key = map(literal_string, |k| {
-            let lower = k.to_lowercase();
-            if is_ident_token(&lower) {
-                lower
-            } else {
-                QuotedIdent(&lower, '"').to_string()
-            }
-        });
-        let option_key = alt((ident_key, string_key));
         let string_options = map(
             rule! {
-                #option_key ~ ^#match_text(sep) ~ ^#literal_string
+                #ident_or_string_ident ~ ^#match_text(sep) ~ ^#literal_string
             },
-            |(k, _, v)| (k, v),
+            |(k, _, v)| (k.to_string().to_lowercase(), v),
         );
         let bool_options = map(
             rule! {

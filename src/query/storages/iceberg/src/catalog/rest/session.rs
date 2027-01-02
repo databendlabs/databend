@@ -615,7 +615,7 @@ mod tests {
         let config_c = config_calls.clone();
         let data_c = data_calls.clone();
 
-        let server = tokio::spawn(async move {
+        let server = databend_common_base::runtime::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
@@ -623,7 +623,7 @@ mod tests {
                 let oauth_c = oauth_c.clone();
                 let config_c = config_c.clone();
                 let data_c = data_c.clone();
-                tokio::spawn(async move {
+                databend_common_base::runtime::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     if n == 0 {

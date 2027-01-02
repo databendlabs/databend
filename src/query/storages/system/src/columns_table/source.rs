@@ -362,41 +362,19 @@ impl ColumnsScanShared {
             if filtered_names.is_empty() {
                 return Ok(None);
             }
-            let ctl_ref = db_task.catalog.clone();
-            let ctl_name = db_task.catalog_name.clone();
-            let db_name = db_task.db_name.clone();
-            let db_id = db_task.db_id;
-            let (first_names, extra) = databend_common_base::runtime::GlobalQueryRuntime::run(
-                "system.columns::chunk_external_names",
-                async move {
-                    let mut first = filtered_names;
-                    let rest = if first.len() > TABLE_CHUNK_SIZE {
-                        first.split_off(TABLE_CHUNK_SIZE)
-                    } else {
-                        Vec::new()
-                    };
-                    let mut extra = Vec::new();
-                    if !rest.is_empty() {
-                        let mut iter = rest.into_iter();
-                        loop {
-                            let chunk: Vec<String> = iter.by_ref().take(TABLE_CHUNK_SIZE).collect();
-                            if chunk.is_empty() {
-                                break;
-                            }
-                            extra.push(ChunkTask::ExternalNamesToLoad {
-                                catalog: ctl_ref.clone(),
-                                catalog_name: ctl_name.clone(),
-                                db_name: db_name.clone(),
-                                db_id,
-                                names: chunk,
-                            });
-                        }
-                    }
-                    Ok::<_, databend_common_exception::ErrorCode>((first, extra))
-                },
-            )
-            .await?;
-            if !extra.is_empty() {
+            let (first_names, rest_chunks) =
+                crate::util::chunk_external_table_names(filtered_names, TABLE_CHUNK_SIZE).await?;
+            if !rest_chunks.is_empty() {
+                let extra: Vec<ChunkTask> = rest_chunks
+                    .into_iter()
+                    .map(|names| ChunkTask::ExternalNamesToLoad {
+                        catalog: db_task.catalog.clone(),
+                        catalog_name: db_task.catalog_name.clone(),
+                        db_name: db_task.db_name.clone(),
+                        db_id: db_task.db_id,
+                        names,
+                    })
+                    .collect();
                 self.queue.enqueue_chunks(extra);
             }
             return self
