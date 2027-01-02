@@ -187,7 +187,6 @@ pub trait DataSharingHandler: Send + Sync {
 
     async fn get_shared_table_info(
         &self,
-        meta: ShareMetaStore,
         database: &str,
         context: ShareTableContext,
     ) -> Result<TableInfo>;
@@ -444,9 +443,7 @@ impl DataSharingHandlerWrapper {
         database: &str,
         context: ShareTableContext,
     ) -> Result<TableInfo> {
-        self.handler
-            .get_shared_table_info(self.meta.clone(), database, context)
-            .await
+        self.handler.get_shared_table_info(database, context).await
     }
 }
 

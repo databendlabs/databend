@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::storage::StorageParams;
 
 pub const SHARE_ENGINE: &str = "share";
@@ -74,8 +75,7 @@ impl ShareDatabaseBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareTableContext {
     pub binding: ShareDatabaseBinding,
-    pub provider_table: String,
-    pub provider_table_id: u64,
+    pub provider_table: TableNIV,
     pub connection: String,
     /// Provider storage location without credentials.
     ///

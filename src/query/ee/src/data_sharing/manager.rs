@@ -19,6 +19,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_api::TableApi;
 use databend_common_meta_api::fetch_id;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
 use databend_common_meta_api::reply::unpack_txn_reply;
@@ -35,12 +36,14 @@ use databend_common_meta_app::data_share::ShareNameIdent;
 use databend_common_meta_app::data_share::ShareNameResource;
 use databend_common_meta_app::id_generator::IdGenerator;
 use databend_common_meta_app::schema::CreateOption;
+use databend_common_meta_app::schema::DBIdTableName;
 use databend_common_meta_app::schema::DatabaseId;
 use databend_common_meta_app::schema::DatabaseIdToName;
 use databend_common_meta_app::schema::EmptyProto;
 use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableMeta;
+use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::tenant::Tenant;
 use databend_enterprise_features::data_sharing::*;
 use databend_meta_client::kvapi;
@@ -727,16 +730,17 @@ impl ShareMgr {
         table: &str,
     ) -> Result<ShareTableContext> {
         let meta = self.validate_binding(consumer, binding).await?;
-        let grant = self
-            .find_granted_table(&meta, table)
+        let provider_table = self
+            .live_table(binding.provider_database_id, table)
             .await?
+            .filter(|t| meta.tables.contains_key(&t.id().table_id))
             .ok_or_else(|| {
                 ErrorCode::UnknownTable(format!(
                     "Table '{}' is not granted by share '{}.{}'",
                     table, binding.provider_tenant, binding.share_name
                 ))
             })?;
-        self.table_context(binding, &meta, grant.0, grant.1)
+        self.table_context(binding, &meta, provider_table)
     }
 
     pub async fn list_shared_tables(
@@ -748,10 +752,14 @@ impl ShareMgr {
         let mut tables = Vec::with_capacity(meta.tables.len());
         for table_id in meta.tables.keys().copied() {
             let table_name = self.current_table_name(table_id).await?;
-            if table_name.is_empty() {
-                continue;
+            if !table_name.is_empty()
+                && let Some(table) = self
+                    .live_table(binding.provider_database_id, &table_name)
+                    .await?
+                && table.id().table_id == table_id
+            {
+                tables.push(self.table_context(binding, &meta, table)?);
             }
-            tables.push(self.table_context(binding, &meta, table_name, table_id)?);
         }
         Ok(tables)
     }
@@ -799,8 +807,7 @@ impl ShareMgr {
         &self,
         binding: &ShareDatabaseBinding,
         meta: &DataShareMeta,
-        table_name: impl Into<String>,
-        table_id: u64,
+        provider_table: TableNIV,
     ) -> Result<ShareTableContext> {
         let connection = meta.connection.clone().ok_or_else(|| {
             ErrorCode::InvalidOperation(format!(
@@ -810,28 +817,23 @@ impl ShareMgr {
         })?;
         Ok(ShareTableContext {
             binding: binding.clone(),
-            provider_table: table_name.into(),
-            provider_table_id: table_id,
             connection,
             storage_params: meta
                 .tables
-                .get(&table_id)
+                .get(&provider_table.id().table_id)
                 .and_then(|grant| grant.storage_params.clone()),
+            provider_table,
         })
     }
 
-    async fn find_granted_table(
-        &self,
-        meta: &DataShareMeta,
-        table_name: &str,
-    ) -> Result<Option<(String, u64)>> {
-        for table_id in meta.tables.keys().copied() {
-            let current_name = self.current_table_name(table_id).await?;
-            if current_name == table_name {
-                return Ok(Some((current_name, table_id)));
-            }
-        }
-        Ok(None)
+    // A dropped or replaced table can retain both its grant and its reverse name mapping.
+    async fn live_table(&self, database_id: u64, table: &str) -> Result<Option<TableNIV>> {
+        Ok(self
+            .kv_api
+            .get_table_in_db(&DBIdTableName::new(database_id, table))
+            .await
+            .map_err(meta_service_error)?
+            .filter(|t| t.value().data.drop_on.is_none()))
     }
 
     async fn current_database_name(&self, meta: &DataShareMeta) -> Result<String> {
@@ -1151,12 +1153,15 @@ mod tests {
     }
 
     async fn seed_table_name(manager: &ShareMgr, database_id: u64, table_id: u64, table: &str) {
+        let name = DBIdTableName::new(database_id, table);
         manager
             .kv_api
-            .upsert_pb(&UpsertPB::update(
-                TableIdToName { table_id },
-                DBIdTableName::new(database_id, table),
-            ))
+            .upsert_pb(&UpsertPB::update(name.clone(), TableId::new(table_id)))
+            .await
+            .unwrap();
+        manager
+            .kv_api
+            .upsert_pb(&UpsertPB::update(TableIdToName { table_id }, name))
             .await
             .unwrap();
     }
@@ -1558,7 +1563,7 @@ mod tests {
             .resolve_shared_table(&tenant("consumer"), &binding, "orders")
             .await
             .unwrap();
-        assert_eq!(101, table.provider_table_id);
+        assert_eq!(101, table.provider_table.id().table_id);
         assert_eq!("share_conn", table.connection);
 
         let StorageParams::S3(storage) = table.storage_params.unwrap() else {
@@ -2031,6 +2036,8 @@ mod tests {
                 .await
                 .unwrap()
                 .provider_table
+                .name()
+                .table_name
         );
         revoke_table(
             &manager,
