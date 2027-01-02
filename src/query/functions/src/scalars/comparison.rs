@@ -1349,189 +1349,197 @@ fn register_number_cmp(registry: &mut FunctionRegistry) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OrderingPred {
+    Eq,
+    NotEq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl OrderingPred {
+    #[inline(always)]
+    fn matches(self, ord: Ordering) -> bool {
+        match self {
+            OrderingPred::Eq => ord == Ordering::Equal,
+            OrderingPred::NotEq => ord != Ordering::Equal,
+            OrderingPred::Gt => ord == Ordering::Greater,
+            OrderingPred::Gte => ord != Ordering::Less,
+            OrderingPred::Lt => ord == Ordering::Less,
+            OrderingPred::Lte => ord != Ordering::Greater,
+        }
+    }
+
+    #[inline(always)]
+    fn reverse(self) -> Self {
+        match self {
+            OrderingPred::Eq => OrderingPred::Eq,
+            OrderingPred::NotEq => OrderingPred::NotEq,
+            OrderingPred::Gt => OrderingPred::Lt,
+            OrderingPred::Gte => OrderingPred::Lte,
+            OrderingPred::Lt => OrderingPred::Gt,
+            OrderingPred::Lte => OrderingPred::Gte,
+        }
+    }
+}
+
+const STRING_NUMBER_CMP_OPS: [(&str, OrderingPred); 6] = [
+    ("eq", OrderingPred::Eq),
+    ("noteq", OrderingPred::NotEq),
+    ("gt", OrderingPred::Gt),
+    ("gte", OrderingPred::Gte),
+    ("lt", OrderingPred::Lt),
+    ("lte", OrderingPred::Lte),
+];
+
 fn register_string_number_cmp(registry: &mut FunctionRegistry) {
-    for num_type in ALL_INTEGER_TYPES {
+    let may_throw: Arc<dyn databend_common_expression::ScalarFunctionDomain> =
+        Arc::new(FunctionDomain::<AnyType>::MayThrow);
+
+    for &num_type in ALL_INTEGER_TYPES {
         with_integer_mapped_type!(|NUM_TYPE| match num_type {
             NumberDataType::NUM_TYPE => {
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "eq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_integer_cmp(|ord| ord == Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "noteq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_integer_cmp(|ord| ord != Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "gt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_integer_cmp(|ord| ord == Ordering::Greater),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "gte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_integer_cmp(|ord| ord != Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "lt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_integer_cmp(|ord| ord == Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "lte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_integer_cmp(|ord| ord != Ordering::Greater),
-                    );
-
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "eq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_integer_string_cmp(|ord| ord.reverse() == Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "noteq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_integer_string_cmp(|ord| ord.reverse() != Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "gt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_integer_string_cmp(|ord| ord.reverse() == Ordering::Greater),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "gte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_integer_string_cmp(|ord| ord.reverse() != Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "lt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_integer_string_cmp(|ord| ord.reverse() == Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "lte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_integer_string_cmp(|ord| ord.reverse() != Ordering::Greater),
-                    );
+                for (name, pred) in STRING_NUMBER_CMP_OPS {
+                    let eval = StringNumberCmpEval::<NUM_TYPE> {
+                        pred,
+                        swapped: false,
+                        is_float: false,
+                        _marker: PhantomData,
+                    };
+                    registry
+                        .scalar_builder(name)
+                        .erased_passthrough_nullable(
+                            vec![DataType::String, DataType::Number(num_type)],
+                            DataType::Boolean,
+                            Arc::clone(&may_throw),
+                            Box::new(eval),
+                            Box::new(eval),
+                        )
+                        .register();
+                }
+                for (name, pred) in STRING_NUMBER_CMP_OPS {
+                    let eval = StringNumberCmpEval::<NUM_TYPE> {
+                        pred: pred.reverse(),
+                        swapped: true,
+                        is_float: false,
+                        _marker: PhantomData,
+                    };
+                    registry
+                        .scalar_builder(name)
+                        .erased_passthrough_nullable(
+                            vec![DataType::Number(num_type), DataType::String],
+                            DataType::Boolean,
+                            Arc::clone(&may_throw),
+                            Box::new(eval),
+                            Box::new(eval),
+                        )
+                        .register();
+                }
             }
             _ => {}
         });
     }
 
-    for num_type in ALL_FLOAT_TYPES {
+    for &num_type in ALL_FLOAT_TYPES {
         with_float_mapped_type!(|NUM_TYPE| match num_type {
             NumberDataType::NUM_TYPE => {
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "eq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_float_cmp(|ord| ord == Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "noteq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_float_cmp(|ord| ord != Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "gt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_float_cmp(|ord| ord == Ordering::Greater),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "gte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_float_cmp(|ord| ord != Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "lt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_float_cmp(|ord| ord == Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<StringType, NumberType<NUM_TYPE>, BooleanType, _, _>(
-                        "lte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_string_float_cmp(|ord| ord != Ordering::Greater),
-                    );
-
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "eq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_float_string_cmp(|ord| ord.reverse() == Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "noteq",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_float_string_cmp(|ord| ord.reverse() != Ordering::Equal),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "gt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_float_string_cmp(|ord| ord.reverse() == Ordering::Greater),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "gte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_float_string_cmp(|ord| ord.reverse() != Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "lt",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_float_string_cmp(|ord| ord.reverse() == Ordering::Less),
-                    );
-                registry
-                    .register_passthrough_nullable_2_arg::<NumberType<NUM_TYPE>, StringType, BooleanType, _, _>(
-                        "lte",
-                        |_, _, _| FunctionDomain::MayThrow,
-                        vectorize_float_string_cmp(|ord| ord.reverse() != Ordering::Greater),
-                    );
+                for (name, pred) in STRING_NUMBER_CMP_OPS {
+                    let eval = StringNumberCmpEval::<NUM_TYPE> {
+                        pred,
+                        swapped: false,
+                        is_float: true,
+                        _marker: PhantomData,
+                    };
+                    registry
+                        .scalar_builder(name)
+                        .erased_passthrough_nullable(
+                            vec![DataType::String, DataType::Number(num_type)],
+                            DataType::Boolean,
+                            Arc::clone(&may_throw),
+                            Box::new(eval),
+                            Box::new(eval),
+                        )
+                        .register();
+                }
+                for (name, pred) in STRING_NUMBER_CMP_OPS {
+                    let eval = StringNumberCmpEval::<NUM_TYPE> {
+                        pred: pred.reverse(),
+                        swapped: true,
+                        is_float: true,
+                        _marker: PhantomData,
+                    };
+                    registry
+                        .scalar_builder(name)
+                        .erased_passthrough_nullable(
+                            vec![DataType::Number(num_type), DataType::String],
+                            DataType::Boolean,
+                            Arc::clone(&may_throw),
+                            Box::new(eval),
+                            Box::new(eval),
+                        )
+                        .register();
+                }
             }
             _ => {}
         });
     }
 }
 
-fn vectorize_string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F64>>(
-    func: impl Fn(Ordering) -> bool + Copy,
-) -> impl Fn(Value<StringType>, Value<NumberType<T>>, &mut EvalContext) -> Value<BooleanType> + Copy
-{
-    move |arg1, arg2, ctx| string_integer_cmp(arg1, arg2, ctx, func)
+struct StringNumberCmpEval<T> {
+    pred: OrderingPred,
+    swapped: bool,
+    is_float: bool,
+    _marker: PhantomData<fn(T)>,
 }
 
-fn vectorize_integer_string_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F64>>(
-    func: impl Fn(Ordering) -> bool + Copy,
-) -> impl Fn(Value<NumberType<T>>, Value<StringType>, &mut EvalContext) -> Value<BooleanType> + Copy
+impl<T> Clone for StringNumberCmpEval<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for StringNumberCmpEval<T> {}
+
+impl<T> databend_common_expression::ScalarFunction for StringNumberCmpEval<T>
+where T: Number + std::str::FromStr + num_traits::AsPrimitive<F64>
 {
-    move |arg1, arg2, ctx| string_integer_cmp(arg2, arg1, ctx, func)
+    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
+        let (str_arg, num_arg) = if self.swapped {
+            (&args[1], &args[0])
+        } else {
+            (&args[0], &args[1])
+        };
+        let arg1: Value<StringType> = match str_arg {
+            Value::Scalar(s) => Value::Scalar(StringType::to_owned_scalar(
+                StringType::try_downcast_scalar(&s.as_ref()).unwrap(),
+            )),
+            Value::Column(c) => Value::Column(StringType::try_downcast_column(c).unwrap()),
+        };
+        let arg2: Value<NumberType<T>> = match num_arg {
+            Value::Scalar(s) => Value::Scalar(NumberType::<T>::to_owned_scalar(
+                NumberType::<T>::try_downcast_scalar(&s.as_ref()).unwrap(),
+            )),
+            Value::Column(c) => Value::Column(NumberType::<T>::try_downcast_column(c).unwrap()),
+        };
+        let res = if self.is_float {
+            string_float_cmp(arg1, arg2, ctx, self.pred)
+        } else {
+            string_integer_cmp(arg1, arg2, ctx, self.pred)
+        };
+        match res {
+            Value::Scalar(s) => Value::Scalar(BooleanType::upcast_scalar(s)),
+            Value::Column(c) => Value::Column(BooleanType::upcast_column(c)),
+        }
+    }
 }
 
 fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F64>>(
     arg1: Value<StringType>,
     arg2: Value<NumberType<T>>,
     ctx: &mut EvalContext,
-    func: impl Fn(Ordering) -> bool + Copy,
+    pred: OrderingPred,
 ) -> Value<BooleanType> {
     let input_all_scalars = arg1.as_scalar().is_some() && arg2.as_scalar().is_some();
     let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
@@ -1542,7 +1550,7 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                 for index in 0..process_rows {
                     let val2 = unsafe { arg2.index_unchecked(index) };
                     let ord = val1.cmp(&val2);
-                    builder.push(func(ord));
+                    builder.push(pred.matches(ord));
                 }
             } else {
                 match arg1.parse::<F64>() {
@@ -1551,7 +1559,7 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                             let val2 = unsafe { arg2.index_unchecked(index) };
                             let val2 = AsPrimitive::<F64>::as_(val2);
                             let ord = val1.cmp(&val2);
-                            builder.push(func(ord));
+                            builder.push(pred.matches(ord));
                         }
                     }
                     Err(_) => {
@@ -1577,13 +1585,13 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                 let val2 = unsafe { arg2.index_unchecked(index) };
                 if let Ok(val1) = val1.parse::<T>() {
                     let ord = val1.cmp(&val2);
-                    builder.push(func(ord));
+                    builder.push(pred.matches(ord));
                 } else {
                     match val1.parse::<F64>() {
                         Ok(val1) => {
                             let val2 = AsPrimitive::<F64>::as_(val2);
                             let ord = val1.cmp(&val2);
-                            builder.push(func(ord));
+                            builder.push(pred.matches(ord));
                         }
                         Err(_) => {
                             ctx.set_error(
@@ -1604,25 +1612,11 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
     }
 }
 
-fn vectorize_string_float_cmp<T: Number + std::str::FromStr>(
-    func: impl Fn(Ordering) -> bool + Copy,
-) -> impl Fn(Value<StringType>, Value<NumberType<T>>, &mut EvalContext) -> Value<BooleanType> + Copy
-{
-    move |arg1, arg2, ctx| string_float_cmp(arg1, arg2, ctx, func)
-}
-
-fn vectorize_float_string_cmp<T: Number + std::str::FromStr>(
-    func: impl Fn(Ordering) -> bool + Copy,
-) -> impl Fn(Value<NumberType<T>>, Value<StringType>, &mut EvalContext) -> Value<BooleanType> + Copy
-{
-    move |arg1, arg2, ctx| string_float_cmp(arg2, arg1, ctx, func)
-}
-
 fn string_float_cmp<T: Number + std::str::FromStr>(
     arg1: Value<StringType>,
     arg2: Value<NumberType<T>>,
     ctx: &mut EvalContext,
-    func: impl Fn(Ordering) -> bool + Copy,
+    pred: OrderingPred,
 ) -> Value<BooleanType> {
     let input_all_scalars = arg1.as_scalar().is_some() && arg2.as_scalar().is_some();
     let process_rows = if input_all_scalars { 1 } else { ctx.num_rows };
@@ -1633,7 +1627,7 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                 for index in 0..process_rows {
                     let val2 = unsafe { arg2.index_unchecked(index) };
                     let ord = val1.cmp(&val2);
-                    builder.push(func(ord));
+                    builder.push(pred.matches(ord));
                 }
             }
             Err(_) => {
@@ -1658,7 +1652,7 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                 match val1.parse::<T>() {
                     Ok(val1) => {
                         let ord = val1.cmp(&val2);
-                        builder.push(func(ord));
+                        builder.push(pred.matches(ord));
                     }
                     Err(_) => {
                         ctx.set_error(

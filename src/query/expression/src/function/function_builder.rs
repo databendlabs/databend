@@ -149,12 +149,33 @@ impl<'a> ScalarBuilder<'a> {
         eval_primary: Box<dyn ScalarFunction>,
         eval_nullable: Box<dyn ScalarFunction>,
     ) -> Self {
+        self.erased_passthrough_nullable_with_stat(
+            args_type,
+            return_type,
+            calc_domain,
+            None,
+            eval_primary,
+            eval_nullable,
+        )
+    }
+
+    /// Registers a non-nullable overload and its passthrough-nullable variant from type-erased
+    /// evaluators with an optional type-erased stat derivation handler.
+    pub fn erased_passthrough_nullable_with_stat(
+        self,
+        args_type: Vec<DataType>,
+        return_type: DataType,
+        calc_domain: Arc<dyn ScalarFunctionDomain>,
+        derive_stat: Option<Arc<dyn ScalarFunctionStat>>,
+        eval_primary: Box<dyn ScalarFunction>,
+        eval_nullable: Box<dyn ScalarFunction>,
+    ) -> Self {
         TypedFunctionSpec {
             builder: self,
             args_type,
             return_type,
             calc_domain: Some(calc_domain),
-            derive_stat: None,
+            derive_stat: derive_stat.map(StatSpec::Erased),
             nullable: None,
         }
         .passthrough_nullable()
@@ -350,6 +371,20 @@ impl<B: ScalarFunctionCollect> ScalarFunctionArityBuilder<B> {
     }
 }
 
+enum StatSpec {
+    Derive(DeriveStat),
+    Erased(Arc<dyn ScalarFunctionStat>),
+}
+
+impl StatSpec {
+    fn to_boxed(&self) -> Box<dyn ScalarFunctionStat> {
+        match self {
+            StatSpec::Derive(stat) => Box::new(*stat),
+            StatSpec::Erased(stat) => Box::new(Arc::clone(stat)),
+        }
+    }
+}
+
 /// Type-erased builder state shared across all `(A, O, F)` typed scalar registrations so that
 /// signature assembly, nullable-variant wrapping, and registry insertion are compiled once per
 /// collector rather than once per signature.
@@ -358,7 +393,7 @@ struct TypedFunctionSpec<B: ScalarFunctionCollect> {
     args_type: Vec<DataType>,
     return_type: DataType,
     calc_domain: Option<Arc<dyn ScalarFunctionDomain>>,
-    derive_stat: Option<DeriveStat>,
+    derive_stat: Option<StatSpec>,
     nullable: Option<NullableVariant>,
 }
 
@@ -423,7 +458,7 @@ impl<B: ScalarFunctionCollect> TypedFunctionSpec<B> {
             }
         };
         let make_stat = || -> Option<Box<dyn ScalarFunctionStat>> {
-            derive_stat.map(|stat| Box::new(stat) as _)
+            derive_stat.as_ref().map(StatSpec::to_boxed)
         };
 
         if let Some(eval) = primary_eval {
@@ -517,7 +552,7 @@ impl<O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<(), O, B> {
         mut self,
         func: fn(StatCardinality, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
     ) -> Self {
-        self.spec.derive_stat = Some(DeriveStat::Nullary(func));
+        self.spec.derive_stat = Some(StatSpec::Derive(DeriveStat::Nullary(func)));
         self
     }
 
@@ -532,7 +567,7 @@ impl<I: AccessType, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilde
         mut self,
         func: fn(StatUnaryArg, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
     ) -> Self {
-        self.spec.derive_stat = Some(DeriveStat::Unary(func));
+        self.spec.derive_stat = Some(StatSpec::Derive(DeriveStat::Unary(func)));
         self
     }
 }
@@ -544,7 +579,7 @@ impl<I1: AccessType, I2: AccessType, O: ReturnType, B: ScalarFunctionCollect>
         mut self,
         func: fn(StatBinaryArg, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
     ) -> Self {
-        self.spec.derive_stat = Some(DeriveStat::Binary(func));
+        self.spec.derive_stat = Some(StatSpec::Derive(DeriveStat::Binary(func)));
         self
     }
 }

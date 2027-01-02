@@ -28,6 +28,7 @@ use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnView;
 use databend_common_expression::Scalar;
@@ -48,11 +49,13 @@ use databend_common_expression::types::F32;
 use databend_common_expression::types::F64;
 use databend_common_expression::types::NullType;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
+use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_number_mapped_type;
 use num_traits::Float;
 
@@ -130,10 +133,68 @@ impl ArgMinMaxBuilder {
     };
 }
 
+#[derive(Clone)]
+enum ArgSlot {
+    String(String),
+    Number(NumberScalar),
+    Boolean(bool),
+    Date(i32),
+    Timestamp(i64),
+    Boxed(Box<Scalar>),
+}
+
+impl ArgSlot {
+    #[inline]
+    fn from_scalar_ref(scalar: ScalarRef<'_>) -> Self {
+        match scalar {
+            ScalarRef::String(v) => ArgSlot::String(v.to_owned()),
+            ScalarRef::Number(v) => ArgSlot::Number(v),
+            ScalarRef::Boolean(v) => ArgSlot::Boolean(v),
+            ScalarRef::Date(v) => ArgSlot::Date(v),
+            ScalarRef::Timestamp(v) => ArgSlot::Timestamp(v),
+            other => ArgSlot::Boxed(Box::new(other.to_owned())),
+        }
+    }
+
+    #[inline]
+    fn update_string(&mut self, value: &str) {
+        match self {
+            ArgSlot::String(buf) => {
+                buf.clear();
+                buf.push_str(value);
+            }
+            _ => *self = ArgSlot::String(value.to_owned()),
+        }
+    }
+
+    #[inline]
+    fn update_scalar_ref(&mut self, scalar: ScalarRef<'_>) {
+        match (self, scalar) {
+            (ArgSlot::String(buf), ScalarRef::String(v)) => {
+                buf.clear();
+                buf.push_str(v);
+            }
+            (slot, other) => *slot = Self::from_scalar_ref(other),
+        }
+    }
+
+    #[inline]
+    fn as_scalar_ref(&self) -> ScalarRef<'_> {
+        match self {
+            ArgSlot::String(v) => ScalarRef::String(v.as_str()),
+            ArgSlot::Number(v) => ScalarRef::Number(*v),
+            ArgSlot::Boolean(v) => ScalarRef::Boolean(*v),
+            ArgSlot::Date(v) => ScalarRef::Date(*v),
+            ArgSlot::Timestamp(v) => ScalarRef::Timestamp(*v),
+            ArgSlot::Boxed(v) => (**v).as_ref(),
+        }
+    }
+}
+
 pub(super) struct ArgMinMaxState<V, const CMP_TYPE: u8>
 where V: ValueType
 {
-    data: Option<(V::Scalar, Scalar)>,
+    data: Option<(V::Scalar, ArgSlot)>,
 }
 
 impl<V, const CMP_TYPE: u8> Default for ArgMinMaxState<V, CMP_TYPE>
@@ -162,14 +223,33 @@ where
         .with_manual_drop(true)
     }
 
+    #[inline]
     fn add(&mut self, value: V::ScalarRef<'_>, arg: ScalarRef<'_>) {
         if self.should_change(&value) {
-            self.data = Some((V::to_owned_scalar(value), arg.to_owned()));
+            self.set_scalar_ref(value, arg);
         }
     }
 
-    fn set(&mut self, value: V::ScalarRef<'_>, arg: Scalar) {
-        self.data = Some((V::to_owned_scalar(value), arg));
+    #[inline]
+    fn set_string(&mut self, value: V::ScalarRef<'_>, arg: &str) {
+        match &mut self.data {
+            Some((cur_val, cur_arg)) => {
+                *cur_val = V::to_owned_scalar(value);
+                cur_arg.update_string(arg);
+            }
+            None => self.data = Some((V::to_owned_scalar(value), ArgSlot::String(arg.to_owned()))),
+        }
+    }
+
+    #[inline]
+    fn set_scalar_ref(&mut self, value: V::ScalarRef<'_>, arg: ScalarRef<'_>) {
+        match &mut self.data {
+            Some((cur_val, cur_arg)) => {
+                *cur_val = V::to_owned_scalar(value);
+                cur_arg.update_scalar_ref(arg);
+            }
+            None => self.data = Some((V::to_owned_scalar(value), ArgSlot::from_scalar_ref(arg))),
+        }
     }
 
     fn add_batch(&mut self, args: &BlockEntry, values: ColumnView<V>, validity: Option<&Bitmap>) {
@@ -206,13 +286,11 @@ where
         if let Some((row, value)) = candidate
             && self.should_change(&value)
         {
-            self.data = Some((
-                V::to_owned_scalar(value),
-                args.index(row).unwrap().to_owned(),
-            ));
+            self.set_scalar_ref(value, args.index(row).unwrap());
         }
     }
 
+    #[inline]
     fn should_change(&self, value: &V::ScalarRef<'_>) -> bool {
         match &self.data {
             Some((current, _)) => should_change::<V, CMP_TYPE>(&V::to_scalar_ref(current), value),
@@ -224,13 +302,13 @@ where
         if let Some((value, arg)) = &rhs.data
             && self.should_change(&V::to_scalar_ref(value))
         {
-            self.data = Some((value.to_owned(), arg.to_owned()));
+            self.set_scalar_ref(V::to_scalar_ref(value), arg.as_scalar_ref());
         }
     }
 
     fn merge_result(&self, builder: &mut ColumnBuilder) {
         match &self.data {
-            Some((_, arg)) => builder.push(arg.as_ref()),
+            Some((_, arg)) => builder.push(arg.as_scalar_ref()),
             None => builder.push_default(),
         }
     }
@@ -490,17 +568,38 @@ where
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
         let args = &input.columns[0];
         let values = input.columns[1].downcast::<V>().unwrap();
-        input
-            .states
-            .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
-                values.iter().enumerate(),
-                input.validity,
-                |state, (row, value)| {
-                    if state.should_change(&value) {
-                        state.set(value, args.index(row).unwrap().to_owned());
-                    }
-                },
-            )
+        match args {
+            BlockEntry::Column(Column::String(str_col)) => {
+                with_column_view_iter!(V, &values, |values| {
+                    input
+                        .states
+                        .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                            values.enumerate(),
+                            input.validity,
+                            |state, (row, value)| {
+                                if state.should_change(&value) {
+                                    // SAFETY: `row` comes from enumerating a column of equal length.
+                                    let arg = unsafe { str_col.index_unchecked(row) };
+                                    state.set_string(value, arg);
+                                }
+                            },
+                        )
+                })
+            }
+            _ => with_column_view_iter!(V, &values, |values| {
+                input
+                    .states
+                    .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                        values.enumerate(),
+                        input.validity,
+                        |state, (row, value)| {
+                            if state.should_change(&value) {
+                                state.set_scalar_ref(value, args.index(row).unwrap());
+                            }
+                        },
+                    )
+            }),
+        }
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
@@ -527,7 +626,7 @@ where
                     Some((value, arg)) => {
                         flag_builder.push_item(true);
                         value_builder.push_item(V::to_scalar_ref(value));
-                        arg_builder.push(arg.as_ref());
+                        arg_builder.push(arg.as_scalar_ref());
                     }
                     None => {
                         flag_builder.push_item(false);
@@ -597,15 +696,15 @@ mod tests {
         let validity: Bitmap = [false, true, true, true].into_iter().collect();
         state.add_batch(&args, ColumnView::Column(values.into()), Some(&validity));
         assert_eq!(
-            state.data.as_ref().unwrap().1,
-            Scalar::String("first".to_owned())
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
         );
         let winner = state.data.as_ref().unwrap().0;
         let tie_args = BlockEntry::Const(Scalar::String("later tie".to_owned()), DataType::String, 2);
         state.add_batch(&tie_args, ColumnView::Const(winner, 2), None);
         assert_eq!(
-            state.data.as_ref().unwrap().1,
-            Scalar::String("first".to_owned())
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
         );
         let invalid: Bitmap = [false, false].into_iter().collect();
         let invalid_args =
@@ -616,14 +715,14 @@ mod tests {
             Some(&invalid),
         );
         assert_eq!(
-            state.data.as_ref().unwrap().1,
-            Scalar::String("first".to_owned())
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
         );
         let empty_args = BlockEntry::Const(Scalar::String("empty".to_owned()), DataType::String, 0);
         state.add_batch(&empty_args, ColumnView::Const(0, 0), None);
         assert_eq!(
-            state.data.as_ref().unwrap().1,
-            Scalar::String("first".to_owned())
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
         );
     }
 
@@ -662,7 +761,7 @@ mod tests {
         let mut state = ArgMinMaxState::<NumberType<T>, CMP>::default();
         state.add_batch(&args, view, validity);
         assert_eq!(
-            state.data.map(|(_, arg)| arg),
+            state.data.map(|(_, arg)| arg.as_scalar_ref().to_owned()),
             expected,
             "CMP {CMP} {values:?} {validity:?}",
         );
