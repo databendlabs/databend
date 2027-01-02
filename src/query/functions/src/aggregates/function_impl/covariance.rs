@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::alloc::Layout;
-use std::marker::PhantomData;
 
 use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
@@ -21,25 +20,16 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
-use databend_common_expression::ColumnView;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
-use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArgType;
-use databend_common_expression::types::Bitmap;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BuilderExt;
-use databend_common_expression::types::DataType;
 use databend_common_expression::types::Float64Type;
-use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::types::compute_view::NumberConvertView;
 use databend_common_expression::types::number::F64;
-use databend_common_expression::with_number_mapped_type;
-use num_traits::AsPrimitive;
 
 use super::AggregateRegistration;
 use super::adaptors::*;
-use super::serialized_scalar_at;
 
 pub const COVAR_POP: u8 = 0;
 pub const COVAR_SAMP: u8 = 1;
@@ -113,7 +103,7 @@ impl CovarianceBuilder {
 }
 
 #[derive(Default, BorshSerialize, BorshDeserialize)]
-pub struct CovarianceState<const TYPE: u8> {
+pub struct CovarianceState {
     count: u64,
     co_moments: f64,
     left_mean: f64,
@@ -123,13 +113,14 @@ pub struct CovarianceState<const TYPE: u8> {
 // Source: "Numerically Stable, Single-Pass, Parallel Statistics Algorithms"
 // (J. Bennett et al., Sandia National Laboratories,
 // 2009 IEEE International Conference on Cluster Computing)
-impl<const TYPE: u8> CovarianceState<TYPE> {
+impl CovarianceState {
     pub fn state_description() -> AggregateStateDescription {
         AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<Self>())], vec![
             StateSerdeItem::Binary(None),
         ])
     }
 
+    #[inline]
     fn add_value(&mut self, left: f64, right: f64) {
         let left_delta = left - self.left_mean;
         let right_delta = right - self.right_mean;
@@ -174,8 +165,8 @@ impl<const TYPE: u8> CovarianceState<TYPE> {
         self.count as f64 * self.right_mean
     }
 
-    fn result_value(&self) -> f64 {
-        match TYPE {
+    fn result_value(&self, kind: u8) -> f64 {
+        match kind {
             COVAR_POP => {
                 if self.count == 0 {
                     f64::INFINITY
@@ -216,109 +207,70 @@ impl CovarianceBuilder {
         let right_type = build.args_type()[1].clone();
         let display_name = build.name().to_string();
 
-        with_number_mapped_type!(|LEFT| match &left_type {
-            DataType::Number(NumberDataType::LEFT) => {
-                with_number_mapped_type!(|RIGHT| match &right_type {
-                    DataType::Number(NumberDataType::RIGHT) => {
-                        type Left = NumberConvertView<LEFT, F64>;
-                        type Right = NumberConvertView<RIGHT, F64>;
-                        Self::create_instance::<TYPE, Left, Right>(build)
-                    }
-                    _ => Err(ErrorCode::BadDataValueType(format!(
-                        "{} does not support type '{:?}'",
-                        display_name,
-                        [left_type.clone(), right_type.clone()]
-                    ))),
-                })
-            }
-            _ => Err(ErrorCode::BadDataValueType(format!(
+        let (Some(left_kind), Some(right_kind)) = (
+            NumericF64Kind::from_number_type(&left_type),
+            NumericF64Kind::from_number_type(&right_type),
+        ) else {
+            return Err(ErrorCode::BadDataValueType(format!(
                 "{} does not support type '{:?}'",
                 display_name,
-                [left_type.clone(), right_type]
-            ))),
-        })
-    }
+                [left_type, right_type]
+            )));
+        };
 
-    fn create_instance<const TYPE: u8, L, R>(
-        build: MultiArgBuildContext<'_>,
-    ) -> Result<AggregateCallRef>
-    where
-        L: AccessType,
-        L::Scalar: AsPrimitive<f64>,
-        R: AccessType,
-        R::Scalar: AsPrimitive<f64>,
-    {
-        let eval = CovarianceEval::<TYPE, L, R>::new();
-        let return_type = Float64Type::data_type();
-        let state = CovarianceState::<TYPE>::state_description();
-
-        build.create_multi_arg_or_null(return_type.wrap_nullable(), state, eval)
+        let eval = CovarianceEval {
+            kind: TYPE,
+            left_kind,
+            right_kind,
+        };
+        build.create_multi_arg_or_null(
+            Float64Type::data_type().wrap_nullable(),
+            CovarianceState::state_description(),
+            eval,
+        )
     }
 }
 
-struct CovarianceEval<const TYPE: u8, L, R>
-where
-    L: AccessType,
-    R: AccessType,
-{
-    _p: PhantomData<fn(L, R)>,
+struct CovarianceEval {
+    kind: u8,
+    left_kind: NumericF64Kind,
+    right_kind: NumericF64Kind,
 }
 
-impl<const TYPE: u8, L, R> CovarianceEval<TYPE, L, R>
-where
-    L: AccessType,
-    R: AccessType,
-{
-    fn new() -> Self {
-        Self { _p: PhantomData }
-    }
-}
-
-impl<const TYPE: u8, L, R> AggregateEval for CovarianceEval<TYPE, L, R>
-where
-    L: AccessType,
-    L::Scalar: AsPrimitive<f64>,
-    R: AccessType,
-    R::Scalar: AsPrimitive<f64>,
-{
+impl AggregateEval for CovarianceEval {
     fn init_state(&self, state: AggrState<'_>) {
-        state.write(CovarianceState::<TYPE>::default);
+        state.write(CovarianceState::default);
     }
 
     fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
-        let left = input.columns[0].downcast::<L>().unwrap();
-        let right = input.columns[1].downcast::<R>().unwrap();
-        let state = input.state.get::<CovarianceState<TYPE>>();
-        add_batch::<TYPE, L, R>(state, left, right, input.validity);
+        let state = input.state.get::<CovarianceState>();
+        for_each_numeric_f64_pair(
+            &input.columns[0],
+            self.left_kind,
+            &input.columns[1],
+            self.right_kind,
+            input.validity,
+            |left, right| state.add_value(left, right),
+        );
         Ok(())
     }
 
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
-        let left = input.columns[0].downcast::<L>().unwrap();
-        let right = input.columns[1].downcast::<R>().unwrap();
-        input
-            .states
-            .for_each_state_value::<CovarianceState<TYPE>, _>(
-                left.iter().zip(right.iter()),
-                input.validity,
-                |state, (left, right)| {
-                    state.add_value(
-                        L::to_owned_scalar(left).as_(),
-                        R::to_owned_scalar(right).as_(),
-                    );
-                },
-            )
+        for_each_numeric_f64_pair_states::<CovarianceState>(
+            input.states,
+            &input.columns[0],
+            self.left_kind,
+            &input.columns[1],
+            self.right_kind,
+            input.validity,
+            |state, left, right| state.add_value(left, right),
+        )
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
-        let left = input.columns[0].downcast::<L>().unwrap();
-        let right = input.columns[1].downcast::<R>().unwrap();
-        let left = unsafe { left.index_unchecked(input.row) };
-        let right = unsafe { right.index_unchecked(input.row) };
-        input.state.get::<CovarianceState<TYPE>>().add_value(
-            L::to_owned_scalar(left).as_(),
-            R::to_owned_scalar(right).as_(),
-        );
+        let left = read_numeric_f64_row(&input.columns[0], input.row);
+        let right = read_numeric_f64_row(&input.columns[1], input.row);
+        input.state.get::<CovarianceState>().add_value(left, right);
         Ok(())
     }
 
@@ -326,7 +278,7 @@ where
         let binary_builder = input.builders[0].as_binary_mut().unwrap();
         input
             .states
-            .try_for_each_state::<CovarianceState<TYPE>>(None, |state| {
+            .try_for_each_state::<CovarianceState>(None, |state| {
                 BorshSerialize::serialize(state, &mut binary_builder.data)?;
                 binary_builder.commit_row();
                 Ok(())
@@ -334,51 +286,29 @@ where
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.try_for_each_state::<CovarianceState<TYPE>>(|state, row| {
-            let ScalarRef::Binary(mut data) = serialized_scalar_at(input.state, row, 0) else {
-                unreachable!()
-            };
-            let rhs = CovarianceState::<TYPE>::deserialize_reader(&mut data)?;
+        try_merge_serialized_field::<CovarianceState, BinaryType>(input, |state, mut data| {
+            let rhs = CovarianceState::deserialize_reader(&mut data)?;
             state.merge_state(&rhs);
             Ok(())
         })
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
-        let state = input.state.get::<CovarianceState<TYPE>>();
-        let rhs = input.rhs.get::<CovarianceState<TYPE>>();
+        let state = input.state.get::<CovarianceState>();
+        let rhs = input.rhs.get::<CovarianceState>();
         state.merge_state(rhs);
         Ok(())
     }
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
-        let state = input.state.get::<CovarianceState<TYPE>>();
+        let state = input.state.get::<CovarianceState>();
         let mut builder = Float64Type::downcast_builder(input.builder);
-        builder.push_item(F64::from(state.result_value()));
+        builder.push_item(F64::from(state.result_value(self.kind)));
         Ok(())
     }
 
     unsafe fn drop_state(&self, state: AggrState<'_>) {
-        let state = state.get::<CovarianceState<TYPE>>();
+        let state = state.get::<CovarianceState>();
         unsafe { std::ptr::drop_in_place(state) };
     }
-}
-
-fn add_batch<const TYPE: u8, L, R>(
-    state: &mut CovarianceState<TYPE>,
-    left: ColumnView<L>,
-    right: ColumnView<R>,
-    validity: Option<&Bitmap>,
-) where
-    L: AccessType,
-    L::Scalar: AsPrimitive<f64>,
-    R: AccessType,
-    R::Scalar: AsPrimitive<f64>,
-{
-    for_each_selected(left.iter().zip(right.iter()), validity, |(left, right)| {
-        state.add_value(
-            L::to_owned_scalar(left).as_(),
-            R::to_owned_scalar(right).as_(),
-        );
-    });
 }

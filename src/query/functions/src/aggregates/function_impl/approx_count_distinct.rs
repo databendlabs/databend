@@ -23,6 +23,7 @@ use databend_common_expression::AggrStateType;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Scalar;
 use databend_common_expression::StateSerdeItem;
+use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::BinaryType;
@@ -227,21 +228,66 @@ where
     }
 }
 
+#[inline(never)]
+fn hash_string_p14(
+    view: &databend_common_expression::ColumnView<StringType>,
+    validity: Option<&Bitmap>,
+    h: &mut HyperLogLog<14>,
+) {
+    match view {
+        databend_common_expression::ColumnView::Column(col) => match validity {
+            Some(v) => {
+                for (value, selected) in StringType::iter_column(col).zip(v.iter()) {
+                    if selected {
+                        h.add_object(&value);
+                    }
+                }
+            }
+            None => {
+                for value in StringType::iter_column(col) {
+                    h.add_object(&value);
+                }
+            }
+        },
+        _ => {
+            for_each_selected(view.iter(), validity, |value| {
+                h.add_object(&value);
+            });
+        }
+    }
+}
+
 fn hash_string_into_hll(entry: &BlockEntry, validity: Option<&Bitmap>, state: &mut Hll) {
+    let view = entry.downcast::<StringType>().unwrap();
+    if let Hll::P14(h) = state {
+        hash_string_p14(&view, validity, h);
+        return;
+    }
     const CHUNK: usize = 1024;
     let mut hashes = [0u64; CHUNK];
     let mut len = 0usize;
-    let view = entry.downcast::<StringType>().unwrap();
-    with_column_view_iter!(StringType, &view, |iter| {
-        for_each_selected(iter, validity, |value| {
-            hashes[len] = hll_hash_value(value);
-            len += 1;
-            if len == CHUNK {
-                state.add_hashes(&hashes);
-                len = 0;
-            }
-        });
-    });
+    match &view {
+        databend_common_expression::ColumnView::Column(col) => {
+            for_each_selected(StringType::iter_column(col), validity, |value| {
+                hashes[len] = hll_hash_value(value);
+                len += 1;
+                if len == CHUNK {
+                    state.add_hashes(&hashes);
+                    len = 0;
+                }
+            });
+        }
+        _ => {
+            for_each_selected(view.iter(), validity, |value| {
+                hashes[len] = hll_hash_value(value);
+                len += 1;
+                if len == CHUNK {
+                    state.add_hashes(&hashes);
+                    len = 0;
+                }
+            });
+        }
+    }
     if len > 0 {
         state.add_hashes(&hashes[..len]);
     }

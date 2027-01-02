@@ -13,10 +13,6 @@
 // limitations under the License.
 
 use databend_common_expression::FunctionRegistry;
-use databend_common_expression::types::ALL_INTEGER_TYPES;
-use databend_common_expression::types::NumberDataType;
-use databend_common_expression::with_integer_mapped_type;
-use databend_functions_scalar_numeric_basic_arithmetic::numeric_basic_arithmetic::number_type_rank;
 use databend_functions_scalar_numeric_basic_arithmetic::numeric_basic_arithmetic::register_divide;
 use databend_functions_scalar_numeric_basic_arithmetic::numeric_basic_arithmetic::register_intdiv;
 use databend_functions_scalar_numeric_basic_arithmetic::numeric_basic_arithmetic::register_minus;
@@ -24,53 +20,38 @@ use databend_functions_scalar_numeric_basic_arithmetic::numeric_basic_arithmetic
 use databend_functions_scalar_numeric_basic_arithmetic::numeric_basic_arithmetic::register_multiply_ordered;
 use databend_functions_scalar_numeric_basic_arithmetic::numeric_basic_arithmetic::register_plus_ordered;
 
+/// Expands all 64 `(L, R)` integer pairs in exact `ALL_INTEGER_TYPES x ALL_INTEGER_TYPES`
+/// registration order while routing commutative operations (`plus`, `multiply`) to only the
+/// 36 upper-triangle `(CL, CR)` pairs at compile time so the 28 reversed pairs are never
+/// monomorphized.
+macro_rules! register_int_row {
+    ($registry:expr, $l:ty; lt: [$($lt:ty),*]; ge: [$($ge:ty),*]) => {
+        $(
+            register_plus_ordered::<$lt, $l>($registry, true);
+            register_minus::<$l, $lt>($registry);
+            register_multiply_ordered::<$lt, $l>($registry, true);
+            register_divide::<$l, $lt>($registry);
+            register_intdiv::<$l, $lt>($registry);
+            register_modulo::<$l, $lt>($registry);
+        )*
+        $(
+            register_plus_ordered::<$l, $ge>($registry, false);
+            register_minus::<$l, $ge>($registry);
+            register_multiply_ordered::<$l, $ge>($registry, false);
+            register_divide::<$l, $ge>($registry);
+            register_intdiv::<$l, $ge>($registry);
+            register_modulo::<$l, $ge>($registry);
+        )*
+    };
+}
+
 pub fn register_integer_basic_arithmetic(registry: &mut FunctionRegistry) {
-    for &left in ALL_INTEGER_TYPES {
-        for &right in ALL_INTEGER_TYPES {
-            let swapped = number_type_rank(left) > number_type_rank(right);
-            let (canon_l, canon_r) = if swapped {
-                (right, left)
-            } else {
-                (left, right)
-            };
-            with_integer_mapped_type!(|CL| match canon_l {
-                NumberDataType::CL => with_integer_mapped_type!(|CR| match canon_r {
-                    NumberDataType::CR => {
-                        register_plus_ordered::<CL, CR>(registry, swapped);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
-            with_integer_mapped_type!(|L| match left {
-                NumberDataType::L => with_integer_mapped_type!(|R| match right {
-                    NumberDataType::R => {
-                        register_minus::<L, R>(registry);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
-            with_integer_mapped_type!(|CL| match canon_l {
-                NumberDataType::CL => with_integer_mapped_type!(|CR| match canon_r {
-                    NumberDataType::CR => {
-                        register_multiply_ordered::<CL, CR>(registry, swapped);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
-            with_integer_mapped_type!(|L| match left {
-                NumberDataType::L => with_integer_mapped_type!(|R| match right {
-                    NumberDataType::R => {
-                        register_divide::<L, R>(registry);
-                        register_intdiv::<L, R>(registry);
-                        register_modulo::<L, R>(registry);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
-        }
-    }
+    register_int_row!(registry, u8;  lt: []; ge: [u8, u16, u32, u64, i8, i16, i32, i64]);
+    register_int_row!(registry, u16; lt: [u8]; ge: [u16, u32, u64, i8, i16, i32, i64]);
+    register_int_row!(registry, u32; lt: [u8, u16]; ge: [u32, u64, i8, i16, i32, i64]);
+    register_int_row!(registry, u64; lt: [u8, u16, u32]; ge: [u64, i8, i16, i32, i64]);
+    register_int_row!(registry, i8;  lt: [u8, u16, u32, u64]; ge: [i8, i16, i32, i64]);
+    register_int_row!(registry, i16; lt: [u8, u16, u32, u64, i8]; ge: [i16, i32, i64]);
+    register_int_row!(registry, i32; lt: [u8, u16, u32, u64, i8, i16]; ge: [i32, i64]);
+    register_int_row!(registry, i64; lt: [u8, u16, u32, u64, i8, i16, i32]; ge: [i64]);
 }

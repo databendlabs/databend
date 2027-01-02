@@ -12,34 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::marker::PhantomData;
-use std::sync::Arc;
-
 use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
-use databend_common_expression::ScalarRef;
-use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::ArrayType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::Float64Type;
-use databend_common_expression::types::Number;
-use databend_common_expression::types::NumberDataType;
-use databend_common_expression::types::NumberType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::with_number_mapped_type;
-use databend_common_expression::with_unsigned_integer_mapped_type;
-use num_traits::AsPrimitive;
 
 use super::super::common::get_levels;
 use super::AggregateRegistration;
 use super::adaptors::*;
 use super::quantile_tdigest::QuantileTDigestState;
-use super::serialized_scalar_at;
 
 struct QuantileTDigestWeightedBuilder;
 
@@ -127,90 +116,50 @@ pub struct QuantileTDigestWeightedData {
     levels: Vec<f64>,
 }
 
-struct QuantileTDigestWeightedEval<V, W, R>
-where
-    V: AccessType,
-    W: AccessType,
-    R: ValueType,
-{
-    function_info: Arc<QuantileTDigestWeightedData>,
-    _p: PhantomData<fn(V, W, R)>,
+struct QuantileTDigestWeightedEval {
+    value_kind: NumericF64Kind,
+    weight_kind: UnsignedU64Kind,
+    data: QuantileTDigestWeightedData,
+    is_array: bool,
 }
 
-impl<V, W, R> QuantileTDigestWeightedEval<V, W, R>
-where
-    V: AccessType,
-    W: AccessType,
-    R: ValueType,
-{
-    fn new(function_info: QuantileTDigestWeightedData) -> Self {
-        Self {
-            function_info: Arc::new(function_info),
-            _p: PhantomData,
-        }
-    }
-}
-
-impl<V, W, R> AggregateEval for QuantileTDigestWeightedEval<V, W, R>
-where
-    V: AccessType,
-    V::Scalar: Number + AsPrimitive<f64>,
-    W: AccessType,
-    W::Scalar: Number + AsPrimitive<u64>,
-    R: ValueType,
-    QuantileTDigestState:
-        QuantileTDigestWeightedResult<R, FunctionInfo = QuantileTDigestWeightedData>,
-{
+impl AggregateEval for QuantileTDigestWeightedEval {
     fn init_state(&self, state: AggrState<'_>) {
         state.write(QuantileTDigestState::new);
     }
 
     fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
-        let values = input.columns[0].downcast::<V>().unwrap();
-        let weights = input.columns[1].downcast::<W>().unwrap();
         let state = input.state.get::<QuantileTDigestState>();
-        for_each_selected(
-            values.iter().zip(weights.iter()),
+        for_each_numeric_f64_u64_pair(
+            &input.columns[0],
+            self.value_kind,
+            &input.columns[1],
+            self.weight_kind,
             input.validity,
-            |(value, weight)| {
-                state.add_weighted_value(
-                    V::to_owned_scalar(value).as_(),
-                    W::to_owned_scalar(weight).as_(),
-                );
-            },
+            |value, weight| state.add_weighted_value(value, weight),
         );
         Ok(())
     }
 
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
-        let values = input.columns[0].downcast::<V>().unwrap();
-        let weights = input.columns[1].downcast::<W>().unwrap();
-        input
-            .states
-            .for_each_state_value::<QuantileTDigestState, _>(
-                values.iter().zip(weights.iter()),
-                input.validity,
-                |state, (value, weight)| {
-                    state.add_weighted_value(
-                        V::to_owned_scalar(value).as_(),
-                        W::to_owned_scalar(weight).as_(),
-                    );
-                },
-            )
+        for_each_numeric_f64_u64_pair_states::<QuantileTDigestState>(
+            input.states,
+            &input.columns[0],
+            self.value_kind,
+            &input.columns[1],
+            self.weight_kind,
+            input.validity,
+            |state, value, weight| state.add_weighted_value(value, weight),
+        )
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
-        let values = input.columns[0].downcast::<V>().unwrap();
-        let weights = input.columns[1].downcast::<W>().unwrap();
-        let value = unsafe { values.index_unchecked(input.row) };
-        let weight = unsafe { weights.index_unchecked(input.row) };
+        let value = read_numeric_f64_row(&input.columns[0], input.row);
+        let weight = read_unsigned_u64_row(&input.columns[1], input.row);
         input
             .state
             .get::<QuantileTDigestState>()
-            .add_weighted_value(
-                V::to_owned_scalar(value).as_(),
-                W::to_owned_scalar(weight).as_(),
-            );
+            .add_weighted_value(value, weight);
         Ok(())
     }
 
@@ -226,10 +175,7 @@ where
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.try_for_each_state::<QuantileTDigestState>(|state, row| {
-            let ScalarRef::Binary(mut data) = serialized_scalar_at(input.state, row, 0) else {
-                unreachable!()
-            };
+        try_merge_serialized_field::<QuantileTDigestState, BinaryType>(input, |state, mut data| {
             let mut rhs = QuantileTDigestState::deserialize_reader(&mut data)?;
             state.merge_state(&mut rhs)
         })
@@ -244,55 +190,22 @@ where
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         let state = input.state.get::<QuantileTDigestState>();
-        state.write_result(input.builder, &self.function_info)
+        if self.is_array {
+            let mut builder = ArrayType::<Float64Type>::downcast_builder(input.builder);
+            for level in &self.data.levels {
+                builder.put_item(state.quantile(*level).into());
+            }
+            builder.commit_row();
+        } else {
+            let mut builder = Float64Type::downcast_builder(input.builder);
+            builder.push_item(state.quantile(self.data.levels[0]).into());
+        }
+        Ok(())
     }
 
     unsafe fn drop_state(&self, state: AggrState<'_>) {
         let state = state.get::<QuantileTDigestState>();
         unsafe { std::ptr::drop_in_place(state) };
-    }
-}
-
-trait QuantileTDigestWeightedResult<R>: Send + 'static
-where R: ValueType
-{
-    type FunctionInfo: Send + Sync + 'static;
-
-    fn write_result(
-        &mut self,
-        builder: &mut databend_common_expression::ColumnBuilder,
-        function_info: &Self::FunctionInfo,
-    ) -> Result<()>;
-}
-
-impl QuantileTDigestWeightedResult<Float64Type> for QuantileTDigestState {
-    type FunctionInfo = QuantileTDigestWeightedData;
-
-    fn write_result(
-        &mut self,
-        builder: &mut databend_common_expression::ColumnBuilder,
-        function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let mut builder = Float64Type::downcast_builder(builder);
-        builder.push_item(self.quantile(function_info.levels[0]).into());
-        Ok(())
-    }
-}
-
-impl QuantileTDigestWeightedResult<ArrayType<Float64Type>> for QuantileTDigestState {
-    type FunctionInfo = QuantileTDigestWeightedData;
-
-    fn write_result(
-        &mut self,
-        builder: &mut databend_common_expression::ColumnBuilder,
-        function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let mut builder = ArrayType::<Float64Type>::downcast_builder(builder);
-        for level in &function_info.levels {
-            builder.put_item(self.quantile(*level).into());
-        }
-        builder.commit_row();
-        Ok(())
     }
 }
 
@@ -303,63 +216,34 @@ impl QuantileTDigestWeightedBuilder {
         let display_name = build.name().to_string();
         let levels = get_levels(build.params())?;
 
-        with_number_mapped_type!(|VALUE| match &value_type {
-            DataType::Number(NumberDataType::VALUE) => {
-                with_unsigned_integer_mapped_type!(|WEIGHT| match &weight_type {
-                    DataType::Number(NumberDataType::WEIGHT) => {
-                        Self::create_typed::<NumberType<VALUE>, NumberType<WEIGHT>>(build, levels)
-                    }
-                    _ => Err(ErrorCode::BadDataValueType(format!(
-                        "weight just support unsigned integer type, but got '{:?}'",
-                        weight_type
-                    ))),
-                })
-            }
-            _ => Err(ErrorCode::BadDataValueType(format!(
+        let Some(value_kind) = NumericF64Kind::from_number_type(&value_type) else {
+            return Err(ErrorCode::BadDataValueType(format!(
                 "{} just support numeric type, but got '{:?}'",
                 display_name, value_type
-            ))),
-        })
-    }
+            )));
+        };
+        let Some(weight_kind) = UnsignedU64Kind::from_unsigned_type(&weight_type) else {
+            return Err(ErrorCode::BadDataValueType(format!(
+                "weight just support unsigned integer type, but got '{:?}'",
+                weight_type
+            )));
+        };
 
-    fn create_typed<V, W>(
-        build: MultiArgBuildContext<'_>,
-        levels: Vec<f64>,
-    ) -> Result<AggregateCallRef>
-    where
-        V: AccessType,
-        V::Scalar: Number + AsPrimitive<f64>,
-        W: AccessType,
-        W::Scalar: Number + AsPrimitive<u64>,
-    {
-        if levels.len() > 1 {
-            Self::create_result::<V, W, ArrayType<Float64Type>>(
-                build,
-                DataType::Array(Box::new(Float64Type::data_type())),
-                levels,
-            )
+        let is_array = levels.len() > 1;
+        let return_type = if is_array {
+            DataType::Array(Box::new(Float64Type::data_type()))
         } else {
-            Self::create_result::<V, W, Float64Type>(build, Float64Type::data_type(), levels)
-        }
-    }
-
-    fn create_result<V, W, R>(
-        build: MultiArgBuildContext<'_>,
-        return_type: DataType,
-        levels: Vec<f64>,
-    ) -> Result<AggregateCallRef>
-    where
-        V: AccessType,
-        V::Scalar: Number + AsPrimitive<f64>,
-        W: AccessType,
-        W::Scalar: Number + AsPrimitive<u64>,
-        R: ValueType,
-        QuantileTDigestState:
-            QuantileTDigestWeightedResult<R, FunctionInfo = QuantileTDigestWeightedData>,
-    {
-        let state = QuantileTDigestState::state_description();
-        let eval =
-            QuantileTDigestWeightedEval::<V, W, R>::new(QuantileTDigestWeightedData { levels });
-        build.create_multi_arg_or_null(return_type.wrap_nullable(), state, eval)
+            Float64Type::data_type()
+        };
+        build.create_multi_arg_or_null(
+            return_type.wrap_nullable(),
+            QuantileTDigestState::state_description(),
+            QuantileTDigestWeightedEval {
+                value_kind,
+                weight_kind,
+                data: QuantileTDigestWeightedData { levels },
+                is_array,
+            },
+        )
     }
 }

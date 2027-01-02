@@ -262,9 +262,10 @@ impl StringAggBuilder {
         let state = AggregateStringAggState::state_description();
         let return_type = StringType::data_type();
 
-        let nested =
-            UnaryStateEval::<AggregateStringAggState, T, StringType, false>::new(delimiter.into());
-        let eval = UnaryEvalAdapter::new(UnaryOrNull::new(nested));
+        let nested = UnaryEvalAdapter::new(
+            UnaryStateEval::<AggregateStringAggState, T, StringType>::new(delimiter.into(), false),
+        );
+        let eval = UnaryOrNullEval::new(nested);
         build.create_ordered(return_type.wrap_nullable(), state.with_null_flag(), eval)
     }
 }

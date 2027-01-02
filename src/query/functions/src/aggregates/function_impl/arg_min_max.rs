@@ -55,7 +55,6 @@ use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_number_mapped_type;
 use num_traits::Float;
 
@@ -566,37 +565,55 @@ where
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
         let args = &input.columns[0];
         let values = input.columns[1].downcast::<V>().unwrap();
-        match args {
-            BlockEntry::Column(Column::String(str_col)) => {
-                with_column_view_iter!(V, &values, |values| {
-                    input
-                        .states
-                        .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
-                            values.enumerate(),
-                            input.validity,
-                            |state, (row, value)| {
-                                if state.should_change(&value) {
-                                    // SAFETY: `row` comes from enumerating a column of equal length.
-                                    let arg = unsafe { str_col.index_unchecked(row) };
-                                    state.set_string(value, arg);
-                                }
-                            },
-                        )
-                })
-            }
-            _ => with_column_view_iter!(V, &values, |values| {
-                input
-                    .states
-                    .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
-                        values.enumerate(),
-                        input.validity,
-                        |state, (row, value)| {
-                            if state.should_change(&value) {
-                                state.set_scalar_ref(value, args.index(row).unwrap());
-                            }
-                        },
-                    )
-            }),
+        match (args, &values) {
+            (BlockEntry::Column(Column::String(str_col)), ColumnView::Column(val_col)) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    V::iter_column(val_col).enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            // SAFETY: `row` comes from enumerating a column of equal length.
+                            let arg = unsafe { str_col.index_unchecked(row) };
+                            state.set_string(value, arg);
+                        }
+                    },
+                ),
+            (BlockEntry::Column(Column::String(str_col)), view) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    view.iter().enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            // SAFETY: `row` comes from enumerating a column of equal length.
+                            let arg = unsafe { str_col.index_unchecked(row) };
+                            state.set_string(value, arg);
+                        }
+                    },
+                ),
+            (_, ColumnView::Column(val_col)) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    V::iter_column(val_col).enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            state.set_scalar_ref(value, args.index(row).unwrap());
+                        }
+                    },
+                ),
+            (_, view) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    view.iter().enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            state.set_scalar_ref(value, args.index(row).unwrap());
+                        }
+                    },
+                ),
         }
     }
 

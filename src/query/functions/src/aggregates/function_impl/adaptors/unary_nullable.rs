@@ -16,57 +16,45 @@ use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::BlockEntry;
-use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ScalarRef;
-use databend_common_expression::types::AccessType;
-use databend_common_expression::types::ValueType;
+use databend_common_expression::StateAddr;
 use databend_common_expression::utils::column_merge_validity;
 
-use super::unary::UnaryAccumulateInput;
-use super::unary::UnaryAccumulateKeysInput;
-use super::unary::UnaryAccumulateRowInput;
-use super::unary::UnaryEval;
 use super::*;
 
-pub(crate) type UnaryOrNull<U> = UnaryNullable<U, true>;
-
-pub(crate) struct UnaryNullable<U, const RESULT_NULL: bool> {
-    nested: U,
+/// Type-erased single-argument nullable wrapper that manages the trailing
+/// non-empty-input flag without duplicating evaluator monomorphizations per
+/// state type and without heap-allocating a 1-element column slice.
+pub(crate) struct UnaryOrNullEval {
+    nested: Box<dyn AggregateEval>,
 }
 
-impl<U, const RESULT_NULL: bool> UnaryNullable<U, RESULT_NULL> {
-    pub fn new(nested: U) -> Self {
+impl UnaryOrNullEval {
+    pub(crate) fn new(nested: impl AggregateEval) -> Self {
+        Self::from_boxed(Box::new(nested))
+    }
+
+    pub(crate) fn from_boxed(nested: Box<dyn AggregateEval>) -> Self {
         Self { nested }
     }
 
+    #[inline]
     fn flag(state: AggrState<'_>) -> &mut u8 {
-        debug_assert!(RESULT_NULL);
         state_at(state, state.loc.len() - 1)
     }
 
+    #[inline]
     fn mark_seen(rows: usize, validity: Option<&Bitmap>) -> bool {
-        debug_assert!(RESULT_NULL);
         rows > 0 && validity.is_none_or(|validity| validity.null_count() != rows)
     }
 
-    fn inner_state<'a>(state: AggrState<'a>) -> AggrState<'a> {
-        if RESULT_NULL {
-            state.remove_last_loc()
-        } else {
-            state
-        }
-    }
-
+    #[inline]
     fn strip_nullable_column(
         column: &BlockEntry,
         validity: Option<Bitmap>,
     ) -> (BlockEntry, Option<Bitmap>) {
-        let validity = if RESULT_NULL {
-            column_merge_validity(column, validity)
-        } else {
-            merge_nullable_validity(column, validity)
-        };
+        let validity = column_merge_validity(column, validity);
         (
             column.clone().remove_nullable(),
             Bitmap::map_all_sets_to_none(validity),
@@ -74,94 +62,58 @@ impl<U, const RESULT_NULL: bool> UnaryNullable<U, RESULT_NULL> {
     }
 }
 
-fn merge_nullable_validity(column: &BlockEntry, validity: Option<Bitmap>) -> Option<Bitmap> {
-    let column_validity = match column {
-        BlockEntry::Const(scalar, _, rows) if scalar.is_null() => Some(Bitmap::new_zeroed(*rows)),
-        BlockEntry::Column(Column::Null { len }) => Some(Bitmap::new_zeroed(*len)),
-        BlockEntry::Column(Column::Nullable(column)) => {
-            let validity = column.validity();
-            (validity.null_count() != 0).then(|| validity.clone())
-        }
-        _ => None,
-    };
-
-    match (validity, column_validity) {
-        (Some(left), Some(right)) => Some(&left & &right),
-        (Some(left), None) => Some(left),
-        (None, Some(right)) => Some(right),
-        (None, None) => None,
-    }
-}
-
-impl<I, R, U, const RESULT_NULL: bool> UnaryEval<I, R> for UnaryNullable<U, RESULT_NULL>
-where
-    I: AccessType,
-    R: ValueType,
-    U: UnaryEval<I, R>,
-{
+impl AggregateEval for UnaryOrNullEval {
     fn init_state(&self, state: AggrState<'_>) {
-        if RESULT_NULL {
-            *Self::flag(state) = 0;
-        }
-        self.nested.init_state(Self::inner_state(state));
+        *Self::flag(state) = 0;
+        self.nested.init_state(state.remove_last_loc());
     }
 
-    fn accumulate(&self, input: UnaryAccumulateInput<'_>) -> Result<()> {
-        let rows = input.column.len();
-        let (column, validity) = Self::strip_nullable_column(input.column, input.validity.cloned());
-        if RESULT_NULL && !Self::mark_seen(rows, validity.as_ref()) {
+    fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
+        let rows = input.columns[0].len();
+        let (column, validity) =
+            Self::strip_nullable_column(&input.columns[0], input.validity.cloned());
+        if !Self::mark_seen(rows, validity.as_ref()) {
             return Ok(());
         }
-        if RESULT_NULL {
-            *Self::flag(input.state) = 1;
-        }
-        self.nested.accumulate(UnaryAccumulateInput {
-            state: Self::inner_state(input.state),
-            column: &column,
+        *Self::flag(input.state) = 1;
+        let columns = [column];
+        self.nested.accumulate(AccumulateInput {
+            state: input.state.remove_last_loc(),
+            columns: (&columns[..]).into(),
             validity: validity.as_ref(),
         })
     }
 
-    fn accumulate_keys(&self, input: UnaryAccumulateKeysInput<'_>) -> Result<()> {
-        let (column, validity) = Self::strip_nullable_column(input.column, input.validity.cloned());
-        if RESULT_NULL {
-            input.states.mark_last_flag(validity.as_ref())?;
-        }
-
-        self.nested.accumulate_keys(UnaryAccumulateKeysInput {
-            states: if RESULT_NULL {
-                input.states.without_last_loc()
-            } else {
-                input.states
-            },
-            column: &column,
+    fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
+        let (column, validity) =
+            Self::strip_nullable_column(&input.columns[0], input.validity.cloned());
+        input.states.mark_last_flag(validity.as_ref())?;
+        let columns = [column];
+        self.nested.accumulate_keys(AccumulateKeysInput {
+            states: input.states.without_last_loc(),
+            columns: (&columns[..]).into(),
             validity: validity.as_ref(),
         })
     }
 
-    fn accumulate_row(&self, input: UnaryAccumulateRowInput<'_>) -> Result<()> {
-        let (column, validity) = Self::strip_nullable_column(input.column, None);
+    fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
+        let (column, validity) = Self::strip_nullable_column(&input.columns[0], None);
         if validity
             .as_ref()
             .is_some_and(|validity| !validity.get(input.row).unwrap())
         {
             return Ok(());
         }
-
-        if RESULT_NULL {
-            *Self::flag(input.state) = 1;
-        }
-        self.nested.accumulate_row(UnaryAccumulateRowInput {
-            state: Self::inner_state(input.state),
-            column: &column,
+        *Self::flag(input.state) = 1;
+        let columns = [column];
+        self.nested.accumulate_row(AccumulateRowInput {
+            state: input.state.remove_last_loc(),
+            columns: (&columns[..]).into(),
             row: input.row,
         })
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
-        if !RESULT_NULL {
-            return self.nested.serialize(input);
-        }
         let (inner_builders, flag_builder) = input.builders.split_at_mut(input.builders.len() - 1);
         input.states.serialize_last_flag(&mut flag_builder[0])?;
         self.nested.serialize(SerializeInput {
@@ -171,9 +123,6 @@ where
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        if !RESULT_NULL {
-            return self.nested.merge_serialized(input);
-        }
         let field_count = serialized_field_count(input.state);
         let flag_field = field_count - 1;
         let flag_filter = combined_serialized_flag_filter(input.state, input.filter, flag_field);
@@ -187,22 +136,26 @@ where
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
-        if RESULT_NULL {
-            let seen = *Self::flag(input.rhs) != 0;
-            if seen {
-                *Self::flag(input.state) = 1;
-            }
+        if *Self::flag(input.rhs) != 0 {
+            *Self::flag(input.state) = 1;
         }
         self.nested.merge_states(MergeStatesInput {
-            state: Self::inner_state(input.state),
-            rhs: Self::inner_state(input.rhs),
+            state: input.state.remove_last_loc(),
+            rhs: input.rhs.remove_last_loc(),
         })
     }
 
-    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
-        if !RESULT_NULL {
-            return self.nested.merge_result(input);
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        for (dst, src) in states.iter().zip(states.with_places(rhs).iter()) {
+            if *Self::flag(src) != 0 {
+                *Self::flag(dst) = 1;
+            }
         }
+        self.nested
+            .merge_states_keys(states.without_last_loc(), rhs)
+    }
+
+    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
         if *Self::flag(input.state) == 0 {
             input.builder.push(ScalarRef::Null);
             return Ok(());
@@ -222,9 +175,6 @@ where
     }
 
     fn merge_result_read_only(&self, input: MergeResultInput<'_>) -> Result<()> {
-        if !RESULT_NULL {
-            return self.nested.merge_result_read_only(input);
-        }
         if *Self::flag(input.state) == 0 {
             input.builder.push(ScalarRef::Null);
             return Ok(());
@@ -244,6 +194,6 @@ where
     }
 
     unsafe fn drop_state(&self, state: AggrState<'_>) {
-        unsafe { self.nested.drop_state(Self::inner_state(state)) };
+        unsafe { self.nested.drop_state(state.remove_last_loc()) };
     }
 }

@@ -16,27 +16,21 @@ use std::alloc::Layout;
 
 use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
+use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
-use databend_common_expression::ColumnBuilder;
-use databend_common_expression::ScalarRef;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::StateSerdeItem;
-use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArgType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BuilderExt;
-use databend_common_expression::types::DataType;
-use databend_common_expression::types::DecimalDataKind;
-use databend_common_expression::types::DecimalF64View;
 use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::NullableType;
-use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::types::compute_view::NumberConvertView;
-use databend_common_expression::types::i256;
 use databend_common_expression::types::number::F64;
-use databend_common_expression::with_decimal_mapped_type;
-use databend_common_expression::with_number_mapped_type;
+use databend_common_expression::utils::column_merge_validity;
 
 use super::AggregateRegistration;
 use super::adaptors::*;
@@ -138,19 +132,20 @@ impl StddevBuilder {
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Default)]
-pub struct AggregateStddevState<const TYPE: u8> {
+pub struct AggregateStddevState {
     count: u64,
     mean: f64,
     dsquared: f64,
 }
 
-impl<const TYPE: u8> AggregateStddevState<TYPE> {
+impl AggregateStddevState {
     pub fn state_description() -> AggregateStateDescription {
         AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<Self>())], vec![
             StateSerdeItem::Binary(Some(24)),
         ])
     }
 
+    #[inline]
     fn add_value(&mut self, value: f64) {
         self.count += 1;
         let mean_differential = (value - self.mean) / self.count as f64;
@@ -160,6 +155,37 @@ impl<const TYPE: u8> AggregateStddevState<TYPE> {
 
         self.mean = new_mean;
         self.dsquared = new_dsquared;
+    }
+
+    fn add_slice(&mut self, values: &[f64]) {
+        let mut count = self.count;
+        let mut mean = self.mean;
+        let mut dsquared = self.dsquared;
+        for &val in values {
+            count += 1;
+            let delta = val - mean;
+            mean += delta / count as f64;
+            dsquared += delta * (val - mean);
+        }
+        self.count = count;
+        self.mean = mean;
+        self.dsquared = dsquared;
+    }
+
+    fn add_i64_slice(&mut self, values: &[i64]) {
+        let mut count = self.count;
+        let mut mean = self.mean;
+        let mut dsquared = self.dsquared;
+        for &raw in values {
+            let val = raw as f64;
+            count += 1;
+            let delta = val - mean;
+            mean += delta / count as f64;
+            dsquared += delta * (val - mean);
+        }
+        self.count = count;
+        self.mean = mean;
+        self.dsquared = dsquared;
     }
 
     fn merge_state(&mut self, rhs: &Self) {
@@ -184,41 +210,14 @@ impl<const TYPE: u8> AggregateStddevState<TYPE> {
         }
     }
 
-    fn merge_result_state(
-        &mut self,
-        mut builder: <NullableType<Float64Type> as ValueType>::ColumnBuilderMut<'_>,
-    ) -> Result<()> {
-        match self.result() {
-            Some(value) => builder.push_item(Some(F64::from(value))),
-            None => builder.push_item(None),
-        }
-        Ok(())
-    }
-
-    fn serialize_state(&self, builder: &mut ColumnBuilder) -> Result<()> {
-        let binary_builder = builder.as_binary_mut().unwrap();
-        BorshSerialize::serialize(self, &mut binary_builder.data)?;
-        binary_builder.commit_row();
-        Ok(())
-    }
-
-    fn merge_serialized_state(&mut self, value: ScalarRef<'_>) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
-        let rhs = Self::deserialize_reader(&mut data)?;
-        self.merge_state(&rhs);
-        Ok(())
-    }
-
-    fn result(&self) -> Option<f64> {
+    fn result(&self, kind: u8) -> Option<f64> {
         // No effective samples has the same result whether NULLs were filtered
         // by the unary evaluator or by DISTINCT before replay.
-        if self.count == 0 || (self.count == 1 && (TYPE == VAR_SAMP || TYPE == STD_SAMP)) {
+        if self.count == 0 || (self.count == 1 && (kind == VAR_SAMP || kind == STD_SAMP)) {
             return None;
         }
 
-        Some(match TYPE {
+        Some(match kind {
             STD_POP => (self.dsquared / self.count as f64).sqrt(),
             STD_SAMP => (self.dsquared / (self.count - 1) as f64).sqrt(),
             VAR_POP => self.dsquared / self.count as f64,
@@ -228,49 +227,128 @@ impl<const TYPE: u8> AggregateStddevState<TYPE> {
     }
 }
 
-impl<T, const TYPE: u8> UnaryState<T, NullableType<Float64Type>> for AggregateStddevState<TYPE>
-where
-    T: AccessType,
-    T::Scalar: Into<f64>,
-{
-    type FunctionInfo = ();
+struct StddevEval {
+    kind: u8,
+    input_kind: NumericF64Kind,
+    maybe_null: bool,
+}
 
-    fn init(_function_info: &Self::FunctionInfo) -> Self {
-        Self::default()
-    }
-
-    fn add(&mut self, value: T::ScalarRef<'_>, _function_info: &Self::FunctionInfo) -> Result<()> {
-        self.add_value(T::to_owned_scalar(value).into());
-        Ok(())
-    }
-
-    fn merge(&mut self, rhs: &Self) -> Result<()> {
-        self.merge_state(rhs);
-        Ok(())
-    }
-
-    fn merge_result(
-        &mut self,
-        builder: <NullableType<Float64Type> as ValueType>::ColumnBuilderMut<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.merge_result_state(builder)
-    }
-
-    fn serialize(
+impl StddevEval {
+    #[inline]
+    fn prepare_column(
         &self,
-        builder: &mut ColumnBuilder,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.serialize_state(builder)
+        entry: &BlockEntry,
+        validity: Option<&Bitmap>,
+    ) -> (BlockEntry, Option<Bitmap>) {
+        if self.maybe_null {
+            let validity = column_merge_validity(entry, validity.cloned());
+            (
+                entry.clone().remove_nullable(),
+                Bitmap::map_all_sets_to_none(validity),
+            )
+        } else {
+            (entry.clone(), validity.cloned())
+        }
+    }
+}
+
+impl AggregateEval for StddevEval {
+    fn init_state(&self, state: AggrState<'_>) {
+        state.write(AggregateStddevState::default);
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.merge_serialized_state(value)
+    fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
+        let (entry, validity) = self.prepare_column(&input.columns[0], input.validity);
+        let state = input.state.get::<AggregateStddevState>();
+        if validity.is_none()
+            && let BlockEntry::Column(databend_common_expression::Column::Number(
+                databend_common_expression::types::NumberColumn::Int64(col),
+            )) = &entry
+        {
+            state.add_i64_slice(col.as_slice());
+            return Ok(());
+        }
+        for_each_numeric_f64_chunk(
+            &entry,
+            self.input_kind,
+            validity.as_ref(),
+            |chunk, start| match validity.as_ref() {
+                Some(v) => {
+                    for (offset, &val) in chunk.iter().enumerate() {
+                        if v.get_bit(start + offset) {
+                            state.add_value(val);
+                        }
+                    }
+                }
+                None => state.add_slice(chunk),
+            },
+        );
+        Ok(())
+    }
+
+    fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
+        let (entry, validity) = self.prepare_column(&input.columns[0], input.validity);
+        for_each_numeric_f64_states::<AggregateStddevState>(
+            input.states,
+            &entry,
+            self.input_kind,
+            validity.as_ref(),
+            |state, val| state.add_value(val),
+        )
+    }
+
+    fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
+        let (entry, validity) = self.prepare_column(&input.columns[0], None);
+        if validity
+            .as_ref()
+            .is_some_and(|v| !v.get(input.row).unwrap())
+        {
+            return Ok(());
+        }
+        let val = read_numeric_f64_row(&entry, input.row);
+        input.state.get::<AggregateStddevState>().add_value(val);
+        Ok(())
+    }
+
+    fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
+        let binary_builder = input.builders[0].as_binary_mut().unwrap();
+        input
+            .states
+            .try_for_each_state::<AggregateStddevState>(None, |state| {
+                BorshSerialize::serialize(state, &mut binary_builder.data)?;
+                binary_builder.commit_row();
+                Ok(())
+            })
+    }
+
+    fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        try_merge_serialized_field::<AggregateStddevState, BinaryType>(input, |state, mut data| {
+            let rhs = AggregateStddevState::deserialize_reader(&mut data)?;
+            state.merge_state(&rhs);
+            Ok(())
+        })
+    }
+
+    fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
+        let state = input.state.get::<AggregateStddevState>();
+        let rhs = input.rhs.get::<AggregateStddevState>();
+        state.merge_state(rhs);
+        Ok(())
+    }
+
+    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
+        let state = input.state.get::<AggregateStddevState>();
+        let mut builder = NullableType::<Float64Type>::downcast_builder(input.builder);
+        match state.result(self.kind) {
+            Some(value) => builder.push_item(Some(F64::from(value))),
+            None => builder.push_item(None),
+        }
+        Ok(())
+    }
+
+    unsafe fn drop_state(&self, state: AggrState<'_>) {
+        let state = state.get::<AggregateStddevState>();
+        unsafe { std::ptr::drop_in_place(state) };
     }
 }
 
@@ -278,36 +356,21 @@ impl StddevBuilder {
     fn create_for_type<const TYPE: u8>(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let display_name = build.name();
         let data_type = build.arg_type().clone();
-
-        with_number_mapped_type!(|NUM| match &data_type {
-            DataType::Number(NumberDataType::NUM) => {
-                type Input = NumberConvertView<NUM, F64>;
-                Self::create::<TYPE, Input>(build)
-            }
-            DataType::Decimal(size) => {
-                with_decimal_mapped_type!(|DECIMAL| match size.data_kind() {
-                    DecimalDataKind::DECIMAL => {
-                        type Input = DecimalF64View<DECIMAL>;
-                        Self::create::<TYPE, Input>(build)
-                    }
-                })
-            }
-            _ => Err(ErrorCode::BadDataValueType(format!(
+        let Some(input_kind) = NumericF64Kind::from_numeric_type(&data_type) else {
+            return Err(ErrorCode::BadDataValueType(format!(
                 "{} does not support type '{:?}'",
                 display_name, data_type
-            ))),
-        })
-    }
-
-    fn create<const TYPE: u8, I>(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef>
-    where
-        AggregateStddevState<TYPE>: UnaryState<I, NullableType<Float64Type>, FunctionInfo = ()>,
-        I: AccessType,
-    {
-        build.create_unary::<AggregateStddevState<TYPE>, I, NullableType<Float64Type>>(
+            )));
+        };
+        let maybe_null = build.is_nullable_input();
+        build.create_eval(
             Float64Type::data_type().wrap_nullable(),
-            AggregateStddevState::<TYPE>::state_description(),
-            (),
+            AggregateStddevState::state_description(),
+            StddevEval {
+                kind: TYPE,
+                input_kind,
+                maybe_null,
+            },
         )
     }
 }

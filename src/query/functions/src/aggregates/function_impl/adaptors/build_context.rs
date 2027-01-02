@@ -34,7 +34,7 @@ use super::MultiArgOrNullEval;
 use super::UnaryBuildContext;
 use super::UnaryEval;
 use super::UnaryEvalAdapter;
-use super::UnaryOrNull;
+use super::UnaryOrNullEval;
 use super::UnaryState;
 use super::UnaryStateEval;
 use super::input_rows::with_input_rows_flag;
@@ -135,6 +135,28 @@ impl<'a> UnaryBuildContext<'a> {
         )
     }
 
+    pub(crate) fn create_eval_or_null(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: impl AggregateEval,
+    ) -> Result<AggregateCallRef> {
+        let signature = build_signature(&self.call, return_type);
+        let nullable_input = self.call.args_type.iter().any(DataType::is_nullable);
+        let input_rows_flag =
+            nullable_input && self.state_settings.preserve_nullable_input_rows_flag;
+        let state = state.with_null_flag();
+        let state = if input_rows_flag {
+            state.with_null_flag()
+        } else {
+            state
+        };
+        let state = with_selected_version(state, self.state_settings);
+        let combinator = self.combinator.with_state_settings(self.state_settings);
+        let eval = with_input_rows_flag(Box::new(UnaryOrNullEval::new(eval)), input_rows_flag);
+        combinator.create::<false>(signature, self.metadata, state, eval)
+    }
+
     pub(crate) fn create_unary<S, I, R>(
         self,
         return_type: DataType,
@@ -165,25 +187,17 @@ impl<'a> UnaryBuildContext<'a> {
         }
         .with_state_settings(self.state_settings);
         let signature = build_signature(&self.call, return_type);
-        if signature.args_type[0].is_nullable_or_null() {
-            let eval =
-                UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, true>::new(function_info.into()));
-            combinator.create::<false>(
-                signature,
-                self.metadata,
-                state,
-                with_input_rows_flag(Box::new(eval), input_rows_flag),
-            )
-        } else {
-            let eval =
-                UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, false>::new(function_info.into()));
-            combinator.create::<false>(
-                signature,
-                self.metadata,
-                state,
-                with_input_rows_flag(Box::new(eval), input_rows_flag),
-            )
-        }
+        let maybe_null = signature.args_type[0].is_nullable_or_null();
+        let eval = UnaryEvalAdapter::new(UnaryStateEval::<S, I, R>::new(
+            function_info.into(),
+            maybe_null,
+        ));
+        combinator.create::<false>(
+            signature,
+            self.metadata,
+            state,
+            with_input_rows_flag(Box::new(eval), input_rows_flag),
+        )
     }
 
     pub(crate) fn create_unary_or_null<S, I, R>(
@@ -197,22 +211,11 @@ impl<'a> UnaryBuildContext<'a> {
         I: AccessType,
         R: ValueType,
     {
-        let signature = build_signature(&self.call, return_type);
-        let nested = UnaryStateEval::<S, I, R, false>::new(Arc::new(function_info));
-        let eval = UnaryEvalAdapter::new(UnaryOrNull::new(nested));
-        let nullable_input = self.call.args_type.iter().any(DataType::is_nullable);
-        let input_rows_flag =
-            nullable_input && self.state_settings.preserve_nullable_input_rows_flag;
-        let state = state.with_null_flag();
-        let state = if input_rows_flag {
-            state.with_null_flag()
-        } else {
-            state
-        };
-        let state = with_selected_version(state, self.state_settings);
-        let combinator = self.combinator.with_state_settings(self.state_settings);
-        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
-        combinator.create::<false>(signature, self.metadata, state, eval)
+        let nested = UnaryEvalAdapter::new(UnaryStateEval::<S, I, R>::new(
+            Arc::new(function_info),
+            false,
+        ));
+        self.create_eval_or_null(return_type, state, nested)
     }
 
     pub(crate) fn create_unary_or_null_with_eval<I, R, U>(
@@ -226,21 +229,8 @@ impl<'a> UnaryBuildContext<'a> {
         R: ValueType,
         U: UnaryEval<I, R>,
     {
-        let signature = build_signature(&self.call, return_type);
-        let eval = UnaryEvalAdapter::new(UnaryOrNull::new(eval));
-        let input_rows_flag = self.state_settings.preserve_nullable_input_rows_flag
-            && self.call.args_type.iter().any(DataType::is_nullable);
-        let state = state.with_null_flag();
-        let state = if input_rows_flag {
-            state.with_null_flag()
-        } else {
-            state
-        };
-        let state = with_selected_version(state, self.state_settings);
-        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
-        self.combinator
-            .with_state_settings(self.state_settings)
-            .create::<false>(signature, self.metadata, state, eval)
+        let nested = UnaryEvalAdapter::new(eval);
+        self.create_eval_or_null(return_type, state, nested)
     }
 
     pub(crate) fn create_unary_distinct_or_null<S, I, R>(

@@ -182,6 +182,28 @@ impl<'a> ScalarBuilder<'a> {
         .finish(Some(eval_primary), Some(eval_nullable))
     }
 
+    /// Registers a non-nullable overload returning a nullable result and its
+    /// combine-nullable variant from type-erased evaluators.
+    pub fn erased_combine_nullable(
+        self,
+        args_type: Vec<DataType>,
+        return_type: DataType,
+        calc_domain: Arc<dyn ScalarFunctionDomain>,
+        eval_primary: Box<dyn ScalarFunction>,
+        eval_nullable: Box<dyn ScalarFunction>,
+    ) -> Self {
+        TypedFunctionSpec {
+            builder: self,
+            args_type,
+            return_type,
+            calc_domain: Some(calc_domain),
+            derive_stat: None,
+            nullable: None,
+        }
+        .combine_nullable()
+        .finish(Some(eval_primary), Some(eval_nullable))
+    }
+
     pub fn register(self) -> &'a mut FunctionRegistry {
         let FunctionBuilder {
             registry,

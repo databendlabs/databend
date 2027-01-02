@@ -16,6 +16,7 @@ use std::alloc::Layout;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ScalarRef;
@@ -28,19 +29,14 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataKind;
 use databend_common_expression::types::DecimalType;
 use databend_common_expression::types::Float64Type;
-use databend_common_expression::types::Number;
-use databend_common_expression::types::NumberDataType;
-use databend_common_expression::types::NumberType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::array::ArrayColumnBuilderMut;
 use databend_common_expression::types::decimal::Decimal;
 use databend_common_expression::types::i256;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::with_decimal_mapped_type;
-use databend_common_expression::with_number_mapped_type;
 use num_bigint::BigInt;
 use num_bigint::BigUint;
-use num_traits::AsPrimitive;
 use num_traits::One;
 
 use super::super::common::get_levels;
@@ -156,10 +152,6 @@ impl AggregateNumberQuantileContState {
         value + (value1 - value) * frac
     }
 
-    fn merge_state(&mut self, rhs: &Self) {
-        self.value.extend(rhs.value.iter());
-    }
-
     fn merge_owned_state(&mut self, rhs: &mut Self) {
         self.value.append(&mut rhs.value);
     }
@@ -220,105 +212,104 @@ impl AggregateNumberQuantileContState {
     }
 }
 
-impl<T> UnaryState<T, ArrayType<Float64Type>> for AggregateNumberQuantileContState
-where
-    T: ValueType,
-    T::Scalar: Number + AsPrimitive<f64>,
-{
-    type FunctionInfo = QuantileContData;
-
-    fn init(_function_info: &Self::FunctionInfo) -> Self {
-        Self::default()
-    }
-
-    fn add(&mut self, value: T::ScalarRef<'_>, _function_info: &Self::FunctionInfo) -> Result<()> {
-        self.value.push(T::to_owned_scalar(value).as_().into());
-        Ok(())
-    }
-
-    fn merge(&mut self, rhs: &Self) -> Result<()> {
-        self.merge_state(rhs);
-        Ok(())
-    }
-
-    fn merge_owned(&mut self, rhs: &mut Self) -> Result<()> {
-        self.merge_owned_state(rhs);
-        Ok(())
-    }
-
-    fn merge_result(
-        &mut self,
-        builder: ArrayColumnBuilderMut<'_, Float64Type>,
-        function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.merge_result_array(builder, function_info)
-    }
-
-    fn serialize(
-        &self,
-        builder: &mut ColumnBuilder,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.serialize_state(builder)
-    }
-
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.merge_serialized_state(value)
-    }
+struct NumberQuantileContEval {
+    input_kind: NumericF64Kind,
+    data: QuantileContData,
+    is_array: bool,
 }
 
-impl<T> UnaryState<T, Float64Type> for AggregateNumberQuantileContState
-where
-    T: ValueType,
-    T::Scalar: Number + AsPrimitive<f64>,
-{
-    type FunctionInfo = QuantileContData;
-
-    fn init(_function_info: &Self::FunctionInfo) -> Self {
-        Self::default()
+impl AggregateEval for NumberQuantileContEval {
+    fn init_state(&self, state: AggrState<'_>) {
+        state.write(AggregateNumberQuantileContState::default);
     }
 
-    fn add(&mut self, value: T::ScalarRef<'_>, _function_info: &Self::FunctionInfo) -> Result<()> {
-        self.value.push(T::to_owned_scalar(value).as_().into());
+    fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
+        let state = input.state.get::<AggregateNumberQuantileContState>();
+        let reserve = match input.validity {
+            Some(v) => v.true_count(),
+            None => input.columns[0].len(),
+        };
+        state.value.reserve(reserve);
+        for_each_numeric_f64_chunk(
+            &input.columns[0],
+            self.input_kind,
+            input.validity,
+            |chunk, start| match input.validity {
+                Some(v) => {
+                    for (offset, &val) in chunk.iter().enumerate() {
+                        if v.get_bit(start + offset) {
+                            state.value.push(F64::from(val));
+                        }
+                    }
+                }
+                None => {
+                    // SAFETY: `F64` (`OrderedFloat<f64>`) is `#[repr(transparent)]` over `f64`.
+                    let f64_slice = unsafe {
+                        std::slice::from_raw_parts(chunk.as_ptr().cast::<F64>(), chunk.len())
+                    };
+                    state.value.extend_from_slice(f64_slice);
+                }
+            },
+        );
         Ok(())
     }
 
-    fn merge(&mut self, rhs: &Self) -> Result<()> {
-        self.merge_state(rhs);
+    fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
+        for_each_numeric_f64_states::<AggregateNumberQuantileContState>(
+            input.states,
+            &input.columns[0],
+            self.input_kind,
+            input.validity,
+            |state, val| state.value.push(F64::from(val)),
+        )
+    }
+
+    fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
+        let val = read_numeric_f64_row(&input.columns[0], input.row);
+        input
+            .state
+            .get::<AggregateNumberQuantileContState>()
+            .value
+            .push(F64::from(val));
         Ok(())
     }
 
-    fn merge_owned(&mut self, rhs: &mut Self) -> Result<()> {
-        self.merge_owned_state(rhs);
+    fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
+        let builder = &mut input.builders[0];
+        input
+            .states
+            .try_for_each_state::<AggregateNumberQuantileContState>(None, |state| {
+                state.serialize_state(builder)
+            })
+    }
+
+    fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        input.try_for_each_state::<AggregateNumberQuantileContState>(|state, row| {
+            state.merge_serialized_state(super::serialized_scalar_at(input.state, row, 0))
+        })
+    }
+
+    fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
+        let state = input.state.get::<AggregateNumberQuantileContState>();
+        let rhs = input.rhs.get::<AggregateNumberQuantileContState>();
+        state.merge_owned_state(rhs);
         Ok(())
     }
 
-    fn merge_result(
-        &mut self,
-        builder: <Float64Type as ValueType>::ColumnBuilderMut<'_>,
-        function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.merge_result_scalar(builder, function_info)
+    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
+        let state = input.state.get::<AggregateNumberQuantileContState>();
+        if self.is_array {
+            let builder = ArrayType::<Float64Type>::downcast_builder(input.builder);
+            state.merge_result_array(builder, &self.data)
+        } else {
+            let builder = Float64Type::downcast_builder(input.builder);
+            state.merge_result_scalar(builder, &self.data)
+        }
     }
 
-    fn serialize(
-        &self,
-        builder: &mut ColumnBuilder,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.serialize_state(builder)
-    }
-
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        self.merge_serialized_state(value)
+    unsafe fn drop_state(&self, state: AggrState<'_>) {
+        let state = state.get::<AggregateNumberQuantileContState>();
+        unsafe { std::ptr::drop_in_place(state) };
     }
 }
 
@@ -551,22 +542,25 @@ impl QuantileContBuilder {
         let display_name = build.name().to_string();
         let levels = get_levels(build.params())?;
 
-        with_number_mapped_type!(|NUM| match &data_type {
-            DataType::Number(NumberDataType::NUM) => {
-                if levels.len() > 1 {
-                    Self::create_number_typed::<NumberType<NUM>, ArrayType<Float64Type>>(
-                        build,
-                        DataType::Array(Box::new(Float64Type::data_type())),
-                        levels,
-                    )
-                } else {
-                    Self::create_number_typed::<NumberType<NUM>, Float64Type>(
-                        build,
-                        Float64Type::data_type(),
-                        levels,
-                    )
-                }
-            }
+        if let Some(input_kind) = NumericF64Kind::from_number_type(&data_type) {
+            let is_array = levels.len() > 1;
+            let return_type = if is_array {
+                DataType::Array(Box::new(Float64Type::data_type()))
+            } else {
+                Float64Type::data_type()
+            };
+            return build.create_eval_or_null(
+                return_type.wrap_nullable(),
+                AggregateNumberQuantileContState::state_description(),
+                NumberQuantileContEval {
+                    input_kind,
+                    data: QuantileContData { levels },
+                    is_array,
+                },
+            );
+        }
+
+        match &data_type {
             DataType::Decimal(size) => {
                 with_decimal_mapped_type!(|DECIMAL| match size.data_kind() {
                     DecimalDataKind::DECIMAL => {
@@ -590,26 +584,7 @@ impl QuantileContBuilder {
                 "{} does not support type '{:?}'",
                 display_name, data_type
             ))),
-        })
-    }
-
-    fn create_number_typed<I, R>(
-        build: UnaryBuildContext<'_>,
-        return_type: DataType,
-        levels: Vec<f64>,
-    ) -> Result<AggregateCallRef>
-    where
-        I: AccessType + ValueType,
-        I::Scalar: Number + AsPrimitive<f64>,
-        R: ValueType,
-        AggregateNumberQuantileContState: UnaryState<I, R, FunctionInfo = QuantileContData>,
-    {
-        Self::create_typed::<I, R, AggregateNumberQuantileContState>(
-            build,
-            AggregateNumberQuantileContState::state_description(),
-            return_type,
-            levels,
-        )
+        }
     }
 
     fn create_decimal_typed<I, R>(
