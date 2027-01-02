@@ -202,24 +202,28 @@ impl CTEFilterPushdownOptimizer {
         }
     }
 
+    fn deterministic_conjuncts(predicates: &[ScalarExpr]) -> Vec<ScalarExpr> {
+        predicates
+            .iter()
+            .flat_map(flatten_conjuncts)
+            .filter(ScalarExpr::is_deterministic)
+            .collect()
+    }
+
     #[recursive::recursive]
     fn collect_filters(&mut self, s_expr: &SExpr) -> Result<()> {
         if let RelOperator::Filter(filter) = s_expr.plan() {
             let child = s_expr.child(0)?;
             if let RelOperator::MaterializedCTERef(cte) = child.plan() {
-                let mut and_predicate = if filter.predicates.len() == 1 {
-                    filter.predicates[0].clone()
-                } else {
-                    filter.predicates.iter().skip(1).try_fold(
-                        filter.predicates[0].clone(),
-                        |acc, pred| -> Result<ScalarExpr> {
-                            Ok(FunctionCall::new(Span::None, "and", vec![], vec![
-                                acc,
-                                pred.clone(),
-                            ])?
-                            .into())
-                        },
-                    )?
+                let det = Self::deterministic_conjuncts(&filter.predicates);
+                let Some(mut and_predicate) = build_conjunction(det)? else {
+                    // Never push volatile predicates (e.g. `rand() < 0.5`) into the shared CTE
+                    // producer, which would double-sample rows in both producer and consumer.
+                    self.cte_filters.insert(cte.cte_name.clone(), None);
+                    for child in s_expr.children() {
+                        self.collect_filters(child)?;
+                    }
+                    return Ok(());
                 };
 
                 let mut rewriter = ColumnMappingRewriter {
@@ -455,5 +459,35 @@ mod tests {
         .unwrap();
 
         assert_eq!(result, vec![join_predicate, store_predicate]);
+    }
+
+    #[test]
+    fn test_deterministic_conjuncts_strips_volatile_predicates() {
+        let det = eq_string(2, 2, "s_store_name", "ese");
+        let rand_call: ScalarExpr = FunctionCall::new(Span::None, "rand", vec![], vec![])
+            .unwrap()
+            .into();
+        let volatile: ScalarExpr = FunctionCall::new(Span::None, "lt", vec![], vec![
+            rand_call,
+            ConstantExpr {
+                span: None,
+                value: Scalar::Number(1u64.into()),
+            }
+            .into(),
+        ])
+        .unwrap()
+        .into();
+
+        assert!(
+            CTEFilterPushdownOptimizer::deterministic_conjuncts(std::slice::from_ref(&volatile))
+                .is_empty()
+        );
+        assert_eq!(
+            CTEFilterPushdownOptimizer::deterministic_conjuncts(&[and(vec![
+                det.clone(),
+                volatile
+            ])]),
+            vec![det]
+        );
     }
 }

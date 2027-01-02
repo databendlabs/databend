@@ -934,3 +934,263 @@ async fn test_distributed_mutation_row_id_shuffle_locality() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_iceberg_mutation_routes_delete_update_merge_to_row_delta() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(2);
+    ctx.set_table_warehouse_distribution(true);
+    ctx.register_table_sql_with_stats(
+        "CREATE TABLE target(k INT, v INT)",
+        Some(super::table_statistics(100_000)),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+    ctx.register_table_sql_with_stats(
+        "CREATE TABLE source(k INT, v INT)",
+        Some(super::table_statistics(1_000)),
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await?;
+    ctx.set_table_engine("default", "target", "ICEBERG");
+
+    for (sql, expected_strategy) in [
+        ("DELETE FROM target", MutationStrategy::MatchedOnly),
+        (
+            "DELETE FROM target WHERE k > 10",
+            MutationStrategy::MatchedOnly,
+        ),
+        (
+            "UPDATE target SET v = v + 1 WHERE k > 10",
+            MutationStrategy::MatchedOnly,
+        ),
+        (
+            "UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k",
+            MutationStrategy::MatchedOnly,
+        ),
+        (
+            "MERGE INTO target t USING source s ON t.k = s.k \
+             WHEN MATCHED AND s.v < 0 THEN DELETE \
+             WHEN MATCHED THEN UPDATE SET v = s.v \
+             WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)",
+            MutationStrategy::MixedMatched,
+        ),
+    ] {
+        let raw = ctx.bind_sql(sql).await?;
+        let opt_metadata = match &raw {
+            Plan::DataMutation { metadata, .. } => metadata.clone(),
+            _ => panic!("expected DataMutation for {sql}"),
+        };
+        let opt_ctx = OptimizerContext::new(ctx.clone(), opt_metadata, ctx.get_function_context()?)
+            .with_settings(&ctx.get_settings())?;
+        opt_ctx.set_enable_distributed_optimization(true);
+        let optimized = optimize(opt_ctx, raw).await?;
+        let Plan::DataMutation {
+            s_expr, metadata, ..
+        } = &optimized
+        else {
+            unreachable!()
+        };
+        let planned = s_expr.planned()?;
+        let mutation = planned.plan().as_mutation().unwrap();
+        assert_eq!(mutation.strategy, expected_strategy, "sql: {sql}");
+        assert!(mutation.in_place.is_none(), "sql: {sql}");
+        assert!(!mutation.truncate_table, "sql: {sql}");
+        assert!(mutation.distributed, "sql: {sql}");
+        planned.child(0)?.validate_types(metadata)?;
+        planned.child(0)?.validate_column_scope(metadata)?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_iceberg_lazy_materialization_and_variant_virtual_column_pushdown() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(2);
+    ctx.set_table_warehouse_distribution(true);
+    for (ddl, rows) in [
+        (
+            "CREATE TABLE target(k BIGINT, v BIGINT, doc VARIANT)",
+            1_000_000,
+        ),
+        (
+            "CREATE TABLE source(k BIGINT, v BIGINT, doc VARIANT)",
+            1_000,
+        ),
+    ] {
+        ctx.register_table_sql_with_stats(
+            ddl,
+            Some(super::table_statistics(rows)),
+            HashMap::new(),
+            HashMap::new(),
+        )
+        .await?;
+    }
+    ctx.set_table_engine("default", "target", "ICEBERG");
+    ctx.set_table_engine("default", "source", "ICEBERG");
+
+    let optimize_sql = |sql: &'static str| {
+        let ctx = ctx.clone();
+        async move {
+            let raw = ctx.bind_sql(sql).await?;
+            let meta = match &raw {
+                Plan::Query { metadata, .. } | Plan::DataMutation { metadata, .. } => {
+                    metadata.clone()
+                }
+                _ => unreachable!(),
+            };
+            let opt_ctx = OptimizerContext::new(ctx.clone(), meta, ctx.get_function_context()?)
+                .with_settings(&ctx.get_settings())?;
+            opt_ctx.set_enable_distributed_optimization(true);
+            let opt = optimize(opt_ctx, raw).await?;
+            let formatted = opt.format_indent(Default::default(), &ctx.stat_context()?)?;
+            match &opt {
+                Plan::Query {
+                    s_expr, metadata, ..
+                } => {
+                    let root = s_expr.planned()?;
+                    root.expr().validate_types(metadata)?;
+                    root.expr().validate_column_scope(metadata)?;
+                }
+                Plan::DataMutation {
+                    s_expr, metadata, ..
+                } => {
+                    let root = s_expr.planned()?;
+                    root.child(0)?.validate_types(metadata)?;
+                    root.child(0)?.validate_column_scope(metadata)?;
+                }
+                _ => {}
+            }
+            Ok::<_, databend_common_exception::ErrorCode>((opt, formatted))
+        }
+    };
+
+    // 1. Iceberg Variant path expressions and internal columns (including inside JOIN ON)
+    //    bind pushed-down VirtualColumns / InternalColumns with valid column scopes.
+    let (vc_plan, _) = optimize_sql(
+        "SELECT k, doc['item']['id']::STRING FROM target WHERE TRY_CAST(doc['is_test'] AS BOOLEAN) = FALSE",
+    )
+    .await?;
+    if let Plan::Query { metadata, .. } = &vc_plan {
+        assert_eq!(metadata.read().virtual_columns_by_table_index(0).count(), 2);
+    }
+    optimize_sql(
+        "SELECT count(*) FROM target a JOIN source b ON a.k = b.k AND a._iceberg_row_id = b._iceberg_row_id",
+    )
+    .await?;
+    optimize_sql(
+        "SELECT array_transform([1], x -> a._iceberg_row_id) FROM target a JOIN source b ON a._iceberg_row_id = b.k",
+    )
+    .await?;
+    optimize_sql(
+        "SELECT count(*) FROM target a LEFT SEMI JOIN source b ON a.doc['item']['id']::STRING = b.doc['item']['id']::STRING",
+    )
+    .await?;
+
+    // 2. ASOF JOIN over pushed-down Variant virtual columns retains equality keys in
+    //    `Join::equi_conditions` and `Window::partition_by`, and preserves `TRY_CAST`
+    //    on untyped `Variant = <typed>` equality keys.
+    use databend_common_sql::optimizer::ir::PExpr;
+    use databend_common_sql::plans::PhysicalRelOperator;
+    use databend_common_sql::plans::ScalarExpr;
+
+    fn has_partitioned_window(node: &PExpr) -> bool {
+        matches!(node.plan(), PhysicalRelOperator::Window(w) if !w.partition_by.is_empty())
+            || node.children().any(has_partitioned_window)
+    }
+    fn has_try_cast_equi_join(node: &PExpr) -> bool {
+        matches!(
+            node.plan(),
+            PhysicalRelOperator::Join(j)
+                if j.equi_conditions.iter().any(|c| {
+                    matches!(&c.left, ScalarExpr::CastExpr(cast) if cast.is_try)
+                        || matches!(&c.right, ScalarExpr::CastExpr(cast) if cast.is_try)
+                })
+        ) || node.children().any(has_try_cast_equi_join)
+    }
+    let (asof_typed, asof_typed_fmt) = optimize_sql(
+        "SELECT a.k, b.k FROM target a ASOF JOIN source b ON a.doc['item']['id']::STRING = b.doc['item']['id']::STRING AND a.k >= b.k",
+    )
+    .await?;
+    if let Plan::Query { s_expr, .. } = &asof_typed {
+        assert!(
+            has_partitioned_window(s_expr.planned()?.expr()),
+            "{asof_typed_fmt}"
+        );
+    }
+    let (asof_untyped, asof_untyped_fmt) = optimize_sql(
+        "SELECT a.k, b.k FROM target a ASOF JOIN source b ON a.doc['item']['id'] = b.k AND a.k >= b.k",
+    )
+    .await?;
+    if let Plan::Query { s_expr, .. } = &asof_untyped {
+        let root = s_expr.planned()?.expr();
+        assert!(
+            has_partitioned_window(root) && has_try_cast_equi_join(root),
+            "{asof_untyped_fmt}"
+        );
+    }
+    let (non_null_variant_join, non_null_variant_fmt) = optimize_sql(
+        "SELECT a.k, b.k FROM target a LEFT JOIN source b ON assume_not_null(a.k) = assume_not_null(b.doc['item']['id'])",
+    )
+    .await?;
+    if let Plan::Query { s_expr, .. } = &non_null_variant_join {
+        assert!(
+            has_try_cast_equi_join(s_expr.planned()?.expr()),
+            "{non_null_variant_fmt}"
+        );
+    }
+    use databend_common_sql::optimizer::ir::SExpr;
+    use databend_common_sql::plans::RelOperator;
+    fn has_bound_equi_join(node: &SExpr) -> bool {
+        matches!(node.plan(), RelOperator::Join(j) if j.equi_conditions.len() == 1)
+            || node.children().any(has_bound_equi_join)
+    }
+    let bound_incompatible_using = ctx
+        .bind_sql(
+            "SELECT * FROM (SELECT true AS k) a JOIN (SELECT '2024-01-01'::DATE AS k) b USING (k)",
+        )
+        .await?;
+    let Plan::Query { s_expr, .. } = &bound_incompatible_using else {
+        unreachable!();
+    };
+    assert!(has_bound_equi_join(s_expr.logical()?));
+
+    // 3. Top-N SELECT and partial UPDATE ... FROM enable `RowFetch` lazy materialization.
+
+    let (topn_plan, topn_fmt) =
+        optimize_sql("SELECT k, doc FROM target ORDER BY k ASC LIMIT 20").await?;
+    if let Plan::Query {
+        s_expr, metadata, ..
+    } = &topn_plan
+    {
+        assert!(metadata.read().row_id_index_by_table_index(0).is_some());
+        let PhysicalRelOperator::TopN(topn) = s_expr.planned()?.expr().plan() else {
+            panic!("expected root TopN:\n{topn_fmt}");
+        };
+        assert!(!topn.lazy_columns.is_empty(), "{topn_fmt}");
+    }
+
+    fn has_lazy_target_scan(node: &PExpr) -> bool {
+        matches!(node.plan(), PhysicalRelOperator::Scan(s) if s.table_index == 0 && s.is_lazy_table)
+            || node.children().any(has_lazy_target_scan)
+    }
+    let (upd_plan, upd_fmt) =
+        optimize_sql("UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k").await?;
+    if let Plan::DataMutation { s_expr, .. } = &upd_plan {
+        assert!(
+            has_lazy_target_scan(s_expr.planned()?.child(0)?),
+            "{upd_fmt}"
+        );
+    }
+
+    // 3. Both default `OPTIMIZE TABLE` and `OPTIMIZE TABLE ... COMPACT` bind `OptimizeCompactBlock`.
+    for sql in ["OPTIMIZE TABLE target", "OPTIMIZE TABLE target COMPACT"] {
+        assert!(matches!(
+            ctx.bind_sql(sql).await?,
+            Plan::OptimizeCompactBlock(_)
+        ));
+    }
+    Ok(())
+}

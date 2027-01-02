@@ -15,8 +15,11 @@
 #![allow(clippy::uninlined_format_args)]
 
 pub use databend_common_storages_fuse as fuse;
+pub use databend_common_storages_iceberg as iceberg;
+pub use databend_common_storages_paimon as paimon;
 pub use databend_storages_common_index as index;
 mod storage_factory;
+mod storage_table;
 
 pub use databend_common_catalog::table::NavigationPoint;
 pub use databend_common_catalog::table::Table;
@@ -24,3 +27,4 @@ pub use databend_common_catalog::table::TableStatistics;
 pub use storage_factory::StorageCreator;
 pub use storage_factory::StorageDescription;
 pub use storage_factory::StorageFactory;
+pub use storage_table::StorageTable;

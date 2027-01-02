@@ -13,6 +13,17 @@ CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(
     "s3.endpoint"='http://127.0.0.1:9002'
 );
 
+# Standalone COUNT(*) / COUNT(col) must not fold to pre-delete data-file counts (1000 / 900).
+query I
+SELECT count(*) FROM ctl.test.t_row_groups;
+----
+891
+
+query I
+SELECT count(v) FROM ctl.test.t_row_groups;
+----
+792
+
 query III
 SELECT count(*), count(v), sum(k) FROM ctl.test.t_row_groups;
 ----

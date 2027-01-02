@@ -27,6 +27,7 @@ use crate::CacheKind;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DiskKey {
     path: String,
+    version: Option<String>,
     unit: Unit,
 }
 
@@ -42,6 +43,7 @@ impl DiskKey {
     pub fn whole(path: impl Into<String>) -> Self {
         DiskKey {
             path: path.into(),
+            version: None,
             unit: Unit::Whole,
         }
     }
@@ -50,6 +52,33 @@ impl DiskKey {
     pub fn range(path: impl Into<String>, range: Range<u64>) -> Self {
         DiskKey {
             path: path.into(),
+            version: None,
+            unit: Unit::Range(range),
+        }
+    }
+
+    /// Versioned whole-object key: shares [`Self::object_id`] with `path` for whole-object
+    /// eviction while hashing `version` into the unit ID so mutable objects never hit stale data.
+    pub fn versioned_whole(path: impl Into<String>, version: impl Into<String>) -> Self {
+        let ver = version.into();
+        DiskKey {
+            path: path.into(),
+            version: (!ver.is_empty()).then_some(ver),
+            unit: Unit::Whole,
+        }
+    }
+
+    /// Versioned byte-range key: shares [`Self::object_id`] with `path` while isolating cache
+    /// hits across distinct object versions (`ETag` / `MD5` / `dedup_key`).
+    pub fn versioned_range(
+        path: impl Into<String>,
+        version: impl Into<String>,
+        range: Range<u64>,
+    ) -> Self {
+        let ver = version.into();
+        DiskKey {
+            path: path.into(),
+            version: (!ver.is_empty()).then_some(ver),
             unit: Unit::Range(range),
         }
     }
@@ -87,12 +116,37 @@ fn hash(s: &str) -> String {
     hex::encode(sip.finish128().as_bytes())
 }
 
-/// The key string: the path, with `#start-end` for a range.
+/// The key string: the path, optional `@version`, and `#start-end` for a range.
 impl fmt::Display for DiskKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.unit {
-            Unit::Whole => f.write_str(&self.path),
-            Unit::Range(range) => write!(f, "{}#{}-{}", self.path, range.start, range.end),
+        f.write_str(&self.path)?;
+        if let Some(version) = &self.version {
+            write!(f, "@{version}")?;
         }
+        if let Unit::Range(range) = &self.unit {
+            write!(f, "#{}-{}", range.start, range.end)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kinds;
+
+    #[test]
+    fn test_versioned_disk_key_isolates_units_and_shares_object_id() {
+        let kind = CacheKind::of::<kinds::parquet::Meta>();
+        let k1 = DiskKey::versioned_range("s3://b/stage/f.parquet", "etag-1", 0..4096);
+        let k2 = DiskKey::versioned_range("s3://b/stage/f.parquet", "etag-2", 0..4096);
+        let rel1 = k1.rel_path(kind);
+        let rel2 = k2.rel_path(kind);
+        assert_ne!(rel1, rel2);
+        assert_eq!(object_of(&rel1), object_of(&rel2));
+        assert_eq!(
+            object_of(&rel1),
+            Some(DiskKey::object_id("s3://b/stage/f.parquet").as_str())
+        );
     }
 }

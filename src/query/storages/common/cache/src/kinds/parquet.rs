@@ -31,6 +31,7 @@ impl CacheDef for Meta {
     const POOL: Pool = Pool::Meta;
     /// Nothing evicts these footers: a joined load is as fresh as a cached value.
     const SHARE_LOADS: bool = true;
+    const DISK: bool = true;
 }
 
 impl CachedItem for ParquetMetaData {

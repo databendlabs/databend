@@ -856,7 +856,7 @@ impl EagerAnalysis {
             }
         }
 
-        let groupby_count_join = input.join_expr.replace_side_child(
+        let mut groupby_count_join = input.join_expr.replace_side_child(
             d,
             d.build_join_child(
                 input.join_expr,
@@ -864,6 +864,14 @@ impl EagerAnalysis {
                 eager_group_by_and_eager_count,
             ),
         );
+        if let Some(opp_child) = self.wrap_unaggregated_side(
+            input.join_expr,
+            d.opposite(),
+            &final_eager_groupby_count,
+            &eager_groupby_count_count_sum,
+        )? {
+            groupby_count_join = groupby_count_join.replace_side_child(d.opposite(), opp_child);
+        }
 
         let groupby_count_join = if eager_groupby_count_count_sum.items.is_empty() {
             groupby_count_join
@@ -911,10 +919,19 @@ impl EagerAnalysis {
             &self.eager_extra_eval_scalar_expr[d],
             eager_group_by,
         ));
+        let mut new_join = input.join_expr.replace_side_child(d, group_by_child);
+        if let Some(opp_child) = self.wrap_unaggregated_side(
+            input.join_expr,
+            d.opposite(),
+            &final_eager_group_by,
+            &EvalScalar { items: vec![] },
+        )? {
+            new_join = new_join.replace_side_child(d.opposite(), opp_child);
+        }
 
         Ok(Some(self.build_result(
             input,
-            input.join_expr.replace_side_child(d, group_by_child),
+            new_join,
             final_eager_group_by,
             eager_group_by_eval_scalar,
         )))
@@ -954,14 +971,25 @@ impl EagerAnalysis {
             return Ok(None);
         }
 
-        let new_join = input.join_expr.replace_side_child(
-            d.opposite(),
-            d.opposite().build_join_child(
-                input.join_expr,
-                &EvalScalar { items: vec![] },
-                eager_count,
-            ),
+        let opp_prop = d
+            .opposite()
+            .child(input.join_expr)
+            .derive_relational_prop()?;
+        let opp_eval = Self::filter_extra_eval_scalar(
+            &self.eager_extra_eval_scalar_expr[d.opposite()],
+            &Self::aggregate_needed_columns(&eager_count),
+            &opp_prop.output_columns,
         );
+        let mut new_join = input.join_expr.replace_side_child(
+            d.opposite(),
+            d.opposite()
+                .build_join_child(input.join_expr, &opp_eval, eager_count),
+        );
+        if let Some(d_child) =
+            self.wrap_unaggregated_side(input.join_expr, d, &final_eager_count, &eager_count_sum)?
+        {
+            new_join = new_join.replace_side_child(d, d_child);
+        }
 
         Ok(Some(self.build_result(
             input,
@@ -1029,13 +1057,19 @@ impl EagerAnalysis {
             &self.eager_extra_eval_scalar_expr[d],
             eager_group_by,
         ));
+        let opp_prop = d
+            .opposite()
+            .child(input.join_expr)
+            .derive_relational_prop()?;
+        let opp_eval = Self::filter_extra_eval_scalar(
+            &self.eager_extra_eval_scalar_expr[d.opposite()],
+            &Self::aggregate_needed_columns(&eager_count),
+            &opp_prop.output_columns,
+        );
         let new_join = input.join_expr.replace_side_child(
             d.opposite(),
-            d.opposite().build_join_child(
-                input.join_expr,
-                &EvalScalar { items: vec![] },
-                eager_count,
-            ),
+            d.opposite()
+                .build_join_child(input.join_expr, &opp_eval, eager_count),
         );
 
         Ok(Some(
@@ -1066,6 +1100,64 @@ impl EagerAnalysis {
             None => plan,
         };
         plan.build_unary(eval_scalar)
+    }
+
+    fn filter_extra_eval_scalar(
+        eval: &EvalScalar,
+        needed: &ColumnSet,
+        already_available: &ColumnSet,
+    ) -> EvalScalar {
+        EvalScalar {
+            items: eval
+                .items
+                .iter()
+                .filter(|item| {
+                    needed.contains(&item.index) && !already_available.contains(&item.index)
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn aggregate_needed_columns(agg: &Aggregate) -> ColumnSet {
+        let mut cols = ColumnSet::new();
+        for item in agg.group_items.iter().chain(agg.aggregate_functions.iter()) {
+            cols.insert(item.index);
+            cols.extend(item.scalar.used_columns());
+        }
+        cols
+    }
+
+    fn wrap_unaggregated_side(
+        &self,
+        join_expr: &SExpr,
+        side: Side,
+        final_agg: &Aggregate,
+        above_join_eval: &EvalScalar,
+    ) -> Result<Option<Arc<SExpr>>, ErrorCode> {
+        if self.eager_extra_eval_scalar_expr[side].items.is_empty() {
+            return Ok(None);
+        }
+        let side_prop = side.child(join_expr).derive_relational_prop()?;
+        let mut needed = Self::aggregate_needed_columns(final_agg);
+        for item in &above_join_eval.items {
+            needed.extend(item.scalar.used_columns());
+        }
+        if let Some(join) = join_expr.plan().as_join() {
+            for cond in &join.equi_conditions {
+                needed.extend(side.join_condition(cond).used_columns());
+            }
+            for cond in &join.non_equi_conditions {
+                needed.extend(cond.used_columns());
+            }
+        }
+        let filtered = Self::filter_extra_eval_scalar(
+            &self.eager_extra_eval_scalar_expr[side],
+            &needed,
+            &side_prop.output_columns,
+        );
+        Ok((!filtered.items.is_empty())
+            .then(|| Arc::new(side.child(join_expr).ref_build_unary(filtered))))
     }
 
     fn pruned_aggregate_for_side(&self, side: Side) -> Aggregate {

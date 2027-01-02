@@ -84,7 +84,7 @@ impl ParquetTopK {
 pub struct BuiltTopK {
     pub topk: Arc<ParquetTopK>,
     pub field: TableField,
-    pub leaf_id: usize,
+    pub leaf_id: Option<usize>,
 }
 
 /// Build [`TopK`] into [`ParquetTopK`] and get its [`TableField`].
@@ -98,16 +98,22 @@ pub fn build_topk(
     let leaf_id = if let Some(read_schema) = read_schema {
         let (_, leaves) =
             read_schema.project(&Projection::Columns(vec![0]), &schema, schema_desc)?;
-        if leaves.len() != 1 {
-            return Err(ErrorCode::TableSchemaMismatch(
-                "TopK requires exactly one Parquet leaf",
-            ));
+        match leaves.as_slice() {
+            [] => None,
+            [leaf] => Some(*leaf),
+            _ => {
+                return Err(ErrorCode::TableSchemaMismatch(
+                    "TopK requires at most one Parquet leaf",
+                ));
+            }
         }
-        leaves[0]
     } else {
-        topk.leaf_id
+        Some(topk.leaf_id)
     };
-    let projection = ProjectionMask::leaves(schema_desc, vec![leaf_id]);
+    let projection = match leaf_id {
+        Some(leaf_id) => ProjectionMask::leaves(schema_desc, vec![leaf_id]),
+        None => ProjectionMask::none(schema_desc.num_columns()),
+    };
     let field_levels = parquet_to_arrow_field_levels(
         schema_desc,
         projection.clone(),

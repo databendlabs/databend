@@ -15,11 +15,13 @@
 #![allow(clippy::uninlined_format_args)]
 
 mod block_meta;
+mod expr_bloom_filter;
 mod internal_column_pruner;
 mod limiter_pruner;
 pub mod partition_prunner;
 mod profile_guard;
 mod range_pruner;
+mod runtime_bloom_filter;
 mod runtime_filter_prune_context;
 mod runtime_filter_wait;
 mod runtime_stats_pruner;
@@ -33,6 +35,7 @@ pub use block_meta::VirtualFieldReadPlan;
 pub use block_meta::VirtualReadSlot;
 pub use block_meta::VirtualReadSlotId;
 pub use databend_storages_common_index::VirtualColumnSharedDataType;
+pub use expr_bloom_filter::ExprBloomFilter;
 pub use internal_column_pruner::InternalColumnPruneResult;
 pub use internal_column_pruner::InternalColumnPruner;
 pub use limiter_pruner::Limiter;
@@ -43,6 +46,11 @@ pub use range_pruner::RangeIndexInput;
 pub use range_pruner::RangePruner;
 pub use range_pruner::RangePrunerCreator;
 pub use range_pruner::RangeResult;
+pub use runtime_bloom_filter::BloomRuntimeFilterRef;
+pub use runtime_bloom_filter::RuntimeFilterPredicateRef;
+pub use runtime_bloom_filter::eval_bloom_runtime_filters;
+pub use runtime_bloom_filter::project_runtime_filter_entry;
+pub use runtime_bloom_filter::select_usable_runtime_filters;
 pub use runtime_filter_prune_context::RuntimeFilterPruneContext;
 pub use runtime_filter_wait::wait_runtime_filters;
 pub use runtime_stats_pruner::RuntimeFilterExpr;

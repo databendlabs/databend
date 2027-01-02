@@ -22,6 +22,7 @@ use databend_common_exception::Result;
 use databend_common_meta_api::CatalogApi;
 use databend_common_meta_app::KeyExistsBuilder;
 use databend_common_meta_app::KeyUnknownBuilder;
+use databend_common_meta_app::KeyWithTenant;
 use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::CatalogNameIdent;
@@ -117,11 +118,25 @@ impl CatalogManager {
             return self.get_default_catalog(session_state);
         }
 
+        let creator = self
+            .catalog_creators
+            .get(&typ)
+            .ok_or_else(|| ErrorCode::BadArguments(format!("unknown catalog type: {:?}", typ)))?;
+
+        // Pre-creation validation probes (`CreateCatalogInterpreter` before Meta assigns a real
+        // `catalog_id`) carry `catalog_id == 0` and a synthetic `created_on`; build them without
+        // inserting into `catalog_caches` so worker threads never retain synthetic `CatalogInfo`.
+        if info.id.catalog_id == 0 {
+            return creator.try_create(info);
+        }
+
         let tid = std::thread::current().id();
         let key = format!(
-            "{:?}_{}_{:?}",
+            "{}_{}_{:?}_{:?}_{:?}",
+            info.name_ident.tenant,
+            info.id.catalog_id,
             info.catalog_name(),
-            info.meta.created_on.timestamp(),
+            info.meta.created_on.timestamp_nanos_opt(),
             tid
         );
 
@@ -131,10 +146,6 @@ impl CatalogManager {
                 return Ok(v.clone());
             }
         }
-        let creator = self
-            .catalog_creators
-            .get(&typ)
-            .ok_or_else(|| ErrorCode::BadArguments(format!("unknown catalog type: {:?}", typ)))?;
 
         let v = creator.try_create(info)?;
         let mut w = self.catalog_caches.write();
@@ -208,6 +219,10 @@ impl CatalogManager {
         }
 
         let dropped = self.meta.drop_catalog(&req.name_ident).await?;
+        let tenant = req.name_ident.tenant().tenant_name();
+        self.catalog_caches.write().retain(|_, v| {
+            !(v.info().name_ident.tenant == tenant && v.info().catalog_name() == catalog_name)
+        });
         if dropped.is_none() {
             if req.if_exists {
                 // Alright

@@ -21,3 +21,7 @@ schema_ids_valid: top_count=5 total_unique=13 min=1 part_source=2 part_id_ge_100
 30	25350
 0
 30	29
+=== 4. Iceberg adaptive multi-bucket CSE, time-travel snapshot isolation & nullable grouped IN ===
+20	30	30	17900
+100	30
+10	9450

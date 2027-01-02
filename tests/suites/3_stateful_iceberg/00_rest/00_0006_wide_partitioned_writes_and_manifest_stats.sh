@@ -116,7 +116,7 @@ for b in $(seq 0 9); do
 	base=$((b * 10))
 	run "INSERT INTO ${db}.t_manifests SELECT (number + ${base})::BIGINT, (number % 2)::INT, ((number + ${base}) * 10)::BIGINT FROM numbers(10);" >/dev/null
 	if [ "$b" -eq 2 ]; then
-		snap3=$(run "SELECT snapshot_id FROM iceberg_snapshot('${db}', 't_manifests') ORDER BY committed_at DESC LIMIT 1;")
+		snap3=$(run "SELECT snapshot_id FROM iceberg_snapshot('${db}', 't_manifests') WHERE snapshot_id NOT IN (SELECT parent_id FROM iceberg_snapshot('${db}', 't_manifests') WHERE parent_id IS NOT NULL);")
 	fi
 done
 
@@ -124,3 +124,8 @@ run "SELECT num_rows, number_of_blocks, number_of_segments FROM system.tables WH
 run "SELECT count(*), sum(v) FROM ${db}.t_manifests WHERE id >= 70;"
 run "SELECT count(*) FROM ${db}.t_manifests WHERE id > 99999;"
 run "SELECT count(*), max(id) FROM ${db}.t_manifests AT (SNAPSHOT => '${snap3}');"
+
+echo "=== 4. Iceberg adaptive multi-bucket CSE, time-travel snapshot isolation & nullable grouped IN ==="
+run "SELECT b1.c1, b2.c2, b3.c3, b4.s4 FROM (SELECT count(*) AS c1 FROM ${db}.t_manifests WHERE id < 20) b1, (SELECT count(*) AS c2 FROM ${db}.t_manifests WHERE id >= 20 AND id < 50) b2, (SELECT count(*) AS c3 FROM ${db}.t_manifests WHERE id >= 50 AND id < 80) b3, (SELECT sum(v) AS s4 FROM ${db}.t_manifests WHERE id >= 80) b4;"
+run "SELECT (SELECT count(*) FROM ${db}.t_manifests), (SELECT count(*) FROM ${db}.t_manifests AT (SNAPSHOT => '${snap3}'));"
+run "SELECT count(*), sum(v) FROM ${db}.t_manifests WHERE id IN (SELECT id FROM ${db}.t_manifests GROUP BY id HAVING sum(v) >= 900);"

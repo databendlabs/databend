@@ -91,6 +91,21 @@ pub fn infer_schema_with_extension(meta: &FileMetaData) -> Result<ArrowSchema> {
     ))
 }
 
+/// Decodes [`ParquetMetaData`] from an in-memory buffer holding the entire Parquet file `0..file_size`.
+pub fn decode_metadata_from_bytes(path: &str, buffer: &[u8]) -> Result<ParquetMetaData> {
+    let file_size = buffer.len() as u64;
+    check_footer_size(file_size, path)?;
+    let map_err =
+        |e: ParquetError| ErrorCode::BadBytes(format!("Invalid Parquet file '{path}': {e}"));
+    let footer_tail =
+        FooterTail::try_from(&buffer[(buffer.len() - FOOTER_SIZE as usize)..]).map_err(map_err)?;
+    let metadata_len = footer_tail.metadata_length() as u64;
+    check_meta_size(file_size, metadata_len, path)?;
+    let footer_len = (FOOTER_SIZE + metadata_len) as usize;
+    let offset = buffer.len() - footer_len;
+    ParquetMetaDataReader::decode_metadata(&buffer[offset..]).map_err(map_err)
+}
+
 /// Layout of Parquet file
 /// +---------------------------+-----+---+
 /// |      Rest of file         |  B  | A |

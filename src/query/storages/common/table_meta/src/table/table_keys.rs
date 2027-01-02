@@ -155,6 +155,48 @@ pub fn is_fuse_backed_engine(engine: &str) -> bool {
         || engine.eq_ignore_ascii_case(DYNAMIC_TABLE_ENGINE)
 }
 
+/// Symmetric storage-engine classification when operating on table metadata or
+/// engine names before downcasting a concrete [`Table`] implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorageEngineKind {
+    /// Native Meta-catalog FUSE storage (`FUSE`, `MATERIALIZED VIEW`, `DYNAMIC TABLE`).
+    FuseBacked,
+    /// Apache Iceberg (`ICEBERG`).
+    Iceberg,
+    /// Apache Paimon (`PAIMON`).
+    Paimon,
+    /// Read-only external file/metastore table engines (`PARQUET`, `HIVE`).
+    ExternalFile,
+    /// In-memory, virtual, view, stream, or custom table engines.
+    Other,
+}
+
+impl StorageEngineKind {
+    pub fn from_engine(engine: &str) -> Self {
+        if is_fuse_backed_engine(engine) {
+            Self::FuseBacked
+        } else if engine.eq_ignore_ascii_case("ICEBERG") {
+            Self::Iceberg
+        } else if engine.eq_ignore_ascii_case("PAIMON") {
+            Self::Paimon
+        } else if engine.eq_ignore_ascii_case("PARQUET") || engine.eq_ignore_ascii_case("HIVE") {
+            Self::ExternalFile
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Whether all nodes in a warehouse/cluster read the same shared object storage
+    /// for this table engine (enabling scan prefetch, CSE scan signatures, and
+    /// single-node local execution collapse).
+    pub fn is_shared_object_storage(self) -> bool {
+        matches!(
+            self,
+            Self::FuseBacked | Self::Iceberg | Self::Paimon | Self::ExternalFile
+        )
+    }
+}
+
 /// Table engines that have been removed from Databend but may still be
 /// referenced by table metadata created by older versions.
 ///

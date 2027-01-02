@@ -585,6 +585,7 @@ impl SExprVisitor for StatsApplier<'_> {
                 let mut new_scan = scan.clone();
                 new_scan.statistics = Arc::new(Statistics {
                     table_stats: Some(table_stats),
+                    num_rows_is_estimate: false,
                     column_stats,
                     histograms,
                     top_n: Default::default(),

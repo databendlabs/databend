@@ -1054,23 +1054,20 @@ impl Binder {
             )));
         }
 
-        // Iceberg currently supports identity partition columns. Fuse partition expressions
-        // are normalized after the table schema has been bound below.
+        // Iceberg supports identity and hidden v2 partition transforms (`year`, `month`, `day`,
+        // `hour`, `bucket`, `truncate`). Fuse partition expressions are normalized after the table
+        // schema has been bound below.
         let table_partition = if matches!(engine, Engine::Iceberg) {
             partition_by
                 .as_ref()
                 .map(|partitions| {
                     partitions
                         .iter()
-                        .map(|partition| match partition {
-                            AstExpr::ColumnRef { column, .. }
-                                if column.database.is_none() && column.table.is_none() =>
-                            {
-                                Ok(column.column.to_string())
-                            }
-                            _ => Err(ErrorCode::BadArguments(format!(
-                                "Iceberg PARTITION BY only supports column identifiers, got `{partition:#}`"
-                            ))),
+                        .map(|partition| {
+                            super::iceberg::normalize_iceberg_partition_expr(
+                                partition,
+                                &self.name_resolution_ctx,
+                            )
                         })
                         .collect::<Result<Vec<_>>>()
                 })
