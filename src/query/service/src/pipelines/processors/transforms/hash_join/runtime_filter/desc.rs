@@ -27,9 +27,13 @@ use databend_common_expression::FunctionContext;
 
 use crate::physical_plans::HashJoin;
 use crate::pipelines::processors::HashJoinDesc;
+use crate::pipelines::processors::transforms::hash_join::bitmap_filter::BitmapBuildCollector;
+use crate::pipelines::processors::transforms::hash_join::bitmap_filter::IntKeyKind;
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::hash_join::exact_filter::can_have_exact_filter_targets;
 use crate::pipelines::processors::transforms::hash_join::exact_filter::collect_exact_filter_targets;
+use crate::pipelines::processors::transforms::hash_join::exact_filter::collect_exact_filter_targets_with_filter;
+use crate::pipelines::processors::transforms::hash_join::exact_filter::single_key_exact_filter_index;
 use crate::pipelines::processors::transforms::hash_join::hybrid::HybridHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::hybrid::HybridLevelStates;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
@@ -68,6 +72,7 @@ pub struct RuntimeFiltersDesc {
     join_desc: Arc<HashJoinDesc>,
     basic_state: Weak<BasicHashJoinState>,
     hybrid_state: Weak<HybridHashJoinState>,
+    bitmap_collector: Option<Arc<BitmapBuildCollector>>,
 }
 
 impl RuntimeFiltersDesc {
@@ -105,6 +110,23 @@ impl RuntimeFiltersDesc {
             filters_desc.push(filter_desc);
         }
 
+        let bitmap_collector = (bloom_threshold > 0 && join.broadcast_id.is_none())
+            .then(|| {
+                let filter_index = single_key_exact_filter_index(
+                    &filters_desc,
+                    &join_desc.build_keys,
+                    &join_desc.is_null_equal,
+                )?;
+                let key_kind = IntKeyKind::from_data_type(join_desc.build_keys[0].data_type())?;
+                let hybrid = Arc::downgrade(&level_states.hybrid);
+                Some(Arc::new(BitmapBuildCollector::new(
+                    filter_index,
+                    key_kind,
+                    move || hybrid.upgrade().is_none_or(|h| h.check_spilled()),
+                )))
+            })
+            .flatten();
+
         Ok(Arc::new(RuntimeFiltersDesc {
             func_ctx,
             filters_desc,
@@ -121,6 +143,7 @@ impl RuntimeFiltersDesc {
             join_desc,
             basic_state: Arc::downgrade(&level_states.basic),
             hybrid_state: Arc::downgrade(&level_states.hybrid),
+            bitmap_collector,
         }))
     }
 
@@ -131,6 +154,7 @@ impl RuntimeFiltersDesc {
             self.inlist_threshold,
             self.bloom_threshold,
             self.min_max_threshold,
+            self.bitmap_collector.clone(),
         )
     }
 
@@ -174,6 +198,9 @@ impl RuntimeFiltersDesc {
     /// Called when all threads of a hash join are short-circuited (e.g., downstream
     /// LIMIT satisfied via sequential UNION ALL) and no thread will call `globalization`.
     pub fn close_broadcast(&self) {
+        if let Some(collector) = &self.bitmap_collector {
+            collector.abort();
+        }
         if let Some(broadcast_id) = self.broadcast_id {
             self.ctx.broadcast_source_sender(broadcast_id).close();
         }
@@ -182,9 +209,38 @@ impl RuntimeFiltersDesc {
         }
     }
 
+    fn can_build_exact_bitmap(&self, build_rows: usize) -> bool {
+        let jd = &self.join_desc;
+        self.bloom_threshold > 0
+            && self.broadcast_id.is_none()
+            && self
+                .bitmap_collector
+                .as_ref()
+                .is_some_and(|c| c.can_build_bitmap(build_rows))
+            && can_have_exact_filter_targets(
+                &self.filters_desc,
+                &jd.build_keys,
+                &jd.is_null_equal,
+                build_rows,
+                self.selectivity_threshold,
+            )
+    }
+
+    /// Frees the build keys retained for the exact bitmap once it is known not to be built.
+    pub fn release_bitmap_columns(&self) {
+        if let Some(collector) = &self.bitmap_collector {
+            collector.clear_columns();
+        }
+    }
+
     pub fn should_defer_globalization_for_exact(&self) -> bool {
         let jd = &self.join_desc;
         let build_rows = self.build_rows.load(Ordering::Acquire);
+        if self.can_build_exact_bitmap(build_rows) {
+            // Exact integer bitmap builds immediately in `globalization(false)` without waiting
+            // for `Stage::BuildFinal`, allowing probe scans to overlap with hash table build.
+            return false;
+        }
         self.bloom_threshold > 0
             && self.broadcast_id.is_none()
             && self
@@ -216,8 +272,23 @@ impl RuntimeFiltersDesc {
         self.global_build_side_empty
             .store(packet.build_rows == 0, Ordering::Release);
 
+        let max_threads = self.ctx.get_settings().get_max_threads()? as usize;
         let jd = &self.join_desc;
-        let exacts = if hash_table_ready
+        let exacts = if !hash_table_ready
+            && !packet.disabled
+            && self.can_build_exact_bitmap(packet.build_rows)
+            && let Some(collector) = &self.bitmap_collector
+        {
+            let filter = collector.build_async(max_threads).await?;
+            collect_exact_filter_targets_with_filter(
+                &self.filters_desc,
+                &jd.build_keys,
+                &jd.is_null_equal,
+                packet.build_rows,
+                self.selectivity_threshold,
+                filter,
+            )
+        } else if hash_table_ready
             && self.bloom_threshold > 0
             && self.broadcast_id.is_none()
             && self
@@ -235,6 +306,7 @@ impl RuntimeFiltersDesc {
                 &basic,
             )
         } else {
+            self.release_bitmap_columns();
             Default::default()
         };
         let runtime_filter_descs = self.filters_desc.iter().map(|r| (r.id, r)).collect();
@@ -242,7 +314,7 @@ impl RuntimeFiltersDesc {
             packet,
             runtime_filter_descs,
             self.selectivity_threshold,
-            self.ctx.get_settings().get_max_threads()? as usize,
+            max_threads,
             exacts,
         )
         .await?;

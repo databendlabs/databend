@@ -149,6 +149,19 @@ fn match_scans<'a>(
     out
 }
 
+pub fn single_key_exact_filter_index(
+    descs: &[RuntimeFilterDesc],
+    bks: &[Expr],
+    neq: &[bool],
+) -> Option<usize> {
+    if bks.len() != 1 || neq != [false] || match_scans(descs, bks, neq).is_empty() {
+        return None;
+    }
+    descs.iter().position(|d| {
+        d.op == databend_common_sql::plans::RuntimeFilterOp::Eq && d.build_key_index == Some(0)
+    })
+}
+
 pub fn can_have_exact_filter_targets(
     descs: &[RuntimeFilterDesc],
     bks: &[Expr],
@@ -163,21 +176,17 @@ pub fn can_have_exact_filter_targets(
         })
 }
 
-pub fn collect_exact_filter_targets(
+pub fn collect_exact_filter_targets_with_filter(
     descs: &[RuntimeFilterDesc],
     bks: &[Expr],
     neq: &[bool],
     build_rows: usize,
     sel: u64,
-    state: &Arc<BasicHashJoinState>,
+    filter: Arc<dyn ExactKeyFilter>,
 ) -> HashMap<usize, ExactRuntimeFilterTarget> {
-    if build_rows == 0 || matches!(state.hash_table.deref(), HashJoinHashTable::Null) {
+    if build_rows == 0 {
         return HashMap::new();
     }
-    let f: Arc<dyn ExactKeyFilter> = Arc::new(HashJoinExactKeyFilter {
-        state: Arc::downgrade(state),
-        is_null_equal: neq.to_vec(),
-    });
     let mut out = HashMap::new();
     for (sid, probe_exprs, ds) in match_scans(descs, bks, neq) {
         if !ds
@@ -200,7 +209,7 @@ pub fn collect_exact_filter_targets(
             let exact = RuntimeFilterExact {
                 probe_exprs,
                 covered_filter_ids: ids,
-                filter: f.clone(),
+                filter: filter.clone(),
             };
             out.insert(sid, ExactRuntimeFilterTarget {
                 anchor_filter_id,
@@ -209,6 +218,24 @@ pub fn collect_exact_filter_targets(
         }
     }
     out
+}
+
+pub fn collect_exact_filter_targets(
+    descs: &[RuntimeFilterDesc],
+    bks: &[Expr],
+    neq: &[bool],
+    build_rows: usize,
+    sel: u64,
+    state: &Arc<BasicHashJoinState>,
+) -> HashMap<usize, ExactRuntimeFilterTarget> {
+    if build_rows == 0 || matches!(state.hash_table.deref(), HashJoinHashTable::Null) {
+        return HashMap::new();
+    }
+    let f: Arc<dyn ExactKeyFilter> = Arc::new(HashJoinExactKeyFilter {
+        state: Arc::downgrade(state),
+        is_null_equal: neq.to_vec(),
+    });
+    collect_exact_filter_targets_with_filter(descs, bks, neq, build_rows, sel, f)
 }
 
 #[cfg(test)]
@@ -271,6 +298,17 @@ mod tests {
             true, false, true, true,
         ]);
         assert_eq!(bits(&f, &[p], 4), vec![true, false, false, true]);
+
+        // Scans pass the probe keys still encoded, with the validity outside the encoding.
+        let p = Int64Type::from_data(vec![20, 20, 21, 9990]);
+        let for_col = EncodedColumn::For(ForColumn::try_encode(&p).unwrap());
+        let dict_col = EncodedColumn::Dict(DictColumn::try_encode(&p, 3).unwrap());
+        for encoded in [for_col, dict_col] {
+            let p = Column::Encoded(Box::new(encoded));
+            assert_eq!(bits(&f, &[p.clone()], 4), vec![true, true, false, true]);
+            let p = nc(p, &[true, false, true, true]);
+            assert_eq!(bits(&f, &[p], 4), vec![true, false, false, true]);
+        }
 
         let mut a = vec![];
         let t = SerializerHashJoinHashTable::<false>::new(
@@ -364,6 +402,21 @@ mod tests {
                 &ts[&7].exact.covered_filter_ids
             ),
             (1, 10, &vec![10, 11])
+        );
+        // Multi-key join is not a single-key bitmap target.
+        assert_eq!(
+            single_key_exact_filter_index(&ds, &bks, &[false, false]),
+            None
+        );
+        // Single-key integer join returns the matching filter index and collects targets with a custom filter.
+        let single_bks = vec![bks[0].clone()];
+        assert_eq!(
+            single_key_exact_filter_index(&ds, &single_bks, &[false]),
+            Some(0)
+        );
+        assert_eq!(
+            single_key_exact_filter_index(&ds, &single_bks, &[true]),
+            None
         );
         // Dropping the owning BasicHashJoinState must release it and make Weak filter return all-true.
         let weak_check = Arc::downgrade(&s3);

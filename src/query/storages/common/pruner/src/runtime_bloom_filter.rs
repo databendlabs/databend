@@ -185,7 +185,7 @@ pub fn eval_bloom_runtime_filters(
             } => {
                 let cols = probe_exprs
                     .iter()
-                    .map(|expr| eval_col(expr, false))
+                    .map(|expr| eval_col(expr, true))
                     .collect::<Result<Vec<_>>>()?;
                 filter
                     .filter_columns(&cols, num_rows)?

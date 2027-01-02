@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
@@ -30,6 +32,8 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
 use databend_common_sql::plans::RuntimeFilterOp;
 
+use crate::pipelines::processors::transforms::hash_join::bitmap_filter::BitmapBuildCollector;
+use crate::pipelines::processors::transforms::hash_join::bitmap_filter::LocalBitmapCollector;
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::RuntimeFilterPacket;
@@ -180,6 +184,7 @@ pub struct RuntimeFilterLocalBuilder {
     builders: Vec<SingleFilterBuilder>,
     total_rows: usize,
     runtime_filters: Vec<RuntimeFilterDesc>,
+    bitmap_collector: Option<LocalBitmapCollector>,
     /// Set when a range bound fails to evaluate; the join then builds no runtime filter.
     disabled: bool,
 }
@@ -191,6 +196,7 @@ impl RuntimeFilterLocalBuilder {
         inlist_threshold: usize,
         bloom_threshold: usize,
         min_max_threshold: usize,
+        bitmap_collector: Option<Arc<BitmapBuildCollector>>,
     ) -> Result<Option<Self>> {
         if descs.is_empty() {
             return Ok(None);
@@ -211,6 +217,7 @@ impl RuntimeFilterLocalBuilder {
             builders,
             total_rows: 0,
             runtime_filters: descs,
+            bitmap_collector: bitmap_collector.map(LocalBitmapCollector::new),
             disabled: false,
         }))
     }
@@ -222,7 +229,12 @@ impl RuntimeFilterLocalBuilder {
 
         if !self.disabled {
             let evaluator = Evaluator::new(block, &self.func_ctx, &BUILTIN_FUNCTIONS);
-            for (builder, desc) in self.builders.iter_mut().zip(self.runtime_filters.iter()) {
+            for (idx, (builder, desc)) in self
+                .builders
+                .iter_mut()
+                .zip(self.runtime_filters.iter())
+                .enumerate()
+            {
                 let value = match evaluator.run(&desc.build_key) {
                     Ok(value) => value,
                     // A range bound comes from a non-equi predicate, which the join only
@@ -236,6 +248,11 @@ impl RuntimeFilterLocalBuilder {
                 };
                 let column =
                     value.convert_to_full_column(desc.build_key.data_type(), block.num_rows());
+                if let Some(bitmap_collector) = self.bitmap_collector.as_mut()
+                    && idx == bitmap_collector.filter_index()
+                {
+                    bitmap_collector.add_column(&column)?;
+                }
                 builder.add_column(&column, self.total_rows)?;
             }
         }
@@ -246,6 +263,10 @@ impl RuntimeFilterLocalBuilder {
 
     pub fn finish(self) -> Result<JoinRuntimeFilterPacket> {
         let total_rows = self.total_rows;
+
+        if let Some(bitmap_collector) = self.bitmap_collector {
+            bitmap_collector.finish(self.disabled);
+        }
 
         if self.disabled {
             return Ok(JoinRuntimeFilterPacket::disable_all(total_rows));

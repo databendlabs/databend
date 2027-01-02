@@ -481,7 +481,7 @@ fn eval_batch(
             } => {
                 let cols = probe_exprs
                     .iter()
-                    .map(|e| eval_c(e, false))
+                    .map(|e| eval_c(e, true))
                     .collect::<Result<Vec<_>>>()?;
                 filter
                     .filter_columns(&cols, num_rows)?
@@ -513,15 +513,20 @@ fn eval_batch(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_catalog::runtime_filter_info::ExactKeyFilter;
     use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
     use databend_common_catalog::sbbf::Sbbf;
     use databend_common_expression::Column;
     use databend_common_expression::ColumnRef;
     use databend_common_expression::DataBlock;
+    use databend_common_expression::ScalarRef;
     use databend_common_expression::hash_util::hash_by_method_for_bloom;
     use databend_common_expression::types::DataType;
+    use databend_common_expression::types::EncodedColumn;
+    use databend_common_expression::types::ForColumn;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::number::NumberColumn;
+    use databend_common_expression::types::number::NumberScalar;
 
     use super::*;
 
@@ -590,6 +595,40 @@ mod tests {
         assert_eq!(snap2.bloom_rows_checked, 1000);
         assert_eq!(snap2.bloom_rows_filtered, 1000);
         assert!(snap2.bloom_time_ns >= prev_time);
+    }
+
+    /// Keeps the rows equal to 101, and fails unless the key column is still encoded.
+    struct EncodedOnly;
+
+    impl ExactKeyFilter for EncodedOnly {
+        fn filter_columns(&self, columns: &[Column], num_rows: usize) -> Result<Bitmap> {
+            assert!(columns[0].is_encoded());
+            let key = ScalarRef::Number(NumberScalar::Int64(101));
+            Ok((0..num_rows)
+                .map(|i| columns[0].index(i) == Some(key.clone()))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn test_phase1_exact_filter_reads_encoded_columns() {
+        let mut rf = make_bloom_rf(vec![1], 1000);
+        let RuntimeFilterPredicateRef::Bloom { probe_expr, .. } = rf.kind else {
+            unreachable!()
+        };
+        rf.kind = RuntimeFilterPredicateRef::Exact {
+            probe_exprs: vec![probe_expr],
+            filter: Arc::new(EncodedOnly),
+        };
+        for (values, expected) in [(vec![100, 101, 102], true), (vec![200, 201], false)] {
+            let column = ForColumn::try_encode(&make_i64_column(values)).unwrap();
+            let column = Column::Encoded(Box::new(EncodedColumn::For(column)));
+            let block = DataBlock::new_from_columns(vec![column]);
+            let mut acc = vec![(0, 0, 0)];
+            let matched =
+                eval_batch(&[rf.clone()], &FunctionContext::default(), &block, &mut acc).unwrap();
+            assert_eq!(matched, expected);
+        }
     }
 
     #[test]

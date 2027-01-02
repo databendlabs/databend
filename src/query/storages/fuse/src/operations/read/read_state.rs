@@ -2375,6 +2375,7 @@ fn should_push_down_row_selection(bitmap: &Bitmap, threshold: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::Column;
     use databend_common_expression::ColumnRef;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
@@ -2655,6 +2656,58 @@ mod tests {
         ]);
         // The remain batch is sliced, not copied.
         assert_eq!(int64_values_ptr(&out[0]), remain_ptr);
+    }
+
+    /// Keeps the even rows, and fails unless the key column is still encoded.
+    struct EncodedOnly;
+
+    impl ExactKeyFilter for EncodedOnly {
+        fn filter_columns(&self, columns: &[Column], num_rows: usize) -> Result<Bitmap> {
+            assert!(columns[0].remove_nullable().is_encoded());
+            Ok((0..num_rows).map(|i| i % 2 == 0).collect())
+        }
+    }
+
+    #[test]
+    fn test_exact_runtime_filter_reads_encoded_columns() {
+        use databend_common_expression::FromData;
+        use databend_common_expression::types::DictColumn;
+        use databend_common_expression::types::EncodedColumn;
+        use databend_common_expression::types::ForColumn;
+        use databend_common_expression::types::Int64Type;
+
+        let int64 = DataType::Number(NumberDataType::Int64);
+        let for_column = ForColumn::try_encode(&Int64Type::from_data(vec![100, 101, 102])).unwrap();
+        let dict = Int64Type::from_data(vec![7, i64::MAX, 7]);
+        let dict = DictColumn::try_encode(&dict, 2).unwrap();
+        for encoded in [EncodedColumn::For(for_column), EncodedColumn::Dict(dict)] {
+            let column = Column::Encoded(Box::new(encoded));
+            let validity = Bitmap::from_iter([true, false, true]);
+            for (column, data_type) in [
+                (column.clone(), int64.clone()),
+                (column.wrap_nullable(Some(validity)), int64.wrap_nullable()),
+            ] {
+                let filter = BloomRuntimeFilterRef {
+                    kind: RuntimeFilterPredicateRef::Exact {
+                        probe_exprs: vec![Expr::ColumnRef(ColumnRef {
+                            span: None,
+                            id: 0,
+                            data_type,
+                            display_name: "k".to_string(),
+                        })],
+                        filter: Arc::new(EncodedOnly),
+                    },
+                    stats: Arc::new(RuntimeFilterStats::new()),
+                    sample_rows: 1000,
+                };
+                let block = DataBlock::new_from_columns(vec![column]);
+                let bitmap =
+                    eval_runtime_filters(&[filter], &FunctionContext::default(), &block, 3)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(bitmap.iter().collect::<Vec<_>>(), vec![true, false, true]);
+            }
+        }
     }
 
     fn int64_block(values: Vec<i64>) -> DataBlock {
