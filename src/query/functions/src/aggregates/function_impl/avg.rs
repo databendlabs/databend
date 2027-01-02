@@ -47,6 +47,7 @@ use databend_common_expression::with_number_mapped_type;
 use num_traits::AsPrimitive;
 
 use super::AggregateRegistration;
+use super::SumAdd;
 use super::adaptors::*;
 
 struct AvgBuilder;
@@ -106,7 +107,7 @@ where
     I: ValueType,
     S: ArgType,
     I::Scalar: Number + AsPrimitive<S::Scalar>,
-    S::Scalar: Number + AsPrimitive<f64> + std::ops::AddAssign,
+    S::Scalar: Number + AsPrimitive<f64> + SumAdd,
 {
     fn default() -> Self {
         Self {
@@ -122,7 +123,7 @@ where
     I: ValueType,
     S: ArgType,
     I::Scalar: Number + AsPrimitive<S::Scalar>,
-    S::Scalar: Number + AsPrimitive<f64> + std::ops::AddAssign,
+    S::Scalar: Number + AsPrimitive<f64> + SumAdd,
 {
     pub fn state_description(sum_type: DataType) -> AggregateStateDescription {
         AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<Self>())], vec![
@@ -137,7 +138,7 @@ where
     I: ValueType,
     S: ArgType,
     I::Scalar: Number + AsPrimitive<S::Scalar>,
-    S::Scalar: Number + AsPrimitive<f64> + std::ops::AddAssign,
+    S::Scalar: Number + AsPrimitive<f64> + SumAdd,
 {
     type FunctionInfo = ();
 
@@ -151,13 +152,13 @@ where
 
     fn add(&mut self, value: I::ScalarRef<'_>, _function_info: &Self::FunctionInfo) -> Result<()> {
         self.count += 1;
-        self.value += I::to_owned_scalar(value).as_();
+        self.value = self.value.sum_add(I::to_owned_scalar(value).as_());
         Ok(())
     }
 
     fn merge(&mut self, rhs: &Self, _function_info: &Self::FunctionInfo) -> Result<()> {
         self.count += rhs.count;
-        self.value += rhs.value;
+        self.value = self.value.sum_add(rhs.value);
         Ok(())
     }
 
@@ -186,7 +187,7 @@ where
             0,
             1,
             |state, sum, count| {
-                state.value += S::to_owned_scalar(sum);
+                state.value = state.value.sum_add(S::to_owned_scalar(sum));
                 state.count += count;
                 Ok(())
             },

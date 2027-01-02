@@ -152,17 +152,28 @@ impl<const TYPE: u8> AggregateStddevState<TYPE> {
     }
 
     fn add_value(&mut self, value: f64) {
+        let prev_count = self.count;
         self.count += 1;
-        let mean_differential = (value - self.mean) / self.count as f64;
-        let new_mean = self.mean + mean_differential;
-        let dsquared_increment = (value - new_mean) * (value - self.mean);
-        let new_dsquared = self.dsquared + dsquared_increment;
-
-        self.mean = new_mean;
-        self.dsquared = new_dsquared;
+        let total = self.count as f64;
+        let delta = value - self.mean;
+        if delta.is_finite() || prev_count == 0 || !value.is_finite() || !self.mean.is_finite() {
+            let new_mean = self.mean + delta / total;
+            let dsquared_increment = (value - new_mean) * delta;
+            self.mean = new_mean;
+            self.dsquared += dsquared_increment;
+        } else {
+            let prev_f = prev_count as f64;
+            let half_delta = 0.5 * value - 0.5 * self.mean;
+            let factor = prev_f / total;
+            self.mean = factor * self.mean + (1.0 / total) * value;
+            self.dsquared += ((half_delta * (2.0 * factor)) * half_delta) * 2.0;
+        }
     }
 
     fn merge_state(&mut self, rhs: &Self) {
+        if rhs.count == 0 {
+            return;
+        }
         if self.count == 0 {
             self.count = rhs.count;
             self.mean = rhs.mean;
@@ -170,18 +181,24 @@ impl<const TYPE: u8> AggregateStddevState<TYPE> {
             return;
         }
 
-        if rhs.count > 0 {
-            let count = self.count + rhs.count;
-            let mean = (self.count as f64 * self.mean + rhs.count as f64 * rhs.mean) / count as f64;
-            let delta = rhs.mean - self.mean;
+        let count = self.count + rhs.count;
+        let total = count as f64;
+        let delta = rhs.mean - self.mean;
+        // Scale `delta` by `factor` before squaring so `delta * delta` cannot
+        // prematurely overflow when `delta^2 * factor` is finite (e.g. `[-7e153, 7e153]`).
+        let factor = (self.count as f64 / total) * rhs.count as f64;
+        self.dsquared += rhs.dsquared + (delta * factor) * delta;
 
-            self.dsquared = rhs.dsquared
-                + self.dsquared
-                + delta * delta * rhs.count as f64 * self.count as f64 / count as f64;
-
-            self.mean = mean;
-            self.count = count;
-        }
+        self.mean = if delta.is_finite() {
+            if self.count >= rhs.count {
+                self.mean + delta * (rhs.count as f64 / total)
+            } else {
+                rhs.mean - delta * (self.count as f64 / total)
+            }
+        } else {
+            (self.count as f64 / total) * self.mean + (rhs.count as f64 / total) * rhs.mean
+        };
+        self.count = count;
     }
 
     fn merge_result_state(
@@ -313,5 +330,48 @@ impl StddevBuilder {
             AggregateStddevState::<TYPE>::state_description(),
             (),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_state_avoids_premature_delta_square_overflow() {
+        let mut lhs = AggregateStddevState::<VAR_POP>::default();
+        lhs.add_value(-7e153);
+        let mut rhs = AggregateStddevState::<VAR_POP>::default();
+        rhs.add_value(7e153);
+
+        lhs.merge_state(&rhs);
+        assert_eq!(lhs.count, 2);
+        assert_eq!(lhs.mean, 0.0);
+        let var = lhs.result().unwrap();
+        assert!(var.is_finite());
+        assert!((var - 4.9e307).abs() / 4.9e307 < 1e-12);
+
+        let mut std_lhs = AggregateStddevState::<STD_POP>::default();
+        std_lhs.add_value(-7e153);
+        let mut std_rhs = AggregateStddevState::<STD_POP>::default();
+        std_rhs.add_value(7e153);
+        std_lhs.merge_state(&std_rhs);
+        let std = std_lhs.result().unwrap();
+        assert!(std.is_finite());
+        assert!((std - 7e153).abs() / 7e153 < 1e-12);
+    }
+
+    #[test]
+    fn add_value_finite_delta_overflow_keeps_positive_infinity_not_nan() {
+        let mut std_pop = AggregateStddevState::<STD_POP>::default();
+        std_pop.add_value(-1e308);
+        std_pop.add_value(1e308);
+        assert_eq!(std_pop.mean, 0.0);
+        assert_eq!(std_pop.result(), Some(f64::INFINITY));
+
+        let mut with_inf = AggregateStddevState::<STD_POP>::default();
+        with_inf.add_value(0.0);
+        with_inf.add_value(f64::INFINITY);
+        assert!(with_inf.result().unwrap().is_nan());
     }
 }

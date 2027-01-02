@@ -57,7 +57,7 @@ use databend_common_sql::plans::WindowFuncFrameUnits;
 
 use super::WindowFunctionInfo;
 use super::frame_bound::FrameBound;
-use super::window_function::WindowFuncAggImpl;
+use super::window_function::WindowAggregateImpl;
 use super::window_function::WindowFunctionImpl;
 
 #[derive(Debug, Clone)]
@@ -80,13 +80,13 @@ impl From<WindowSortDesc> for SortColumnDescription {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
-struct RowPtr {
-    block: usize,
-    row: usize,
+pub(super) struct RowPtr {
+    pub(super) block: usize,
+    pub(super) row: usize,
 }
 
 impl RowPtr {
-    fn new(block: usize, row: usize) -> Self {
+    pub(super) fn new(block: usize, row: usize) -> Self {
         Self { block, row }
     }
 
@@ -98,9 +98,76 @@ impl RowPtr {
 }
 
 #[derive(Clone)]
-struct WindowBlock {
-    block: DataBlock,
-    builder: ColumnBuilder,
+pub(super) struct WindowBlock {
+    pub(super) block: DataBlock,
+    pub(super) builder: ColumnBuilder,
+    pub(super) start_row_index: usize,
+}
+
+pub(super) struct WindowBlockView<'a> {
+    blocks: &'a VecDeque<WindowBlock>,
+    first_block: usize,
+    next_block_start_row: usize,
+}
+
+impl<'a> WindowBlockView<'a> {
+    #[inline]
+    pub(super) fn new(
+        blocks: &'a VecDeque<WindowBlock>,
+        first_block: usize,
+        next_block_start_row: usize,
+    ) -> Self {
+        Self {
+            blocks,
+            first_block,
+            next_block_start_row,
+        }
+    }
+
+    #[inline]
+    pub(super) fn block(&self, block_idx: usize) -> &'a DataBlock {
+        debug_assert!(block_idx >= self.first_block);
+        &self.blocks[block_idx - self.first_block].block
+    }
+
+    #[inline]
+    pub(super) fn row_index(&self, ptr: RowPtr) -> usize {
+        if ptr.block == self.first_block + self.blocks.len() {
+            debug_assert_eq!(ptr.row, 0);
+            return self.next_block_start_row;
+        }
+        debug_assert!(ptr.block >= self.first_block);
+        self.blocks[ptr.block - self.first_block].start_row_index + ptr.row
+    }
+
+    pub(super) fn ranges(
+        &self,
+        start: RowPtr,
+        end: RowPtr,
+    ) -> impl DoubleEndedIterator<Item = (usize, &'a DataBlock, Range<usize>)> + '_ {
+        debug_assert!(start <= end);
+        let end_block = if start == end {
+            start.block
+        } else if end.row == 0 {
+            end.block
+        } else {
+            end.block + 1
+        };
+        (start.block..end_block).filter_map(move |block_idx| {
+            let data = self.block(block_idx);
+            let start_row = if block_idx == start.block {
+                start.row
+            } else {
+                0
+            };
+            let end_row = if block_idx == end.block {
+                end.row
+            } else {
+                data.num_rows()
+            };
+            (start_row < end_row).then_some((block_idx, data, start_row..end_row))
+        })
+    }
 }
 
 /// The input [`DataBlock`] of [`TransformWindow`] should be sorted by partition and order by columns.
@@ -130,6 +197,8 @@ pub struct TransformWindow {
     /// The monotonically increasing index of the current block in the queue.
     first_block: usize,
     next_output_block: usize,
+    /// Global row index assigned to the first row of the next pushed block.
+    next_block_start_row: usize,
 
     // Partition: [`partition_start`, `partition_end`). `partition_end` is excluded.
     partition_start: RowPtr,
@@ -457,12 +526,13 @@ impl TransformWindow {
         true
     }
 
-    /// The last partition's blocks are only released when a new partition
-    /// starts, and the processor is kept until the query ends, so release them
-    /// once the processor finishes.
+    /// The last partition's blocks and sliding aggregate buffers are only
+    /// released when a new partition starts, and the processor is kept until
+    /// the query ends, so release them once the processor finishes.
     fn release_blocks(&mut self) {
         self.blocks = VecDeque::new();
         self.outputs = VecDeque::new();
+        self.func.release();
     }
 
     fn check_outputs(&mut self) {
@@ -501,60 +571,14 @@ impl TransformWindow {
         }
     }
 
-    fn apply_aggregate(&self, agg: &WindowFuncAggImpl) -> Result<()> {
-        debug_assert!(self.frame_started);
-        debug_assert!(self.frame_ended);
-        debug_assert!(self.frame_start <= self.frame_end);
-        debug_assert!(self.prev_frame_start <= self.prev_frame_end);
-        debug_assert!(self.prev_frame_start <= self.frame_start);
-        debug_assert!(self.prev_frame_end <= self.frame_end);
-        debug_assert!(self.partition_start <= self.frame_start);
-        debug_assert!(self.frame_end <= self.partition_end);
-
-        let (rows_start, rows_end, reset) = if self.frame_start == self.prev_frame_start {
-            (self.prev_frame_end, self.frame_end, false)
-        } else {
-            (self.frame_start, self.frame_end, true)
-        };
-
-        if reset {
-            agg.reset();
-        }
-
-        let end_block = if rows_end.row == 0 {
-            rows_end.block
-        } else {
-            rows_end.block + 1
-        };
-
-        for block in rows_start.block..end_block {
-            let data = &self.blocks[block - self.first_block].block;
-            let start_row = if block == rows_start.block {
-                rows_start.row
-            } else {
-                0
-            };
-            let end_row = if block == rows_end.block {
-                rows_end.row
-            } else {
-                data.num_rows()
-            };
-            let cols = agg.arg_columns(data);
-            for row in start_row..end_row {
-                agg.accumulate_row(cols, row)?;
-            }
-        }
-
-        Ok(())
-    }
-
     #[inline]
     fn merge_result_of_current_row(&mut self) -> Result<()> {
+        if let WindowFunctionImpl::Aggregate(agg) = &mut self.func {
+            return agg.emit_result(&mut self.blocks, self.first_block, self.current_row);
+        }
+
         match &self.func {
-            WindowFunctionImpl::Aggregate(agg) => {
-                let builder = &mut self.blocks[self.current_row.block - self.first_block].builder;
-                agg.merge_result(builder)?;
-            }
+            WindowFunctionImpl::Aggregate(_) => unreachable!(),
             WindowFunctionImpl::RowNumber => {
                 let builder = &mut self.blocks[self.current_row.block - self.first_block].builder;
                 builder.push(ScalarRef::Number(NumberScalar::UInt64(
@@ -769,8 +793,9 @@ impl TransformWindow {
         bounds: (FrameBound, FrameBound),
         func_ctx: FunctionContext,
     ) -> Result<Self> {
-        let func = WindowFunctionImpl::try_create(func)?;
         let (start_bound, end_bound) = bounds;
+        let is_sliding = !matches!(start_bound, FrameBound::Preceding(None));
+        let func = WindowFunctionImpl::try_create(func, is_sliding)?;
 
         let is_empty_frame = start_bound > end_bound;
         let is_ranking = matches!(
@@ -801,6 +826,7 @@ impl TransformWindow {
             outputs: VecDeque::new(),
             first_block: 0,
             next_output_block: 0,
+            next_block_start_row: 0,
             partition_start: RowPtr::default(),
             partition_end: RowPtr::default(),
             partition_ended: false,
@@ -846,8 +872,9 @@ impl TransformWindow {
         bounds: (FrameBound, FrameBound),
         func_ctx: FunctionContext,
     ) -> Result<Self> {
-        let func = WindowFunctionImpl::try_create(func)?;
         let (start_bound, end_bound) = bounds;
+        let is_sliding = !matches!(start_bound, FrameBound::Preceding(None));
+        let func = WindowFunctionImpl::try_create(func, is_sliding)?;
 
         let is_empty_frame = start_bound > end_bound;
         let is_ranking = matches!(
@@ -878,6 +905,7 @@ impl TransformWindow {
             outputs: VecDeque::new(),
             first_block: 0,
             next_output_block: 0,
+            next_block_start_row: 0,
             partition_start: RowPtr::default(),
             partition_end: RowPtr::default(),
             partition_ended: false,
@@ -1010,8 +1038,63 @@ impl TransformWindow {
     }
 
     fn compute_on_frame(&mut self) -> Result<()> {
-        match &self.func {
-            WindowFunctionImpl::Aggregate(agg) => self.apply_aggregate(agg),
+        debug_assert!(self.frame_started);
+        debug_assert!(self.frame_ended);
+        debug_assert!(self.partition_start <= self.frame_start);
+        debug_assert!(self.frame_end <= self.partition_end);
+        if self.frame_start > self.frame_end
+            || self.prev_frame_start > self.prev_frame_end
+            || self.frame_start < self.prev_frame_start
+            || self.frame_end < self.prev_frame_end
+        {
+            return Err(ErrorCode::Internal(format!(
+                "window frame bounds must be valid and monotonic within a partition: prev=[{:?}, {:?}), cur=[{:?}, {:?})",
+                self.prev_frame_start, self.prev_frame_end, self.frame_start, self.frame_end
+            )));
+        }
+
+        let blocks =
+            WindowBlockView::new(&self.blocks, self.first_block, self.next_block_start_row);
+        match &mut self.func {
+            WindowFunctionImpl::Aggregate(WindowAggregateImpl::SingleState(agg)) => {
+                let (rows_start, rows_end, reset) = if self.frame_start == self.prev_frame_start {
+                    (self.prev_frame_end, self.frame_end, false)
+                } else {
+                    (self.frame_start, self.frame_end, true)
+                };
+
+                if reset {
+                    agg.reset();
+                }
+
+                for (_, data, range) in blocks.ranges(rows_start, rows_end) {
+                    let cols = agg.arg_columns(data);
+                    for row in range {
+                        agg.accumulate_row(cols, row)?;
+                    }
+                }
+                Ok(())
+            }
+            WindowFunctionImpl::Aggregate(WindowAggregateImpl::BitmaskRmq(rmq)) => rmq.sync_frame(
+                &blocks,
+                self.frame_start,
+                self.frame_end,
+                self.prev_frame_end,
+            ),
+            WindowFunctionImpl::Aggregate(WindowAggregateImpl::MinMaxDeque(deque)) => deque
+                .sync_frame(
+                    &blocks,
+                    self.frame_start,
+                    self.frame_end,
+                    self.prev_frame_end,
+                ),
+            WindowFunctionImpl::Aggregate(WindowAggregateImpl::TwoStack(two_stack)) => two_stack
+                .sync_frame(
+                    &blocks,
+                    self.frame_start,
+                    self.frame_end,
+                    self.prev_frame_end,
+                ),
             _ => Ok(()),
         }
     }
@@ -1028,9 +1111,13 @@ impl TransformWindow {
         if let Some(block) = data
             && !block.is_empty()
         {
+            let num_rows = block.num_rows();
+            let start_row_index = self.next_block_start_row;
+            self.next_block_start_row += num_rows;
             self.blocks.push_back(WindowBlock {
-                builder: ColumnBuilder::with_capacity(&self.func.return_type()?, block.num_rows()),
+                builder: ColumnBuilder::with_capacity(&self.func.return_type()?, num_rows),
                 block,
+                start_row_index,
             });
         }
 
@@ -1824,7 +1911,9 @@ mod tests {
         transform.blocks.push_back(WindowBlock {
             block: DataBlock::new_from_columns(vec![column]),
             builder: ColumnBuilder::with_capacity(&data_type, num_rows),
+            start_row_index: 0,
         });
+        transform.next_block_start_row = num_rows;
         Ok(transform)
     }
 
@@ -3118,6 +3207,509 @@ mod tests {
                 })
                 .collect();
             assert_eq!(run_row_number(blocks)?, expected, "block rows {block_rows}");
+        }
+        Ok(())
+    }
+
+    /// Drives `TransformWindow` over chunked blocks and collects the output window column scalars.
+    fn run_sliding_transform(
+        blocks: Vec<DataBlock>,
+        agg_name: &str,
+        arg_offset: usize,
+        partition_by: Vec<usize>,
+        order_by: Vec<WindowSortDesc>,
+        is_range: bool,
+        bounds: (FrameBound, FrameBound),
+    ) -> Result<Vec<Scalar>> {
+        let arg_type = blocks[0].get_by_offset(arg_offset).data_type();
+        let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: agg_name,
+            params: &[],
+            args_type: &[arg_type],
+            distinct: false,
+            order_by: &[],
+        })?;
+        let func = WindowFunctionInfo::Aggregate(agg, vec![arg_offset]);
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        let mut transform = if is_range {
+            TransformWindow::try_create_range(
+                input.clone(),
+                output.clone(),
+                func,
+                partition_by,
+                order_by,
+                bounds,
+                FunctionContext::default(),
+            )?
+        } else {
+            TransformWindow::try_create_rows(
+                input.clone(),
+                output.clone(),
+                func,
+                partition_by,
+                order_by,
+                bounds,
+                FunctionContext::default(),
+            )?
+        };
+        let upstream = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+        downstream.set_need_data();
+        let mut blocks = blocks.into_iter();
+        let mut out = Vec::new();
+        loop {
+            match transform.event()? {
+                Event::NeedData => match blocks.next() {
+                    Some(block) => upstream.push_data(Ok(block)),
+                    None => upstream.finish(),
+                },
+                Event::Sync => transform.process()?,
+                Event::NeedConsume => {
+                    let block = downstream.pull_data().unwrap()?;
+                    let col = block.get_last_column();
+                    for row in 0..col.len() {
+                        out.push(unsafe { col.index_unchecked(row) }.to_owned());
+                    }
+                    downstream.set_need_data();
+                }
+                Event::Finished => return Ok(out),
+                Event::Async => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn test_sliding_window_multi_partition_rows_and_range_block_sizes() -> Result<()> {
+        use databend_common_column::bitmap::Bitmap;
+        use databend_common_expression::types::Int64Type;
+
+        // Multi-partition dataset spanning >128 rows in partition 1, 1 row in partition 2,
+        // and nullable order keys with NULLS FIRST in partition 3.
+        let mut rows: Vec<(i32, Option<i64>, Option<i64>)> = Vec::new();
+        for i in 0..145i64 {
+            let order_key = Some(if i % 9 == 0 { (i / 9) * 20 } else { i });
+            let val = (i % 7 != 0).then_some(((i * 37) % 53) - 25);
+            rows.push((1, order_key, val));
+        }
+        // Sort partition 1 by order_key ascending.
+        rows.sort_by_key(|r| (r.0, r.1));
+        rows.push((2, Some(10), Some(99)));
+        // Partition 3: NULLS FIRST followed by sparse keys with peer groups.
+        for v in [None, Some(5), Some(5)] {
+            rows.push((3, None, v));
+        }
+        for (k, v) in [
+            (0, Some(10)),
+            (0, None),
+            (1, Some(-4)),
+            (20, Some(7)),
+            (21, Some(3)),
+            (50, None),
+            (50, None),
+        ] {
+            rows.push((3, Some(k), v));
+        }
+
+        let make_blocks = |chunk_size: usize| -> Vec<DataBlock> {
+            rows.chunks(chunk_size)
+                .map(|chunk| {
+                    let parts = Int32Type::from_data(chunk.iter().map(|r| r.0));
+                    let ord_valid: Bitmap = chunk.iter().map(|r| r.1.is_some()).collect();
+                    let ords = Int64Type::from_data(chunk.iter().map(|r| r.1.unwrap_or_default()))
+                        .wrap_nullable(Some(ord_valid));
+                    let val_valid: Bitmap = chunk.iter().map(|r| r.2.is_some()).collect();
+                    let vals = Int64Type::from_data(chunk.iter().map(|r| r.2.unwrap_or_default()))
+                        .wrap_nullable(Some(val_valid));
+                    DataBlock::new_from_columns(vec![parts, ords, vals])
+                })
+                .collect()
+        };
+
+        // Compute brute-force expected min/max/sum for ROWS and RANGE frames.
+        let part_ranges = |p: i32| -> (usize, usize) {
+            let s = rows.iter().position(|r| r.0 == p).unwrap();
+            let e = rows.iter().rposition(|r| r.0 == p).unwrap() + 1;
+            (s, e)
+        };
+
+        let brute_rows = |start_off: isize, end_off: Option<isize>, agg: &str| -> Vec<Scalar> {
+            let mut res = Vec::with_capacity(rows.len());
+            for (idx, row) in rows.iter().enumerate() {
+                let (ps, pe) = part_ranges(row.0);
+                let rel = (idx - ps) as isize;
+                let fs = (rel + start_off).max(0) as usize + ps;
+                let fe = match end_off {
+                    Some(off) => {
+                        let e = rel + off + 1;
+                        if e <= 0 {
+                            ps
+                        } else {
+                            (ps + e as usize).min(pe)
+                        }
+                    }
+                    None => pe,
+                };
+                let slice = if fs < fe { &rows[fs..fe] } else { &[] };
+                let vals = slice.iter().filter_map(|r| r.2);
+                let scalar = match agg {
+                    "min" => vals
+                        .min()
+                        .map_or(Scalar::Null, |v| Scalar::Number(NumberScalar::Int64(v))),
+                    "max" => vals
+                        .max()
+                        .map_or(Scalar::Null, |v| Scalar::Number(NumberScalar::Int64(v))),
+                    "sum" => {
+                        let mut seen = false;
+                        let mut acc = 0i64;
+                        for v in vals {
+                            seen = true;
+                            acc += v;
+                        }
+                        if seen {
+                            Scalar::Number(NumberScalar::Int64(acc))
+                        } else {
+                            Scalar::Null
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                res.push(scalar);
+            }
+            res
+        };
+
+        for agg in ["min", "max", "sum"] {
+            let expected_130 = brute_rows(-130, Some(0), agg);
+            let expected_suffix = brute_rows(0, None, agg);
+            let expected_empty = brute_rows(5, Some(2), agg);
+            for block_rows in [1, 3, 17, 64] {
+                assert_eq!(
+                    run_sliding_transform(
+                        make_blocks(block_rows),
+                        agg,
+                        2,
+                        vec![0],
+                        vec![],
+                        false,
+                        (
+                            FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(130)))),
+                            FrameBound::CurrentRow,
+                        ),
+                    )?,
+                    expected_130,
+                    "ROWS 130 PRECEDING..CURRENT ROW agg={agg} block_rows={block_rows}"
+                );
+                assert_eq!(
+                    run_sliding_transform(
+                        make_blocks(block_rows),
+                        agg,
+                        2,
+                        vec![0],
+                        vec![],
+                        false,
+                        (FrameBound::CurrentRow, FrameBound::Following(None)),
+                    )?,
+                    expected_suffix,
+                    "ROWS CURRENT ROW..UNBOUNDED FOLLOWING agg={agg} block_rows={block_rows}"
+                );
+                assert_eq!(
+                    run_sliding_transform(
+                        make_blocks(block_rows),
+                        agg,
+                        2,
+                        vec![0],
+                        vec![],
+                        false,
+                        (
+                            FrameBound::Following(Some(Scalar::Number(NumberScalar::Int64(5)))),
+                            FrameBound::Following(Some(Scalar::Number(NumberScalar::Int64(2)))),
+                        ),
+                    )?,
+                    expected_empty,
+                    "ROWS empty frame agg={agg} block_rows={block_rows}"
+                );
+            }
+
+            // RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING with NULLS FIRST: verify block-size invariance
+            // and exact match against brute-force range semantics.
+            let mut expected_range = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let (ps, pe) = part_ranges(row.0);
+                let vals = rows[ps..pe]
+                    .iter()
+                    .filter(|r| match (row.1, r.1) {
+                        (None, None) => true,
+                        (Some(cur), Some(other)) => other >= cur - 5 && other <= cur + 5,
+                        _ => false,
+                    })
+                    .filter_map(|r| r.2);
+                let scalar = match agg {
+                    "min" => vals
+                        .min()
+                        .map_or(Scalar::Null, |v| Scalar::Number(NumberScalar::Int64(v))),
+                    "max" => vals
+                        .max()
+                        .map_or(Scalar::Null, |v| Scalar::Number(NumberScalar::Int64(v))),
+                    "sum" => {
+                        let mut seen = false;
+                        let mut acc = 0i64;
+                        for v in vals {
+                            seen = true;
+                            acc += v;
+                        }
+                        if seen {
+                            Scalar::Number(NumberScalar::Int64(acc))
+                        } else {
+                            Scalar::Null
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                expected_range.push(scalar);
+            }
+
+            let order_desc = vec![WindowSortDesc {
+                offset: 1,
+                asc: true,
+                nulls_first: true,
+                is_nullable: true,
+            }];
+            for block_rows in [1, 3, 17, 64] {
+                assert_eq!(
+                    run_sliding_transform(
+                        make_blocks(block_rows),
+                        agg,
+                        2,
+                        vec![0],
+                        order_desc.clone(),
+                        true,
+                        (
+                            FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(5)))),
+                            FrameBound::Following(Some(Scalar::Number(NumberScalar::Int64(5)))),
+                        ),
+                    )?,
+                    expected_range,
+                    "RANGE 5 PRECEDING..5 FOLLOWING agg={agg} block_rows={block_rows}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliding_transform_releases_buffers_on_finish() -> Result<()> {
+        use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::StringType;
+        use databend_common_functions::aggregates::AGGR_REGISTRY;
+
+        use crate::processors::transforms::window::window_function::WindowAggregateImpl;
+
+        let rows = 256usize;
+        let make_block = || {
+            DataBlock::new_from_columns(vec![
+                Int64Type::from_data((0..rows as i64).collect::<Vec<_>>()),
+                StringType::from_data((0..rows).map(|i| format!("v_{i}")).collect::<Vec<_>>()),
+            ])
+        };
+
+        for (agg_name, arg_type, arg_offset, early_finish) in [
+            ("min", DataType::Number(NumberDataType::Int64), 0, false),
+            ("min", DataType::Number(NumberDataType::Int64), 0, true),
+            ("sum", DataType::Number(NumberDataType::Int64), 0, false),
+            ("sum", DataType::Number(NumberDataType::Int64), 0, true),
+            ("min", DataType::String, 1, false),
+            ("min", DataType::String, 1, true),
+        ] {
+            let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+                name: agg_name,
+                params: &[],
+                args_type: &[arg_type],
+                distinct: false,
+                order_by: &[],
+            })?;
+            let input = InputPort::create();
+            let output = OutputPort::create();
+            let mut transform = TransformWindow::try_create_rows(
+                input.clone(),
+                output.clone(),
+                WindowFunctionInfo::Aggregate(agg, vec![arg_offset]),
+                vec![],
+                vec![],
+                (FrameBound::CurrentRow, FrameBound::Following(None)),
+                FunctionContext::default(),
+            )?;
+
+            let upstream = OutputPort::create();
+            let downstream = InputPort::create();
+            unsafe {
+                connect(&input, &upstream);
+                connect(&downstream, &output);
+            }
+            downstream.set_need_data();
+
+            let mut sent = false;
+            loop {
+                match transform.event()? {
+                    Event::NeedData => {
+                        if !sent {
+                            upstream.push_data(Ok(make_block()));
+                            sent = true;
+                        } else {
+                            upstream.finish();
+                        }
+                    }
+                    Event::Sync => {
+                        transform.process()?;
+                        if early_finish && sent {
+                            downstream.finish();
+                        }
+                    }
+                    Event::NeedConsume => {
+                        let _ = downstream.pull_data();
+                        downstream.set_need_data();
+                    }
+                    Event::Finished => break,
+                    Event::Async => unreachable!(),
+                }
+            }
+
+            assert!(transform.blocks.is_empty());
+            assert!(transform.outputs.is_empty());
+            match &transform.func {
+                WindowFunctionImpl::Aggregate(WindowAggregateImpl::BitmaskRmq(rmq)) => {
+                    assert_eq!(rmq.heap_capacities(), (0, 0, 0));
+                }
+                WindowFunctionImpl::Aggregate(WindowAggregateImpl::MinMaxDeque(deque)) => {
+                    assert_eq!(deque.deque_len_and_capacity(), (0, 0));
+                }
+                WindowFunctionImpl::Aggregate(WindowAggregateImpl::TwoStack(ts)) => {
+                    assert_eq!(ts.heap_capacity(), 0);
+                }
+                _ => panic!("expected sliding aggregate implementation for {agg_name}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_compute_on_frame_rejects_non_monotonic_bounds() -> Result<()> {
+        use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::StringType;
+        use databend_common_functions::aggregates::AGGR_REGISTRY;
+
+        let make_block = || {
+            DataBlock::new_from_columns(vec![
+                Int64Type::from_data((0..8i64).collect::<Vec<_>>()),
+                StringType::from_data((0..8).map(|i| format!("v_{i}")).collect::<Vec<_>>()),
+            ])
+        };
+
+        let cases = [
+            // SingleState (UNBOUNDED PRECEDING)
+            (
+                "sum",
+                DataType::Number(NumberDataType::Int64),
+                0usize,
+                (FrameBound::Preceding(None), FrameBound::CurrentRow),
+            ),
+            // BitmaskRmq
+            (
+                "min",
+                DataType::Number(NumberDataType::Int64),
+                0usize,
+                (
+                    FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(2)))),
+                    FrameBound::CurrentRow,
+                ),
+            ),
+            // MinMaxDeque
+            (
+                "min",
+                DataType::String,
+                1usize,
+                (
+                    FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(2)))),
+                    FrameBound::CurrentRow,
+                ),
+            ),
+            // TwoStack
+            (
+                "sum",
+                DataType::Number(NumberDataType::Int64),
+                0usize,
+                (
+                    FrameBound::Preceding(Some(Scalar::Number(NumberScalar::Int64(2)))),
+                    FrameBound::CurrentRow,
+                ),
+            ),
+        ];
+
+        for (agg_name, arg_type, arg_offset, bounds) in cases {
+            let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+                name: agg_name,
+                params: &[],
+                args_type: &[arg_type],
+                distinct: false,
+                order_by: &[],
+            })?;
+            let mut transform = TransformWindow::try_create_rows(
+                InputPort::create(),
+                OutputPort::create(),
+                WindowFunctionInfo::Aggregate(agg, vec![arg_offset]),
+                vec![],
+                vec![],
+                bounds,
+                FunctionContext::default(),
+            )?;
+
+            let block = make_block();
+            let num_rows = block.num_rows();
+            transform.blocks.push_back(WindowBlock {
+                builder: ColumnBuilder::with_capacity(&transform.func.return_type()?, num_rows),
+                block,
+                start_row_index: 0,
+            });
+            transform.next_block_start_row = num_rows;
+            transform.partition_start = RowPtr::new(0, 0);
+            transform.partition_end = RowPtr::new(0, num_rows);
+            transform.frame_started = true;
+            transform.frame_ended = true;
+
+            // Advance cleanly to [2, 5).
+            for (ps, pe, s, e) in [(0, 0, 0, 3), (0, 3, 1, 4), (1, 4, 2, 5)] {
+                transform.prev_frame_start = RowPtr::new(0, ps);
+                transform.prev_frame_end = RowPtr::new(0, pe);
+                transform.frame_start = RowPtr::new(0, s);
+                transform.frame_end = RowPtr::new(0, e);
+                transform.compute_on_frame()?;
+            }
+
+            // 1. frame_start regresses: [2, 5) -> [1, 5)
+            transform.prev_frame_start = RowPtr::new(0, 2);
+            transform.prev_frame_end = RowPtr::new(0, 5);
+            transform.frame_start = RowPtr::new(0, 1);
+            transform.frame_end = RowPtr::new(0, 5);
+            let err = transform.compute_on_frame().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INTERNAL);
+
+            // 2. frame_end regresses: [2, 5) -> [2, 4)
+            transform.frame_start = RowPtr::new(0, 2);
+            transform.frame_end = RowPtr::new(0, 4);
+            let err = transform.compute_on_frame().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INTERNAL);
+
+            // 3. inverted frame: [4, 3)
+            transform.frame_start = RowPtr::new(0, 4);
+            transform.frame_end = RowPtr::new(0, 3);
+            let err = transform.compute_on_frame().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INTERNAL);
         }
         Ok(())
     }

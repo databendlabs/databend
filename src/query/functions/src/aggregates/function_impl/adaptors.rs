@@ -115,6 +115,123 @@ pub(super) fn try_for_each_selected<T>(
     Ok(())
 }
 
+/// Per-row validity check matching [`column_merge_validity`], avoiding
+/// full-block bitmap allocation/ANDing and `BlockEntry` cloning on single-row paths.
+#[inline]
+pub(super) fn entry_row_is_valid(entry: &BlockEntry, row: usize) -> bool {
+    match entry {
+        BlockEntry::Const(scalar, data_type, _) => !(scalar.is_null() && data_type.is_nullable()),
+        BlockEntry::Column(Column::Nullable(c)) => c.validity().get(row).unwrap(),
+        _ => true,
+    }
+}
+
+/// Per-row non-null check matching `merge_entry_validity` / `merge_nullable_validity`.
+#[inline]
+pub(super) fn entry_row_is_not_null(entry: &BlockEntry, row: usize) -> bool {
+    match entry {
+        BlockEntry::Const(scalar, _, _) if scalar.is_null() => false,
+        BlockEntry::Column(Column::Null { .. }) => false,
+        BlockEntry::Column(Column::Nullable(c)) => c.validity().get(row).unwrap(),
+        _ => true,
+    }
+}
+
+/// Per-row boolean predicate check without allocating a block-sized validity bitmap.
+#[inline]
+pub(super) fn entry_row_is_true(entry: &BlockEntry, row: usize) -> bool {
+    match entry {
+        BlockEntry::Const(Scalar::Boolean(b), _, _) => *b,
+        BlockEntry::Const(Scalar::Null, _, _) | BlockEntry::Column(Column::Null { .. }) => false,
+        BlockEntry::Column(Column::Boolean(bits)) => bits.get(row).unwrap(),
+        BlockEntry::Column(Column::Nullable(c)) => {
+            c.validity().get(row).unwrap()
+                && match c.column() {
+                    Column::Boolean(bits) => bits.get(row).unwrap(),
+                    other => matches!(other.index(row), Some(ScalarRef::Boolean(true))),
+                }
+        }
+        other => matches!(other.index(row), Some(ScalarRef::Boolean(true))),
+    }
+}
+
+#[inline]
+pub(super) fn entry_is_nullable(entry: &BlockEntry) -> bool {
+    matches!(
+        entry,
+        BlockEntry::Column(Column::Nullable(_)) | BlockEntry::Const(_, DataType::Nullable(_), _)
+    )
+}
+
+#[inline]
+pub(super) fn is_all_null_entry(entry: &BlockEntry) -> bool {
+    matches!(
+        entry,
+        BlockEntry::Const(Scalar::Null, _, _) | BlockEntry::Column(Column::Null { .. })
+    )
+}
+
+#[inline]
+pub(super) fn strip_entry_nullable(entry: &BlockEntry) -> BlockEntry {
+    match entry {
+        BlockEntry::Column(Column::Nullable(c)) => BlockEntry::Column(c.column().clone()),
+        other => other.clone().remove_nullable(),
+    }
+}
+
+/// Strips `Nullable` wrappers from the first `strip_count` columns without heap
+/// allocation for common 0-, 1-, and 2-argument aggregate calls.
+#[inline]
+pub(super) fn with_stripped_nullable<R>(
+    columns: ProjectedBlock<'_>,
+    strip_count: usize,
+    f: impl FnOnce(ProjectedBlock<'_>) -> R,
+) -> R {
+    let needs_strip = columns.iter().take(strip_count).any(entry_is_nullable);
+    if !needs_strip {
+        return f(columns);
+    }
+    match columns.len() {
+        1 => {
+            let entry = if strip_count >= 1 {
+                strip_entry_nullable(&columns[0])
+            } else {
+                columns[0].clone()
+            };
+            let slice = [entry];
+            f((&slice[..]).into())
+        }
+        2 => {
+            let e0 = if strip_count >= 1 {
+                strip_entry_nullable(&columns[0])
+            } else {
+                columns[0].clone()
+            };
+            let e1 = if strip_count >= 2 {
+                strip_entry_nullable(&columns[1])
+            } else {
+                columns[1].clone()
+            };
+            let slice = [e0, e1];
+            f((&slice[..]).into())
+        }
+        _ => {
+            let stripped: Vec<BlockEntry> = columns
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    if i < strip_count {
+                        strip_entry_nullable(e)
+                    } else {
+                        e.clone()
+                    }
+                })
+                .collect();
+            f((&stripped).into())
+        }
+    }
+}
+
 /// Builds an implementation while retaining the complete external call contract.
 pub(super) struct UnaryBuildContext<'a, C> {
     // Keep the complete call unchanged when adapting implementation inputs.
