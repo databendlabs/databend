@@ -989,7 +989,11 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
     let mut builder = StringColumnBuilder::with_capacity(size);
 
     let active_rows = regexp_active_rows(len, ctx);
-    let cached_reg = match (&pat_arg, &mt_arg) {
+    let constant_repl = match &repl_arg {
+        Value::Scalar(repl) => Some(repl.as_str()),
+        Value::Column(_) => None,
+    };
+    let mut cached_reg = match (&pat_arg, &mt_arg) {
         _ if active_rows
             .as_ref()
             .is_some_and(|rows| rows.null_count() == rows.len()) =>
@@ -997,9 +1001,9 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
             None
         }
         (Value::Scalar(pat), Some(Value::Scalar(mt))) => {
-            regexp::ReplaceRegex::build("regexp_replace", pat, Some(mt)).ok()
+            regexp::ReplaceRegex::build(pat, Some(mt), constant_repl).ok()
         }
-        (Value::Scalar(pat), None) => regexp::ReplaceRegex::build("regexp_replace", pat, None).ok(),
+        (Value::Scalar(pat), None) => regexp::ReplaceRegex::build(pat, None, constant_repl).ok(),
         _ => None,
     };
 
@@ -1043,22 +1047,20 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
             continue;
         }
 
-        let mut local_re = None;
-        if cached_reg.is_none() {
-            match regexp::ReplaceRegex::build("regexp_replace", pat, mt) {
-                Ok(re) => {
-                    local_re = Some(re);
-                }
+        let mut local_re;
+        let re = if let Some(re) = cached_reg.as_mut() {
+            re
+        } else {
+            local_re = match regexp::ReplaceRegex::build(pat, mt, None) {
+                Ok(re) => re,
                 Err(err) => {
                     ctx.set_output_error(len.is_none(), idx, err);
                     StringType::push_default(&mut builder);
                     continue;
                 }
-            }
+            };
+            &mut local_re
         };
-        let re = cached_reg
-            .as_ref()
-            .unwrap_or_else(|| local_re.as_ref().unwrap());
 
         let pos = pos.unwrap_or(1);
         let occur = occur.unwrap_or(0);
@@ -1347,6 +1349,7 @@ mod tests {
 
 pub mod regexp {
     use databend_common_expression::types::string::StringColumnBuilder;
+    use regex::CaptureLocations;
     use regex::Regex;
     use regex::RegexBuilder;
     use regex_syntax::ParserBuilder;
@@ -1363,14 +1366,29 @@ pub mod regexp {
     /// replacement: URL extractions as `^https?://([^/]+)/.*$` take a quarter of the time.
     pub struct ReplaceRegex {
         re: Regex,
-        anchored_prefix: Option<Regex>,
+        anchored_prefix: Option<(Regex, PrefixReplacement)>,
+    }
+
+    enum PrefixReplacement {
+        Literal,
+        Capture(usize, CaptureLocations),
+        Expand,
     }
 
     impl ReplaceRegex {
-        pub fn build(fn_name: &str, pat: &str, mt: Option<&str>) -> Result<Self, String> {
-            let re = build_regexp_from_pattern(fn_name, pat, mt)?;
-            let anchored_prefix = anchored_prefix(pat, mt)
-                .and_then(|prefix| build_regexp_from_pattern(fn_name, prefix, mt).ok());
+        pub fn build(pat: &str, mt: Option<&str>, repl: Option<&str>) -> Result<Self, String> {
+            let re = build_regexp_from_pattern("regexp_replace", pat, mt)?;
+            let anchored_prefix = anchored_prefix(pat, mt).and_then(|prefix| {
+                let prefix = build_regexp_from_pattern("regexp_replace", prefix, mt).ok()?;
+                let replacement = if let Some(index) = repl.and_then(single_capture) {
+                    PrefixReplacement::Capture(index, prefix.capture_locations())
+                } else if repl.is_some_and(|s| !s.contains('$')) {
+                    PrefixReplacement::Literal
+                } else {
+                    PrefixReplacement::Expand
+                };
+                Some((prefix, replacement))
+            });
             Ok(ReplaceRegex {
                 re,
                 anchored_prefix,
@@ -1526,6 +1544,19 @@ pub mod regexp {
         0
     }
 
+    // Only `$N` and `${N}`. Capture zero refers to the whole match, not the prefix.
+    fn single_capture(repl: &str) -> Option<usize> {
+        let group = repl.strip_prefix('$')?;
+        let digits = match group.strip_prefix('{') {
+            Some(braced) => braced.strip_suffix('}')?,
+            None => group,
+        };
+        if !digits.as_bytes().first()?.is_ascii_digit() {
+            return None;
+        }
+        digits.parse::<usize>().ok().filter(|&i| i != 0)
+    }
+
     /// Conservatively detect references to the whole match before expanding on a prefix.
     fn replacement_uses_capture_zero(repl: &str) -> bool {
         // Unbraced numeric references to zero start with `$0`. Braced references accept
@@ -1542,7 +1573,7 @@ pub mod regexp {
     #[inline]
     pub fn regexp_replace(
         s: &str,
-        re: &ReplaceRegex,
+        re: &mut ReplaceRegex,
         repl: &str,
         pos: i64,
         occur: i64,
@@ -1565,20 +1596,36 @@ pub mod regexp {
 
         // An anchored pattern matches at most once, so `occur` 0 and 1 replace the same match:
         // all of `trimmed`. `$0` would name the match of the prefix, not of the pattern.
-        if let Some(prefix) = &re.anchored_prefix
-            && (occur == 1 || (occur == 0 && !replacement_uses_capture_zero(repl)))
+        if let Some((prefix, replacement)) = &mut re.anchored_prefix
+            && occur <= 1
             && !trimmed.contains('\n')
         {
-            match prefix.captures(trimmed) {
-                None => builder.put_str(trimmed),
-                Some(captures) if occur == 0 => {
+            if occur == 1 || matches!(replacement, PrefixReplacement::Literal) {
+                builder.put_str(if prefix.is_match(trimmed) {
+                    repl
+                } else {
+                    trimmed
+                });
+                return;
+            }
+            if let PrefixReplacement::Capture(index, locations) = replacement {
+                if prefix.captures_read(locations, trimmed).is_none() {
+                    builder.put_str(trimmed);
+                } else if let Some((start, end)) = locations.get(*index) {
+                    builder.put_str(&trimmed[start..end]);
+                }
+                return;
+            }
+            if !replacement_uses_capture_zero(repl) {
+                if let Some(captures) = prefix.captures(trimmed) {
                     let mut replaced = String::new();
                     captures.expand(repl, &mut replaced);
                     builder.put_str(&replaced);
+                } else {
+                    builder.put_str(trimmed);
                 }
-                Some(_) => builder.put_str(repl),
+                return;
             }
-            return;
         }
         let re = &re.re;
 

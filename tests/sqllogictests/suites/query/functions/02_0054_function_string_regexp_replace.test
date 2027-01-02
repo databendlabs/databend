@@ -68,6 +68,18 @@ select REGEXP_REPLACE('http://databend.com/reg', '^https?://(?:www\.)?([^/]+)/.*
 ----
 databend.com
 
+# An unmatched optional group must not retain the previous row's capture.
+query TTTT
+SELECT REGEXP_REPLACE(s, '^(a)?b.*$', '$1'),
+       REGEXP_REPLACE(s, '^(a)?b.*$', '${1}'),
+       REGEXP_REPLACE(s, '^(a)?b.*$', '$01'),
+       REGEXP_REPLACE(s, '^(a)?b.*$', '$2')
+FROM (VALUES ('ab'), ('b')) AS t(s)
+ORDER BY s
+----
+a a a (empty)
+(empty) (empty) (empty) (empty)
+
 # Braced numeric references may have a leading plus and leading zeros.
 # Capture zero must expand to the full match, not just the anchored prefix.
 query T
