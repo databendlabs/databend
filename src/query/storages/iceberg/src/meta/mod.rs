@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod cache;
+pub(crate) mod copy_history;
 pub(crate) mod defaults;
 pub(crate) mod lineage;
 pub(crate) mod manifest_index;
@@ -24,4 +25,7 @@ pub(crate) mod sort_order;
 pub(crate) mod statistics;
 pub(crate) mod wire;
 
+pub use cache::IcebergCacheEviction;
+pub use cache::IcebergCacheEvictionBroadcaster;
+pub use cache::apply_local_iceberg_cache_eviction;
 pub use lineage::append_iceberg_row_id_write_field;

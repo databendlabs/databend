@@ -37,6 +37,7 @@ use log::debug;
 use log::info;
 
 use crate::physical_plans::CopyIntoTable;
+use crate::physical_plans::CopyIntoTablePhase;
 use crate::pipelines::PipelineBuilder;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
@@ -121,6 +122,16 @@ impl PipelineBuilder {
                 plan_required_values_schema.clone(),
                 plan_values_consts,
             )?;
+        }
+
+        if matches!(plan.phase, CopyIntoTablePhase::PrepareOnly) {
+            Self::fill_and_reorder_columns(
+                ctx,
+                main_pipeline,
+                to_table,
+                plan_required_values_schema.clone(),
+            )?;
+            return Ok(());
         }
 
         // append data without commit.

@@ -55,15 +55,18 @@ EOF
 # A COPY transform can not take a connection, so it reads through a stage.
 echo "CREATE OR REPLACE STAGE ${db}_csv URL = '${url}/csv/' ${S3_CONNECTION};" | bendsql_connect_root
 
-# Iceberg keeps no COPY load history, so FORCE is required to state that files may load twice.
-error_of "COPY INTO ${db}.t FROM '${url}/csv/' ${S3_CONNECTION} FILE_FORMAT = (TYPE = CSV)"
-error_of "COPY INTO ${db}.t FROM '${url}/csv/' ${S3_CONNECTION} FILE_FORMAT = (TYPE = CSV) PURGE = TRUE"
-
-# Both files are committed as one snapshot.
+# Default COPY INTO (FORCE = FALSE) atomically records snapshot-linked load history:
+# the first load commits both files in one snapshot, and a repeat load skips duplicates.
 before=$(snapshots t)
-run "COPY INTO ${db}.t FROM '${url}/csv/' ${S3_CONNECTION} FILE_FORMAT = (TYPE = CSV) FORCE = TRUE;"
+run "COPY INTO ${db}.t FROM '${url}/csv/' ${S3_CONNECTION} FILE_FORMAT = (TYPE = CSV);"
 after=$(snapshots t)
 echo "new snapshots: $((after - before))"
+run "SELECT * FROM ${db}.t ORDER BY a;"
+
+before=$(snapshots t)
+run "COPY INTO ${db}.t FROM '${url}/csv/' ${S3_CONNECTION} FILE_FORMAT = (TYPE = CSV);"
+after=$(snapshots t)
+echo "new snapshots on idempotent retry: $((after - before))"
 run "SELECT * FROM ${db}.t ORDER BY a;"
 
 # A transform query loads the same way.

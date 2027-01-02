@@ -126,6 +126,20 @@ pub trait CatalogCreator: Send + Sync + Debug {
     fn try_create(&self, info: Arc<CatalogInfo>) -> Result<Arc<dyn Catalog>>;
 }
 
+/// Outcome of staging an external-catalog `CREATE [OR REPLACE] TABLE ... AS SELECT` target before
+/// executing the `SELECT` query pipeline.
+#[derive(Clone, Debug)]
+pub enum StagedExternalCtas {
+    /// `CREATE TABLE IF NOT EXISTS` found an existing table; skip running the `SELECT` query.
+    AlreadyExistsSkip,
+    /// Staged target `TableInfo` ready for data-file writes, deferring catalog publication or
+    /// atomic replacement until `commit_insertion` completes without error.
+    Staged {
+        table_info: Box<TableInfo>,
+        rollback_drop_on_error: bool,
+    },
+}
+
 #[async_trait::async_trait]
 pub trait Catalog: DynClone + Send + Sync + Debug {
     // Get the name of the catalog.
@@ -386,6 +400,15 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
     }
 
     async fn create_table(&self, req: CreateTableReq) -> Result<CreateTableReply>;
+
+    /// Stages a `CREATE [OR REPLACE] TABLE ... AS SELECT` target without destructively dropping an
+    /// existing table or publishing a partial table prior to `SELECT` completion.
+    async fn stage_external_ctas(
+        &self,
+        _req: CreateTableReq,
+    ) -> Result<Option<StagedExternalCtas>> {
+        Ok(None)
+    }
 
     async fn drop_table_by_id(&self, req: DropTableByIdReq) -> Result<DropTableReply>;
 

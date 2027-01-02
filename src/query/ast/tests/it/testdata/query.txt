@@ -777,7 +777,7 @@ Query {
 ---------- Input ----------
 select * from customer with consume as s
 ---------- Output ---------
-SELECT * FROM customer WITH (consume = 'true') AS s
+SELECT * FROM customer WITH ("consume" = 'true') AS s
 ---------- AST ------------
 Query {
     span: Some(

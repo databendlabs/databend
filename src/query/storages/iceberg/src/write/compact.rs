@@ -75,8 +75,8 @@ use iceberg::spec::ManifestContentType;
 use iceberg::spec::Struct;
 
 use super::commit::deserialize_data_files;
-use super::commit::verify_compatible_write_metadata;
 use super::deletion_vector_writer::SupersededDvKey;
+use super::occ_rebase::run_occ_rebased_commit;
 use super::rolling_writer::IcebergDataFileMeta;
 use super::rolling_writer::IcebergDataFileWriter;
 use super::rolling_writer::parse_target_file_size_bytes;
@@ -85,7 +85,7 @@ use super::snapshot_commit::commit_compaction_replace;
 use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::io::IcebergFileIO;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::lineage::IcebergLineageWriteMode;
 use crate::meta::lineage::append_iceberg_full_lineage_write_fields;
 use crate::meta::lineage::resolve_manifest_entries_lineage;
@@ -808,20 +808,42 @@ impl AsyncSink for IcebergCompactionCommitSink {
 
         GlobalQueryRuntime::run("IcebergCompactionCommitSink", async move {
             let added_data_files = deserialize_data_files(&bound_table, &data_files_json)?;
-            let latest_table =
-                IcebergTable::load_iceberg_table(catalog, &db_name, &table_name).await?;
-            verify_compatible_write_metadata(&bound_table, &latest_table)?;
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
-            commit_compaction_replace(
-                latest_table,
-                &committer,
-                base_snapshot_id,
+            run_occ_rebased_commit(
+                &bound_table,
+                Some(base_snapshot_id),
                 &replaced_data_files,
-                &retired_delete_files,
-                added_data_files,
+                true,
+                || {
+                    let ctl = catalog.clone();
+                    let db = db_name.clone();
+                    let tbl = table_name.clone();
+                    async move { IcebergTable::load_iceberg_table(ctl, &db, &tbl).await }
+                },
+                |latest_table| {
+                    let added_data = added_data_files.clone();
+                    let replaced = &replaced_data_files;
+                    let retired = &retired_delete_files;
+                    let committer = &committer;
+                    async move {
+                        let current_snap_id = latest_table
+                            .metadata()
+                            .current_snapshot_id()
+                            .unwrap_or(base_snapshot_id);
+                        commit_compaction_replace(
+                            latest_table,
+                            committer,
+                            current_snap_id,
+                            replaced,
+                            retired,
+                            added_data,
+                        )
+                        .await
+                    }
+                },
             )
             .await?;
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok(())
         })
         .await

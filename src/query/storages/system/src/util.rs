@@ -193,30 +193,126 @@ impl<'a> NameFilter<'a> {
         if tables.is_empty() {
             return tables;
         }
-        let rows = tables.len();
-        let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
-        let block = DataBlock::new(
-            vec![
-                BlockEntry::new_const_column_arg::<StringType>(db_name.to_string(), rows),
-                StringType::from_data(names).into(),
-            ],
-            rows,
-        );
+        let mut parts = Vec::new();
+        conjuncts(self.filter, &mut parts);
         let table_column = self.table_column;
-        let column_index = |name: &str| match name {
-            "database" => Some(0),
-            col if col == table_column => Some(1),
-            _ => None,
-        };
-        match prefilter_rows(self.filter, block, column_index, self.func_ctx).await {
-            Some(selection) => tables
-                .into_iter()
-                .enumerate()
-                .filter(|(row, _)| selection.get(*row))
-                .map(|(_, table)| table)
-                .collect(),
-            None => tables,
+        let exprs: Vec<Expr> = parts
+            .into_iter()
+            .filter(|part| part.is_deterministic(&BUILTIN_FUNCTIONS))
+            .filter_map(|part| {
+                part.clone()
+                    .project_column_ref(|name| match name.as_str() {
+                        "database" => Ok(0),
+                        col if col == table_column => Ok(1),
+                        _ => Err(ErrorCode::Internal("column not in the block")),
+                    })
+                    .ok()
+            })
+            .collect();
+        if exprs.is_empty() {
+            return tables;
         }
+        let db_name = db_name.to_string();
+        let func_ctx = self.func_ctx.clone();
+        GlobalQueryRuntime::run("system::NameFilter::select", async move {
+            let rows = tables.len();
+            let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
+            let block = DataBlock::new(
+                vec![
+                    BlockEntry::new_const_column_arg::<StringType>(db_name, rows),
+                    StringType::from_data(names).into(),
+                ],
+                rows,
+            );
+            let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+            let mut selection: Option<MutableBitmap> = None;
+            for expr in &exprs {
+                let Ok(value) = evaluator.run(expr) else {
+                    continue;
+                };
+                let accepted =
+                    FilterHelpers::filter_to_bitmap(FilterHelpers::decode_predicate(value), rows);
+                selection = Some(match selection {
+                    None => accepted,
+                    Some(selected) => selected & &accepted.freeze(),
+                });
+            }
+            Ok::<_, ErrorCode>(match selection {
+                Some(sel) => tables
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(row, _)| sel.get(*row))
+                    .map(|(_, table)| table)
+                    .collect(),
+                None => tables,
+            })
+        })
+        .boxed()
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(crate) async fn select_names(&self, db_name: &str, names: Vec<String>) -> Vec<String> {
+        if names.is_empty() {
+            return names;
+        }
+        let mut parts = Vec::new();
+        conjuncts(self.filter, &mut parts);
+        let table_column = self.table_column;
+        let exprs: Vec<Expr> = parts
+            .into_iter()
+            .filter(|part| part.is_deterministic(&BUILTIN_FUNCTIONS))
+            .filter_map(|part| {
+                part.clone()
+                    .project_column_ref(|name| match name.as_str() {
+                        "database" => Ok(0),
+                        col if col == table_column => Ok(1),
+                        _ => Err(ErrorCode::Internal("column not in the block")),
+                    })
+                    .ok()
+            })
+            .collect();
+        if exprs.is_empty() {
+            return names;
+        }
+        let db_name = db_name.to_string();
+        let func_ctx = self.func_ctx.clone();
+        GlobalQueryRuntime::run("system::NameFilter::select_names", async move {
+            let rows = names.len();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let block = DataBlock::new(
+                vec![
+                    BlockEntry::new_const_column_arg::<StringType>(db_name, rows),
+                    StringType::from_data(refs).into(),
+                ],
+                rows,
+            );
+            let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+            let mut selection: Option<MutableBitmap> = None;
+            for expr in &exprs {
+                let Ok(value) = evaluator.run(expr) else {
+                    continue;
+                };
+                let accepted =
+                    FilterHelpers::filter_to_bitmap(FilterHelpers::decode_predicate(value), rows);
+                selection = Some(match selection {
+                    None => accepted,
+                    Some(selected) => selected & &accepted.freeze(),
+                });
+            }
+            Ok::<_, ErrorCode>(match selection {
+                Some(sel) => names
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(row, _)| sel.get(*row))
+                    .map(|(_, name)| name)
+                    .collect(),
+                None => names,
+            })
+        })
+        .boxed()
+        .await
+        .unwrap_or_default()
     }
 }
 

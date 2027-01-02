@@ -173,22 +173,38 @@ impl Binder {
     }
 }
 
+fn remove_catalog_opt(options: &mut BTreeMap<String, String>, target: &str) -> Option<String> {
+    if let Some(val) = options.remove(target) {
+        return Some(val);
+    }
+    let matched_key = options
+        .keys()
+        .find(|k| {
+            k.trim()
+                .trim_matches(['"', '`'])
+                .eq_ignore_ascii_case(target)
+        })
+        .cloned()?;
+    options.remove(&matched_key)
+}
+
 fn parse_iceberg_rest_catalog(
     mut options: BTreeMap<String, String>,
 ) -> Result<IcebergCatalogOption> {
-    let typ = options
-        .remove("type")
+    let typ = remove_catalog_opt(&mut options, "type")
         .ok_or_else(|| ErrorCode::InvalidArgument("type for iceberg catalog is not specified"))?
         .to_lowercase();
 
-    let address = options.remove("address").ok_or_else(|| {
-        ErrorCode::InvalidArgument("address for iceberg catalog is not specified")
-    })?;
+    let address = remove_catalog_opt(&mut options, "address")
+        .or_else(|| remove_catalog_opt(&mut options, "uri"))
+        .ok_or_else(|| {
+            ErrorCode::InvalidArgument("address for iceberg catalog is not specified")
+        })?;
 
     // only storage catalog don't need warehouse param
     let mut warehouse = String::new();
     if typ != "storage" {
-        warehouse = options.remove("warehouse").ok_or_else(|| {
+        warehouse = remove_catalog_opt(&mut options, "warehouse").ok_or_else(|| {
             ErrorCode::InvalidArgument("warehouse for iceberg catalog is not specified")
         })?;
         reject_local_warehouse("iceberg", &warehouse, false)?;
@@ -211,9 +227,12 @@ fn parse_iceberg_rest_catalog(
             props: HashMap::from_iter(options),
         }),
         "storage" => {
-            let table_bucket_arn = options.remove("table_bucket_arn").ok_or_else(|| {
-                ErrorCode::InvalidArgument("table_bucket_arn for iceberg catalog is not specified")
-            })?;
+            let table_bucket_arn = remove_catalog_opt(&mut options, "table_bucket_arn")
+                .ok_or_else(|| {
+                    ErrorCode::InvalidArgument(
+                        "table_bucket_arn for iceberg catalog is not specified",
+                    )
+                })?;
 
             IcebergCatalogOption::Storage(IcebergStorageCatalogOption {
                 address,

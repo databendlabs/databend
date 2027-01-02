@@ -20,6 +20,7 @@ use std::sync::Arc;
 use databend_common_ast::ast::Engine;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogCreator;
+use databend_common_catalog::catalog::StagedExternalCtas;
 use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table_args::TableArgs;
@@ -429,6 +430,18 @@ impl Catalog for IcebergCatalog {
     }
 
     #[async_backtrace::framed]
+    async fn stage_external_ctas(&self, req: CreateTableReq) -> Result<Option<StagedExternalCtas>> {
+        if self
+            .immutable_catalog
+            .exists_database(req.tenant(), req.db_name())
+            .await?
+        {
+            return Ok(None);
+        }
+        self.iceberg_catalog.stage_external_ctas(req).await
+    }
+
+    #[async_backtrace::framed]
     async fn drop_table_by_id(&self, req: DropTableByIdReq) -> Result<DropTableReply> {
         let res = self.iceberg_catalog.drop_table_by_id(req).await?;
         Ok(res)
@@ -509,11 +522,13 @@ impl Catalog for IcebergCatalog {
     #[async_backtrace::framed]
     async fn get_table_copied_file_info(
         &self,
-        _tenant: &Tenant,
-        _db_name: &str,
-        _req: GetTableCopiedFileReq,
+        tenant: &Tenant,
+        db_name: &str,
+        req: GetTableCopiedFileReq,
     ) -> Result<GetTableCopiedFileReply> {
-        unimplemented!()
+        self.iceberg_catalog
+            .get_table_copied_file_info(tenant, db_name, req)
+            .await
     }
 
     #[async_backtrace::framed]

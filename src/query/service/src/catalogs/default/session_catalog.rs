@@ -498,6 +498,16 @@ impl Catalog for SessionCatalog {
         }
     }
 
+    async fn stage_external_ctas(
+        &self,
+        req: CreateTableReq,
+    ) -> Result<Option<databend_common_catalog::catalog::StagedExternalCtas>> {
+        if req.table_meta.options.contains_key(OPT_KEY_TEMP_PREFIX) {
+            return Ok(None);
+        }
+        self.inner.stage_external_ctas(req).await
+    }
+
     async fn drop_table_by_id(&self, req: DropTableByIdReq) -> Result<DropTableReply> {
         if let Some(reply) = databend_storages_common_session::drop_table_by_id(
             self.temp_tbl_mgr.clone(),

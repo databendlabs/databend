@@ -52,6 +52,7 @@ use crate::catalog::commit_client::COMMIT_CONFLICT_MARKER;
 use crate::catalog::commit_client::IcebergCommitBackend;
 use crate::io::IcebergFileIO;
 use crate::meta::cache::invalidate_table_statistics;
+use crate::meta::copy_history::REPLACE_ALL_SUMMARY_KEY;
 use crate::meta::lineage::resolve_manifest_entries_lineage;
 use crate::meta::manifest_io::CompatManifestWriter;
 use crate::meta::manifest_io::load_manifest_cached;
@@ -527,6 +528,7 @@ pub(crate) async fn commit_replace_all(
     committer: &dyn IcebergCommitBackend,
     added_data_files: Vec<DataFile>,
     operation: Operation,
+    extra_summary_props: HashMap<String, String>,
 ) -> Result<(u64, iceberg::table::Table)> {
     let metadata = table.metadata().clone();
     let current_snapshot = metadata.current_snapshot().cloned();
@@ -623,11 +625,15 @@ pub(crate) async fn commit_replace_all(
         );
     }
 
-    let summary = finalize_snapshot_summary(
+    let mut summary = finalize_snapshot_summary(
         operation,
         &summary_collector,
         current_snapshot.as_ref().map(|s| s.summary()),
     );
+    summary
+        .additional_properties
+        .insert(REPLACE_ALL_SUMMARY_KEY.to_string(), "true".to_string());
+    summary.additional_properties.extend(extra_summary_props);
     let requirements = replace_all_requirements(&metadata);
     let committed = write_manifest_list_and_commit(
         &table,
@@ -645,9 +651,100 @@ pub(crate) async fn commit_replace_all(
     Ok((insert_rows, committed))
 }
 
+/// Writes an initial or full-replacement Iceberg `Snapshot` (manifest + manifest list) against
+/// `table`'s target schema, default partition spec, and format version without committing yet,
+/// used by atomic staged `CREATE [OR REPLACE] TABLE ... AS SELECT` commits.
+pub(crate) async fn stage_fresh_snapshot_for_ctas(
+    table: &iceberg::table::Table,
+    added_data_files: Vec<DataFile>,
+    operation: Operation,
+    allow_empty_snapshot: bool,
+    extra_summary_props: HashMap<String, String>,
+) -> Result<Option<Snapshot>> {
+    if added_data_files.is_empty() && !allow_empty_snapshot {
+        return Ok(None);
+    }
+    let metadata = table.metadata();
+    let snapshot_id = allocate_next_snapshot_id(metadata);
+    let commit_uuid = Uuid::new_v4();
+    let format_version = metadata.format_version();
+    let default_spec = metadata.default_partition_spec().clone();
+    let mut summary_collector = SnapshotSummaryCollector::default();
+    let mut manifest_idx = 0u64;
+    let mut manifests = Vec::with_capacity(usize::from(!added_data_files.is_empty()));
+
+    if !added_data_files.is_empty() {
+        manifests.push(
+            write_added_manifest(
+                table,
+                snapshot_id,
+                commit_uuid,
+                &mut manifest_idx,
+                format_version,
+                metadata.current_schema().clone(),
+                default_spec,
+                ManifestContentType::Data,
+                added_data_files,
+                None,
+                &mut summary_collector,
+            )
+            .await?,
+        );
+    }
+
+    let mut summary = finalize_snapshot_summary(operation, &summary_collector, None);
+    summary.additional_properties.extend(extra_summary_props);
+
+    let manifest_list_path = format!(
+        "{}/{}/snap-{}-0-{}.{}",
+        metadata.location(),
+        META_ROOT_PATH,
+        snapshot_id,
+        commit_uuid,
+        DataFileFormat::Avro
+    );
+    let next_seq_num = metadata.next_sequence_number().max(1);
+    let first_row_id = metadata.next_row_id();
+    let mut list_writer = build_manifest_list_writer(
+        table,
+        manifest_list_path.clone(),
+        format_version,
+        snapshot_id,
+        None,
+        next_seq_num,
+        first_row_id,
+    )?;
+    list_writer
+        .add_manifests(manifests.into_iter())
+        .map_err(|e| ErrorCode::Internal(format!("Failed to write CTAS manifest list: {e:?}")))?;
+    let writer_next_row_id = list_writer.next_row_id();
+    list_writer
+        .close()
+        .await
+        .map_err(|e| ErrorCode::Internal(format!("Failed to close CTAS manifest list: {e:?}")))?;
+
+    let snapshot_builder = Snapshot::builder()
+        .with_manifest_list(manifest_list_path)
+        .with_snapshot_id(snapshot_id)
+        .with_parent_snapshot_id(None)
+        .with_sequence_number(next_seq_num)
+        .with_summary(summary)
+        .with_schema_id(metadata.current_schema_id())
+        .with_timestamp_ms(Utc::now().timestamp_millis());
+    let snapshot = if let Some(next_row_id) = writer_next_row_id {
+        snapshot_builder
+            .with_row_range(first_row_id, next_row_id.saturating_sub(first_row_id))
+            .build()
+    } else {
+        snapshot_builder.build()
+    };
+    Ok(Some(snapshot))
+}
+
 /// Atomically commits an Iceberg v2/v3 Merge-on-Read `RowDelta` snapshot carrying forward existing
 /// manifests, rewriting any delete manifests containing superseded v3 Puffin Deletion Vectors so
 /// at most 1 active DV exists per data file, and appending new `Data` and `PositionDeletes` files.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_row_delta(
     table: iceberg::table::Table,
     committer: &dyn IcebergCommitBackend,
@@ -656,6 +753,7 @@ pub(crate) async fn commit_row_delta(
     added_data_files: Vec<DataFile>,
     added_delete_files: Vec<(i32, DataFile)>,
     superseded_dvs: HashSet<SupersededDvKey>,
+    extra_summary_props: HashMap<String, String>,
 ) -> Result<iceberg::table::Table> {
     if added_data_files.is_empty() && added_delete_files.is_empty() {
         return Ok(table);
@@ -664,7 +762,7 @@ pub(crate) async fn commit_row_delta(
     let metadata = table.metadata().clone();
     if metadata.current_snapshot_id() != expected_snapshot_id {
         return Err(ErrorCode::Internal(format!(
-            "Iceberg table '{}' was modified concurrently during mutation (expected snapshot {:?}, found {:?})",
+            "{COMMIT_CONFLICT_MARKER}: Iceberg table '{}' was modified concurrently during mutation (expected snapshot {:?}, found {:?})",
             table.identifier(),
             expected_snapshot_id,
             metadata.current_snapshot_id()
@@ -791,11 +889,12 @@ pub(crate) async fn commit_row_delta(
         }
     }
 
-    let summary = finalize_snapshot_summary(
+    let mut summary = finalize_snapshot_summary(
         operation,
         &summary_collector,
         current_snapshot.as_ref().map(|s| s.summary()),
     );
+    summary.additional_properties.extend(extra_summary_props);
     let requirements = vec![
         TableRequirement::UuidMatch {
             uuid: metadata.uuid(),
@@ -1173,6 +1272,7 @@ mod tests {
             )],
             vec![],
             HashSet::new(),
+            HashMap::new(),
         )
         .await
         .unwrap_err();

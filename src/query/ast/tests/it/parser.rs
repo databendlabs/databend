@@ -1787,7 +1787,6 @@ fn test_removed_syntax() {
         "ALTER TABLE db.t/b1 ADD COLUMN a INT",
         "VACUUM TABLE t DRY RUN",
         "VACUUM TABLE t DRY RUN SUMMARY",
-        "VACUUM TABLE catalog.db.t",
         "VACUUM TABLES FROM catalog.db",
         "VACUUM TABLES FROM db LIMIT 10",
         "VACUUM ALL FROM db",
@@ -1800,7 +1799,6 @@ fn test_removed_syntax() {
         "VACUUM TEMPORARY TABLES",
         "OPTIMIZE TABLE t ALL",
         "OPTIMIZE TABLE t PURGE LIMIT 10",
-        "OPTIMIZE TABLE catalog.db.t PURGE",
         "OPTIMIZE TABLE t PURGE BEFORE (SNAPSHOT => '9828b23f74664ff3806f44bbc1925ea5')",
     ];
 
@@ -2801,5 +2799,29 @@ fn test_snowflake_copy_options() {
         for fragment in expected {
             assert!(stmt.contains(fragment), "{sql}\n=> {stmt}");
         }
+    }
+}
+
+#[test]
+fn test_iceberg_single_quoted_properties_uri_and_three_part_vacuum_roundtrip() {
+    let cases = [
+        "CREATE CATALOG ctl TYPE = ICEBERG CONNECTION = ('type' = 'rest', 'uri' = 'https://example.com/api/2.1/unity-catalog/iceberg-rest', 'warehouse' = 'main', 'oauth2-server-uri' = 'https://example.com/oidc/v1/token')",
+        "CREATE TABLE ctl.db.t (id BIGINT, dt DATE) PROPERTIES ('format-version' = '3', 'write.parquet.compression-codec' = 'zstd')",
+        "ALTER TABLE ctl.db.t SET PROPERTIES ('format-version' = '3', 'history.expire.max-snapshot-age-ms' = '0')",
+        "ALTER TABLE ctl.db.t UNSET PROPERTIES ('write.parquet.compression-codec')",
+        "OPTIMIZE TABLE ctl.db.t PURGE",
+        "VACUUM TABLE ctl.db.t",
+    ];
+    for sql in cases {
+        let tokens1 = tokenize_sql(sql).unwrap();
+        let (stmt1, _) = parse_sql(&tokens1, Dialect::PostgreSQL).unwrap();
+        let formatted = stmt1.to_string();
+        let tokens2 = tokenize_sql(&formatted).unwrap();
+        let (stmt2, _) = parse_sql(&tokens2, Dialect::PostgreSQL).unwrap();
+        assert_eq!(
+            stmt1.to_string(),
+            stmt2.to_string(),
+            "roundtrip mismatch for: {sql}\nformatted: {formatted}"
+        );
     }
 }

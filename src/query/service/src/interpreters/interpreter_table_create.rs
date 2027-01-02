@@ -20,6 +20,7 @@ use chrono::Utc;
 use databend_common_ast::ast::Engine;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::catalog::Catalog;
+use databend_common_catalog::catalog::StagedExternalCtas;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -35,6 +36,7 @@ use databend_common_meta_app::schema::CreateTableCloneMeta;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
+use databend_common_meta_app::schema::DropTableByIdReq;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableIndex;
@@ -289,6 +291,12 @@ impl CreateTableInterpreter {
         let mut req = self.build_request()?;
         let dictionary_indexes = self.take_dictionary_indexes(&mut req.table_meta).await?;
 
+        if external_catalog && let Some(staged) = catalog.stage_external_ctas(req.clone()).await? {
+            return self
+                .execute_staged_external_ctas(catalog, staged, select_plan)
+                .await;
+        }
+
         // create a dropped table first.
         if !external_catalog {
             req.as_dropped = true;
@@ -516,6 +524,133 @@ impl CreateTableInterpreter {
                     ))
                 }));
         }
+
+        Ok(pipeline)
+    }
+
+    async fn execute_staged_external_ctas(
+        &self,
+        catalog: Arc<dyn Catalog>,
+        staged: StagedExternalCtas,
+        select_plan: Box<Plan>,
+    ) -> Result<PipelineBuildResult> {
+        let (staged_table_info, rollback_drop_on_error) = match staged {
+            StagedExternalCtas::AlreadyExistsSkip => {
+                self.ctx.attach_query_lineage(None);
+                return Ok(PipelineBuildResult::create());
+            }
+            StagedExternalCtas::Staged {
+                table_info,
+                rollback_drop_on_error,
+            } => (*table_info, rollback_drop_on_error),
+        };
+
+        self.ctx.update_query_lineage_target_id(
+            &self.plan.catalog,
+            &self.plan.database,
+            &self.plan.table,
+            0,
+        );
+
+        let target_schema = staged_table_info.schema();
+        let target_engine = staged_table_info.engine().to_string();
+        let insert_plan = Insert {
+            catalog: self.plan.catalog.clone(),
+            database: self.plan.database.clone(),
+            table: self.plan.table.clone(),
+            schema: target_schema,
+            overwrite: false,
+            source: InsertInputSource::SelectPlan(select_plan),
+            table_info: Some(staged_table_info),
+            lineage_target_table_id: None,
+            lineage_target_catalog_type: if self.plan.engine == Engine::Iceberg {
+                CatalogType::Iceberg
+            } else {
+                CatalogType::Default
+            },
+        };
+
+        let drop_rollback = |ctl: Arc<dyn Catalog>,
+                             tenant: databend_common_meta_app::tenant::Tenant,
+                             db: String,
+                             tbl: String,
+                             engine: String| async move {
+            let _ = ctl
+                .drop_table_by_id(DropTableByIdReq {
+                    if_exists: true,
+                    tenant,
+                    tb_id: 0,
+                    table_name: tbl,
+                    db_id: 0,
+                    db_name: db,
+                    engine,
+                    temp_prefix: String::new(),
+                })
+                .await;
+            Ok::<(), ErrorCode>(())
+        };
+
+        let tenant = self.ctx.get_tenant();
+        let db_name = self.plan.database.clone();
+        let table_name = self.plan.table.clone();
+
+        let pipeline_result = match InsertInterpreter::try_create(self.ctx.clone(), insert_plan) {
+            Ok(interpreter) => interpreter.execute2().await,
+            Err(e) => Err(e),
+        };
+        let mut pipeline = match pipeline_result {
+            Ok(p) => p,
+            Err(e) => {
+                if rollback_drop_on_error {
+                    let _ =
+                        drop_rollback(catalog, tenant, db_name, table_name, target_engine).await;
+                }
+                return Err(e);
+            }
+        };
+
+        let query_ctx = self.ctx.clone();
+        pipeline
+            .main_pipeline
+            .set_on_finished(always_callback(move |_: &ExecutionInfo| {
+                hook_clear_m_cte_temp_table(&query_ctx)?;
+                hook_vacuum_temp_files(&query_ctx)?;
+                hook_disk_temp_dir(&query_ctx)?;
+                Ok(())
+            }));
+
+        if rollback_drop_on_error {
+            let ctl = catalog.clone();
+            let db_rb = db_name.clone();
+            let tbl_rb = table_name.clone();
+            pipeline
+                .main_pipeline
+                .set_on_finished(always_callback(move |info: &ExecutionInfo| {
+                    if info.res.is_err() {
+                        let _ = GlobalIORuntime::instance().block_on(drop_rollback(
+                            ctl,
+                            tenant,
+                            db_rb,
+                            tbl_rb,
+                            target_engine,
+                        ));
+                    }
+                    Ok(())
+                }));
+        }
+
+        let qualified_table_name = format!("{db_name}.{table_name}");
+        pipeline
+            .main_pipeline
+            .lift_on_finished(move |info: &ExecutionInfo| {
+                if info.res.is_ok() {
+                    info!(
+                        "create_table_as_select {} success, atomically committed by external catalog",
+                        qualified_table_name
+                    );
+                }
+                Ok(())
+            });
 
         Ok(pipeline)
     }

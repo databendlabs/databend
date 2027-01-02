@@ -253,13 +253,15 @@ impl Binder {
             .get_table_info()
             .get_option(OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH, false);
 
+        let is_iceberg = table.engine().eq_ignore_ascii_case("iceberg");
         let enable_schema_evolution = table
             .get_table_info()
-            .get_option(OPT_KEY_ENABLE_SCHEMA_EVOLUTION, false);
+            .get_option(OPT_KEY_ENABLE_SCHEMA_EVOLUTION, false)
+            || (is_iceberg && stmt.options.schema_evolution.is_some());
 
-        // Only FUSE tables keep the load history that COPY uses to skip files loaded before.
-        // Check before listing files: the filter reads that history from the catalog.
-        if !is_fuse_backed_engine(table.engine()) {
+        // FUSE and Iceberg tables persist load history to skip files loaded before; other
+        // engines (e.g. Paimon) require explicit `FORCE = TRUE`.
+        if !is_fuse_backed_engine(table.engine()) && !is_iceberg {
             if !stmt.options.force {
                 return Err(ErrorCode::BadArguments(format!(
                     "COPY INTO table {database_name}.{table_name} with engine {} requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before",
@@ -294,7 +296,8 @@ impl Binder {
             .file_format_params
             .check_copy_options(&mut options)?;
 
-        if !(stmt.options.purge && stmt.options.force)
+        if !is_iceberg
+            && !(stmt.options.purge && stmt.options.force)
             && stmt.options.max_files > COPY_MAX_FILES_PER_COMMIT
         {
             return Err(ErrorCode::InvalidArgument(format!(

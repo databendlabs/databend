@@ -752,6 +752,7 @@ impl Display for TruncateTableStmt {
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct VacuumTableStmt {
+    pub catalog: Option<Identifier>,
     pub database: Option<Identifier>,
     pub table: Identifier,
 }
@@ -759,7 +760,13 @@ pub struct VacuumTableStmt {
 impl Display for VacuumTableStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "VACUUM TABLE ")?;
-        write_dot_separated_list(f, self.database.iter().chain(Some(&self.table)))
+        write_dot_separated_list(
+            f,
+            self.catalog
+                .iter()
+                .chain(&self.database)
+                .chain(Some(&self.table)),
+        )
     }
 }
 

@@ -46,6 +46,7 @@ use log::warn;
 use super::lineage::resolve_manifest_entries_lineage;
 use super::manifest_index::SnapshotManifestEntry;
 use super::manifest_index::SnapshotManifestIndex;
+use super::manifest_index::approx_partition_struct_bytes;
 use super::manifest_io::load_manifest_cached;
 use super::manifest_io::load_manifest_list_with_io;
 use super::ndv::derive_column_ndv;
@@ -203,6 +204,16 @@ impl IcebergStatistics {
             let prunable_fields =
                 collect_prunable_field_types_excluding(&table_schema, &initial_default_ids);
             let mut staged_entries: Option<Vec<SnapshotManifestEntry>> = Some(Vec::new());
+            let mut current_prefix = {
+                let loc = table.metadata().location().trim_end_matches('/');
+                if loc.is_empty() {
+                    String::new()
+                } else {
+                    format!("{loc}/")
+                }
+            };
+            let mut interned_partitions: std::collections::HashSet<Arc<iceberg::spec::Struct>> =
+                std::collections::HashSet::new();
             let mut delete_index = SnapshotDeleteIndex::default();
             let mut file_index_bytes: usize = 0;
             let mut all_parquet_files = true;
@@ -270,6 +281,25 @@ impl IcebergStatistics {
 
                     if let Some(entries) = staged_entries.as_mut() {
                         if entries.len() < MAX_INDEXED_FILES_PER_SNAPSHOT {
+                            let file_path = entry.file_path();
+                            if !file_path.starts_with(&current_prefix) {
+                                let keep_len = common_slash_prefix(&current_prefix, file_path);
+                                let delta = &current_prefix[keep_len..];
+                                if !delta.is_empty() {
+                                    for prev in entries.iter_mut() {
+                                        let mut expanded = String::with_capacity(
+                                            delta.len() + prev.relative_path.len(),
+                                        );
+                                        expanded.push_str(delta);
+                                        expanded.push_str(&prev.relative_path);
+                                        prev.relative_path = expanded.into_boxed_str();
+                                    }
+                                    file_index_bytes = file_index_bytes
+                                        .saturating_add(entries.len().saturating_mul(delta.len()));
+                                    current_prefix.truncate(keep_len);
+                                }
+                            }
+
                             let spec_opt = table
                                 .metadata()
                                 .partition_spec_by_id(spec_id)
@@ -282,16 +312,28 @@ impl IcebergStatistics {
                                 &prunable_fields,
                             );
                             all_files_filter_direct_safe &= filter_safe;
+                            let (partition, part_bytes) = if let Some(existing) =
+                                interned_partitions.get(data_file.partition())
+                            {
+                                (existing.clone(), 0)
+                            } else {
+                                let arc = Arc::new(data_file.partition().clone());
+                                let bytes = approx_partition_struct_bytes(&arc);
+                                interned_partitions.insert(arc.clone());
+                                (arc, bytes)
+                            };
                             let manifest_entry = SnapshotManifestEntry {
-                                path: entry.file_path().to_string(),
+                                relative_path: file_path[current_prefix.len()..].into(),
                                 file_size_in_bytes: data_file.file_size_in_bytes(),
-                                partition: data_file.partition().clone(),
+                                partition,
                                 meta,
-                                deletes: Vec::new(),
+                                deletes: Box::new([]),
                                 first_row_id,
                                 data_sequence_number: Some(data_seq),
                             };
-                            let added_bytes = manifest_entry.approx_mem_bytes();
+                            let added_bytes = manifest_entry
+                                .approx_mem_bytes_excluding_partition()
+                                .saturating_add(part_bytes);
                             if file_index_bytes.saturating_add(added_bytes)
                                 <= MAX_INDEXED_BYTES_PER_SNAPSHOT
                             {
@@ -299,9 +341,11 @@ impl IcebergStatistics {
                                 entries.push(manifest_entry);
                             } else {
                                 staged_entries = None;
+                                interned_partitions.clear();
                             }
                         } else {
                             staged_entries = None;
+                            interned_partitions.clear();
                         }
                     }
 
@@ -413,15 +457,28 @@ impl IcebergStatistics {
 
             let index_entries = staged_entries.and_then(|mut staged| {
                 if !delete_index.is_empty() {
+                    let mut full_path_buf = String::new();
                     for entry in &mut staged {
-                        let base_bytes = entry.approx_mem_bytes();
-                        entry.deletes = delete_index.resolve_for_data_file(
-                            &entry.path,
-                            entry.meta.partition_spec_id,
-                            &entry.partition,
-                            entry.data_sequence_number.unwrap_or(0),
-                        );
-                        let delta_bytes = entry.approx_mem_bytes().saturating_sub(base_bytes);
+                        let base_bytes = entry.approx_mem_bytes_excluding_partition();
+                        let lookup_path: &str = if current_prefix.is_empty() {
+                            &entry.relative_path
+                        } else {
+                            full_path_buf.clear();
+                            full_path_buf.push_str(&current_prefix);
+                            full_path_buf.push_str(&entry.relative_path);
+                            &full_path_buf
+                        };
+                        entry.deletes = delete_index
+                            .resolve_for_data_file(
+                                lookup_path,
+                                entry.meta.partition_spec_id,
+                                &entry.partition,
+                                entry.data_sequence_number.unwrap_or(0),
+                            )
+                            .into_boxed_slice();
+                        let delta_bytes = entry
+                            .approx_mem_bytes_excluding_partition()
+                            .saturating_sub(base_bytes);
                         file_index_bytes = file_index_bytes.saturating_add(delta_bytes);
                         if file_index_bytes > MAX_INDEXED_BYTES_PER_SNAPSHOT {
                             return None;
@@ -434,10 +491,12 @@ impl IcebergStatistics {
             let can_direct_plan_unfiltered = all_parquet_files;
             let can_direct_plan_filtered =
                 can_direct_plan_unfiltered && all_files_filter_direct_safe;
+            let prefix_arc: Arc<str> = Arc::from(current_prefix.as_str());
             let manifest_index = index_entries.map(|entries| {
                 (
                     file_index_bytes,
-                    SnapshotManifestIndex::new(
+                    SnapshotManifestIndex::new_with_prefix(
+                        prefix_arc,
                         entries,
                         can_direct_plan_unfiltered,
                         can_direct_plan_filtered,
@@ -474,6 +533,20 @@ impl ColumnStatisticsProvider for IcebergStatistics {
             .get(&column_id)
             .and_then(|v| v.in_memory_size().checked_div(self.record_count))
     }
+}
+
+/// Returns the byte length of the longest common prefix of `a` and `b` ending with `'/'` (`0` if none).
+fn common_slash_prefix(a: &str, b: &str) -> usize {
+    let mut last_slash_end = 0;
+    for (idx, (ba, bb)) in a.bytes().zip(b.bytes()).enumerate() {
+        if ba != bb {
+            break;
+        }
+        if ba == b'/' {
+            last_slash_end = idx + 1;
+        }
+    }
+    last_slash_end
 }
 
 /// Try get [`ColumnStatistics`] for one column.

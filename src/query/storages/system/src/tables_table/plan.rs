@@ -50,6 +50,7 @@ pub(super) struct TablesScanPlan {
     pub needed_cols: Vec<bool>,
     pub projection_empty: bool,
     pub only_get_name: bool,
+    pub iceberg_metadata_free: bool,
     pub get_stats: bool,
     pub get_owner_field: bool,
     pub safe_limit: Option<usize>,
@@ -74,6 +75,7 @@ impl TablesScanPlan {
 
         let name_field_index = schema.index_of("name").ok();
         let owner_field_index = schema.index_of("owner").ok();
+        let total_columns_field_index = schema.index_of("total_columns").ok();
         let stats_field_indexes: HashSet<usize> = STATS_COLUMN_NAMES
             .iter()
             .filter_map(|col| schema.index_of(col).ok())
@@ -166,11 +168,15 @@ impl TablesScanPlan {
 
         let get_owner_field = owner_field_index.is_some_and(|idx| needed_cols[idx]);
         let get_stats = WITHOUT_VIEW && stats_field_indexes.into_iter().any(|idx| needed_cols[idx]);
+        let get_total_columns = total_columns_field_index.is_some_and(|idx| needed_cols[idx]);
+        let iceberg_metadata_free =
+            !WITH_HISTORY && WITHOUT_VIEW && !get_stats && !get_total_columns;
 
         Ok(Self {
             needed_cols,
             projection_empty,
             only_get_name,
+            iceberg_metadata_free,
             get_stats,
             get_owner_field,
             safe_limit,

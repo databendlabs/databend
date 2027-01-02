@@ -15,6 +15,7 @@
 //! Atomic Iceberg snapshot commits for distributed and standalone `INSERT INTO`, `INSERT OVERWRITE`,
 //! and `CTAS` via the unified snapshot commit engine (`commit_row_delta` / `commit_replace_all`).
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -28,22 +29,34 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
+use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::AsyncSink;
 use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_storage::MutationStatus;
+use iceberg::TableRequirement;
+use iceberg::TableUpdate;
 use iceberg::spec::DataFile;
+use iceberg::spec::MAIN_BRANCH;
 use iceberg::spec::Operation;
+use iceberg::spec::SnapshotReference;
+use iceberg::spec::SnapshotRetention;
 
 use super::rolling_writer::IcebergDataFileMeta;
 use super::snapshot_commit::commit_replace_all;
 use super::snapshot_commit::commit_row_delta;
+use super::snapshot_commit::stage_fresh_snapshot_for_ctas;
 use crate::IcebergTable;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::catalog::commit_client::IcebergCommitBackend;
 use crate::catalog::commit_client::is_retryable_commit_conflict;
-use crate::meta::cache::evict_table_cache;
+use crate::catalog::staged_ctas::IcebergCtasPlan;
+use crate::catalog::staged_ctas::commit_staged_ctas;
+use crate::catalog::staged_ctas::parse_ctas_plan;
+use crate::meta::cache::evict_table_cache_cluster;
+use crate::meta::copy_history::COPY_HISTORY_LOCATION_SUMMARY_KEY;
+use crate::meta::copy_history::write_copy_history_sidecar;
 use crate::meta::manifest_io::normalize_nanos_partition_struct_type;
 
 const MAX_APPEND_COMMIT_ATTEMPTS: usize = 8;
@@ -58,6 +71,8 @@ pub(crate) struct IcebergCommitSink {
     iceberg_table: iceberg::table::Table,
     catalog: Arc<dyn iceberg::Catalog>,
     overwrite: bool,
+    ctas_plan: Option<IcebergCtasPlan>,
+    copied_files: Option<UpsertTableCopiedFileReq>,
     data_files_json: Vec<String>,
 }
 
@@ -67,13 +82,17 @@ impl IcebergCommitSink {
         ctx: Arc<dyn TableContext>,
         table: &IcebergTable,
         overwrite: bool,
+        copied_files: Option<UpsertTableCopiedFileReq>,
     ) -> Result<ProcessorPtr> {
+        let ctas_plan = parse_ctas_plan(&table.get_table_info().meta.engine_options)?;
         Ok(ProcessorPtr::create(AsyncSinker::create(input, Self {
             ctx,
             catalog_info: table.get_table_info().catalog_info.clone(),
             iceberg_table: table.iceberg_table().clone(),
             catalog: table.catalog().clone(),
             overwrite,
+            ctas_plan,
+            copied_files,
             data_files_json: Vec::new(),
         })))
     }
@@ -144,9 +163,59 @@ pub(crate) async fn commit_fast_append(
     table: iceberg::table::Table,
     committer: &dyn IcebergCommitBackend,
     data_files: Vec<DataFile>,
+    extra_summary_props: HashMap<String, String>,
 ) -> Result<(u64, iceberg::table::Table)> {
-    if data_files.is_empty() {
+    if data_files.is_empty() && extra_summary_props.is_empty() {
         return Ok((0, table));
+    }
+    if data_files.is_empty() {
+        // Record 0-row `COPY INTO` load history (e.g. header-only CSV) so subsequent incremental
+        // `COPY INTO` runs skip the file idempotently without re-scanning it.
+        let expected_snapshot_id = table.metadata().current_snapshot_id();
+        let Some(mut snap) = stage_fresh_snapshot_for_ctas(
+            &table,
+            Vec::new(),
+            Operation::Append,
+            true,
+            extra_summary_props,
+        )
+        .await?
+        else {
+            return Ok((0, table));
+        };
+        if let Some(parent_id) = expected_snapshot_id {
+            snap = iceberg::spec::Snapshot::builder()
+                .with_manifest_list(snap.manifest_list().to_string())
+                .with_snapshot_id(snap.snapshot_id())
+                .with_parent_snapshot_id(Some(parent_id))
+                .with_sequence_number(snap.sequence_number())
+                .with_summary(snap.summary().clone())
+                .with_schema_id(table.metadata().current_schema_id())
+                .with_timestamp_ms(snap.timestamp_ms())
+                .build();
+        }
+        let snap_id = snap.snapshot_id();
+        let reqs = vec![
+            TableRequirement::UuidMatch {
+                uuid: table.metadata().uuid(),
+            },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: expected_snapshot_id,
+            },
+        ];
+        let updates = vec![
+            TableUpdate::AddSnapshot { snapshot: snap },
+            TableUpdate::SetSnapshotRef {
+                ref_name: MAIN_BRANCH.to_string(),
+                reference: SnapshotReference::new(
+                    snap_id,
+                    SnapshotRetention::branch(None, None, None),
+                ),
+            },
+        ];
+        let committed = committer.commit_updates(&table, reqs, updates).await?;
+        return Ok((0, committed));
     }
     let insert_rows: u64 = data_files.iter().map(DataFile::record_count).sum();
     let expected_snapshot_id = table.metadata().current_snapshot_id();
@@ -158,6 +227,7 @@ pub(crate) async fn commit_fast_append(
         data_files,
         Vec::new(),
         HashSet::new(),
+        extra_summary_props,
     )
     .await?;
     Ok((insert_rows, committed))
@@ -197,6 +267,7 @@ pub(crate) async fn commit_fast_append_with_retry<L, Fut>(
     bound_table: &iceberg::table::Table,
     committer: &dyn IcebergCommitBackend,
     data_files: Vec<DataFile>,
+    extra_summary_props: HashMap<String, String>,
     reload_latest: L,
 ) -> Result<(u64, iceberg::table::Table)>
 where
@@ -204,7 +275,12 @@ where
     Fut: Future<Output = Result<iceberg::table::Table>>,
 {
     retry_append_on_conflict(bound_table, reload_latest, |latest_table| {
-        commit_fast_append(latest_table, committer, data_files.clone())
+        commit_fast_append(
+            latest_table,
+            committer,
+            data_files.clone(),
+            extra_summary_props.clone(),
+        )
     })
     .await
 }
@@ -228,12 +304,22 @@ impl AsyncSink for IcebergCommitSink {
     }
 
     async fn on_finish(&mut self) -> Result<()> {
-        if !self.overwrite && self.data_files_json.is_empty() {
+        let has_copied_files = self
+            .copied_files
+            .as_ref()
+            .is_some_and(|r| !r.file_info.is_empty());
+        if !self.overwrite
+            && self.ctas_plan.is_none()
+            && !has_copied_files
+            && self.data_files_json.is_empty()
+        {
             return Ok(());
         }
 
         let data_files_json = std::mem::take(&mut self.data_files_json);
         let overwrite = self.overwrite;
+        let ctas_plan = self.ctas_plan.take();
+        let copied_files = self.copied_files.take();
         let table = self.iceberg_table.clone();
         let catalog = self.catalog.clone();
         let catalog_info = self.catalog_info.clone();
@@ -244,30 +330,60 @@ impl AsyncSink for IcebergCommitSink {
         // dropped (e.g. on query cancellation), preventing detached post-cancel snapshot commits.
         let insert_rows = GlobalQueryRuntime::run("IcebergCommitSink", async move {
             let data_files = deserialize_data_files(&table, &data_files_json)?;
+            let mut extra_summary_props = HashMap::new();
+            if let Some(req) = &copied_files
+                && (!data_files.is_empty() || !req.file_info.is_empty())
+                && let Some(sidecar_loc) = write_copy_history_sidecar(&table, req).await?
+            {
+                extra_summary_props
+                    .insert(COPY_HISTORY_LOCATION_SUMMARY_KEY.to_string(), sidecar_loc);
+            }
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
-            let (rows, _) = if overwrite {
+            let (rows, _) = if let Some(ctas) = ctas_plan {
+                commit_staged_ctas(
+                    &table,
+                    catalog,
+                    &catalog_info,
+                    ctas,
+                    data_files,
+                    extra_summary_props,
+                )
+                .await?
+            } else if overwrite {
                 let latest_table =
                     IcebergTable::load_iceberg_table(catalog.clone(), &db_name, &table_name)
                         .await?;
                 verify_compatible_write_metadata(&table, &latest_table)?;
-                commit_replace_all(latest_table, &committer, data_files, Operation::Overwrite)
-                    .await?
+                commit_replace_all(
+                    latest_table,
+                    &committer,
+                    data_files,
+                    Operation::Overwrite,
+                    extra_summary_props,
+                )
+                .await?
             } else {
                 // Appends do not depend on the base snapshot as long as schema, default partition
                 // spec, and table UUID remain unchanged; reload and retry on CAS conflicts so
-                // concurrent `INSERT INTO` statements serialize cleanly.
-                commit_fast_append_with_retry(&table, &committer, data_files, || {
-                    let ctl = catalog.clone();
-                    let db = db_name.clone();
-                    let tbl = table_name.clone();
-                    async move { IcebergTable::load_iceberg_table(ctl, &db, &tbl).await }
-                })
+                // concurrent `INSERT INTO` / `COPY INTO` statements serialize cleanly.
+                commit_fast_append_with_retry(
+                    &table,
+                    &committer,
+                    data_files,
+                    extra_summary_props,
+                    || {
+                        let ctl = catalog.clone();
+                        let db = db_name.clone();
+                        let tbl = table_name.clone();
+                        async move { IcebergTable::load_iceberg_table(ctl, &db, &tbl).await }
+                    },
+                )
                 .await?
             };
             // Evict the cached table rather than installing `update_table`'s return value directly:
             // `RestCatalog::update_table` builds `FileIO` without `LoadTableResult.config` vended
             // storage credentials, whereas evicting lets the next access reload via `load_table`.
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok::<u64, ErrorCode>(rows)
         })
         .await?;
@@ -351,7 +467,7 @@ mod tests {
         let backend = UnreachableCommitBackend;
 
         assert_eq!(
-            commit_fast_append(table.clone(), &backend, Vec::new())
+            commit_fast_append(table.clone(), &backend, Vec::new(), HashMap::new())
                 .await
                 .unwrap()
                 .0,

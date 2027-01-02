@@ -53,6 +53,7 @@ pub(super) enum ReadyBatch {
     ExternalNames {
         catalog_name: String,
         db_name: String,
+        engine: &'static str,
         names: Vec<String>,
     },
 }
@@ -104,8 +105,16 @@ pub(super) fn build_batch_block(
         ReadyBatch::ExternalNames {
             catalog_name,
             db_name,
+            engine,
             names,
-        } => build_external_names_batch_block(schema, needed_cols, &catalog_name, &db_name, names),
+        } => build_external_names_batch_block(
+            schema,
+            needed_cols,
+            &catalog_name,
+            &db_name,
+            engine,
+            names,
+        ),
     }
 }
 
@@ -314,6 +323,7 @@ fn build_external_names_batch_block(
     needed_cols: &[bool],
     catalog_name: &str,
     db_name: &str,
+    engine: &'static str,
     names: Vec<String>,
 ) -> Result<DataBlock> {
     let rows = names.len();
@@ -330,6 +340,9 @@ fn build_external_names_batch_block(
             "catalog" => StringType::from_data(vec![catalog_name; rows]),
             "database" => StringType::from_data(vec![db_name; rows]),
             "name" => StringType::from_data(names_opt.take().unwrap_or_default()),
+            "engine" | "engine_full" if !engine.is_empty() => {
+                StringType::from_data(vec![engine; rows])
+            }
             "table_type" => StringType::from_data(vec!["BASE TABLE"; rows]),
             _ => {
                 entries.push(default_const_entry(field.data_type().into(), rows));
@@ -469,6 +482,7 @@ mod tests {
             ReadyBatch::ExternalNames {
                 catalog_name: "default".to_string(),
                 db_name: "db1".to_string(),
+                engine: "iceberg",
                 names: vec!["v1".to_string(), "v2".to_string(), "v3".to_string()],
             },
         )?;

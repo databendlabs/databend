@@ -1429,10 +1429,14 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     let optimize_table = alt((
         map(
             rule! {
-                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_2 ~ PURGE
+                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_3 ~ PURGE
             },
-            |(_, _, (database, table), _)| {
-                Statement::VacuumTable(VacuumTableStmt { database, table })
+            |(_, _, (catalog, database, table), _)| {
+                Statement::VacuumTable(VacuumTableStmt {
+                    catalog,
+                    database,
+                    table,
+                })
             },
         ),
         map(
@@ -1478,9 +1482,15 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let vacuum_table = map(
         rule! {
-            VACUUM ~ TABLE ~ #dot_separated_idents_1_to_2
+            VACUUM ~ TABLE ~ #dot_separated_idents_1_to_3
         },
-        |(_, _, (database, table))| Statement::VacuumTable(VacuumTableStmt { database, table }),
+        |(_, _, (catalog, database, table))| {
+            Statement::VacuumTable(VacuumTableStmt {
+                catalog,
+                database,
+                table,
+            })
+        },
     );
     let vacuum_tables = map(
         rule! {
@@ -3802,16 +3812,35 @@ pub fn mutation_source(i: Input) -> IResult<MutationSource> {
 }
 
 pub fn unset_source(i: Input) -> IResult<Vec<Identifier>> {
-    //#ident ~ ( "(" ~ ^#comma_separated_list1(ident) ~ ")")?
+    let string_ident = map(consumed(literal_string), |(span, raw)| {
+        let span = transform_span(span.tokens);
+        if is_ident_token(&raw) {
+            Identifier::from_name(span, raw)
+        } else {
+            Identifier::from_name_with_quoted(span, raw, Some('"'))
+        }
+    });
+    let unset_target = alt((ident, string_ident));
+    let unset_target_for_list = alt((
+        ident,
+        map(consumed(literal_string), |(span, raw)| {
+            let span = transform_span(span.tokens);
+            if is_ident_token(&raw) {
+                Identifier::from_name(span, raw)
+            } else {
+                Identifier::from_name_with_quoted(span, raw, Some('"'))
+            }
+        }),
+    ));
     let var = map(
         rule! {
-            #ident
+            #unset_target
         },
         |variable| vec![variable],
     );
     let vars = map(
         rule! {
-            "(" ~ ^#comma_separated_list1(ident) ~ ")"
+            "(" ~ ^#comma_separated_list1(unset_target_for_list) ~ ")"
         },
         |(_, variables, _)| variables,
     );
@@ -5446,14 +5475,14 @@ pub fn alter_table_action(i: Input) -> IResult<AlterTableAction> {
 
     let set_table_options = map(
         rule! {
-            SET ~ OPTIONS ~ "(" ~ #set_table_option ~ ")"
+            SET ~ ( OPTIONS | PROPERTIES ) ~ "(" ~ #set_table_option ~ ")"
         },
         |(_, _, _, set_options, _)| AlterTableAction::SetOptions { set_options },
     );
 
     let unset_table_options = map(
         rule! {
-            UNSET ~ OPTIONS ~ #unset_source
+            UNSET ~ ( OPTIONS | PROPERTIES ) ~ #unset_source
         },
         |(_, _, targets)| AlterTableAction::UnsetOptions { targets },
     );
@@ -6136,16 +6165,17 @@ pub fn table_option(i: Input) -> IResult<BTreeMap<String, String>> {
 }
 
 pub fn set_table_option(i: Input) -> IResult<BTreeMap<String, String>> {
+    let opt_key = alt((map(ident, |k| k.name), literal_string));
     let option = map(
         rule! {
-           #ident ~ "=" ~ #option_to_string
+           #opt_key ~ "=" ~ #option_to_string
         },
         |(k, _, v)| (k, v),
     );
 
     map(comma_separated_list1(option), |opts| {
         opts.into_iter()
-            .map(|(k, v)| (k.name.to_lowercase(), v))
+            .map(|(k, v)| (k.to_lowercase(), v))
             .collect()
     })
     .parse(i)

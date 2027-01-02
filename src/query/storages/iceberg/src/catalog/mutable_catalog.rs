@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use databend_common_ast::ast::Engine;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogCreator;
+use databend_common_catalog::catalog::StagedExternalCtas;
 use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::table::Table;
@@ -100,8 +101,11 @@ use super::builder::ensure_secure_catalog_option;
 use super::database::IcebergDatabase;
 use super::policy::StoragePolicyCatalog;
 use crate::IcebergTable;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_database_cache_cluster;
+use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::lookup_fresh_cached_table;
+use crate::meta::cache::lookup_fresh_namespace_exists;
+use crate::meta::cache::record_namespace_exists;
 
 pub const ICEBERG_CATALOG: &str = "iceberg";
 
@@ -243,6 +247,7 @@ impl Catalog for IcebergMutableCatalog {
                 ))
             })?;
 
+        record_namespace_exists(&self.info, req.name_ident.name());
         Ok(CreateDatabaseReply {
             db_id: DatabaseId::new(0),
             created: true,
@@ -251,14 +256,34 @@ impl Catalog for IcebergMutableCatalog {
 
     #[async_backtrace::framed]
     async fn exists_database(&self, _tenant: &Tenant, db_name: &str) -> Result<bool> {
-        let db_names = self
-            .iceberg_catalog()?
-            .list_namespaces(None)
-            .await
-            .map_err(|err| {
-                ErrorCode::Internal(format!("Iceberg catalog load database failed: {err:?}"))
-            })?;
-        Ok(db_names.iter().any(|n| n.to_url_string() == db_name))
+        if lookup_fresh_namespace_exists(&self.info, db_name) {
+            return Ok(true);
+        }
+        let ns = NamespaceIdent::new(db_name.to_owned());
+        let ctl = self.iceberg_catalog()?;
+        let exists = match ctl.get_namespace(&ns).await {
+            Ok(_) => true,
+            Err(err) => {
+                let err_str = format!("{err:?}");
+                if err.kind() == iceberg::ErrorKind::NamespaceNotFound
+                    || err_str.contains("NamespaceNotFound")
+                    || err_str.contains("NoSuchNamespace")
+                    || err_str.contains("EntityNotFound")
+                    || err_str.contains("does not exist")
+                    || err_str.contains("not found")
+                {
+                    false
+                } else {
+                    return Err(ErrorCode::Internal(format!(
+                        "Iceberg catalog check database '{db_name}' failed: {err_str}"
+                    )));
+                }
+            }
+        };
+        if exists {
+            record_namespace_exists(&self.info, db_name);
+        }
+        Ok(exists)
     }
 
     #[async_backtrace::framed]
@@ -269,6 +294,7 @@ impl Catalog for IcebergMutableCatalog {
                 .exists_database(req.name_ident.tenant(), req.name_ident.name())
                 .await?
         {
+            evict_database_cache_cluster(&self.info, req.name_ident.name()).await;
             return Ok(DropDatabaseReply { db_id: 0 });
         }
 
@@ -282,6 +308,7 @@ impl Catalog for IcebergMutableCatalog {
                     req.name_ident.name()
                 ))
             })?;
+        evict_database_cache_cluster(&self.info, req.name_ident.name()).await;
         Ok(DropDatabaseReply { db_id: 0 })
     }
 
@@ -430,6 +457,18 @@ impl Catalog for IcebergMutableCatalog {
     }
 
     #[async_backtrace::framed]
+    async fn stage_external_ctas(&self, req: CreateTableReq) -> Result<Option<StagedExternalCtas>> {
+        if !self
+            .exists_database(&req.name_ident.tenant, &req.name_ident.db_name)
+            .await?
+        {
+            return Err(ErrorCode::UnknownDatabase(req.name_ident.db_name.clone()));
+        }
+        let db = IcebergDatabase::create(self.clone(), &req.name_ident.db_name);
+        db.stage_ctas(req).await.map(Some)
+    }
+
+    #[async_backtrace::framed]
     async fn drop_table_by_id(&self, req: DropTableByIdReq) -> Result<DropTableReply> {
         let db = self.get_database(&req.tenant, &req.db_name).await?;
         db.drop_table_by_id(req).await
@@ -466,8 +505,8 @@ impl Catalog for IcebergMutableCatalog {
             .map_err(|err| {
                 ErrorCode::BadArguments(format!("Iceberg rename table failed: {err:?}"))
             })?;
-        evict_table_cache(&self.info, req.db_name(), req.table_name());
-        evict_table_cache(&self.info, &req.new_db_name, &req.new_table_name);
+        evict_table_cache_cluster(&self.info, req.db_name(), req.table_name()).await;
+        evict_table_cache_cluster(&self.info, &req.new_db_name, &req.new_table_name).await;
         Ok(RenameTableReply { table_id: 0 })
     }
 
@@ -529,7 +568,9 @@ impl Catalog for IcebergMutableCatalog {
         _db_name: &str,
         _req: GetTableCopiedFileReq,
     ) -> Result<GetTableCopiedFileReply> {
-        unimplemented!()
+        Ok(GetTableCopiedFileReply {
+            file_info: std::collections::BTreeMap::new(),
+        })
     }
 
     #[async_backtrace::framed]

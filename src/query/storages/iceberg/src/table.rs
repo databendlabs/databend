@@ -60,13 +60,15 @@ use iceberg::spec::Transform;
 use crate::IcebergMutableCatalog;
 use crate::catalog::commit_client::CatalogInfoCommitBackend;
 use crate::catalog::credential::with_refreshing_credentials;
-use crate::meta::cache::evict_table_cache;
+use crate::meta::cache::evict_table_cache_cluster;
 use crate::meta::cache::load_snapshot_statistics;
 use crate::meta::cache::seed_snapshot_statistics;
+use crate::meta::copy_history::lookup_copied_files_for_table;
 use crate::meta::schema::get_table_schema;
 use crate::meta::statistics::IcebergStatistics;
 use crate::meta::wire::ICEBERG_SNAPSHOT_ID_OPT;
 use crate::meta::wire::build_engine_options;
+use crate::meta::wire::build_engine_options_for_snapshot;
 use crate::meta::wire::parse_engine_options;
 use crate::meta::wire::parse_snapshot_id;
 use crate::read::pipeline::build_read_pipeline;
@@ -113,6 +115,10 @@ impl IcebergTable {
 
     pub fn catalog(&self) -> &Arc<dyn iceberg::Catalog> {
         &self.catalog
+    }
+
+    pub(crate) fn insert_engine_option(&mut self, key: String, value: String) {
+        self.info.meta.engine_options.insert(key, value);
     }
 
     pub fn is_partitioned(&self) -> bool {
@@ -192,6 +198,12 @@ impl IcebergTable {
     ) -> Result<IcebergTable> {
         let table_schema = get_table_schema(&table)?;
         let engine_options = build_engine_options(&table, None)?;
+        let mut options = BTreeMap::new();
+        for key in ["enable_schema_evolution", "enable_copy_dedup_full_path"] {
+            if let Some(val) = table.metadata().properties().get(key) {
+                options.insert(key.to_string(), val.clone());
+            }
+        }
 
         let info = TableInfo {
             ident: TableIdent::new(0, 0),
@@ -200,6 +212,7 @@ impl IcebergTable {
             meta: TableMeta {
                 schema: Arc::new(table_schema),
                 engine: "iceberg".to_string(),
+                options,
                 engine_options,
                 created_on: Utc::now(),
                 ..Default::default()
@@ -411,7 +424,7 @@ impl Table for IcebergTable {
         &self,
         ctx: Arc<dyn TableContext>,
         pipeline: &mut Pipeline,
-        _copied_files: Option<UpsertTableCopiedFileReq>,
+        copied_files: Option<UpsertTableCopiedFileReq>,
         _update_stream_meta: Vec<UpdateStreamMetaReq>,
         overwrite: bool,
         _prev_snapshot_id: Option<SnapshotId>,
@@ -423,9 +436,26 @@ impl Table for IcebergTable {
             ));
         }
         pipeline.try_resize(1)?;
-        pipeline
-            .add_sink(|input| IcebergCommitSink::try_create(input, ctx.clone(), self, overwrite))?;
+        pipeline.add_sink(|input| {
+            IcebergCommitSink::try_create(input, ctx.clone(), self, overwrite, copied_files.clone())
+        })?;
         Ok(())
+    }
+
+    #[async_backtrace::framed]
+    async fn get_copied_files(
+        &self,
+        files: &[String],
+        expire_hours: u64,
+    ) -> Result<Option<BTreeMap<String, databend_common_meta_app::schema::TableCopiedFileInfo>>>
+    {
+        let table = self.table.clone();
+        let files = files.to_vec();
+        let found = GlobalQueryRuntime::run("IcebergTable::get_copied_files", async move {
+            lookup_copied_files_for_table(&table, &files, expire_hours).await
+        })
+        .await?;
+        Ok(Some(found))
     }
 
     #[async_backtrace::framed]
@@ -446,8 +476,15 @@ impl Table for IcebergTable {
             let latest_table = Self::load_iceberg_table(catalog, &db_name, &table_name).await?;
             verify_compatible_write_metadata(&table, &latest_table)?;
             let committer = CatalogInfoCommitBackend(catalog_info.clone());
-            commit_replace_all(latest_table, &committer, Vec::new(), Operation::Delete).await?;
-            evict_table_cache(&catalog_info, &db_name, &table_name);
+            commit_replace_all(
+                latest_table,
+                &committer,
+                Vec::new(),
+                Operation::Delete,
+                std::collections::HashMap::new(),
+            )
+            .await?;
+            evict_table_cache_cluster(&catalog_info, &db_name, &table_name).await;
             Ok(())
         })
         .await
@@ -507,8 +544,7 @@ impl Table for IcebergTable {
         let snapshot_id = snapshot_id.ok_or_else(|| {
             ErrorCode::TableHistoricalDataNotFound("No historical data found at given point")
         })?;
-        let (table, _) = parse_engine_options(&self.info.meta.engine_options)?;
-        if table.metadata().snapshot_by_id(snapshot_id).is_none() {
+        if self.table.metadata().snapshot_by_id(snapshot_id).is_none() {
             return Err(ErrorCode::TableHistoricalDataNotFound(format!(
                 "Snapshot {snapshot_id} not found in table '{}'",
                 self.name()
@@ -516,9 +552,12 @@ impl Table for IcebergTable {
         }
 
         let mut info = self.info.clone();
+        info.meta.engine_options =
+            build_engine_options_for_snapshot(&self.table, Some(snapshot_id), None)?;
         info.meta
             .engine_options
             .insert(ICEBERG_SNAPSHOT_ID_OPT.to_string(), snapshot_id.to_string());
+        let (table, _) = parse_engine_options(&info.meta.engine_options)?;
         let table = with_refreshing_credentials(self.catalog.clone(), table)?;
         Ok(Arc::new(IcebergTable {
             info,

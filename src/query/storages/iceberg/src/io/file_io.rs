@@ -268,7 +268,9 @@ impl IcebergFileIO {
             "s3" => Self::insert_s3_props(props, opendal_config)?,
             "gcs" => Self::insert_gcs_props(props, opendal_config),
             "oss" => Self::insert_oss_props(props, opendal_config),
-            "abfs" | "abfss" | "wasb" | "wasbs" => Self::insert_azure_props(props, opendal_config),
+            "abfs" | "abfss" | "wasb" | "wasbs" => {
+                Self::insert_azure_props(props, self.table_host.as_deref(), opendal_config)
+            }
             _ => {}
         }
         Ok(())
@@ -305,7 +307,7 @@ impl IcebergFileIO {
                         Some("secret_access_key")
                     }
                 }
-                "aws_session_token" | "aws_token" | "token" => {
+                "aws_session_token" | "aws_token" => {
                     if has_s3_credentials {
                         None
                     } else {
@@ -424,16 +426,37 @@ impl IcebergFileIO {
         }
     }
 
-    /// The Azure credential options. The endpoint comes from the location.
+    /// The Azure credential options, including Iceberg REST / Unity Catalog
+    /// host-scoped SAS tokens (`adls.sas-token.<account>.dfs.<suffix>`).
+    /// The endpoint comes from the location.
     fn insert_azure_props(
         props: &HashMap<String, String>,
+        table_host: Option<&str>,
         opendal_config: &mut HashMap<String, String>,
     ) {
+        let mut host_matched_sas: Option<&str> = None;
         for (key, value) in props {
+            if let Some(host_suffix) = key
+                .strip_prefix("adls.sas-token.")
+                .or_else(|| key.strip_prefix("azure.sas-token."))
+            {
+                if !value.is_empty()
+                    && table_host.is_some_and(|th| host_suffix.eq_ignore_ascii_case(th))
+                {
+                    host_matched_sas = Some(value.trim_start_matches('?'));
+                }
+                continue;
+            }
             let opendal_key = match key.as_str() {
                 "adls.account-name" | "azure.account-name" => "account_name",
                 "adls.account-key" | "azure.account-key" => "account_key",
-                "adls.sas-token" | "azure.sas-token" => "sas_token",
+                "adls.sas-token" | "azure.sas-token" => {
+                    opendal_config.insert(
+                        "sas_token".to_string(),
+                        value.trim_start_matches('?').to_string(),
+                    );
+                    continue;
+                }
                 "adls.tenant-id" => "tenant_id",
                 "adls.client-id" => "client_id",
                 "adls.client-secret" => "client_secret",
@@ -441,6 +464,9 @@ impl IcebergFileIO {
                 _ => continue,
             };
             opendal_config.insert(opendal_key.to_string(), value.clone());
+        }
+        if let Some(sas) = host_matched_sas {
+            opendal_config.insert("sas_token".to_string(), sas.to_string());
         }
     }
 
@@ -742,6 +768,48 @@ mod tests {
         assert!(res.is_ok(), "operator build failed: {:?}", res.err());
         let (_, path_pos) = res.unwrap();
         assert_eq!(path_pos, "s3://bucket/".len());
+
+        // REST catalog Bearer/PAT `token` must never leak into AWS S3 `session_token` even when
+        // S3 uses default node credentials (`has_s3_credentials == false`).
+        let pat_io = IcebergFileIO::from_parts(
+            "s3".to_string(),
+            HashMap::from([
+                ("token".to_string(), "dapi_unity_catalog_pat".to_string()),
+                ("client.region".to_string(), "us-east-1".to_string()),
+            ]),
+            None,
+            false,
+        );
+        let (_, pat_cfg, _) = pat_io
+            .opendal_config("s3://bucket/path/to/file.parquet")
+            .unwrap();
+        assert!(!pat_cfg.contains_key("session_token"), "{pat_cfg:?}");
+        assert_eq!(pat_cfg.get("region").map(String::as_str), Some("us-east-1"));
+    }
+
+    #[test]
+    fn iceberg_file_io_maps_host_scoped_adls_sas_token() {
+        let loc = "abfss://myfs@myaccount.dfs.core.windows.net/warehouse/t/data/f.parquet";
+        let file_io = IcebergFileIO::from_parts(
+            "abfss".to_string(),
+            HashMap::from([
+                (
+                    "adls.sas-token.myaccount.dfs.core.windows.net".to_string(),
+                    "?sv=2022-11-02&sig=host_scoped".to_string(),
+                ),
+                (
+                    "adls.sas-token.other.dfs.core.windows.net".to_string(),
+                    "sv=wrong_host".to_string(),
+                ),
+            ]),
+            Some("myaccount.dfs.core.windows.net".to_string()),
+            false,
+        );
+        let (_, cfg, _) = file_io.opendal_config(loc).unwrap();
+        assert_eq!(
+            cfg.get("sas_token").map(String::as_str),
+            Some("sv=2022-11-02&sig=host_scoped")
+        );
     }
 
     #[test]

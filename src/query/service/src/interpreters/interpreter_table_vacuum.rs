@@ -17,6 +17,7 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_common_meta_app::schema::CatalogType;
 use databend_common_sql::plans::VacuumTablePlan;
 
 use crate::interpreters::Interpreter;
@@ -55,10 +56,21 @@ impl Interpreter for VacuumTableInterpreter {
     #[async_backtrace::framed]
     fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
         Box::pin(async move {
+            let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
+            if catalog.info().catalog_type() == CatalogType::Iceberg {
+                let table = self
+                    .ctx
+                    .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
+                    .await?;
+                let iceberg_table =
+                    databend_common_storages_iceberg::IcebergTable::try_from_table(table.as_ref())?;
+                iceberg_table.expire_snapshots_and_purge().await?;
+                return Ok(PipelineBuildResult::create());
+            }
+
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(self.ctx.get_license_key(), Vacuum)?;
 
-            let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
             let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
             vacuum_table(
                 &table_ctx,

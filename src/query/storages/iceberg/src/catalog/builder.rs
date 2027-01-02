@@ -18,7 +18,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use databend_common_base::http_client::HttpClient;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::CatalogInfo;
@@ -35,7 +34,6 @@ use iceberg::io::S3_SECRET_ACCESS_KEY;
 use iceberg::io::S3_SESSION_TOKEN;
 use iceberg_catalog_glue::GlueCatalogBuilder;
 use iceberg_catalog_hms::HmsCatalogBuilder;
-use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -318,17 +316,12 @@ pub(super) fn build_iceberg_catalog(
             Arc::new(ctl)
         }
         IcebergCatalogOption::Rest(_) => {
-            let client = HttpClient::default();
-            let rest_props = props.clone();
-            let ctl = databend_common_base::runtime::block_on(
-                RestCatalogBuilder::default()
-                    .with_client(client.inner())
-                    .load(name, props),
-            )
-            .map_err(|err| {
-                ErrorCode::BadArguments(format!("Iceberg build rest catalog failed: {err:?}"))
-            })?;
-            Arc::new(NormalizingRestCatalog::new(ctl, rest_props))
+            if props.get("uri").is_none_or(|u| u.trim().is_empty()) {
+                return Err(ErrorCode::BadArguments(
+                    "Iceberg REST catalog requires a non-empty `uri` / `address`".to_string(),
+                ));
+            }
+            Arc::new(NormalizingRestCatalog::from_props(props))
         }
         IcebergCatalogOption::Glue(_) => {
             let ctl = databend_common_base::runtime::block_on(
