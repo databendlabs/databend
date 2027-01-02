@@ -2469,13 +2469,10 @@ mod tests {
 
     #[test]
     fn test_nested_runtime_filter_column_is_projectable() {
-        let schema = TableSchema::new(vec![TableField::new(
-            "payload",
-            TableDataType::Tuple {
-                fields_name: vec!["value".to_string()],
-                fields_type: vec![TableDataType::Number(NumberDataType::Int64)],
-            },
-        )]);
+        let schema = TableSchema::new(vec![TableField::new("payload", TableDataType::Tuple {
+            fields_name: vec!["value".to_string()],
+            fields_type: vec![TableDataType::Number(NumberDataType::Int64)],
+        })]);
         assert!(schema.index_of("payload:value").is_err());
         assert!(runtime_filter_column_is_projectable(
             &schema,
@@ -2651,15 +2648,12 @@ mod tests {
                 .map(|i| int64_column_values(block, i))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            out.iter().map(columns).collect::<Vec<_>>(),
-            vec![
-                vec![vec![10, 11], vec![0, 1]],
-                vec![vec![12, 13], vec![2, 3]],
-                vec![vec![14], vec![4]],
-                vec![vec![15], vec![5]],
-            ]
-        );
+        assert_eq!(out.iter().map(columns).collect::<Vec<_>>(), vec![
+            vec![vec![10, 11], vec![0, 1]],
+            vec![vec![12, 13], vec![2, 3]],
+            vec![vec![14], vec![4]],
+            vec![vec![15], vec![5]],
+        ]);
         // The remain batch is sliced, not copied.
         assert_eq!(int64_values_ptr(&out[0]), remain_ptr);
     }
@@ -2835,11 +2829,10 @@ mod tests {
         let a_plus_s = call("gt", &[call("plus", &[a.clone(), s.clone()]), int(0)]);
         assert_eq!(
             plan(filter(&[a_eq.clone(), b_gt.clone(), a_plus_s]), &[2], &[]),
-            Some((
-                ab.clone(),
-                vec!["a".to_string()],
-                vec!["a".to_string(), "s".to_string()]
-            ))
+            Some((ab.clone(), vec!["a".to_string()], vec![
+                "a".to_string(),
+                "s".to_string()
+            ]))
         );
         // A new runtime filter column is enough to justify a late read.
         assert_eq!(
