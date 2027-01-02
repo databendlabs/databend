@@ -13,10 +13,15 @@
 // limitations under the License.
 
 use databend_common_exception::Result;
+use databend_common_meta_app::principal::RoleInfo;
 
 #[async_trait::async_trait]
 pub trait TaskContext: Send + Sync {
-    fn current_role_identity(&self) -> String;
+    fn current_role(&self) -> Option<RoleInfo>;
+
+    /// Whether a new cloud task runs with the privileges of its owner role, by the global
+    /// setting `enable_task_owner_role_execution`.
+    fn task_owner_role_execution_enabled(&self) -> Result<bool>;
 
     fn current_user_display(&self) -> Result<String>;
 

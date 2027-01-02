@@ -25,6 +25,11 @@ enum TaskSQLType {
   SCRIPT = 1;
 }
 
+enum TaskExecutionVersion {
+  TASK_EXECUTION_VERSION_LEGACY = 0;
+  TASK_EXECUTION_VERSION_OWNER_ROLE = 1;
+}
+
 message ScriptSQL {
   repeated string sqls = 1;
 }
@@ -47,6 +52,13 @@ message CreateTaskRequest {
   optional string error_integration = 14;
   TaskSQLType task_sql_type = 15;
   ScriptSQL script_sql = 16;
+  // The execution model of the task: unset or 0 runs as before, 1 runs with the privileges of
+  // the owner role. Unset from a query version that does not know owner role execution.
+  optional TaskExecutionVersion execution_version = 17;
+  // With execution_version 1: the `created_on` of the owner role, RFC 3339 with nanoseconds.
+  // It tells a role from another one created later with the same name. Unset for the built-in
+  // `account_admin` role, which can not be dropped.
+  optional string owner_role_created_on = 18;
 }
 
 message TaskError {

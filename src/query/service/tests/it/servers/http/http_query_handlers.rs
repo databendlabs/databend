@@ -24,12 +24,15 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::SchemaRef;
 use base64::engine::general_purpose;
 use base64::prelude::*;
+use chrono::SecondsFormat;
 use databend_common_base::base::get_free_tcp_port;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_QUERY_ATTEMPT;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_SESSION_ID;
 use databend_common_base::headers::HEADER_STICKY;
+use databend_common_base::headers::HEADER_TASK_OWNER_ROLE;
+use databend_common_base::headers::HEADER_TASK_OWNER_ROLE_CREATED_ON;
 use databend_common_base::headers::HEADER_VERSION;
 use databend_common_config::UserAuthConfig;
 use databend_common_config::UserConfig;
@@ -37,6 +40,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::PasswordHashMethod;
+use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::schema::CreateOption;
@@ -2443,6 +2447,451 @@ async fn test_auth_configured_user() -> anyhow::Result<()> {
         v[0][0],
         serde_json::Value::String(format!("'{}'@'%'", user_name))
     );
+
+    Ok(())
+}
+
+/// Exercise the handler's error mapping, not the earlier authentication rejection.
+#[tokio::test(flavor = "current_thread")]
+async fn test_verify_invalidated_task_owner() -> anyhow::Result<()> {
+    use databend_common_meta_app::schema::CreateOption;
+    use databend_common_users::RoleCacheManager;
+    use databend_query::servers::http::middleware::EndpointKind;
+    use databend_query::servers::http::middleware::HTTPSessionMiddleware;
+    use databend_query::servers::http::v1::verify_handler;
+    use poem::middleware::CookieJarManager;
+
+    let fixture = TestFixture::setup().await?;
+    let tenant = fixture.default_tenant();
+    let owner = RoleInfo::new("verify_owner", None);
+    let created_on = owner.created_on.to_rfc3339_opts(SecondsFormat::Nanos, true);
+    UserApiProvider::instance()
+        .create_role(&tenant, owner, &CreateOption::Create)
+        .await?;
+    let mut req = TestHttpQueryRequest::new(serde_json::json!({}));
+    req.headers.insert(
+        HEADER_TASK_OWNER_ROLE,
+        HeaderValue::from_static("verify_owner"),
+    );
+    req.headers
+        .insert(HEADER_TASK_OWNER_ROLE_CREATED_ON, created_on.parse()?);
+    req.ep = Route::new().at(
+        "/v1/verify",
+        poem::post(verify_handler)
+            .before(move |req: Request| {
+                let tenant = tenant.clone();
+                async move {
+                    UserApiProvider::instance()
+                        .drop_role(&tenant, "verify_owner".into(), false)
+                        .await
+                        .unwrap();
+                    RoleCacheManager::instance()
+                        .force_reload(&tenant)
+                        .await
+                        .unwrap();
+                    Ok(req)
+                }
+            })
+            .with(HTTPSessionMiddleware::create(EndpointKind::Verify))
+            .with(CookieJarManager::new())
+            .around(json_response),
+    );
+    let response = req.do_request_raw(Method::POST, "/v1/verify").await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !UserApiProvider::instance()
+            .exists_role(&fixture.default_tenant(), "verify_owner".into())
+            .await?
+    );
+    Ok(())
+}
+
+/// The service that runs cloud tasks authenticates as a configured user, here root, and sends the
+/// owner role of the task: the request then has only the privileges of that role, and none of the
+/// configured user's own.
+#[tokio::test(flavor = "current_thread")]
+async fn test_task_owner_role_execution() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    for sql in [
+        "create role r1",
+        "create role r2",
+        "grant role r2 to role r1",
+        "create database task_owner_db",
+        "create table task_owner_db.t1(a int)",
+        "create table task_owner_db.t2(a int)",
+        "insert into task_owner_db.t1 values (1), (2), (3)",
+        "insert into task_owner_db.t2 values (1)",
+        "grant select on task_owner_db.t1 to role r2",
+        "create user u1 identified by 'p1'",
+        "grant role r1 to u1",
+    ] {
+        // As root with role account_admin, which then owns the objects.
+        let reply = TestHttpQueryRequest::new(serde_json::json!({ "sql": sql }))
+            .fetch_total()
+            .await?;
+        assert!(
+            reply.last().1.error.is_none(),
+            "{sql}: {:?}",
+            reply.last().1.error
+        );
+    }
+    let tenant = fixture.default_tenant();
+    let created_on = |role: &RoleInfo| role.created_on.to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let r1 = UserApiProvider::instance()
+        .get_role(&tenant, "r1".to_string())
+        .await?;
+
+    let owner_headers = |owner: Option<(&str, Option<String>)>| {
+        let mut headers = HeaderMap::new();
+        if let Some((name, created_on)) = owner {
+            headers.insert(HEADER_TASK_OWNER_ROLE, HeaderValue::from_str(name).unwrap());
+            if let Some(created_on) = created_on {
+                headers.insert(
+                    HEADER_TASK_OWNER_ROLE_CREATED_ON,
+                    HeaderValue::from_str(&created_on).unwrap(),
+                );
+            }
+        }
+        headers
+    };
+    let request = |json: serde_json::Value, owner: Option<(&str, Option<String>)>| {
+        TestHttpQueryRequest::new(json).with_headers(owner_headers(owner))
+    };
+    let sql = |sql: &str| serde_json::json!({ "sql": sql });
+    let owner_r1 = Some(("r1", Some(created_on(&r1))));
+
+    // The current user stays the authenticated user, the current role is the owner role, and
+    // the privileges of the roles granted to the owner role apply. Results over several pages
+    // are read with the owner role headers too.
+    let json = serde_json::json!({
+        "sql": "select current_user(), current_role(), a from task_owner_db.t1 order by a",
+        "pagination": { "wait_time_secs": 1, "max_rows_per_page": 1 },
+    });
+    let reply = request(json, owner_r1.clone()).fetch_total().await?;
+    assert!(reply.resps.len() > 1, "expect several pages");
+    let resp = reply.data();
+    assert_eq!(unwrap_data(&resp, ""), vec![
+        vec!["'root'@'%'", "r1", "1"],
+        vec!["'root'@'%'", "r1", "2"],
+        vec!["'root'@'%'", "r1", "3"],
+    ]);
+    let resp = request(sql("show roles"), owner_r1.clone())
+        .fetch_total()
+        .await?
+        .data();
+    let mut roles = resp
+        .iter()
+        .map(|row| row[0].clone().unwrap())
+        .collect::<Vec<_>>();
+    roles.sort();
+    assert_eq!(roles, vec!["public", "r1", "r2"]);
+
+    // Without the owner role, root keeps all its privileges. With it, the privileges that the
+    // owner role does not have are denied, global ones included.
+    let reply = request(sql("select * from task_owner_db.t2"), None)
+        .fetch_total()
+        .await?;
+    assert!(reply.last().1.error.is_none(), "{:?}", reply.last().1.error);
+    for denied in [
+        "select * from task_owner_db.t2",
+        "create database task_owner_db2",
+        "create role r3",
+        "set role account_admin",
+        "set global enable_task_owner_role_execution = 1",
+    ] {
+        let reply = request(sql(denied), owner_r1.clone()).fetch_total().await?;
+        let error = reply.last().1.error.expect("must be denied");
+        assert!(
+            [ErrorCode::PERMISSION_DENIED, ErrorCode::INVALID_ROLE].contains(&error.code),
+            "{denied}: {error:?}"
+        );
+    }
+
+    // account_admin is bound by name only, and retains account_admin privileges such as
+    // managing global network_policy, while enable_task_owner_role_execution requires SUPER
+    // on the active current role rather than only via secondary roles.
+    let owner_admin = Some(("account_admin", None));
+    let resp = request(sql("select current_role()"), owner_admin.clone())
+        .fetch_total()
+        .await?
+        .data();
+    assert_eq!(unwrap_data(&resp, ""), vec![vec!["account_admin"]]);
+    for stmt in [
+        "create network policy task_owner_np allowed_ip_list=('127.0.0.0/8')",
+        "set global network_policy = 'task_owner_np'",
+        "unset global network_policy",
+        "drop network policy task_owner_np",
+    ] {
+        let reply = request(sql(stmt), owner_admin.clone())
+            .fetch_total()
+            .await?;
+        assert!(
+            reply.last().1.error.is_none(),
+            "{stmt}: {:?}",
+            reply.last().1.error
+        );
+    }
+    for secondary_only in [
+        "set global enable_task_owner_role_execution = 1",
+        "unset global enable_task_owner_role_execution",
+    ] {
+        let reply = request(
+            serde_json::json!({
+                "sql": secondary_only,
+                "session": { "role": "public" },
+            }),
+            owner_admin.clone(),
+        )
+        .fetch_total()
+        .await?;
+        let error = reply
+            .last()
+            .1
+            .error
+            .expect("secondary role must not change upgrade switch");
+        assert_eq!(
+            error.code,
+            ErrorCode::PERMISSION_DENIED,
+            "{secondary_only}: {error:?}"
+        );
+    }
+
+    // Only a configured user may send an owner role, and it must be the role the task was bound
+    // to.
+    let old_r2 = UserApiProvider::instance()
+        .get_role(&tenant, "r2".to_string())
+        .await?;
+    for sql in ["drop role r2", "create role r2"] {
+        let reply = TestHttpQueryRequest::new(serde_json::json!({ "sql": sql }))
+            .fetch_total()
+            .await?;
+        assert_eq!(
+            reply.state(),
+            ExecuteStateKind::Succeeded,
+            "{sql}: {:?}",
+            reply.error()
+        );
+    }
+    let new_r2 = UserApiProvider::instance()
+        .get_role(&tenant, "r2".to_string())
+        .await?;
+    assert_ne!(created_on(&old_r2), created_on(&new_r2));
+    for (user, owner, code) in [
+        // u1 may use r1, but is not a configured user.
+        (
+            ("u1", "p1"),
+            ("r1", Some(created_on(&r1))),
+            ErrorCode::PERMISSION_DENIED,
+        ),
+        (("root", ""), ("r1", None), ErrorCode::INVALID_ROLE),
+        (("root", ""), ("public", None), ErrorCode::INVALID_ROLE),
+        (
+            ("root", ""),
+            ("no_such_role", Some(created_on(&r1))),
+            ErrorCode::INVALID_ROLE,
+        ),
+        (
+            ("root", ""),
+            ("r1", Some("2001-01-01T00:00:00Z".to_string())),
+            ErrorCode::INVALID_ROLE,
+        ),
+        // r2 was dropped and created again under the same name: it is another role.
+        (
+            ("root", ""),
+            ("r2", Some(created_on(&old_r2))),
+            ErrorCode::INVALID_ROLE,
+        ),
+    ] {
+        for path in ["/v1/query", "/v1/verify"] {
+            let resp = request(sql("select 1"), Some(owner.clone()))
+                .with_basic_auth(user.0, user.1)
+                .do_request_raw(Method::POST, path)
+                .await?;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{path} {user:?} {owner:?}"
+            );
+            let body = resp.into_body().into_string().await?;
+            let body: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(
+                body["error"]["code"], code,
+                "{path} {user:?} {owner:?}: {body}"
+            );
+        }
+    }
+
+    // Verification returns the roles of the owner role, for the warehouse access check.
+    let resp = request(sql(""), owner_r1.clone())
+        .do_request_raw(Method::POST, "/v1/verify")
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&resp.into_body().into_string().await?)?;
+    assert_eq!(body["user"], "root");
+    let roles = body["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    // r2, granted to r1, was dropped and created again above.
+    assert!(roles.contains(&"r1".to_string()), "{roles:?}");
+    assert!(!roles.contains(&"account_admin".to_string()), "{roles:?}");
+
+    // A submitted query is killed with the owner role headers, by the user that submitted it.
+    // Concurrent tasks sharing the same service user remain isolated from non-SUPER owner roles
+    // in `system.processes` and `KILL`.
+    let sleep_json = serde_json::json!({
+        "sql": "select sleep(1) from numbers(10)",
+        "pagination": { "wait_time_secs": 0 },
+    });
+    let mut v0_req = request(sleep_json.clone(), None);
+    let (v0_status, v0_resp, _) = v0_req.fetch_begin().await?;
+    assert_eq!(v0_status, StatusCode::OK);
+    let v0_query_id = v0_resp.id.clone();
+    let v0_kill_uri = v0_resp.kill_uri.as_deref().expect("v0 kill uri");
+
+    let mut req = request(sleep_json, owner_r1.clone());
+    let (status, resp, _) = req.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(resp.error.is_none(), "{:?}", resp.error);
+    let r1_query_id = resp.id.clone();
+    let kill_uri = resp.kill_uri.as_deref().expect("kill uri");
+    let page_uri = resp.next_uri.as_deref().expect("next page");
+
+    let visible_to_r1 = request(
+        sql("select current_query_id from system.processes where current_query_id is not null"),
+        owner_r1.clone(),
+    )
+    .fetch_total()
+    .await?
+    .data();
+    let visible_r1_ids = visible_to_r1
+        .iter()
+        .filter_map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(
+        !visible_r1_ids.contains(&v0_query_id),
+        "r1 must not see V0 task query: {visible_r1_ids:?}"
+    );
+    assert!(
+        !visible_r1_ids.contains(&r1_query_id),
+        "r1 must not see another r1 task query: {visible_r1_ids:?}"
+    );
+
+    for target_id in [&v0_query_id, &r1_query_id] {
+        let kill_reply = request(sql(&format!("kill query '{target_id}'")), owner_r1.clone())
+            .fetch_total()
+            .await?;
+        let err = kill_reply
+            .last()
+            .1
+            .error
+            .expect("non-SUPER task must not kill other task queries");
+        assert_eq!(err.code, ErrorCode::PERMISSION_DENIED, "{err:?}");
+    }
+
+    let visible_to_admin = request(
+        sql("select current_query_id from system.processes where current_query_id is not null"),
+        Some(("account_admin", None)),
+    )
+    .fetch_total()
+    .await?
+    .data();
+    let visible_admin_ids = visible_to_admin
+        .iter()
+        .filter_map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(
+        visible_admin_ids.contains(&v0_query_id) && visible_admin_ids.contains(&r1_query_id),
+        "account_admin task must see tenant queries: {visible_admin_ids:?}"
+    );
+    let v0_killed = request(sql(""), None)
+        .do_request_raw(Method::POST, v0_kill_uri)
+        .await?;
+    assert_eq!(v0_killed.status(), StatusCode::OK);
+
+    // Even when the submission credential matches, malformed headers must not reach the handler.
+    for (method, uri) in [(Method::GET, page_uri), (Method::POST, kill_uri)] {
+        let invalid = request(sql(""), Some(("%GG", Some(created_on(&r1)))))
+            .do_request_raw(method, uri)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // An obsolete binding is still well formed: follow-ups and session maintenance do not
+    // authorize a new statement for a configured user.
+    let stale = Some(("r1", Some("2001-01-01T00:00:00Z".to_string())));
+    let page = request(sql(""), stale.clone())
+        .do_request_raw(Method::GET, page_uri)
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let resp = request(sql(""), stale.clone())
+        .do_request_raw(Method::POST, kill_uri)
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let heartbeat = request(serde_json::json!({ "node_to_queries": {} }), stale.clone())
+        .do_request_raw(Method::POST, "/v1/session/heartbeat")
+        .await?;
+    assert_eq!(heartbeat.status(), StatusCode::OK);
+    let logout = request(serde_json::json!({}), stale)
+        .do_request_raw(Method::POST, "/v1/session/logout")
+        .await?;
+    assert_eq!(logout.status(), StatusCode::OK);
+
+    // Non-configured users are rejected with 403 on polling and session maintenance too.
+    let mut u1_req = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select sleep(1) from numbers(10)",
+        "pagination": { "wait_time_secs": 0 },
+    }))
+    .with_basic_auth("u1", "p1");
+    let (u1_status, u1_resp, _) = u1_req.fetch_begin().await?;
+    assert_eq!(u1_status, StatusCode::OK);
+    let u1_page_uri = u1_resp.next_uri.as_deref().expect("u1 next page");
+    let u1_kill_uri = u1_resp.kill_uri.as_deref().expect("u1 kill uri");
+    let u1_final_uri = u1_resp.final_uri.as_deref().expect("u1 final uri");
+
+    for (method, uri, body) in [
+        (Method::GET, u1_page_uri, serde_json::json!({})),
+        (Method::POST, u1_kill_uri, serde_json::json!({})),
+        (Method::POST, u1_final_uri, serde_json::json!({})),
+        (
+            Method::GET,
+            "/v1/query/no_such_query_id",
+            serde_json::json!({}),
+        ),
+        (
+            Method::POST,
+            "/v1/session/heartbeat",
+            serde_json::json!({ "node_to_queries": {} }),
+        ),
+        (Method::POST, "/v1/session/logout", serde_json::json!({})),
+    ] {
+        let resp = request(body, owner_r1.clone())
+            .with_basic_auth("u1", "p1")
+            .do_request_raw(method, uri)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        let resp_body = resp.into_body().into_string().await?;
+        let resp_body: serde_json::Value = serde_json::from_str(&resp_body)?;
+        assert_eq!(
+            resp_body["error"]["code"],
+            ErrorCode::PERMISSION_DENIED,
+            "{uri}: {resp_body}"
+        );
+    }
+
+    // Without owner headers, u1 can still clean up its own query.
+    let u1_killed = TestHttpQueryRequest::new(serde_json::json!({}))
+        .with_basic_auth("u1", "p1")
+        .do_request_raw(Method::POST, u1_kill_uri)
+        .await?;
+    assert_eq!(u1_killed.status(), StatusCode::OK);
+    let u1_final = TestHttpQueryRequest::new(serde_json::json!({}))
+        .with_basic_auth("u1", "p1")
+        .do_request_raw(Method::POST, u1_final_uri)
+        .await?;
+    assert_eq!(u1_final.status(), StatusCode::OK);
 
     Ok(())
 }

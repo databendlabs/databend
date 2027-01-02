@@ -121,6 +121,7 @@ pub struct ProcessInfo {
     pub tenant: String,
     pub database: String,
     pub user: Option<UserInfo>,
+    pub task_session_scope: Option<String>,
     pub settings: Arc<Settings>,
     pub client_address: Option<String>,
     pub session_extra_info: Option<String>,

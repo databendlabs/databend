@@ -320,6 +320,10 @@ impl TableContextSession for QueryContext {
     fn get_session_type(&self) -> SessionType {
         self.shared.session.get_type()
     }
+
+    fn get_task_session_scope(&self) -> Option<String> {
+        self.get_current_session().get_task_session_scope()
+    }
 }
 
 impl TableContextSettings for QueryContext {

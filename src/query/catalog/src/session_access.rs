@@ -30,6 +30,9 @@ pub struct SessionAccess {
     pub tenant: String,
     pub user: UserIdentity,
     pub is_super: bool,
+    /// Isolates a task owner-role session from other sessions sharing the service user.
+    #[serde(default)]
+    pub task_session_scope: Option<String>,
 }
 
 impl SessionAccess {
@@ -46,14 +49,23 @@ impl SessionAccess {
             tenant: ctx.get_tenant().tenant_name().to_string(),
             user: ctx.get_current_user()?.identity(),
             is_super,
+            task_session_scope: ctx.get_task_session_scope(),
         })
     }
 
     /// Whether a session of `target_user` in `target_tenant` is accessible. A session without
-    /// a user yet is accessible only with SUPER.
-    pub fn can_access(&self, target_tenant: &str, target_user: Option<&UserIdentity>) -> bool {
+    /// a user yet is accessible only with SUPER. A non-SUPER task owner-role session may only
+    /// access sessions within its own task session scope.
+    pub fn can_access(
+        &self,
+        target_tenant: &str,
+        target_user: Option<&UserIdentity>,
+        target_task_scope: Option<&str>,
+    ) -> bool {
         !self.tenant.is_empty()
             && self.tenant == target_tenant
-            && (self.is_super || target_user == Some(&self.user))
+            && (self.is_super
+                || (target_user == Some(&self.user)
+                    && self.task_session_scope.as_deref() == target_task_scope))
     }
 }

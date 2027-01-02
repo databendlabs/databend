@@ -85,6 +85,7 @@ use crate::sessions::TableContextAuthorization;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
+use crate::share::ShareDatabaseBinding;
 use crate::share::share_mgr;
 use crate::sql::plans::Plan;
 
@@ -498,6 +499,18 @@ impl PrivilegeAccess {
         };
 
         Ok(Some(object))
+    }
+
+    async fn has_account_admin(&self) -> Result<bool> {
+        if self.ctx.get_current_user()?.is_account_admin() {
+            return Ok(true);
+        }
+        Ok(self
+            .ctx
+            .get_all_effective_roles()
+            .await?
+            .iter()
+            .any(|r| r.name == BUILTIN_ROLE_ACCOUNT_ADMIN))
     }
 
     pub(super) fn access_system_history(
@@ -1084,6 +1097,87 @@ impl PrivilegeAccess {
             .await?
         {
             self.validate_table_ownership(&table, privilege).await?;
+        }
+        Ok(())
+    }
+
+    /// Check the SELECT privileges of a stream without planning a data query. Management
+    /// Query can read the stream metadata but cannot access the tenant's data storage.
+    pub(crate) async fn validate_stream_select_access(
+        ctx: Arc<QueryContext>,
+        db_name: &str,
+        stream_name: &str,
+    ) -> Result<Arc<dyn Table>> {
+        let checker = Self::new(ctx);
+        let catalog = checker.ctx.get_catalog(CATALOG_DEFAULT).await?;
+        let tenant = checker.ctx.get_tenant();
+        let (stream, db_id) = catalog
+            .get_table_with_db_id(&tenant, db_name, stream_name)
+            .await?;
+        if !stream.is_stream() {
+            return Err(ErrorCode::UnknownTable(format!(
+                "'{db_name}.{stream_name}' is not a stream"
+            )));
+        }
+        let db_id = match db_id {
+            Some(id) => id,
+            None => checker.get_database_id(&tenant, &catalog, db_name).await?,
+        };
+        checker
+            .validate_table_access_by_id(
+                CATALOG_DEFAULT,
+                db_id,
+                stream.get_id(),
+                UserPrivilegeType::Select,
+                || async { Ok((db_name.to_string(), stream_name.to_string())) },
+            )
+            .await?;
+        if let Some(source) = checker
+            .check_stream_source_grants(CATALOG_DEFAULT, stream.as_ref())
+            .await?
+        {
+            checker
+                .validate_table_ownership(&source, UserPrivilegeType::Select)
+                .await?;
+        }
+        let source = StreamTable::try_from_table(stream.as_ref())?;
+        if let Some(db_id) = source.source_shared_database_id()? {
+            checker
+                .validate_shared_stream_source(catalog.as_ref(), source, db_id)
+                .await?;
+        }
+        Ok(stream)
+    }
+
+    // Local SELECT grants cannot establish that the provider still shares this table.
+    // Resolve only the grant, not the storage connection or the FUSE table.
+    async fn validate_shared_stream_source(
+        &self,
+        catalog: &dyn Catalog,
+        stream: &StreamTable,
+        db_id: u64,
+    ) -> Result<()> {
+        let tenant = self.ctx.get_tenant();
+        let name = catalog.get_db_name_by_id(db_id).await?;
+        let db = catalog.get_database(&tenant, &name).await?;
+        let info = db.get_db_info();
+        if info.database_id.db_id != db_id {
+            return Err(ErrorCode::IllegalStream("Shared database was replaced"));
+        }
+        let binding = ShareDatabaseBinding::from_engine_options(&info.meta.engine_options)?;
+        let table = stream.source_table_name(catalog).await?;
+        let grant = share_mgr(&self.ctx)?
+            .resolve_shared_table(&tenant, &binding, &table)
+            .await
+            .map_err(|err| match err.code() {
+                // Unknown share or stale binding. Preserve transient Meta errors.
+                ErrorCode::BAD_ARGUMENTS | ErrorCode::INVALID_OPERATION => {
+                    ErrorCode::IllegalStream("Shared stream source is no longer available")
+                }
+                _ => err,
+            })?;
+        if grant.provider_table_id != stream.source_table_id()? {
+            return Err(ErrorCode::IllegalStream("Shared table was replaced"));
         }
         Ok(())
     }
@@ -3065,13 +3159,17 @@ impl AccessChecker for PrivilegeAccess {
             Plan::Set(plan) => {
                 use databend_common_ast::ast::SetType;
                 if let SetType::SettingsGlobal = plan.set_type {
-                    plan.idents.iter()
-                        .try_for_each(|setting| {
-                            if setting.eq_ignore_ascii_case("network_policy") && !self.ctx.get_current_user()?.is_account_admin() {
-                                return Err(ErrorCode::PermissionDenied("Permission Denied: Setting of network_policy is restricted to account_admin role".to_string()));
-                            }
-                            Ok(())
-                        })?;
+                    if plan
+                        .idents
+                        .iter()
+                        .any(|setting| setting.eq_ignore_ascii_case("network_policy"))
+                        && !self.has_account_admin().await?
+                    {
+                        return Err(ErrorCode::PermissionDenied(
+                            "Permission Denied: Setting of network_policy is restricted to account_admin role"
+                                .to_string(),
+                        ));
+                    }
                     // For the upgrade switches, accept direct SUPER or SUPER on the current role only.
                     let current_role_only = plan.idents.iter().any(|setting| is_rbac_upgrade_setting(setting));
                     self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, current_role_only, false)
@@ -3084,14 +3182,17 @@ impl AccessChecker for PrivilegeAccess {
             Plan::Unset(plan) => {
                 use databend_common_ast::ast::SetType;
                 if let SetType::SettingsGlobal = plan.unset_type {
-                    plan.vars.iter()
-                        .try_for_each(|setting| {
-                            if setting.eq_ignore_ascii_case("network_policy") && !self.ctx.get_current_user()?.is_account_admin() {
-                                    return Err(ErrorCode::PermissionDenied("Permission Denied: Setting of network_policy is restricted to account_admin role".to_string()));
-                            }
-                            Ok(())
-                            }
-                        )?;
+                    if plan
+                        .vars
+                        .iter()
+                        .any(|setting| setting.eq_ignore_ascii_case("network_policy"))
+                        && !self.has_account_admin().await?
+                    {
+                        return Err(ErrorCode::PermissionDenied(
+                            "Permission Denied: Setting of network_policy is restricted to account_admin role"
+                                .to_string(),
+                        ));
+                    }
                     let current_role_only = plan.vars.iter().any(|setting| is_rbac_upgrade_setting(setting));
                     self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, current_role_only, false)
                         .await?;

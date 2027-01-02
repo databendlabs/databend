@@ -85,7 +85,11 @@ impl ProcessesPart {
 
     fn can_list(&self, process: &ProcessInfo) -> bool {
         let user = process.user.as_ref().map(|user| user.identity());
-        self.access.can_access(&process.tenant, user.as_ref())
+        self.access.can_access(
+            &process.tenant,
+            user.as_ref(),
+            process.task_session_scope.as_deref(),
+        )
     }
 }
 

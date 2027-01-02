@@ -18,3 +18,4 @@ mod shared_table_functions;
 mod shared_table_tags;
 mod stream_create;
 mod stream_drop;
+mod stream_status_owner_role;

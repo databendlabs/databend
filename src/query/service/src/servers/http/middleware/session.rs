@@ -25,6 +25,7 @@ use databend_common_base::headers::HEADER_NODE_ID;
 use databend_common_base::headers::HEADER_QUERY_CONTEXT;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_STICKY;
+use databend_common_base::headers::HEADER_TASK_OWNER_ROLE;
 use databend_common_base::headers::HEADER_TENANT;
 use databend_common_base::headers::HEADER_VERSION;
 use databend_common_base::headers::HEADER_WAREHOUSE;
@@ -87,6 +88,9 @@ use crate::servers::login_history::LoginHandler;
 use crate::servers::login_history::LoginHistory;
 use crate::sessions::Session;
 use crate::sessions::SessionManager;
+use crate::sessions::TaskOwnerRole;
+use crate::sessions::check_task_owner_role_caller;
+use crate::sessions::run_as_task_owner_role;
 const USER_AGENT: &str = "User-Agent";
 const TRACE_PARENT: &str = "traceparent";
 
@@ -416,22 +420,44 @@ impl<E> HTTPSessionEndpoint<E> {
             None => None,
         };
         let is_bound_query = bound_query.is_some();
-        let (user_name, authenticated_query) = if let Some(query) = bound_query {
-            // Repeating the submission credential grants access to this query
-            // even if the credential has since expired or changed.
-            session.set_current_tenant(query.owner_tenant.clone())?;
-            (query.user_name.clone(), Some(query))
-        } else {
-            let user_name = self.auth_manager.auth(&mut session, &credential).await?;
-            let query = if matches!(self.endpoint_kind, EndpointKind::PollQuery) {
-                req.raw_path_param("id")
-                    .and_then(|id| HttpQueryManager::instance().get_query(id))
+        let (user_name, authenticated_query, apply_network_policy) =
+            if let Some(query) = bound_query {
+                login_history.user_name = query.user_name.clone();
+                // Check header syntax and caller eligibility only. Polling must not reauthorize
+                // the task owner.
+                if TaskOwnerRole::from_headers(req.headers())?.is_some() {
+                    check_task_owner_role_caller(&query.user_name)?;
+                }
+                // Repeating the submission credential grants access to this query
+                // even if the credential has since expired or changed.
+                session.set_current_tenant(query.owner_tenant.clone())?;
+                (query.user_name.clone(), Some(query), false)
             } else {
-                None
+                let user_name = self.auth_manager.auth(&mut session, &credential).await?;
+                login_history.user_name = user_name.clone();
+                // Evaluate against the authenticated caller before task owner-role stripping
+                // clears configured-user flags from the session's UserInfo.
+                let apply_network_policy = network_policy_applies(&session);
+                if let Some(owner) = TaskOwnerRole::from_headers(req.headers())? {
+                    // Polling and session maintenance run no new statement, so skip owner-role
+                    // authorization while still rejecting non-configured callers.
+                    if matches!(
+                        self.endpoint_kind,
+                        EndpointKind::PollQuery | EndpointKind::HeartBeat | EndpointKind::Logout
+                    ) {
+                        check_task_owner_role_caller(&user_name)?;
+                    } else {
+                        run_as_task_owner_role(&session, &owner).await?;
+                    }
+                }
+                let query = if matches!(self.endpoint_kind, EndpointKind::PollQuery) {
+                    req.raw_path_param("id")
+                        .and_then(|id| HttpQueryManager::instance().get_query(id))
+                } else {
+                    None
+                };
+                (user_name, query, apply_network_policy)
             };
-            (user_name, query)
-        };
-        login_history.user_name = user_name.clone();
         let authenticated_tenant = session.get_current_tenant();
 
         let mut client_session = match decoded_client_session {
@@ -474,7 +500,7 @@ impl<E> HTTPSessionEndpoint<E> {
         let credential_binding = credential_binding
             .filter(|_| matches!(self.endpoint_kind, EndpointKind::StartQuery))
             .and_then(|binding| {
-                if network_policy_applies(&session) {
+                if apply_network_policy {
                     binding.restrict_to_client_ip(client_host.as_deref())
                 } else {
                     Some(binding)
@@ -856,10 +882,21 @@ fn auth_error_response(
     login_history.event_type = LoginEventType::LoginFailed;
     login_history.error_message = err.to_string();
     login_history.write_to_log();
-    let err = HttpErrorCode::error_code(err);
+    // A request that authenticated but may not use its task owner role is forbidden.
+    let err = match err.code() {
+        ErrorCode::PERMISSION_DENIED | ErrorCode::INVALID_ROLE
+            if headers.contains_key(HEADER_TASK_OWNER_ROLE) =>
+        {
+            HttpErrorCode::new(err, StatusCode::FORBIDDEN)
+        }
+        _ => HttpErrorCode::error_code(err),
+    };
     let method = req.method();
     let uri = req.uri();
-    if err.status() == StatusCode::UNAUTHORIZED {
+    if matches!(
+        err.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
         warn!(
             "Authentication failure: {method} {uri}, headers={:?}, error={}",
             sanitize_request_headers(headers),

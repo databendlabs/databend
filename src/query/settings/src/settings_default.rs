@@ -1224,6 +1224,13 @@ impl DefaultSettings {
                     scope: SettingScope::Global,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_task_owner_role_execution", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Create new cloud tasks that run with the privileges of their owner role. Tasks created at 0 run as before.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Global,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_expand_roles", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable expand roles when execute show grants statement(enable by default).",

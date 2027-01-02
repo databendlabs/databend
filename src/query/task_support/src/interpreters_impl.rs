@@ -16,6 +16,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::DateTime;
+use chrono::SecondsFormat;
+use chrono::Utc;
 use databend_common_ast::ast::AlterTaskOptions;
 use databend_common_ast::ast::ScheduleOptions;
 use databend_common_ast::ast::TaskSql;
@@ -51,6 +54,8 @@ use databend_common_sql::plans::DescribeTaskPlan;
 use databend_common_sql::plans::DropTaskPlan;
 use databend_common_sql::plans::ExecuteTaskPlan;
 use databend_common_sql::plans::ShowTasksPlan;
+use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
+use databend_common_users::BUILTIN_ROLE_PUBLIC;
 use databend_common_users::UserApiProvider;
 use itertools::Itertools;
 
@@ -144,6 +149,31 @@ impl<C: TaskContext> TaskInterpreter<C> for TaskInterpreterImpl {
     }
 }
 
+/// The `owner_role_created_on` to bind a new task to the owner role. The owner role is the
+/// current role; a role dropped and created again under the same name has another `created_on`,
+/// so it does not own the task. `account_admin` can not be dropped and is bound by name only.
+fn owner_role_binding(owner: &str, created_on: Option<DateTime<Utc>>) -> Result<Option<String>> {
+    if owner == BUILTIN_ROLE_ACCOUNT_ADMIN {
+        return Ok(None);
+    }
+    if owner.is_empty() || owner == BUILTIN_ROLE_PUBLIC {
+        return Err(ErrorCode::InvalidRole(format!(
+            "A task can not be owned by role '{BUILTIN_ROLE_PUBLIC}', \
+             create it with another current role"
+        )));
+    }
+    // A role created before roles kept `created_on` reads it as the default, the Unix epoch.
+    match created_on {
+        Some(created_on) if created_on > DateTime::<Utc>::UNIX_EPOCH => {
+            Ok(Some(created_on.to_rfc3339_opts(SecondsFormat::Nanos, true)))
+        }
+        _ => Err(ErrorCode::InvalidRole(format!(
+            "A task can not be owned by role '{owner}', which has no valid creation time; \
+             create it with a new role"
+        ))),
+    }
+}
+
 struct CloudTaskInterpreter;
 
 impl CloudTaskInterpreter {
@@ -175,13 +205,32 @@ impl CloudTaskInterpreter {
         Ok(())
     }
 
-    fn build_create_request<C: TaskContext>(ctx: &C, plan: &CreateTaskPlan) -> CreateTaskRequest {
+    fn build_create_request<C: TaskContext>(
+        ctx: &C,
+        plan: &CreateTaskPlan,
+    ) -> Result<CreateTaskRequest> {
         let plan = plan.clone();
+        let role = ctx.current_role();
+        let created_on = role.as_ref().map(|r| r.created_on);
+        let owner = role.unwrap_or_default().name;
+        // Without the setting, the task is created as before and runs with the identity of cloud
+        // control, like a task created by a query version that does not know owner role execution.
+        let (execution_version, owner_role_created_on) =
+            if ctx.task_owner_role_execution_enabled()? {
+                (
+                    Some(i32::from(pb::TaskExecutionVersion::OwnerRole)),
+                    owner_role_binding(&owner, created_on)?,
+                )
+            } else {
+                (None, None)
+            };
         let mut req = CreateTaskRequest {
             task_name: plan.task_name,
             tenant_id: plan.tenant.tenant_name().to_string(),
             query_text: String::new(),
-            owner: ctx.current_role_identity(),
+            owner,
+            execution_version,
+            owner_role_created_on,
             comment: plan.comment,
             schedule_options: plan.schedule_opts.map(make_schedule_options),
             warehouse_options: Some(make_warehouse_options(plan.warehouse)),
@@ -207,7 +256,7 @@ impl CloudTaskInterpreter {
             }
         }
 
-        req
+        Ok(req)
     }
 
     fn build_alter_request<C: TaskContext>(ctx: &C, plan: &AlterTaskPlan) -> AlterTaskRequest {
@@ -215,7 +264,7 @@ impl CloudTaskInterpreter {
         let mut req = AlterTaskRequest {
             task_name: plan.task_name,
             tenant_id: plan.tenant.tenant_name().to_string(),
-            owner: ctx.current_role_identity(),
+            owner: ctx.current_role().unwrap_or_default().name,
             alter_task_type: 0,
             if_exist: plan.if_exists,
             error_integration: None,
@@ -313,7 +362,7 @@ impl<C: TaskContext> TaskInterpreter<C> for CloudTaskInterpreter {
 
         let cloud_api = CloudControlApiProvider::instance();
         let task_client = cloud_api.get_task_client();
-        let req = Self::build_create_request(ctx.as_ref(), plan);
+        let req = Self::build_create_request(ctx.as_ref(), plan)?;
         let config = build_task_client_config(ctx.as_ref(), cloud_api.get_timeout())?;
         let req = make_request(req, config.clone());
 
@@ -427,7 +476,7 @@ impl<C: TaskContext> TaskInterpreter<C> for PrivateTaskInterpreter {
             when_condition: plan.when_condition.clone(),
             after: plan.after.clone(),
             comment: plan.comment.clone(),
-            owner: ctx.current_role_identity(),
+            owner: ctx.current_role().unwrap_or_default().name,
             owner_user: ctx.current_user_encoded()?,
             schedule_options: plan
                 .schedule_opts
@@ -599,4 +648,144 @@ fn ensure_cloud_control_enabled(op: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use databend_common_meta_app::principal::RoleInfo;
+    use databend_common_meta_app::schema::CreateOption;
+    use databend_common_meta_app::tenant::Tenant;
+
+    use super::*;
+
+    struct MockContext {
+        role: Option<RoleInfo>,
+        owner_role_execution: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskContext for MockContext {
+        fn current_role(&self) -> Option<RoleInfo> {
+            self.role.clone()
+        }
+
+        fn task_owner_role_execution_enabled(&self) -> Result<bool> {
+            Ok(self.owner_role_execution)
+        }
+
+        fn current_user_display(&self) -> Result<String> {
+            Ok("'u1'@'%'".to_string())
+        }
+
+        fn current_user_encoded(&self) -> Result<String> {
+            Ok("u1".to_string())
+        }
+
+        fn license_key(&self) -> String {
+            String::new()
+        }
+
+        fn tenant_name(&self) -> String {
+            "t1".to_string()
+        }
+
+        fn query_id(&self) -> String {
+            String::new()
+        }
+
+        async fn validate_warehouse_exists(&self, _warehouse: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn available_role_identities(&self) -> Result<Vec<String>> {
+            Ok(self.role.iter().map(|r| r.name.clone()).collect())
+        }
+    }
+
+    fn create_plan() -> CreateTaskPlan {
+        CreateTaskPlan {
+            create_option: CreateOption::Create,
+            tenant: Tenant::new_literal("t1"),
+            task_name: "task1".to_string(),
+            warehouse: Some("wh1".to_string()),
+            schedule_opts: None,
+            after: vec![],
+            when_condition: None,
+            suspend_task_after_num_failures: None,
+            error_integration: None,
+            session_parameters: BTreeMap::new(),
+            sql: TaskSql::SingleStatement("SELECT 1".to_string()),
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn test_create_request_by_owner_role_execution_setting() -> Result<()> {
+        let created_on = Utc.timestamp_opt(1_767_225_600, 123_456_789).unwrap();
+        let plan = create_plan();
+
+        // Off by default: created as before, also for a role that can not own a V1 task.
+        for role in ["r1", "public"] {
+            let ctx = MockContext {
+                role: Some(RoleInfo::new(role, None)),
+                owner_role_execution: false,
+            };
+            let req = CloudTaskInterpreter::build_create_request(&ctx, &plan)?;
+            assert_eq!(req.owner, role);
+            assert_eq!(req.execution_version, None);
+            assert_eq!(req.owner_role_created_on, None);
+        }
+
+        let ctx = MockContext {
+            role: Some(RoleInfo {
+                name: "r1".to_string(),
+                created_on,
+                ..Default::default()
+            }),
+            owner_role_execution: true,
+        };
+        let req = CloudTaskInterpreter::build_create_request(&ctx, &plan)?;
+        assert_eq!(req.owner, "r1");
+        assert_eq!(
+            req.execution_version,
+            Some(i32::from(pb::TaskExecutionVersion::OwnerRole))
+        );
+        assert_eq!(
+            req.owner_role_created_on.as_deref(),
+            Some("2026-01-01T00:00:00.123456789Z")
+        );
+
+        for role in [Some(RoleInfo::new("public", None)), None] {
+            let ctx = MockContext {
+                role,
+                owner_role_execution: true,
+            };
+            let err = CloudTaskInterpreter::build_create_request(&ctx, &plan).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INVALID_ROLE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_owner_role_binding() -> Result<()> {
+        let created_on = Utc.timestamp_opt(1_767_225_600, 123_456_789).unwrap();
+        let binding = owner_role_binding("r1", Some(created_on))?;
+        assert_eq!(binding.as_deref(), Some("2026-01-01T00:00:00.123456789Z"));
+        let parsed = DateTime::parse_from_rfc3339(binding.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed.with_timezone(&Utc), created_on);
+
+        assert_eq!(owner_role_binding("account_admin", None)?, None);
+
+        for (owner, created_on) in [
+            ("public", Some(created_on)),
+            ("", None),
+            ("r1", None),
+            ("r1", Some(DateTime::<Utc>::UNIX_EPOCH)),
+        ] {
+            let err = owner_role_binding(owner, created_on).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::INVALID_ROLE, "{owner}");
+        }
+        Ok(())
+    }
 }

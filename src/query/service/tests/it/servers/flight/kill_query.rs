@@ -34,24 +34,33 @@ fn test_session_access() {
         tenant: "tenant1".to_string(),
         user: UserIdentity::new("u1", "%"),
         is_super: false,
+        task_session_scope: None,
     };
     let other = UserIdentity::new("u2", "%");
     let other_host = UserIdentity::new("u1", "localhost");
 
-    assert!(access.can_access("tenant1", Some(&access.user)));
-    assert!(!access.can_access("tenant1", Some(&other)));
-    assert!(!access.can_access("tenant1", Some(&other_host)));
-    assert!(!access.can_access("tenant2", Some(&access.user)));
-    assert!(!access.can_access("tenant1", None));
+    assert!(access.can_access("tenant1", Some(&access.user), None));
+    assert!(!access.can_access("tenant1", Some(&access.user), Some("task-a")));
+    assert!(!access.can_access("tenant1", Some(&other), None));
+    assert!(!access.can_access("tenant1", Some(&other_host), None));
+    assert!(!access.can_access("tenant2", Some(&access.user), None));
+    assert!(!access.can_access("tenant1", None, None));
+
+    access.task_session_scope = Some("task-a".to_string());
+    assert!(access.can_access("tenant1", Some(&access.user), Some("task-a")));
+    assert!(!access.can_access("tenant1", Some(&access.user), Some("task-b")));
+    assert!(!access.can_access("tenant1", Some(&access.user), None));
+    assert!(!access.can_access("tenant1", Some(&other), Some("task-a")));
 
     access.is_super = true;
-    assert!(access.can_access("tenant1", Some(&other)));
-    assert!(access.can_access("tenant1", None));
-    assert!(!access.can_access("tenant2", Some(&access.user)));
-    assert!(!access.can_access("tenant2", None));
+    assert!(access.can_access("tenant1", Some(&other), None));
+    assert!(access.can_access("tenant1", Some(&access.user), Some("task-b")));
+    assert!(access.can_access("tenant1", None, None));
+    assert!(!access.can_access("tenant2", Some(&access.user), Some("task-a")));
+    assert!(!access.can_access("tenant2", None, None));
     access.tenant.clear();
-    assert!(!access.can_access("tenant1", Some(&access.user)));
-    assert!(!access.can_access("", Some(&access.user)));
+    assert!(!access.can_access("tenant1", Some(&access.user), Some("task-a")));
+    assert!(!access.can_access("", Some(&access.user), Some("task-a")));
 }
 
 #[test]
@@ -108,16 +117,49 @@ async fn test_kill_authorizes_target() -> anyhow::Result<()> {
         (true, true, false),
         (true, true, true),
     ] {
-        for (user, tenant, is_super, expected) in [
-            ("u2", "test", false, Err(ErrorCode::PERMISSION_DENIED)),
-            ("u1", "other_tenant", false, Ok(false)),
-            ("u1", "test", false, Ok(true)),
-            ("u2", "test", true, Ok(true)),
-            ("u2", "other_tenant", true, Ok(false)),
-            ("u1", "", true, Ok(false)),
+        for (user, tenant, is_super, caller_scope, target_scope, expected) in [
+            (
+                "u2",
+                "test",
+                false,
+                None,
+                None,
+                Err(ErrorCode::PERMISSION_DENIED),
+            ),
+            ("u1", "other_tenant", false, None, None, Ok(false)),
+            ("u1", "test", false, None, None, Ok(true)),
+            (
+                "u1",
+                "test",
+                false,
+                Some("task-a"),
+                None,
+                Err(ErrorCode::PERMISSION_DENIED),
+            ),
+            (
+                "u1",
+                "test",
+                false,
+                Some("task-a"),
+                Some("task-b"),
+                Err(ErrorCode::PERMISSION_DENIED),
+            ),
+            (
+                "u1",
+                "test",
+                false,
+                Some("task-a"),
+                Some("task-a"),
+                Ok(true),
+            ),
+            ("u1", "test", true, Some("task-a"), Some("task-b"), Ok(true)),
+            ("u2", "test", true, None, None, Ok(true)),
+            ("u2", "other_tenant", true, None, None, Ok(false)),
+            ("u1", "", true, None, None, Ok(false)),
         ] {
             let target = fixture.new_session_with_type(SessionType::MySQL).await?;
             set_meta_user(&target, UserInfo::new_no_auth("u1", "%")).await?;
+            target.set_task_session_scope(target_scope.map(str::to_string));
             let target_ctx = target.create_query_context(&BUILD_INFO).await?;
             if prefixed {
                 target_ctx.update_init_query_id(format!("p-{}", uuid::Uuid::new_v4()));
@@ -135,6 +177,7 @@ async fn test_kill_authorizes_target() -> anyhow::Result<()> {
                     tenant: tenant.to_string(),
                     user: UserIdentity::new(user, "%"),
                     is_super,
+                    task_session_scope: caller_scope.map(str::to_string),
                 },
             };
             let response = actions

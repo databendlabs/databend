@@ -1,0 +1,48 @@
+query TT
+SELECT value, default FROM system.settings WHERE name = 'enable_task_owner_role_execution'
+----
+0 0
+
+# Plain SET has session scope; MySQL treats explicit SET SESSION as a compatibility no-op.
+statement error 1001
+SET enable_task_owner_role_execution = 1
+
+statement error 2803
+SET GLOBAL enable_task_owner_role_execution = 2
+
+statement ok
+SET GLOBAL enable_task_owner_role_execution = 1
+
+query T
+SELECT value FROM system.settings WHERE name = 'enable_task_owner_role_execution'
+----
+1
+
+statement ok
+SET ROLE 'public'
+
+statement error 2206
+CREATE TASK task_owner_setting_test WAREHOUSE = 'mywh' SCHEDULE = 1 MINUTE AS SELECT 1
+
+statement ok
+SET ROLE 'account_admin'
+
+statement ok
+UNSET GLOBAL enable_task_owner_role_execution
+
+query T
+SELECT value FROM system.settings WHERE name = 'enable_task_owner_role_execution'
+----
+0
+
+statement ok
+SET ROLE 'public'
+
+statement ok
+CREATE TASK task_owner_setting_test WAREHOUSE = 'mywh' SCHEDULE = 1 MINUTE AS SELECT 1
+
+statement ok
+SET ROLE 'account_admin'
+
+statement ok
+DROP TASK task_owner_setting_test
