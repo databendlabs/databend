@@ -49,68 +49,46 @@ impl<'a> Selector<'a> {
         let mut true_idx = *mutable_true_idx;
         let mut false_idx = *mutable_false_idx;
 
-        let mut update_index = unsafe {
-            |ret: bool, idx: u32, true_selection: &mut [u32], false_selection: &mut [u32]| {
-                *true_selection.get_unchecked_mut(true_idx) = idx;
-                true_idx += ret as usize;
-                if FALSE {
-                    *false_selection.get_unchecked_mut(false_idx) = idx;
-                    false_idx += !ret as usize;
-                }
-            }
-        };
+        let true_ptr = true_selection.as_mut_ptr();
+        let false_ptr = false_selection.as_mut_ptr();
 
         match select_strategy {
-            SelectStrategy::True => unsafe {
-                let start = *mutable_true_idx;
-                let end = *mutable_true_idx + count;
+            SelectStrategy::True | SelectStrategy::False => unsafe {
+                let src_ptr = match select_strategy {
+                    SelectStrategy::True => true_ptr.add(*mutable_true_idx) as *const u32,
+                    SelectStrategy::False => false_ptr.add(*mutable_false_idx) as *const u32,
+                    SelectStrategy::All => unreachable!(),
+                };
                 match validity {
                     Some(validity) => {
-                        for i in start..end {
-                            let idx = *true_selection.get_unchecked(i);
+                        for i in 0..count {
+                            let idx = *src_ptr.add(i);
                             let ret = validity.get_bit_unchecked(idx as usize)
                                 && cmp(
                                     L::index_column_unchecked(&column, idx as usize),
                                     scalar.clone(),
                                 );
-                            update_index(ret, idx, true_selection, false_selection);
+                            *true_ptr.add(true_idx) = idx;
+                            true_idx += ret as usize;
+                            if FALSE {
+                                *false_ptr.add(false_idx) = idx;
+                                false_idx += !ret as usize;
+                            }
                         }
                     }
                     None => {
-                        for i in start..end {
-                            let idx = *true_selection.get_unchecked(i);
+                        for i in 0..count {
+                            let idx = *src_ptr.add(i);
                             let ret = cmp(
                                 L::index_column_unchecked(&column, idx as usize),
                                 scalar.clone(),
                             );
-                            update_index(ret, idx, true_selection, false_selection);
-                        }
-                    }
-                }
-            },
-            SelectStrategy::False => unsafe {
-                let start = *mutable_false_idx;
-                let end = *mutable_false_idx + count;
-                match validity {
-                    Some(validity) => {
-                        for i in start..end {
-                            let idx = *false_selection.get_unchecked(i);
-                            let ret = validity.get_bit_unchecked(idx as usize)
-                                && cmp(
-                                    L::index_column_unchecked(&column, idx as usize),
-                                    scalar.clone(),
-                                );
-                            update_index(ret, idx, true_selection, false_selection);
-                        }
-                    }
-                    None => {
-                        for i in start..end {
-                            let idx = *false_selection.get_unchecked(i);
-                            let ret = cmp(
-                                L::index_column_unchecked(&column, idx as usize),
-                                scalar.clone(),
-                            );
-                            update_index(ret, idx, true_selection, false_selection);
+                            *true_ptr.add(true_idx) = idx;
+                            true_idx += ret as usize;
+                            if FALSE {
+                                *false_ptr.add(false_idx) = idx;
+                                false_idx += !ret as usize;
+                            }
                         }
                     }
                 }
@@ -124,7 +102,12 @@ impl<'a> Selector<'a> {
                                     L::index_column_unchecked(&column, idx as usize),
                                     scalar.clone(),
                                 );
-                            update_index(ret, idx, true_selection, false_selection);
+                            *true_ptr.add(true_idx) = idx;
+                            true_idx += ret as usize;
+                            if FALSE {
+                                *false_ptr.add(false_idx) = idx;
+                                false_idx += !ret as usize;
+                            }
                         }
                     }
                     None => {
@@ -133,7 +116,12 @@ impl<'a> Selector<'a> {
                                 L::index_column_unchecked(&column, idx as usize),
                                 scalar.clone(),
                             );
-                            update_index(ret, idx, true_selection, false_selection);
+                            *true_ptr.add(true_idx) = idx;
+                            true_idx += ret as usize;
+                            if FALSE {
+                                *false_ptr.add(false_idx) = idx;
+                                false_idx += !ret as usize;
+                            }
                         }
                     }
                 }

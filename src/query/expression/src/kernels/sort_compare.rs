@@ -24,6 +24,8 @@ use crate::LimitType;
 use crate::SortColumnDescription;
 use crate::types::AnyType;
 use crate::types::DataType;
+use crate::types::Decimal;
+use crate::types::DecimalSize;
 use crate::types::NullableColumn;
 use crate::types::Number;
 use crate::types::StringColumn;
@@ -39,63 +41,6 @@ pub struct SortCompare {
     validity: Option<Bitmap>,
     equality_index: Vec<u8>,
     force_equality: bool,
-}
-
-macro_rules! do_sorter {
-    ($self: expr, $value:expr, $validity:expr, $g:expr, $c:expr, $ordering_desc:expr, $range: expr) => {
-        if let Some(valids) = &$validity {
-            $self.do_inner_sort(
-                |&a, &b| match (valids.get_bit(a as _), valids.get_bit(b as _)) {
-                    (true, true) => {
-                        let left = $g($value, a);
-                        let right = $g($value, b);
-
-                        if $ordering_desc.asc {
-                            $c(left, right)
-                        } else {
-                            $c(right, left)
-                        }
-                    }
-                    (true, false) => {
-                        if $ordering_desc.nulls_first {
-                            Ordering::Greater
-                        } else {
-                            Ordering::Less
-                        }
-                    }
-                    (false, true) => {
-                        if $ordering_desc.nulls_first {
-                            Ordering::Less
-                        } else {
-                            Ordering::Greater
-                        }
-                    }
-                    (false, false) => Ordering::Equal,
-                },
-                $range,
-            );
-        } else {
-            if $ordering_desc.asc {
-                $self.do_inner_sort(
-                    |&a, &b| {
-                        let left = $g($value, a);
-                        let right = $g($value, b);
-                        $c(left, right)
-                    },
-                    $range,
-                );
-            } else {
-                $self.do_inner_sort(
-                    |&a, &b| {
-                        let left = $g($value, a);
-                        let right = $g($value, b);
-                        $c(right, left)
-                    },
-                    $range,
-                );
-            }
-        }
-    };
 }
 
 impl SortCompare {
@@ -142,7 +87,7 @@ impl SortCompare {
     pub fn update_permutation_by<C>(&mut self, validity: Option<Bitmap>, compare: C)
     where C: Fn(u32, u32) -> Ordering + Copy {
         self.validity = validity;
-        self.generic_sort((), |_, idx| idx, compare);
+        self.sort_by_dyn(&mut |&a, &b| compare(a, b));
     }
 
     pub fn take_permutation(mut self) -> Vec<u32> {
@@ -194,86 +139,219 @@ impl SortCompare {
         }
     }
 
-    fn do_inner_sort<C>(&mut self, c: C, range: Range<usize>)
-    where C: FnMut(&u32, &u32) -> Ordering + Copy {
-        let permutations = &mut self.permutation[range.start..range.end];
-
-        let limit = self.limit.limit_rows(self.rows);
-        if limit > range.start && limit < range.end {
-            let (p, _, _) = permutations.select_nth_unstable_by(limit - range.start, c);
-            p.sort_unstable_by(c);
+    /// Partition `self.permutation[range]` in-place so NULL indices sit at the front (if
+    /// `nulls_first`) or back (otherwise), returning the subrange of valid indices to sort.
+    /// Doing this once in O(n) avoids checking the validity bitmap on every O(n log n)
+    /// comparison and eliminates separate nullable sort monomorphizations.
+    fn partition_nulls(
+        &mut self,
+        valids: &Bitmap,
+        nulls_first: bool,
+        range: Range<usize>,
+    ) -> Range<usize> {
+        let slice = &mut self.permutation[range.start..range.end];
+        let mut left = 0;
+        let mut right = slice.len();
+        if nulls_first {
+            while left < right {
+                if !valids.get_bit(slice[left] as usize) {
+                    left += 1;
+                } else {
+                    right -= 1;
+                    slice.swap(left, right);
+                }
+            }
+            (range.start + left)..range.end
         } else {
-            permutations.sort_unstable_by(c);
+            while left < right {
+                if valids.get_bit(slice[left] as usize) {
+                    left += 1;
+                } else {
+                    right -= 1;
+                    slice.swap(left, right);
+                }
+            }
+            range.start..(range.start + left)
         }
     }
 
-    // sort the value using generic G and C
-    fn generic_sort<T, V, G, C>(&mut self, value: V, g: G, c: C)
-    where
-        G: Fn(V, u32) -> T + Copy,
-        V: Copy,
-        C: Fn(T, T) -> Ordering + Copy,
-    {
+    fn do_inner_sort_dyn(
+        &mut self,
+        cmp: &mut dyn FnMut(&u32, &u32) -> Ordering,
+        range: Range<usize>,
+    ) {
+        if range.len() <= 1 {
+            return;
+        }
+        let limit = self.limit.limit_rows(self.rows);
+        if limit <= range.start {
+            return;
+        }
+        let permutations = &mut self.permutation[range.start..range.end];
+        if limit < range.end {
+            let (p, _, _) = permutations.select_nth_unstable_by(limit - range.start, &mut *cmp);
+            p.sort_unstable_by(&mut *cmp);
+        } else {
+            permutations.sort_unstable_by(&mut *cmp);
+        }
+    }
+
+    /// Sort `range` using a single ascending comparator `cmp`, reusing the same
+    /// monomorphization for both ascending and descending full sorts via `reverse()`.
+    fn sort_range_asc<C>(&mut self, asc: bool, mut cmp: C, range: Range<usize>)
+    where C: FnMut(&u32, &u32) -> Ordering {
+        if range.len() <= 1 {
+            return;
+        }
+        let limit = self.limit.limit_rows(self.rows);
+        if limit <= range.start {
+            return;
+        }
+        if limit < range.end {
+            if asc {
+                let permutations = &mut self.permutation[range.start..range.end];
+                let (p, _, _) = permutations.select_nth_unstable_by(limit - range.start, &mut cmp);
+                p.sort_unstable_by(&mut cmp);
+            } else {
+                self.do_inner_sort_dyn(&mut |a, b| cmp(b, a), range);
+            }
+        } else {
+            let permutations = &mut self.permutation[range.start..range.end];
+            permutations.sort_unstable_by(&mut cmp);
+            if !asc {
+                permutations.reverse();
+            }
+        }
+    }
+
+    fn sort_range_dyn(
+        &mut self,
+        asc: bool,
+        cmp: &mut dyn FnMut(&u32, &u32) -> Ordering,
+        range: Range<usize>,
+    ) {
+        if range.len() <= 1 {
+            return;
+        }
+        let limit = self.limit.limit_rows(self.rows);
+        if limit <= range.start {
+            return;
+        }
+        if !asc && limit < range.end {
+            self.do_inner_sort_dyn(&mut |a, b| cmp(b, a), range);
+        } else {
+            self.do_inner_sort_dyn(cmp, range.clone());
+            if !asc {
+                self.permutation[range].reverse();
+            }
+        }
+    }
+
+    fn update_equality_range(
+        &mut self,
+        validity: Option<&Bitmap>,
+        mut cmp: impl FnMut(&u32, &u32) -> Ordering,
+        start: usize,
+        end: usize,
+    ) {
+        for i in start..end {
+            let a = self.permutation[i];
+            let b = self.permutation[i - 1];
+            let is_equal = if let Some(v) = validity {
+                let va = v.get_bit(a as _);
+                let vb = v.get_bit(b as _);
+                if va && vb {
+                    cmp(&a, &b) == Ordering::Equal
+                } else {
+                    !va && !vb
+                }
+            } else {
+                cmp(&a, &b) == Ordering::Equal
+            };
+            self.equality_index[i] &= u8::from(is_equal);
+        }
+    }
+
+    fn next_equal_range(&self, current: usize) -> Option<(usize, usize)> {
+        let len = self.rows;
+        if current >= len {
+            return None;
+        }
+        let pos = memchr(1, &self.equality_index[current..len])?;
+        let start = current + pos;
+        let end = if let Some(pos) = memchr(0, &self.equality_index[start..len]) {
+            start + pos
+        } else {
+            len
+        };
+        Some((start, end))
+    }
+
+    /// Monomorphized fast path for primitive numeric/decimal/string columns.
+    fn sort_by_asc<C>(&mut self, mut cmp: C)
+    where C: FnMut(&u32, &u32) -> Ordering {
         let validity = self.validity.take();
         let ordering_desc = self.ordering_descs[self.current_column_index].clone();
-
-        // Faster path for one sort column when equality tracking is not needed.
-        // LimitRank requires equality_index updates even for single-column sort.
         let need_update_equality_index = self.need_update_equality_index();
+
         if self.ordering_descs.len() == 1 && !need_update_equality_index {
-            do_sorter!(self, value, validity, g, c, ordering_desc, 0..self.rows);
-        } else {
-            let mut current = 1;
-            let len = self.rows;
+            let range = if let Some(ref valids) = validity {
+                self.partition_nulls(valids, ordering_desc.nulls_first, 0..self.rows)
+            } else {
+                0..self.rows
+            };
+            self.sort_range_asc(ordering_desc.asc, cmp, range);
+            return;
+        }
 
-            while current < len {
-                // Find the start of the next range of equal elements
-                let start = if let Some(pos) = memchr(1, &self.equality_index[current..len]) {
-                    current + pos
-                } else {
-                    len
-                };
-
-                if start == len {
-                    break;
-                }
-
-                // Find the end of the range of equal elements
-                let end = if let Some(pos) = memchr(0, &self.equality_index[start..len]) {
-                    start + pos
-                } else {
-                    len
-                };
-
-                let range = start - 1..end;
-                // Perform the inner sort on the found range
-                do_sorter!(self, value, validity, g, c, ordering_desc, range);
-                if need_update_equality_index {
-                    // Update equality_index
-                    for i in start..end {
-                        let is_equal = if let Some(ref v) = validity {
-                            let va = v.get_bit(self.permutation[i] as _);
-                            let vb = v.get_bit(self.permutation[i - 1] as _);
-                            if va && vb {
-                                c(
-                                    g(value, self.permutation[i]),
-                                    g(value, self.permutation[i - 1]),
-                                ) == Ordering::Equal
-                            } else {
-                                !va && !vb
-                            }
-                        } else {
-                            c(
-                                g(value, self.permutation[i]),
-                                g(value, self.permutation[i - 1]),
-                            ) == Ordering::Equal
-                        };
-                        self.equality_index[i] &= u8::from(is_equal);
-                    }
-                }
-
-                current = end;
+        let mut current = 1;
+        while let Some((start, end)) = self.next_equal_range(current) {
+            let range = if let Some(ref valids) = validity {
+                self.partition_nulls(valids, ordering_desc.nulls_first, (start - 1)..end)
+            } else {
+                (start - 1)..end
+            };
+            self.sort_range_asc(ordering_desc.asc, &mut cmp, range);
+            if need_update_equality_index {
+                self.update_equality_range(validity.as_ref(), &mut cmp, start, end);
             }
+            current = end;
+        }
+    }
+
+    fn sort_slice_asc<T: Ord + Copy>(&mut self, values: &[T]) {
+        assert!(values.len() == self.rows);
+        self.sort_by_asc(|&a, &b| values[a as usize].cmp(&values[b as usize]));
+    }
+
+    /// Shared non-generic sort path for complex/low-frequency column types and custom comparators.
+    fn sort_by_dyn(&mut self, cmp: &mut dyn FnMut(&u32, &u32) -> Ordering) {
+        let validity = self.validity.take();
+        let ordering_desc = self.ordering_descs[self.current_column_index].clone();
+        let need_update_equality_index = self.need_update_equality_index();
+
+        if self.ordering_descs.len() == 1 && !need_update_equality_index {
+            let range = if let Some(ref valids) = validity {
+                self.partition_nulls(valids, ordering_desc.nulls_first, 0..self.rows)
+            } else {
+                0..self.rows
+            };
+            self.sort_range_dyn(ordering_desc.asc, cmp, range);
+            return;
+        }
+
+        let mut current = 1;
+        while let Some((start, end)) = self.next_equal_range(current) {
+            let range = if let Some(ref valids) = validity {
+                self.partition_nulls(valids, ordering_desc.nulls_first, (start - 1)..end)
+            } else {
+                (start - 1)..end
+            };
+            self.sort_range_dyn(ordering_desc.asc, cmp, range);
+            if need_update_equality_index {
+                self.update_equality_range(validity.as_ref(), |a, b| cmp(a, b), start, end);
+            }
+            current = end;
         }
     }
 
@@ -290,9 +368,12 @@ impl ValueVisitor for SortCompare {
 
     // faster path for numeric
     fn visit_number<T: Number>(&mut self, column: Buffer<T>) -> Result<()> {
-        let values = column.as_slice();
-        assert!(values.len() == self.rows);
-        self.generic_sort(values, |c, idx| c[idx as usize], |a: T, b: T| a.cmp(&b));
+        self.sort_slice_asc(column.as_slice());
+        Ok(())
+    }
+
+    fn visit_decimal<T: Decimal>(&mut self, column: Buffer<T>, _: DecimalSize) -> Result<()> {
+        self.sort_slice_asc(column.as_slice());
         Ok(())
     }
 
@@ -310,21 +391,17 @@ impl ValueVisitor for SortCompare {
 
     fn visit_string(&mut self, column: StringColumn) -> Result<()> {
         assert!(column.len() == self.rows);
-        self.generic_sort(
-            &column,
-            |col, idx| (col, idx as usize),
-            |(col1, idx1), (col2, idx2)| StringColumn::compare(col1, idx1, col2, idx2),
-        );
+        self.sort_by_asc(|&a, &b| StringColumn::compare(&column, a as usize, &column, b as usize));
         Ok(())
     }
 
     fn visit_typed_column<T: ValueType>(&mut self, col: T::Column, _: &DataType) -> Result<()> {
         assert!(T::column_len(&col) == self.rows);
-        self.generic_sort(
-            &col,
-            |c, idx| unsafe { T::index_column_unchecked(c, idx as _) },
-            |a, b| T::compare(a, b),
-        );
+        self.sort_by_dyn(&mut |&a, &b| {
+            let left = unsafe { T::index_column_unchecked(&col, a as _) };
+            let right = unsafe { T::index_column_unchecked(&col, b as _) };
+            T::compare(left, right)
+        });
         Ok(())
     }
 

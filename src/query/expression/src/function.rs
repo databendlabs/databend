@@ -108,6 +108,11 @@ pub struct FunctionSignature {
 
 pub trait ScalarFunctionDomain: Send + Sync + 'static {
     fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType>;
+
+    fn into_boxed(self) -> Box<dyn ScalarFunctionDomain>
+    where Self: Sized {
+        Box::new(self)
+    }
 }
 
 pub trait ScalarFunction: Send + Sync + 'static {
@@ -117,6 +122,11 @@ pub trait ScalarFunction: Send + Sync + 'static {
     /// of functions that return `false` are decoded before the call.
     fn accepts_encoded_args(&self) -> bool {
         false
+    }
+
+    fn into_boxed(self) -> Box<dyn ScalarFunction>
+    where Self: Sized {
+        Box::new(self)
     }
 }
 
@@ -1414,7 +1424,7 @@ mod tests {
         let wrappers: [(&str, &dyn ScalarFunction); 3] = [
             (
                 "PassthroughNullable",
-                &PassthroughNullable(
+                &PassthroughNullable::new(
                     |_: &[Value<AnyType>], ctx: &mut EvalContext| {
                         ctx.set_all_error("error");
                         Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
@@ -1470,7 +1480,7 @@ mod tests {
         let return_type = DataType::Tuple(vec![
             DataType::Number(NumberDataType::Int64).wrap_nullable(),
         ]);
-        let function = PassthroughNullable(
+        let function = PassthroughNullable::new(
             |_: &[Value<AnyType>], _: &mut EvalContext| {
                 Value::Scalar(Scalar::Tuple(vec![Scalar::Null]))
             },

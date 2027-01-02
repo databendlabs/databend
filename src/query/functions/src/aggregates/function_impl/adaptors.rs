@@ -27,7 +27,6 @@ use databend_common_expression::aggregate::AggrState;
 pub use databend_common_expression::aggregate::aggregate_function::*;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
-use databend_common_expression::with_column_view_iter;
 
 use super::serialized_scalar_at;
 
@@ -41,6 +40,7 @@ mod multi_arg_distinct;
 pub(crate) mod multi_arg_nullable;
 mod name_route;
 mod null_argument_result;
+mod numeric_f64;
 mod sort_combinator;
 pub(crate) mod state_combinator;
 mod unary;
@@ -52,9 +52,7 @@ pub(super) use array_collect::ArrayCollectState;
 pub(super) use combinator::Combinator;
 pub(super) use combinator::IfCombinator;
 pub(super) use combinator::MultiArgDistinctCombinator;
-pub(super) use combinator::PlainCombinator;
 pub(super) use combinator::StateCombinator;
-pub(super) use combinator::UnaryDistinctCombinator;
 pub(super) use merge_combinator::LegacySignatureResolver;
 pub(super) use multi_arg_distinct::RowUniqEval;
 pub(super) use multi_arg_distinct::RowUniqSet;
@@ -63,9 +61,10 @@ pub(super) use multi_arg_nullable::MultiArgSkipNullEval;
 pub(super) use name_route::*;
 #[cfg(test)]
 pub(super) use null_argument_result::try_create_null_argument_result_function;
+pub(super) use numeric_f64::*;
 pub(super) use unary::*;
 pub(super) use unary_distinct::create_unary_distinct;
-pub(super) use unary_nullable::UnaryOrNull;
+pub(super) use unary_nullable::UnaryOrNullEval;
 
 /// Visits only items selected by `validity`, while keeping the no-validity
 /// path as a direct iteration.
@@ -116,27 +115,27 @@ pub(super) fn try_for_each_selected<T>(
 }
 
 /// Builds an implementation while retaining the complete external call contract.
-pub(super) struct UnaryBuildContext<'a, C> {
+pub(super) struct UnaryBuildContext<'a> {
     // Keep the complete call unchanged when adapting implementation inputs.
     call: RawAggregateCall<'a>,
     metadata: AggregateMetadata,
-    combinator: C,
+    combinator: Combinator,
     input_type: DataType,
     state_settings: AggregateStateSettings,
 }
 
-pub(super) struct MultiArgBuildContext<'a, C> {
+pub(super) struct MultiArgBuildContext<'a> {
     call: RawAggregateCall<'a>,
     metadata: AggregateMetadata,
-    combinator: C,
+    combinator: Combinator,
     input_types: Vec<DataType>,
     state_settings: AggregateStateSettings,
 }
 
-pub(super) struct DirectBuildContext<'a, C> {
+pub(super) struct DirectBuildContext<'a> {
     call: RawAggregateCall<'a>,
     metadata: AggregateMetadata,
-    combinator: C,
+    combinator: Combinator,
     // Includes nullable types when the implementation handles NULL itself.
     input_types: &'a [DataType],
     state_settings: AggregateStateSettings,
@@ -157,13 +156,11 @@ pub(crate) struct StateCombinatorPlan {
     pub(crate) nullable_input_result_flag: bool,
 }
 
-pub(super) type UnaryBuildFn<C> = for<'a> fn(UnaryBuildContext<'a, C>) -> Result<AggregateCallRef>;
+pub(super) type UnaryBuildFn = for<'a> fn(UnaryBuildContext<'a>) -> Result<AggregateCallRef>;
 
-pub(super) type MultiArgBuildFn<C> =
-    for<'a> fn(MultiArgBuildContext<'a, C>) -> Result<AggregateCallRef>;
+pub(super) type MultiArgBuildFn = for<'a> fn(MultiArgBuildContext<'a>) -> Result<AggregateCallRef>;
 
-pub(super) type DirectBuildFn<C> =
-    for<'a> fn(DirectBuildContext<'a, C>) -> Result<AggregateCallRef>;
+pub(super) type DirectBuildFn = for<'a> fn(DirectBuildContext<'a>) -> Result<AggregateCallRef>;
 
 fn state_at<T>(state: AggrState<'_>, index: usize) -> &mut T
 where T: Send + 'static {
@@ -324,11 +321,18 @@ where
     }
     let entry = project_serialized_fields(input.state, 0, 1);
     if let Ok(values) = entry.downcast::<T>() {
-        return with_column_view_iter!(T, &values, |values| {
-            input
-                .states
-                .for_each_state_value::<S, _>(values, input.filter, |state, value| f(state, value))
-        });
+        return match &values {
+            ColumnView::Column(col) => input.states.for_each_state_value::<S, _>(
+                T::iter_column(col),
+                input.filter,
+                |state, value| f(state, value),
+            ),
+            view => input.states.for_each_state_value::<S, _>(
+                view.iter(),
+                input.filter,
+                |state, value| f(state, value),
+            ),
+        };
     }
     input.try_for_each_state::<S>(|state, row| {
         let value = entry.index(row).unwrap();
@@ -351,9 +355,16 @@ where
         return Ok(());
     }
     if let Ok(col) = values.downcast::<T>() {
-        return with_column_view_iter!(T, &col, |col| {
-            states.try_for_each_state_value::<S, _>(col, filter, |state, value| f(state, value))
-        });
+        return match &col {
+            ColumnView::Column(col) => states.try_for_each_state_value::<S, _>(
+                T::iter_column(col),
+                filter,
+                |state, value| f(state, value),
+            ),
+            view => states.try_for_each_state_value::<S, _>(view.iter(), filter, |state, value| {
+                f(state, value)
+            }),
+        };
     }
     MergeSerializedInput {
         states,
@@ -580,9 +591,10 @@ mod tests {
     }
 
     fn distinct_sum(drop_count: Arc<AtomicUsize>) -> impl AggregateEval {
-        UnaryDistinctEval::<TypedUniqSet<UInt64Type>, false>::new(
+        UnaryDistinctEval::<TypedUniqSet<UInt64Type>>::new(
             Box::new(plain_sum(drop_count)),
             UInt64Type::data_type(),
+            false,
         )
     }
 

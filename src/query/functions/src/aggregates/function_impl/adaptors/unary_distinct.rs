@@ -19,7 +19,6 @@ use databend_common_exception::Result;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::types::*;
 use databend_common_expression::utils::column_merge_validity;
-use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_decimal_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 
@@ -36,29 +35,33 @@ pub(crate) struct UnaryDistinctState<S> {
     populated: bool,
 }
 
-pub(crate) struct UnaryDistinctEval<S, const SKIP_NULLS: bool> {
+pub(crate) struct UnaryDistinctEval<S> {
     // Erase the nested evaluator to avoid the set-type x evaluator-type
-    // monomorphization product.
+    // monomorphization product, and keep `skip_nulls` as a runtime flag to
+    // avoid doubling every set instantiation.
     nested: Box<dyn AggregateEval>,
     arg_type: DataType,
+    skip_nulls: bool,
     _set: std::marker::PhantomData<fn() -> S>,
 }
 
-pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool, C: Combinator>(
-    combinator: C,
+pub(crate) fn create_unary_distinct(
+    combinator: Combinator,
     signature: AggregateSignature,
     metadata: AggregateMetadata,
     nested: Box<dyn AggregateEval>,
     state: &AggregateStateDescription,
     arg_type: DataType,
+    skip_nulls: bool,
 ) -> Result<AggregateCallRef> {
-    fn create<S: DistinctSet, const SKIP_NULLS: bool, C: Combinator>(
-        combinator: C,
+    fn create<S: DistinctSet>(
+        combinator: Combinator,
         signature: AggregateSignature,
         metadata: AggregateMetadata,
         nested: Box<dyn AggregateEval>,
         state: &AggregateStateDescription,
         arg_type: DataType,
+        skip_nulls: bool,
     ) -> Result<AggregateCallRef> {
         let mut fields = vec![AggrStateType::Custom(Layout::new::<UnaryDistinctState<S>>())];
         fields.extend_from_slice(state.fields());
@@ -69,39 +72,43 @@ pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool, C: Combinator>(
             signature,
             metadata,
             state,
-            Box::new(UnaryDistinctEval::<S, SKIP_NULLS>::new(nested, arg_type)),
+            Box::new(UnaryDistinctEval::<S>::new(nested, arg_type, skip_nulls)),
         )
     }
     with_number_mapped_type!(|NUM| match arg_type.remove_nullable() {
-        DataType::Number(NumberDataType::NUM) =>
-            create::<TypedUniqSet<NumberType<NUM>>, SKIP_NULLS, C>(
-                combinator, signature, metadata, nested, state, arg_type
-            ),
-        DataType::Date => create::<TypedUniqSet<DateType>, SKIP_NULLS, C>(
-            combinator, signature, metadata, nested, state, arg_type
+        DataType::Number(NumberDataType::NUM) => create::<TypedUniqSet<NumberType<NUM>>>(
+            combinator, signature, metadata, nested, state, arg_type, skip_nulls,
         ),
-        DataType::Timestamp => create::<TypedUniqSet<TimestampType>, SKIP_NULLS, C>(
-            combinator, signature, metadata, nested, state, arg_type
+        DataType::Date => create::<TypedUniqSet<DateType>>(
+            combinator, signature, metadata, nested, state, arg_type, skip_nulls,
         ),
-        DataType::String => create::<StringDistinctSet, SKIP_NULLS, C>(
-            combinator, signature, metadata, nested, state, arg_type
+        DataType::Timestamp => create::<TypedUniqSet<TimestampType>>(
+            combinator, signature, metadata, nested, state, arg_type, skip_nulls,
+        ),
+        DataType::String => create::<StringDistinctSet>(
+            combinator, signature, metadata, nested, state, arg_type, skip_nulls,
         ),
         DataType::Decimal(size) => with_decimal_mapped_type!(|DECIMAL| match size.data_kind() {
-            DecimalDataKind::DECIMAL => create::<DecimalUniqSet<DECIMAL>, SKIP_NULLS, C>(
-                combinator, signature, metadata, nested, state, arg_type
+            DecimalDataKind::DECIMAL => create::<DecimalUniqSet<DECIMAL>>(
+                combinator, signature, metadata, nested, state, arg_type, skip_nulls,
             ),
         }),
-        _ => create::<ScalarUniqSet, SKIP_NULLS, C>(
-            combinator, signature, metadata, nested, state, arg_type
+        _ => create::<ScalarUniqSet>(
+            combinator, signature, metadata, nested, state, arg_type, skip_nulls,
         ),
     })
 }
 
-impl<S: DistinctSet, const SKIP_NULLS: bool> UnaryDistinctEval<S, SKIP_NULLS> {
-    pub(super) fn new(nested: Box<dyn AggregateEval>, arg_type: DataType) -> Self {
+impl<S: DistinctSet> UnaryDistinctEval<S> {
+    pub(super) fn new(
+        nested: Box<dyn AggregateEval>,
+        arg_type: DataType,
+        skip_nulls: bool,
+    ) -> Self {
         Self {
             nested,
             arg_type,
+            skip_nulls,
             _set: std::marker::PhantomData,
         }
     }
@@ -115,10 +122,11 @@ impl<S: DistinctSet, const SKIP_NULLS: bool> UnaryDistinctEval<S, SKIP_NULLS> {
     }
 
     fn prepare_column(
+        &self,
         entry: &BlockEntry,
         validity: Option<Bitmap>,
     ) -> (BlockEntry, Option<Bitmap>) {
-        if SKIP_NULLS {
+        if self.skip_nulls {
             let validity = column_merge_validity(entry, validity);
             (
                 entry.clone().remove_nullable(),
@@ -157,7 +165,7 @@ impl<S: DistinctSet, const SKIP_NULLS: bool> UnaryDistinctEval<S, SKIP_NULLS> {
     }
 }
 
-impl<S: DistinctSet, const SKIP_NULLS: bool> AggregateEval for UnaryDistinctEval<S, SKIP_NULLS> {
+impl<S: DistinctSet> AggregateEval for UnaryDistinctEval<S> {
     fn init_state(&self, state: AggrState<'_>) {
         write_state_at(state, 0, UnaryDistinctState {
             keys: S::new(),
@@ -168,7 +176,7 @@ impl<S: DistinctSet, const SKIP_NULLS: bool> AggregateEval for UnaryDistinctEval
     }
 
     fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
-        let (entry, validity) = Self::prepare_column(&input.columns[0], input.validity.cloned());
+        let (entry, validity) = self.prepare_column(&input.columns[0], input.validity.cloned());
         let state = Self::state(input.state);
         if state.keys.add_batch(&entry, validity.as_ref())? {
             state.replayed = false;
@@ -177,13 +185,13 @@ impl<S: DistinctSet, const SKIP_NULLS: bool> AggregateEval for UnaryDistinctEval
     }
 
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
-        let (entry, validity) = Self::prepare_column(&input.columns[0], input.validity.cloned());
+        let (entry, validity) = self.prepare_column(&input.columns[0], input.validity.cloned());
         let view = entry.downcast::<S::Type>().unwrap();
-        with_column_view_iter!(S::Type, &view, |values| {
-            input
+        match &view {
+            ColumnView::Column(col) => input
                 .states
                 .try_for_each_first_state_value::<UnaryDistinctState<S>, _>(
-                    values,
+                    <S::Type as AccessType>::iter_column(col),
                     validity.as_ref(),
                     |state, value| {
                         if state.keys.insert(value)? {
@@ -191,12 +199,24 @@ impl<S: DistinctSet, const SKIP_NULLS: bool> AggregateEval for UnaryDistinctEval
                         }
                         Ok(())
                     },
-                )
-        })
+                ),
+            _ => input
+                .states
+                .try_for_each_first_state_value::<UnaryDistinctState<S>, _>(
+                    view.iter(),
+                    validity.as_ref(),
+                    |state, value| {
+                        if state.keys.insert(value)? {
+                            state.replayed = false;
+                        }
+                        Ok(())
+                    },
+                ),
+        }
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
-        let (entry, validity) = Self::prepare_column(&input.columns[0], None);
+        let (entry, validity) = self.prepare_column(&input.columns[0], None);
         if validity
             .as_ref()
             .is_some_and(|validity| !validity.get(input.row).unwrap())

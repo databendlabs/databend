@@ -232,7 +232,7 @@ impl JsonArrayAggBuilder {
         }
     }
 
-    fn create(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         if build.args_type()[0].is_null() {
             return build.create(
                 DataType::Variant,

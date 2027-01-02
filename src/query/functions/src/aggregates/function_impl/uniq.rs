@@ -34,7 +34,6 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::types::*;
-use databend_common_expression::with_column_view_iter;
 use databend_common_expression::with_decimal_mapped_type;
 use databend_common_expression::with_narrow_buffer;
 use databend_common_expression::with_number_mapped_type;
@@ -107,9 +106,7 @@ impl UniqBuilder {
         }
     }
 
-    pub(super) fn create(
-        build: DirectBuildContext<'_, impl Combinator>,
-    ) -> Result<AggregateCallRef> {
+    pub(super) fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         if build.args_type().len() > 1 {
             return build.create(
                 UInt64Type::data_type(),
@@ -138,9 +135,7 @@ impl UniqBuilder {
 }
 
 impl UniqBuilder {
-    fn create_set<S: UniqSet>(
-        build: DirectBuildContext<'_, impl Combinator>,
-    ) -> Result<AggregateCallRef> {
+    fn create_set<S: UniqSet>(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         let arg_type = build.args_type()[0].remove_nullable();
         let state =
             AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<S>())], vec![
@@ -197,12 +192,24 @@ pub(super) trait UniqSet: Send + Sync + 'static {
             })?;
             return Ok(changed);
         }
-        with_column_view_iter!(Self::Type, &view, |values| {
-            try_for_each_selected(values, validity, |value| {
-                changed |= self.insert(value)?;
-                Ok(())
-            })
-        })?;
+        match &view {
+            ColumnView::Column(col) => {
+                try_for_each_selected(
+                    <Self::Type as AccessType>::iter_column(col),
+                    validity,
+                    |value| {
+                        changed |= self.insert(value)?;
+                        Ok(())
+                    },
+                )?;
+            }
+            _ => {
+                try_for_each_selected(view.iter(), validity, |value| {
+                    changed |= self.insert(value)?;
+                    Ok(())
+                })?;
+            }
+        }
         Ok(changed)
     }
 }
@@ -596,13 +603,18 @@ impl<S: UniqSet> AggregateEval for UniqEval<S> {
 
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
         let view = input.columns[0].downcast::<S::Type>().unwrap();
-        with_column_view_iter!(S::Type, &view, |values| {
-            input
-                .states
-                .try_for_each_state_value::<S, _>(values, input.validity, |state, value| {
-                    state.insert(value).map(|_| ())
-                })
-        })
+        match &view {
+            ColumnView::Column(col) => input.states.try_for_each_state_value::<S, _>(
+                <S::Type as AccessType>::iter_column(col),
+                input.validity,
+                |state, value| state.insert(value).map(|_| ()),
+            ),
+            _ => input.states.try_for_each_state_value::<S, _>(
+                view.iter(),
+                input.validity,
+                |state, value| state.insert(value).map(|_| ()),
+            ),
+        }
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {

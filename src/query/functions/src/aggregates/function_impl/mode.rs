@@ -218,7 +218,7 @@ where
 }
 
 impl ModeBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
 
         with_number_mapped_type!(|NUM| match &data_type {
@@ -237,7 +237,7 @@ impl ModeBuilder {
     }
 
     fn create_instance<T>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
     ) -> Result<AggregateCallRef>
     where

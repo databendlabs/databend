@@ -76,6 +76,16 @@ pub trait ScalarFunctionStat: Send + Sync + 'static {
     ) -> Result<Option<ReturnStat>, String>;
 }
 
+impl<T: ScalarFunctionStat + ?Sized> ScalarFunctionStat for std::sync::Arc<T> {
+    fn stat_eval(
+        &self,
+        ctx: &FunctionContext,
+        args: StatArgs<'_>,
+    ) -> Result<Option<ReturnStat>, String> {
+        (**self).stat_eval(ctx, args)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum DeriveStat {
     Nullary(fn(StatCardinality, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>),

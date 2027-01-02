@@ -18,36 +18,51 @@ use std::ops::BitAnd;
 use std::ops::BitOr;
 use std::ops::BitXor;
 use std::str::FromStr;
+use std::sync::Arc;
 
+use databend_common_expression::Column;
+use databend_common_expression::Domain;
+use databend_common_expression::EvalContext;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
+use databend_common_expression::Scalar;
+use databend_common_expression::ScalarFunction;
+use databend_common_expression::ScalarFunctionDomain;
 use databend_common_expression::serialize::read_decimal_with_size;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMBER_CLASSES;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
 use databend_common_expression::types::ALL_UNSIGNED_INTEGER_TYPES;
+use databend_common_expression::types::AccessType;
+use databend_common_expression::types::AnyType;
+use databend_common_expression::types::ArgType;
 use databend_common_expression::types::Bitmap;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
+use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::NumberClass;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberDomain;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::SimpleDomain;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::nullable::NullableColumn;
 use databend_common_expression::types::nullable::NullableDomain;
+use databend_common_expression::types::number::Buffer;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::Number;
 use databend_common_expression::types::number::NumberType;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::utils::arithmetics_type::ResultTypeOfUnary;
 use databend_common_expression::values::Value;
-use databend_common_expression::vectorize_1_arg;
 use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::with_integer_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_expression::with_number_mapped_type_without_64;
-use databend_common_expression::with_unsigned_integer_mapped_type;
 use databend_functions_scalar_decimal::register_decimal_to_float;
 use databend_functions_scalar_decimal::register_decimal_to_int;
 use databend_functions_scalar_decimal::register_decimal_to_string;
@@ -75,115 +90,496 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_number_to_number(registry);
 }
 
-macro_rules! register_bitwise_and {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_and",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)).bitand(AsPrimitive::<i64>::as_(b)),
-        );
-    };
-}
+const BITWISE_CHUNK_LEN: usize = 1024;
 
-macro_rules! register_bitwise_or {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_or",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)).bitor(AsPrimitive::<i64>::as_(b)),
-        );
+#[inline]
+fn as_i64_bits(col: &Column) -> Option<&[i64]> {
+    let Column::Number(num) = col else {
+        return None;
     };
-}
-
-macro_rules! register_bitwise_xor {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_xor",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)).bitxor(AsPrimitive::<i64>::as_(b)),
-        );
-    };
-}
-
-macro_rules! register_bitwise_shift_left {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_shift_left",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)) << (AsPrimitive::<u64>::as_(b)),
-        );
-    };
-}
-
-macro_rules! register_bitwise_shift_right {
-    ( $lt:ty, $rt:ty, $registry:expr) => {
-        type L = $lt;
-        type R = $rt;
-        $registry.register_2_arg::<NumberType<L>, NumberType<R>, NumberType<i64>, _>(
-            "bit_shift_right",
-            |_, _, _| FunctionDomain::Full,
-            |a, b, _| (AsPrimitive::<i64>::as_(a)) >> (AsPrimitive::<u64>::as_(b)),
-        );
-    };
-}
-
-macro_rules! register_bitwise_operation {
-    ( $lt:ty, $rt:ty, $registry:expr) => {{
-        register_bitwise_and!($lt, $rt, $registry);
+    match num {
+        NumberColumn::Int64(b) => Some(b.as_slice()),
+        NumberColumn::UInt64(b) => {
+            let s = b.as_slice();
+            // SAFETY: `u64` and `i64` have identical size/alignment, and bitwise/shift
+            // semantics treat `u64 as i64` as the identical 64-bit pattern.
+            Some(unsafe { std::slice::from_raw_parts(s.as_ptr() as *const i64, s.len()) })
+        }
+        _ => None,
     }
-    {
-        register_bitwise_or!($lt, $rt, $registry);
-    }
-    {
-        register_bitwise_xor!($lt, $rt, $registry);
-    }};
 }
 
-macro_rules! register_bitwise_shift {
-    ( $lt:ty, $rt:ty, $registry:expr) => {{
-        register_bitwise_shift_left!($lt, $rt, $registry);
+#[inline]
+fn fill_i64_chunk<'a>(
+    col: &'a Column,
+    start: usize,
+    len: usize,
+    buf: &'a mut [i64; BITWISE_CHUNK_LEN],
+) -> &'a [i64] {
+    if let Some(s) = as_i64_bits(col) {
+        return &s[start..start + len];
     }
+    let end = start + len;
+    let Column::Number(num) = col else {
+        unreachable!("expected integer column, got {}", col.data_type())
+    };
+    match num {
+        NumberColumn::Int64(_) | NumberColumn::UInt64(_) => unreachable!(),
+        NumberColumn::Int32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as i64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as i64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int16(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as i64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt16(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as i64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::Int8(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as i64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt8(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as i64;
+            }
+            &buf[..len]
+        }
+        _ => unreachable!("expected integer column, got {}", col.data_type()),
+    }
+}
+
+#[inline]
+fn fill_u64_chunk<'a>(
+    col: &'a Column,
+    start: usize,
+    len: usize,
+    buf: &'a mut [u64; BITWISE_CHUNK_LEN],
+) -> &'a [u64] {
+    let end = start + len;
+    let Column::Number(num) = col else {
+        unreachable!("expected unsigned integer column, got {}", col.data_type())
+    };
+    match num {
+        NumberColumn::UInt64(b) => &b.as_slice()[start..end],
+        NumberColumn::UInt32(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt16(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        NumberColumn::UInt8(b) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s as u64;
+            }
+            &buf[..len]
+        }
+        _ => unreachable!("expected unsigned integer column, got {}", col.data_type()),
+    }
+}
+
+fn integer_scalar_to_i64(scalar: &Scalar) -> i64 {
+    let Scalar::Number(num) = scalar else {
+        unreachable!("bitwise operation expects integer scalar, got {scalar:?}")
+    };
+    match *num {
+        NumberScalar::UInt8(v) => v as i64,
+        NumberScalar::UInt16(v) => v as i64,
+        NumberScalar::UInt32(v) => v as i64,
+        NumberScalar::UInt64(v) => v as i64,
+        NumberScalar::Int8(v) => v as i64,
+        NumberScalar::Int16(v) => v as i64,
+        NumberScalar::Int32(v) => v as i64,
+        NumberScalar::Int64(v) => v,
+        other => unreachable!("bitwise operation expects integer scalar, got {other:?}"),
+    }
+}
+
+fn integer_scalar_to_u64(scalar: &Scalar) -> u64 {
+    let Scalar::Number(num) = scalar else {
+        unreachable!("shift operation expects unsigned integer scalar, got {scalar:?}")
+    };
+    match *num {
+        NumberScalar::UInt8(v) => v as u64,
+        NumberScalar::UInt16(v) => v as u64,
+        NumberScalar::UInt32(v) => v as u64,
+        NumberScalar::UInt64(v) => v,
+        other => unreachable!("shift operation expects unsigned integer scalar, got {other:?}"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BitwiseOpKind {
+    And,
+    Or,
+    Xor,
+}
+
+impl BitwiseOpKind {
+    #[inline(always)]
+    fn apply(self, a: i64, b: i64) -> i64 {
+        match self {
+            BitwiseOpKind::And => a.bitand(b),
+            BitwiseOpKind::Or => a.bitor(b),
+            BitwiseOpKind::Xor => a.bitxor(b),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FusedBitwiseEval {
+    op: BitwiseOpKind,
+}
+
+#[inline]
+fn bitwise_slices<L: Copy + AsPrimitive<i64>, R: Copy + AsPrimitive<i64>>(
+    l: &[L],
+    r: &[R],
+    op: BitwiseOpKind,
+) -> Column {
+    let out: Buffer<i64> = match op {
+        BitwiseOpKind::And => l
+            .iter()
+            .zip(r.iter())
+            .map(|(&a, &b)| a.as_().bitand(b.as_()))
+            .collect(),
+        BitwiseOpKind::Or => l
+            .iter()
+            .zip(r.iter())
+            .map(|(&a, &b)| a.as_().bitor(b.as_()))
+            .collect(),
+        BitwiseOpKind::Xor => l
+            .iter()
+            .zip(r.iter())
+            .map(|(&a, &b)| a.as_().bitxor(b.as_()))
+            .collect(),
+    };
+    Column::Number(NumberColumn::Int64(out))
+}
+
+fn eval_bitwise_col_col(lhs: &Column, rhs: &Column, op: BitwiseOpKind) -> Column {
+    // Hot direct fused paths (0 temp buffer, single SIMD pass):
+    // - All 64-bit integer pairs ({i64, u64} x {i64, u64})
+    // - 64-bit x i32 / u32, and same-type i32 / u32
+    if let (Some(l), Some(r)) = (as_i64_bits(lhs), as_i64_bits(rhs)) {
+        return bitwise_slices(l, r, op);
+    }
+    if let (Some(l), Column::Number(NumberColumn::Int32(r))) = (as_i64_bits(lhs), rhs) {
+        return bitwise_slices(l, r.as_slice(), op);
+    }
+    if let (Column::Number(NumberColumn::Int32(l)), Some(r)) = (lhs, as_i64_bits(rhs)) {
+        return bitwise_slices(r, l.as_slice(), op);
+    }
+    if let (Some(l), Column::Number(NumberColumn::UInt32(r))) = (as_i64_bits(lhs), rhs) {
+        return bitwise_slices(l, r.as_slice(), op);
+    }
+    if let (Column::Number(NumberColumn::UInt32(l)), Some(r)) = (lhs, as_i64_bits(rhs)) {
+        return bitwise_slices(r, l.as_slice(), op);
+    }
+    if let (Column::Number(NumberColumn::Int32(l)), Column::Number(NumberColumn::Int32(r))) =
+        (lhs, rhs)
     {
-        register_bitwise_shift_right!($lt, $rt, $registry);
-    }};
+        return bitwise_slices(l.as_slice(), r.as_slice(), op);
+    }
+    if let (Column::Number(NumberColumn::UInt32(l)), Column::Number(NumberColumn::UInt32(r))) =
+        (lhs, rhs)
+    {
+        return bitwise_slices(l.as_slice(), r.as_slice(), op);
+    }
+
+    let num_rows = lhs.len();
+    let mut out = Vec::with_capacity(num_rows);
+    let mut buf_l = [0i64; BITWISE_CHUNK_LEN];
+    let mut buf_r = [0i64; BITWISE_CHUNK_LEN];
+    let mut start = 0;
+    while start < num_rows {
+        let len = (num_rows - start).min(BITWISE_CHUNK_LEN);
+        let sl = fill_i64_chunk(lhs, start, len, &mut buf_l);
+        let sr = fill_i64_chunk(rhs, start, len, &mut buf_r);
+        match op {
+            BitwiseOpKind::And => out.extend(sl.iter().zip(sr.iter()).map(|(&a, &b)| a.bitand(b))),
+            BitwiseOpKind::Or => out.extend(sl.iter().zip(sr.iter()).map(|(&a, &b)| a.bitor(b))),
+            BitwiseOpKind::Xor => out.extend(sl.iter().zip(sr.iter()).map(|(&a, &b)| a.bitxor(b))),
+        }
+        start += len;
+    }
+    Column::Number(NumberColumn::Int64(out.into()))
+}
+
+fn eval_bitwise_col_scalar(lhs: &Column, rhs: &Scalar, op: BitwiseOpKind) -> Column {
+    let b = integer_scalar_to_i64(rhs);
+    if let Some(l) = as_i64_bits(lhs) {
+        let out: Buffer<i64> = match op {
+            BitwiseOpKind::And => l.iter().map(|&a| a.bitand(b)).collect(),
+            BitwiseOpKind::Or => l.iter().map(|&a| a.bitor(b)).collect(),
+            BitwiseOpKind::Xor => l.iter().map(|&a| a.bitxor(b)).collect(),
+        };
+        return Column::Number(NumberColumn::Int64(out));
+    }
+    let num_rows = lhs.len();
+    let mut out = Vec::with_capacity(num_rows);
+    let mut buf_l = [0i64; BITWISE_CHUNK_LEN];
+    let mut start = 0;
+    while start < num_rows {
+        let len = (num_rows - start).min(BITWISE_CHUNK_LEN);
+        let sl = fill_i64_chunk(lhs, start, len, &mut buf_l);
+        match op {
+            BitwiseOpKind::And => out.extend(sl.iter().map(|&a| a.bitand(b))),
+            BitwiseOpKind::Or => out.extend(sl.iter().map(|&a| a.bitor(b))),
+            BitwiseOpKind::Xor => out.extend(sl.iter().map(|&a| a.bitxor(b))),
+        }
+        start += len;
+    }
+    Column::Number(NumberColumn::Int64(out.into()))
+}
+
+impl ScalarFunction for FusedBitwiseEval {
+    fn eval(&self, args: &[Value<AnyType>], _ctx: &mut EvalContext) -> Value<AnyType> {
+        match (&args[0], &args[1]) {
+            (Value::Column(l), Value::Column(r)) => {
+                Value::Column(eval_bitwise_col_col(l, r, self.op))
+            }
+            (Value::Column(l), Value::Scalar(r)) => {
+                Value::Column(eval_bitwise_col_scalar(l, r, self.op))
+            }
+            (Value::Scalar(l), Value::Column(r)) => {
+                Value::Column(eval_bitwise_col_scalar(r, l, self.op))
+            }
+            (Value::Scalar(l), Value::Scalar(r)) => {
+                Value::Scalar(Scalar::Number(NumberScalar::Int64(
+                    self.op
+                        .apply(integer_scalar_to_i64(l), integer_scalar_to_i64(r)),
+                )))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ShiftOpKind {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+struct FusedShiftEval {
+    op: ShiftOpKind,
+}
+
+#[inline]
+fn shift_slices<R: Copy + AsPrimitive<u64>>(l: &[i64], r: &[R], op: ShiftOpKind) -> Column {
+    let out: Buffer<i64> = match op {
+        ShiftOpKind::Left => l
+            .iter()
+            .zip(r.iter())
+            .map(|(&a, &b)| a << b.as_())
+            .collect(),
+        ShiftOpKind::Right => l
+            .iter()
+            .zip(r.iter())
+            .map(|(&a, &b)| a >> b.as_())
+            .collect(),
+    };
+    Column::Number(NumberColumn::Int64(out))
+}
+
+impl ScalarFunction for FusedShiftEval {
+    fn eval(&self, args: &[Value<AnyType>], _ctx: &mut EvalContext) -> Value<AnyType> {
+        match (&args[0], &args[1]) {
+            (Value::Column(lhs), Value::Column(rhs)) => {
+                if let Some(l) = as_i64_bits(lhs) {
+                    match rhs {
+                        Column::Number(NumberColumn::UInt8(r)) => {
+                            return Value::Column(shift_slices(l, r.as_slice(), self.op));
+                        }
+                        Column::Number(NumberColumn::UInt64(r)) => {
+                            return Value::Column(shift_slices(l, r.as_slice(), self.op));
+                        }
+                        Column::Number(NumberColumn::UInt32(r)) => {
+                            return Value::Column(shift_slices(l, r.as_slice(), self.op));
+                        }
+                        _ => {}
+                    }
+                }
+                let num_rows = lhs.len();
+                let mut out = Vec::with_capacity(num_rows);
+                let mut buf_l = [0i64; BITWISE_CHUNK_LEN];
+                let mut buf_r = [0u64; BITWISE_CHUNK_LEN];
+                let mut start = 0;
+                while start < num_rows {
+                    let len = (num_rows - start).min(BITWISE_CHUNK_LEN);
+                    let sl = fill_i64_chunk(lhs, start, len, &mut buf_l);
+                    let sr = fill_u64_chunk(rhs, start, len, &mut buf_r);
+                    match self.op {
+                        ShiftOpKind::Left => {
+                            out.extend(sl.iter().zip(sr.iter()).map(|(&a, &b)| a << b))
+                        }
+                        ShiftOpKind::Right => {
+                            out.extend(sl.iter().zip(sr.iter()).map(|(&a, &b)| a >> b))
+                        }
+                    }
+                    start += len;
+                }
+                Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+            }
+            (Value::Column(lhs), Value::Scalar(rhs)) => {
+                let b = integer_scalar_to_u64(rhs);
+                if let Some(l) = as_i64_bits(lhs) {
+                    let out: Buffer<i64> = match self.op {
+                        ShiftOpKind::Left => l.iter().map(|&a| a << b).collect(),
+                        ShiftOpKind::Right => l.iter().map(|&a| a >> b).collect(),
+                    };
+                    return Value::Column(Column::Number(NumberColumn::Int64(out)));
+                }
+                let num_rows = lhs.len();
+                let mut out = Vec::with_capacity(num_rows);
+                let mut buf_l = [0i64; BITWISE_CHUNK_LEN];
+                let mut start = 0;
+                while start < num_rows {
+                    let len = (num_rows - start).min(BITWISE_CHUNK_LEN);
+                    let sl = fill_i64_chunk(lhs, start, len, &mut buf_l);
+                    match self.op {
+                        ShiftOpKind::Left => out.extend(sl.iter().map(|&a| a << b)),
+                        ShiftOpKind::Right => out.extend(sl.iter().map(|&a| a >> b)),
+                    }
+                    start += len;
+                }
+                Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+            }
+            (Value::Scalar(lhs), Value::Column(rhs)) => {
+                let num_rows = rhs.len();
+                let a = integer_scalar_to_i64(lhs);
+                let mut out = Vec::with_capacity(num_rows);
+                let mut buf_r = [0u64; BITWISE_CHUNK_LEN];
+                let mut start = 0;
+                while start < num_rows {
+                    let len = (num_rows - start).min(BITWISE_CHUNK_LEN);
+                    let sr = fill_u64_chunk(rhs, start, len, &mut buf_r);
+                    match self.op {
+                        ShiftOpKind::Left => out.extend(sr.iter().map(|&b| a << b)),
+                        ShiftOpKind::Right => out.extend(sr.iter().map(|&b| a >> b)),
+                    }
+                    start += len;
+                }
+                Value::Column(Column::Number(NumberColumn::Int64(out.into())))
+            }
+            (Value::Scalar(lhs), Value::Scalar(rhs)) => {
+                let a = integer_scalar_to_i64(lhs);
+                let b = integer_scalar_to_u64(rhs);
+                let v = match self.op {
+                    ShiftOpKind::Left => a << b,
+                    ShiftOpKind::Right => a >> b,
+                };
+                Value::Scalar(Scalar::Number(NumberScalar::Int64(v)))
+            }
+        }
+    }
+}
+
+fn register_erased_binary_i64(
+    registry: &mut FunctionRegistry,
+    name: &str,
+    left: NumberDataType,
+    right: NumberDataType,
+    full_domain: &Arc<dyn ScalarFunctionDomain>,
+    eval: impl ScalarFunction + Copy,
+) {
+    registry
+        .scalar_builder(name)
+        .erased_passthrough_nullable(
+            vec![DataType::Number(left), DataType::Number(right)],
+            DataType::Number(NumberDataType::Int64),
+            Arc::clone(full_domain),
+            Box::new(eval),
+            Box::new(eval),
+        )
+        .register();
 }
 
 pub fn register_binary_arithmetic(registry: &mut FunctionRegistry) {
+    let full_domain: Arc<dyn ScalarFunctionDomain> = Arc::new(FunctionDomain::<AnyType>::Full);
+
     // register bitwise operation : AND/OR/XOR
-    for left in ALL_INTEGER_TYPES {
-        for right in ALL_INTEGER_TYPES {
-            with_integer_mapped_type!(|L| match left {
-                NumberDataType::L => with_integer_mapped_type!(|R| match right {
-                    NumberDataType::R => {
-                        register_bitwise_operation!(L, R, registry);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
+    for &left in ALL_INTEGER_TYPES {
+        for &right in ALL_INTEGER_TYPES {
+            register_erased_binary_i64(
+                registry,
+                "bit_and",
+                left,
+                right,
+                &full_domain,
+                FusedBitwiseEval {
+                    op: BitwiseOpKind::And,
+                },
+            );
+            register_erased_binary_i64(
+                registry,
+                "bit_or",
+                left,
+                right,
+                &full_domain,
+                FusedBitwiseEval {
+                    op: BitwiseOpKind::Or,
+                },
+            );
+            register_erased_binary_i64(
+                registry,
+                "bit_xor",
+                left,
+                right,
+                &full_domain,
+                FusedBitwiseEval {
+                    op: BitwiseOpKind::Xor,
+                },
+            );
         }
     }
 
     // register shift operation : shift left/shift right
-    for left in ALL_INTEGER_TYPES {
-        for right in ALL_UNSIGNED_INTEGER_TYPES {
-            with_integer_mapped_type!(|L| match left {
-                NumberDataType::L => with_unsigned_integer_mapped_type!(|R| match right {
-                    NumberDataType::R => {
-                        register_bitwise_shift!(L, R, registry);
-                    }
-                    _ => unreachable!(),
-                }),
-                _ => unreachable!(),
-            });
+    for &left in ALL_INTEGER_TYPES {
+        for &right in ALL_UNSIGNED_INTEGER_TYPES {
+            register_erased_binary_i64(
+                registry,
+                "bit_shift_left",
+                left,
+                right,
+                &full_domain,
+                FusedShiftEval {
+                    op: ShiftOpKind::Left,
+                },
+            );
+            register_erased_binary_i64(
+                registry,
+                "bit_shift_right",
+                left,
+                right,
+                &full_domain,
+                FusedShiftEval {
+                    op: ShiftOpKind::Right,
+                },
+            );
         }
     }
 }
@@ -486,252 +882,504 @@ pub fn register_number_to_string(registry: &mut FunctionRegistry) {
     }
 }
 
-pub fn register_number_to_number(registry: &mut FunctionRegistry) {
-    for dest_type in ALL_NUMERICS_TYPES {
-        // each out loop register all to_{dest_type}
-        // dest_type not include decimal
-        for src_type in ALL_NUMBER_CLASSES {
-            with_number_mapped_type!(|SRC_TYPE| match src_type {
-                NumberClass::SRC_TYPE => with_number_mapped_type!(|DEST_TYPE| match dest_type {
-                    NumberDataType::DEST_TYPE => {
-                        let src_type = src_type.get_number_type().unwrap();
-                        if src_type == *dest_type {
-                            continue;
-                        }
-                        let name = format!("to_{dest_type}").to_lowercase();
-                        if src_type.can_lossless_cast_to(*dest_type) {
-                            register_lossless_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
-                        } else if src_type.need_round_cast_to(*dest_type) {
-                            registry.register_rounding_dependent(|registry| {
-                                register_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name)
-                            });
-                        } else {
-                            register_lossy_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
-                        }
+#[derive(Clone, Copy)]
+enum NumberCastMode {
+    Lossless,
+    Lossy,
+    Round,
+}
 
-                        let name = format!("try_to_{dest_type}").to_lowercase();
-                        if src_type.can_lossless_cast_to(*dest_type) {
-                            register_try_lossless_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
-                        } else if src_type.need_round_cast_to(*dest_type) {
-                            registry.register_rounding_dependent(|registry| {
-                                register_try_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name)
-                            });
-                        } else {
-                            register_try_lossy_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
-                        }
-                    }
-                }),
-                NumberClass::Decimal128 => {
-                    // todo(youngsofun): add decimal try_cast and decimal to int and float
-                    if matches!(dest_type, NumberDataType::Float32) {
-                        register_decimal_to_float::<F32>(registry);
-                    }
-                    if matches!(dest_type, NumberDataType::Float64) {
-                        register_decimal_to_float::<F64>(registry);
-                    }
+#[derive(Clone, Copy)]
+struct NumberCastDomain {
+    dst: NumberDataType,
+    mode: NumberCastMode,
+    is_try: bool,
+}
 
-                    with_number_mapped_type!(|DEST_TYPE| match dest_type {
-                        NumberDataType::DEST_TYPE => registry
-                            .register_rounding_dependent(register_decimal_to_int::<DEST_TYPE>,),
-                    })
+fn overflow_cast_domain_erased<D: Number>(
+    src: &NumberDomain,
+    round: bool,
+) -> (SimpleDomain<D>, bool) {
+    macro_rules! do_cast {
+        ($d:expr) => {{
+            if round {
+                let min = AsPrimitive::<f64>::as_($d.min);
+                let max = AsPrimitive::<f64>::as_($d.max);
+                let round_domain = SimpleDomain::<F64> {
+                    min: min.round().into(),
+                    max: max.round().into(),
+                };
+                round_domain.overflow_cast()
+            } else {
+                $d.overflow_cast()
+            }
+        }};
+    }
+    match src {
+        NumberDomain::UInt8(d) => do_cast!(d),
+        NumberDomain::UInt16(d) => do_cast!(d),
+        NumberDomain::UInt32(d) => do_cast!(d),
+        NumberDomain::UInt64(d) => do_cast!(d),
+        NumberDomain::Int8(d) => do_cast!(d),
+        NumberDomain::Int16(d) => do_cast!(d),
+        NumberDomain::Int32(d) => do_cast!(d),
+        NumberDomain::Int64(d) => do_cast!(d),
+        NumberDomain::Float32(d) => do_cast!(d),
+        NumberDomain::Float64(d) => do_cast!(d),
+    }
+}
+
+impl ScalarFunctionDomain for NumberCastDomain {
+    fn domain_eval(
+        &self,
+        func_ctx: &FunctionContext,
+        domains: &[Domain],
+    ) -> FunctionDomain<AnyType> {
+        let Domain::Number(src) = &domains[0] else {
+            return FunctionDomain::Full;
+        };
+        let round = matches!(self.mode, NumberCastMode::Round) && func_ctx.rounding_mode;
+        with_number_mapped_type!(|D| match self.dst {
+            NumberDataType::D => {
+                let (domain, overflowing) = overflow_cast_domain_erased::<D>(src, round);
+                if matches!(self.mode, NumberCastMode::Lossless) {
+                    debug_assert!(!overflowing);
                 }
-                NumberClass::Decimal256 => {
-                    // already registered in Decimal128 branch
+                if self.is_try {
+                    let has_null = !matches!(self.mode, NumberCastMode::Lossless) && overflowing;
+                    FunctionDomain::Domain(NullableType::<NumberType<D>>::upcast_domain(
+                        NullableDomain {
+                            has_null,
+                            value: Some(Box::new(domain)),
+                        },
+                    ))
+                } else if !matches!(self.mode, NumberCastMode::Lossless) && overflowing {
+                    FunctionDomain::MayThrowDomain(NumberType::<D>::upcast_domain(domain))
+                } else {
+                    FunctionDomain::Domain(NumberType::<D>::upcast_domain(domain))
                 }
-            })
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FusedNumberCastEval {
+    eval_fn: fn(&Value<AnyType>, &mut EvalContext) -> Value<AnyType>,
+}
+
+impl ScalarFunction for FusedNumberCastEval {
+    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
+        (self.eval_fn)(&args[0], ctx)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn set_overflow_row(ctx: &mut EvalContext, row: usize) {
+    ctx.set_error(row, "number overflowed");
+}
+
+#[cold]
+#[inline(never)]
+fn set_overflow_all(ctx: &mut EvalContext) {
+    ctx.set_all_error("number overflowed");
+}
+
+fn eval_lossless_cast<S: Number + AsPrimitive<D>, D: Number>(
+    arg: &Value<AnyType>,
+    _ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    match arg {
+        Value::Scalar(s) => {
+            let v = NumberType::<S>::try_downcast_scalar(&s.as_ref()).unwrap();
+            Value::Scalar(Scalar::Number(D::upcast_scalar(v.as_())))
+        }
+        Value::Column(c) => {
+            let col = NumberType::<S>::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(col.len());
+            out.extend(col.iter().map(|&v| v.as_()));
+            Value::Column(NumberType::<D>::upcast_column(Buffer::from(out)))
         }
     }
 }
 
-fn register_lossless_cast<
-    SrcType: Number + AsPrimitive<DestType>,
-    DestType: Number + AsPrimitive<SrcType>,
->(
-    registry: &mut FunctionRegistry,
-    name: &str,
-) {
-    registry.register_1_arg::<NumberType<SrcType>, NumberType<DestType>, _>(
-        name,
-        |_, domain| {
-            let (domain, overflowing) = domain.overflow_cast();
-            debug_assert!(!overflowing);
-            FunctionDomain::Domain(domain)
-        },
-        |val, _| AsPrimitive::<DestType>::as_(val),
-    );
+fn eval_try_lossless_cast<S: Number + AsPrimitive<D>, D: Number>(
+    arg: &Value<AnyType>,
+    _ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    match arg {
+        Value::Scalar(s) => {
+            let v = NumberType::<S>::try_downcast_scalar(&s.as_ref()).unwrap();
+            Value::Scalar(Scalar::Number(D::upcast_scalar(v.as_())))
+        }
+        Value::Column(c) => {
+            let col = NumberType::<S>::try_downcast_column(c).unwrap();
+            let out: Buffer<D> = col.iter().map(|&v| v.as_()).collect();
+            let len = out.len();
+            Value::Column(Column::Nullable(Box::new(NullableColumn::new(
+                NumberType::<D>::upcast_column(out),
+                Bitmap::new_constant(true, len),
+            ))))
+        }
+    }
 }
 
-fn register_round_cast<
-    SrcType: Number + AsPrimitive<SrcType> + AsPrimitive<f64>,
-    DestType: Number + AsPrimitive<SrcType>,
->(
-    registry: &mut FunctionRegistry,
-    name: &str,
-) {
-    registry
-        .scalar_builder(name.to_string())
-        .function()
-        .typed_1_arg::<NumberType<SrcType>, NumberType<DestType>>()
-        .passthrough_nullable()
-        .calc_domain(|func_ctx, domain| {
-            let (domain, overflowing) = if func_ctx.rounding_mode {
-                let min = AsPrimitive::<f64>::as_(domain.min);
-                let max = AsPrimitive::<f64>::as_(domain.max);
-                let round_domain = SimpleDomain::<F64> {
-                    min: min.round().into(),
-                    max: max.round().into(),
-                };
-                round_domain.overflow_cast()
-            } else {
-                domain.overflow_cast()
-            };
-            if overflowing {
-                FunctionDomain::MayThrowDomain(domain)
-            } else {
-                FunctionDomain::Domain(domain)
-            }
-        })
-        .each_row_throw(|val, ctx| {
-            let val = if ctx.func_ctx.rounding_mode {
-                let val = AsPrimitive::<f64>::as_(val);
-                num_traits::cast::cast(val.round())
-            } else {
-                num_traits::cast::cast(val)
-            };
-            match val {
-                Some(new_val) => Ok(new_val),
-                None => Err("number overflowed"),
-            }
-        })
-        .register();
-}
-
-fn register_lossy_cast<
-    SrcType: Number + AsPrimitive<SrcType>,
-    DestType: Number + AsPrimitive<SrcType>,
->(
-    registry: &mut FunctionRegistry,
-    name: &str,
-) {
-    registry
-        .scalar_builder(name.to_string())
-        .function()
-        .typed_1_arg::<NumberType<SrcType>, NumberType<DestType>>()
-        .passthrough_nullable()
-        .calc_domain(|_, domain| {
-            let (domain, overflowing) = domain.overflow_cast();
-            if overflowing {
-                FunctionDomain::MayThrowDomain(domain)
-            } else {
-                FunctionDomain::Domain(domain)
-            }
-        })
-        .vectorized(try_vectorize_with_builder_1_arg::<
-            NumberType<SrcType>,
-            NumberType<DestType>,
-            _,
-        >(move |val, output, _| {
-            let Some(new_val) = num_traits::cast::cast(val) else {
-                output.push(DestType::default());
-                return Err("number overflowed");
-            };
-            output.push(new_val);
-            Ok(())
-        }))
-        .register();
-}
-
-fn register_try_lossless_cast<
-    SrcType: Number + AsPrimitive<DestType>,
-    DestType: Number + AsPrimitive<SrcType>,
->(
-    registry: &mut FunctionRegistry,
-    name: &str,
-) {
-    registry.register_combine_nullable_1_arg::<NumberType<SrcType>, NumberType<DestType>, _, _>(
-        name,
-        |_, domain| {
-            let (domain, overflowing) = domain.overflow_cast();
-            debug_assert!(!overflowing);
-            FunctionDomain::Domain(NullableDomain {
-                has_null: false,
-                value: Some(Box::new(domain)),
-            })
-        },
-        vectorize_1_arg::<NumberType<SrcType>, NullableType<NumberType<DestType>>>(|val, _| {
-            Some(val.as_())
-        }),
-    );
-}
-
-fn register_try_round_cast<
-    SrcType: Number + AsPrimitive<SrcType> + AsPrimitive<f64>,
-    DestType: Number + AsPrimitive<SrcType>,
->(
-    registry: &mut FunctionRegistry,
-    name: &str,
-) {
-    registry.register_combine_nullable_1_arg::<NumberType<SrcType>, NumberType<DestType>, _, _>(
-        name,
-        |func_ctx, domain| {
-            let (domain, overflowing) = if func_ctx.rounding_mode {
-                let min = AsPrimitive::<f64>::as_(domain.min);
-                let max = AsPrimitive::<f64>::as_(domain.max);
-                let round_domain = SimpleDomain::<F64> {
-                    min: min.round().into(),
-                    max: max.round().into(),
-                };
-                round_domain.overflow_cast()
-            } else {
-                domain.overflow_cast()
-            };
-            FunctionDomain::Domain(NullableDomain {
-                has_null: overflowing,
-                value: Some(Box::new(domain)),
-            })
-        },
-        vectorize_with_builder_1_arg::<NumberType<SrcType>, NullableType<NumberType<DestType>>>(
-            |val, output, ctx| {
-                let val = if ctx.func_ctx.rounding_mode {
-                    let val = AsPrimitive::<f64>::as_(val);
-                    num_traits::cast::cast(val.round())
-                } else {
-                    num_traits::cast::cast(val)
-                };
-                if let Some(new_val) = val {
-                    output.push(new_val);
-                } else {
-                    output.push_null();
+fn eval_lossy_cast<S: Number, D: Number>(
+    arg: &Value<AnyType>,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    match arg {
+        Value::Scalar(s) => {
+            let v = NumberType::<S>::try_downcast_scalar(&s.as_ref()).unwrap();
+            match num_traits::cast::cast::<S, D>(v) {
+                Some(res) => Value::Scalar(Scalar::Number(D::upcast_scalar(res))),
+                None => {
+                    set_overflow_all(ctx);
+                    Value::Scalar(Scalar::Number(D::upcast_scalar(D::default())))
                 }
-            },
-        ),
-    );
+            }
+        }
+        Value::Column(c) => {
+            let col = NumberType::<S>::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(col.len());
+            for (row, &v) in col.iter().enumerate() {
+                match num_traits::cast::cast::<S, D>(v) {
+                    Some(res) => out.push(res),
+                    None => {
+                        out.push(D::default());
+                        set_overflow_row(ctx, row);
+                    }
+                }
+            }
+            Value::Column(NumberType::<D>::upcast_column(out.into()))
+        }
+    }
 }
 
-fn register_try_lossy_cast<
-    SrcType: Number + AsPrimitive<SrcType>,
-    DestType: Number + AsPrimitive<SrcType>,
->(
+fn eval_try_lossy_cast<S: Number, D: Number>(
+    arg: &Value<AnyType>,
+    _ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    match arg {
+        Value::Scalar(s) => {
+            let v = NumberType::<S>::try_downcast_scalar(&s.as_ref()).unwrap();
+            match num_traits::cast::cast::<S, D>(v) {
+                Some(res) => Value::Scalar(Scalar::Number(D::upcast_scalar(res))),
+                None => Value::Scalar(Scalar::Null),
+            }
+        }
+        Value::Column(c) => {
+            let col = NumberType::<S>::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(col.len());
+            let mut validity = MutableBitmap::with_capacity(col.len());
+            for &v in col.iter() {
+                match num_traits::cast::cast::<S, D>(v) {
+                    Some(res) => {
+                        out.push(res);
+                        validity.push(true);
+                    }
+                    None => {
+                        out.push(D::default());
+                        validity.push(false);
+                    }
+                }
+            }
+            Value::Column(Column::Nullable(Box::new(NullableColumn::new(
+                NumberType::<D>::upcast_column(out.into()),
+                validity.into(),
+            ))))
+        }
+    }
+}
+
+fn eval_round_cast<S: Number + AsPrimitive<f64>, D: Number>(
+    arg: &Value<AnyType>,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    if !ctx.func_ctx.rounding_mode {
+        return eval_lossy_cast::<S, D>(arg, ctx);
+    }
+    match arg {
+        Value::Scalar(s) => {
+            let v: f64 = NumberType::<S>::try_downcast_scalar(&s.as_ref())
+                .unwrap()
+                .as_();
+            match num_traits::cast::cast::<f64, D>(v.round()) {
+                Some(res) => Value::Scalar(Scalar::Number(D::upcast_scalar(res))),
+                None => {
+                    set_overflow_all(ctx);
+                    Value::Scalar(Scalar::Number(D::upcast_scalar(D::default())))
+                }
+            }
+        }
+        Value::Column(c) => {
+            let col = NumberType::<S>::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(col.len());
+            for (row, &v) in col.iter().enumerate() {
+                let vf: f64 = v.as_();
+                match num_traits::cast::cast::<f64, D>(vf.round()) {
+                    Some(res) => out.push(res),
+                    None => {
+                        out.push(D::default());
+                        set_overflow_row(ctx, row);
+                    }
+                }
+            }
+            Value::Column(NumberType::<D>::upcast_column(out.into()))
+        }
+    }
+}
+
+fn eval_try_round_cast<S: Number + AsPrimitive<f64>, D: Number>(
+    arg: &Value<AnyType>,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    if !ctx.func_ctx.rounding_mode {
+        return eval_try_lossy_cast::<S, D>(arg, ctx);
+    }
+    match arg {
+        Value::Scalar(s) => {
+            let v: f64 = NumberType::<S>::try_downcast_scalar(&s.as_ref())
+                .unwrap()
+                .as_();
+            match num_traits::cast::cast::<f64, D>(v.round()) {
+                Some(res) => Value::Scalar(Scalar::Number(D::upcast_scalar(res))),
+                None => Value::Scalar(Scalar::Null),
+            }
+        }
+        Value::Column(c) => {
+            let col = NumberType::<S>::try_downcast_column(c).unwrap();
+            let mut out = Vec::with_capacity(col.len());
+            let mut validity = MutableBitmap::with_capacity(col.len());
+            for &v in col.iter() {
+                let vf: f64 = v.as_();
+                match num_traits::cast::cast::<f64, D>(vf.round()) {
+                    Some(res) => {
+                        out.push(res);
+                        validity.push(true);
+                    }
+                    None => {
+                        out.push(D::default());
+                        validity.push(false);
+                    }
+                }
+            }
+            Value::Column(Column::Nullable(Box::new(NullableColumn::new(
+                NumberType::<D>::upcast_column(out.into()),
+                validity.into(),
+            ))))
+        }
+    }
+}
+
+fn register_erased_number_cast(
     registry: &mut FunctionRegistry,
     name: &str,
+    src: NumberDataType,
+    dst: NumberDataType,
+    mode: NumberCastMode,
+    is_try: bool,
+    eval_fn: fn(&Value<AnyType>, &mut EvalContext) -> Value<AnyType>,
 ) {
-    registry.register_combine_nullable_1_arg::<NumberType<SrcType>, NumberType<DestType>, _, _>(
-        name,
-        |_, domain| {
-            let (domain, overflowing) = domain.overflow_cast();
-            FunctionDomain::Domain(NullableDomain {
-                has_null: overflowing,
-                value: Some(Box::new(domain)),
-            })
-        },
-        vectorize_with_builder_1_arg::<NumberType<SrcType>, NullableType<NumberType<DestType>>>(
-            |val, output, _| {
-                if let Some(new_val) = num_traits::cast::cast(val) {
-                    output.push(new_val);
-                } else {
-                    output.push_null();
-                }
-            },
-        ),
+    let domain: Arc<dyn ScalarFunctionDomain> = Arc::new(NumberCastDomain { dst, mode, is_try });
+    let eval = FusedNumberCastEval { eval_fn };
+    if is_try {
+        registry
+            .scalar_builder(name)
+            .erased_combine_nullable(
+                vec![DataType::Number(src)],
+                DataType::Number(dst).wrap_nullable(),
+                domain,
+                Box::new(eval),
+                Box::new(eval),
+            )
+            .register();
+    } else {
+        registry
+            .scalar_builder(name)
+            .erased_passthrough_nullable(
+                vec![DataType::Number(src)],
+                DataType::Number(dst),
+                domain,
+                Box::new(eval),
+                Box::new(eval),
+            )
+            .register();
+    }
+}
+
+pub fn register_number_to_number(registry: &mut FunctionRegistry) {
+    // Compile-time table preserving exact `ALL_NUMERICS_TYPES x ALL_NUMBER_CLASSES`
+    // registration order while instantiating ONLY the live cast mode (lossless,
+    // round, or lossy) for each `(src, dst)` pair so zero dead cast kernels are
+    // monomorphized.
+    macro_rules! reg_one {
+        ($dst:ty, $dst_dt:expr, $name:expr, $try_name:expr, lossless($src:ty, $src_dt:expr)) => {{
+            const { assert!($src_dt.can_lossless_cast_to($dst_dt)) };
+            register_erased_number_cast(
+                registry,
+                $name,
+                $src_dt,
+                $dst_dt,
+                NumberCastMode::Lossless,
+                false,
+                eval_lossless_cast::<$src, $dst>,
+            );
+            register_erased_number_cast(
+                registry,
+                $try_name,
+                $src_dt,
+                $dst_dt,
+                NumberCastMode::Lossless,
+                true,
+                eval_try_lossless_cast::<$src, $dst>,
+            );
+        }};
+        ($dst:ty, $dst_dt:expr, $name:expr, $try_name:expr, round($src:ty, $src_dt:expr)) => {{
+            const {
+                assert!(
+                    !$src_dt.can_lossless_cast_to($dst_dt) && $src_dt.need_round_cast_to($dst_dt)
+                )
+            };
+            registry.register_rounding_dependent(|registry| {
+                register_erased_number_cast(
+                    registry,
+                    $name,
+                    $src_dt,
+                    $dst_dt,
+                    NumberCastMode::Round,
+                    false,
+                    eval_round_cast::<$src, $dst>,
+                );
+            });
+            registry.register_rounding_dependent(|registry| {
+                register_erased_number_cast(
+                    registry,
+                    $try_name,
+                    $src_dt,
+                    $dst_dt,
+                    NumberCastMode::Round,
+                    true,
+                    eval_try_round_cast::<$src, $dst>,
+                );
+            });
+        }};
+        ($dst:ty, $dst_dt:expr, $name:expr, $try_name:expr, lossy($src:ty, $src_dt:expr)) => {{
+            const {
+                assert!(
+                    !$src_dt.can_lossless_cast_to($dst_dt) && !$src_dt.need_round_cast_to($dst_dt)
+                )
+            };
+            register_erased_number_cast(
+                registry,
+                $name,
+                $src_dt,
+                $dst_dt,
+                NumberCastMode::Lossy,
+                false,
+                eval_lossy_cast::<$src, $dst>,
+            );
+            register_erased_number_cast(
+                registry,
+                $try_name,
+                $src_dt,
+                $dst_dt,
+                NumberCastMode::Lossy,
+                true,
+                eval_try_lossy_cast::<$src, $dst>,
+            );
+        }};
+    }
+
+    macro_rules! reg_dest {
+        (
+            $dst:ty, $dst_dt:expr, $name:literal, $try_name:literal,
+            int: [$($ik:ident($is:ty, $idt:expr)),* $(,)?],
+            float: [$($fk:ident($fs:ty, $fdt:expr)),* $(,)?]
+        ) => {{
+            $(reg_one!($dst, $dst_dt, $name, $try_name, $ik($is, $idt));)*
+            if matches!($dst_dt, NumberDataType::Float32) {
+                register_decimal_to_float::<F32>(registry);
+            }
+            if matches!($dst_dt, NumberDataType::Float64) {
+                register_decimal_to_float::<F64>(registry);
+            }
+            registry.register_rounding_dependent(register_decimal_to_int::<$dst>);
+            $(reg_one!($dst, $dst_dt, $name, $try_name, $fk($fs, $fdt));)*
+        }};
+    }
+
+    use NumberDataType as N;
+    // Order matches `ALL_NUMBER_CLASSES`: u8, i8, u16, i16, u32, i32, u64, i64, Decimal, f32, f64.
+    reg_dest!(u8, N::UInt8, "to_uint8", "try_to_uint8",
+        int: [
+            lossy(i8, N::Int8), lossy(u16, N::UInt16), lossy(i16, N::Int16),
+            lossy(u32, N::UInt32), lossy(i32, N::Int32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(u16, N::UInt16, "to_uint16", "try_to_uint16",
+        int: [
+            lossless(u8, N::UInt8), lossy(i8, N::Int8), lossy(i16, N::Int16),
+            lossy(u32, N::UInt32), lossy(i32, N::Int32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(u32, N::UInt32, "to_uint32", "try_to_uint32",
+        int: [
+            lossless(u8, N::UInt8), lossy(i8, N::Int8), lossless(u16, N::UInt16), lossy(i16, N::Int16),
+            lossy(i32, N::Int32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(u64, N::UInt64, "to_uint64", "try_to_uint64",
+        int: [
+            lossless(u8, N::UInt8), lossy(i8, N::Int8), lossless(u16, N::UInt16), lossy(i16, N::Int16),
+            lossless(u32, N::UInt32), lossy(i32, N::Int32), lossy(i64, N::Int64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(i8, N::Int8, "to_int8", "try_to_int8",
+        int: [
+            lossy(u8, N::UInt8), lossy(u16, N::UInt16), lossy(i16, N::Int16),
+            lossy(u32, N::UInt32), lossy(i32, N::Int32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(i16, N::Int16, "to_int16", "try_to_int16",
+        int: [
+            lossless(u8, N::UInt8), lossless(i8, N::Int8), lossy(u16, N::UInt16),
+            lossy(u32, N::UInt32), lossy(i32, N::Int32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(i32, N::Int32, "to_int32", "try_to_int32",
+        int: [
+            lossless(u8, N::UInt8), lossless(i8, N::Int8), lossless(u16, N::UInt16), lossless(i16, N::Int16),
+            lossy(u32, N::UInt32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(i64, N::Int64, "to_int64", "try_to_int64",
+        int: [
+            lossless(u8, N::UInt8), lossless(i8, N::Int8), lossless(u16, N::UInt16), lossless(i16, N::Int16),
+            lossless(u32, N::UInt32), lossless(i32, N::Int32), lossy(u64, N::UInt64),
+        ],
+        float: [round(F32, N::Float32), round(F64, N::Float64)]
+    );
+    reg_dest!(F32, N::Float32, "to_float32", "try_to_float32",
+        int: [
+            lossless(u8, N::UInt8), lossless(i8, N::Int8), lossless(u16, N::UInt16), lossless(i16, N::Int16),
+            lossy(u32, N::UInt32), lossy(i32, N::Int32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [lossy(F64, N::Float64)]
+    );
+    reg_dest!(F64, N::Float64, "to_float64", "try_to_float64",
+        int: [
+            lossless(u8, N::UInt8), lossless(i8, N::Int8), lossless(u16, N::UInt16), lossless(i16, N::Int16),
+            lossless(u32, N::UInt32), lossless(i32, N::Int32), lossy(u64, N::UInt64), lossy(i64, N::Int64),
+        ],
+        float: [lossless(F32, N::Float32)]
     );
 }

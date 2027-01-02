@@ -328,7 +328,7 @@ mod tests {
             super::super::super::null_argument_result::create_with_combinator(
                 request,
                 AggregateMetadata::default(),
-                PlainCombinator,
+                Combinator::Plain,
                 settings.state_version,
             )
         }
@@ -570,20 +570,17 @@ mod tests {
 
     #[test]
     fn test_null_result_is_independent_of_input_handling() -> Result<()> {
-        fn native(build: DirectBuildContext<'_, PlainCombinator>) -> Result<AggregateCallRef> {
+        fn native(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
             assert_eq!(build.args_type(), &[DataType::Null]);
             try_create_null_argument_result_function(build.call, build.metadata)
         }
-        fn filtered(_build: DirectBuildContext<'_, PlainCombinator>) -> Result<AggregateCallRef> {
+        fn filtered(_build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
             panic!("the pure NULL shortcut must bypass the filtered implementation")
         }
         for result in [NullArgumentResult::Null, NullArgumentResult::UInt64Zero] {
             for (input, build) in [
-                (NullInput::Native, native as DirectBuildFn<PlainCombinator>),
-                (
-                    NullInput::Filter,
-                    filtered as DirectBuildFn<PlainCombinator>,
-                ),
+                (NullInput::Native, native as DirectBuildFn),
+                (NullInput::Filter, filtered as DirectBuildFn),
             ] {
                 let route = NameRoute::new(
                     &["null_contract"],

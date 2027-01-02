@@ -22,17 +22,21 @@ use databend_common_expression::utils::column_merge_validity;
 
 use super::*;
 
-pub type MultiArgSkipNullEval<I> = MultiArgNullableEval<I, false, false>;
-pub type MultiArgOrNullEval<I> = MultiArgNullableEval<I, true, true>;
+pub type MultiArgSkipNullEval = MultiArgNullableEval<false, false>;
+pub type MultiArgOrNullEval = MultiArgNullableEval<true, true>;
 
-pub struct MultiArgNullableEval<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> {
-    nested: I,
+pub struct MultiArgNullableEval<const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> {
+    nested: Box<dyn AggregateEval>,
 }
 
-impl<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool>
-    MultiArgNullableEval<I, RESULT_NULL, FULL_NULL_FILTER>
+impl<const RESULT_NULL: bool, const FULL_NULL_FILTER: bool>
+    MultiArgNullableEval<RESULT_NULL, FULL_NULL_FILTER>
 {
-    pub fn new(nested: I) -> Self {
+    pub fn new(nested: impl AggregateEval) -> Self {
+        Self::from_boxed(Box::new(nested))
+    }
+
+    pub fn from_boxed(nested: Box<dyn AggregateEval>) -> Self {
         Self { nested }
     }
 
@@ -102,9 +106,8 @@ impl<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool>
     }
 }
 
-impl<I, const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> AggregateEval
-    for MultiArgNullableEval<I, RESULT_NULL, FULL_NULL_FILTER>
-where I: AggregateEval
+impl<const RESULT_NULL: bool, const FULL_NULL_FILTER: bool> AggregateEval
+    for MultiArgNullableEval<RESULT_NULL, FULL_NULL_FILTER>
 {
     fn init_state(&self, state: AggrState<'_>) {
         if RESULT_NULL {
@@ -240,6 +243,20 @@ where I: AggregateEval
             state: Self::inner_state(input.state),
             rhs: Self::inner_state(input.rhs),
         })
+    }
+
+    fn merge_states_keys(&self, states: AggregateStateSet<'_>, rhs: &[StateAddr]) -> Result<()> {
+        if RESULT_NULL {
+            for (dst, src) in states.iter().zip(states.with_places(rhs).iter()) {
+                if Self::seen(src) {
+                    Self::mark_seen(dst);
+                }
+            }
+            self.nested
+                .merge_states_keys(states.without_last_loc(), rhs)
+        } else {
+            self.nested.merge_states_keys(states, rhs)
+        }
     }
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {

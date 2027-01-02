@@ -163,7 +163,7 @@ impl WindowFunnelBuilder {
             .then(DistinctAliasRoute::direct(WindowFunnelBuilder::create))
     }
 
-    fn create(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         if build.params().len() != 1 {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects one parameter",
@@ -195,10 +195,7 @@ impl WindowFunnelBuilder {
         })
     }
 
-    fn create_instance<T>(
-        build: DirectBuildContext<'_, impl Combinator>,
-        window: u64,
-    ) -> Result<AggregateCallRef>
+    fn create_instance<T>(build: DirectBuildContext<'_>, window: u64) -> Result<AggregateCallRef>
     where
         T: ArgType,
         T::Scalar: Number

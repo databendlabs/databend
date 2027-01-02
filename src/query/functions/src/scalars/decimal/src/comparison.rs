@@ -17,6 +17,7 @@ use std::hint::unlikely;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use databend_common_expression::Column;
 use databend_common_expression::Domain;
 use databend_common_expression::EvalContext;
 use databend_common_expression::Function;
@@ -42,12 +43,9 @@ use databend_common_expression::function_stat::ReturnStat;
 use databend_common_expression::function_stat::ScalarFunctionStat;
 use databend_common_expression::function_stat::StatArgs;
 use databend_common_expression::stat_distribution::StatBinaryArg;
-use databend_common_expression::types::compute_view::ComputeView;
 use databend_common_expression::types::decimal::*;
 use databend_common_expression::types::i256;
 use databend_common_expression::types::*;
-use databend_common_expression::vectorize_cmp_2_arg;
-use databend_common_expression::with_decimal_mapped_type;
 
 use crate::decimal::DecimalExt;
 
@@ -59,9 +57,56 @@ fn compare_multiplier(scale_a: u8, scale_b: u8) -> (u8, u8) {
     )
 }
 
-fn register_decimal_compare_op<Op: CmpOp>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecimalCmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+}
+
+impl DecimalCmpOp {
+    const fn name(self) -> &'static str {
+        match self {
+            DecimalCmpOp::Eq => "eq",
+            DecimalCmpOp::NotEq => "noteq",
+            DecimalCmpOp::Lt => "lt",
+            DecimalCmpOp::Lte => "lte",
+            DecimalCmpOp::Gt => "gt",
+            DecimalCmpOp::Gte => "gte",
+        }
+    }
+
+    #[inline(always)]
+    fn is(self, o: Ordering) -> bool {
+        match self {
+            DecimalCmpOp::Eq => o.is_eq(),
+            DecimalCmpOp::NotEq => o.is_ne(),
+            DecimalCmpOp::Lt => o.is_lt(),
+            DecimalCmpOp::Lte => o.is_le(),
+            DecimalCmpOp::Gt => o.is_gt(),
+            DecimalCmpOp::Gte => o.is_ge(),
+        }
+    }
+
+    fn domain_op<T: SimpleDomainCmp>(self, a: &T, b: &T) -> FunctionDomain<BooleanType> {
+        match self {
+            DecimalCmpOp::Eq => a.domain_eq(b),
+            DecimalCmpOp::NotEq => a.domain_noteq(b),
+            DecimalCmpOp::Lt => a.domain_lt(b),
+            DecimalCmpOp::Lte => a.domain_lte(b),
+            DecimalCmpOp::Gt => a.domain_gt(b),
+            DecimalCmpOp::Gte => a.domain_gte(b),
+        }
+    }
+}
+
+fn register_decimal_compare_op(
     registry: &mut FunctionRegistry,
-    derive_stat: impl ScalarFunctionStat + Clone + 'static,
+    op: DecimalCmpOp,
+    derive_stat: Arc<dyn ScalarFunctionStat>,
 ) {
     let factory = FunctionFactory::Closure(Box::new(move |_, args_type: &[DataType]| {
         if args_type.len() != 2 {
@@ -81,31 +126,30 @@ fn register_decimal_compare_op<Op: CmpOp>(
             DataType::Decimal(args_type[1].get_decimal_properties()?),
         ];
 
-        // Comparison between different decimal types must be same siganature types
+        // Comparison between different decimal types must be same signature types
         let signature = FunctionSignature {
-            name: Op::NAME.to_string(),
+            name: op.name().to_string(),
             args_type: sig_types,
             return_type: DataType::Boolean,
         };
 
-        let eval = DecimalCmp::<Op>::default();
-        Some(Arc::new(Function::with_passthrough_nullable(
+        Some(Arc::new(Function::with_passthrough_nullable_boxed(
             signature,
-            DecimalComparisonDomain::<Op>::default(),
-            eval,
-            Some(Box::new(derive_stat.clone())),
+            Box::new(DecimalComparisonDomain { op }),
+            Box::new(DecimalCmp { op }),
+            Some(Box::new(Arc::clone(&derive_stat))),
             has_nullable,
         )))
     }));
-    registry.register_function_factory(Op::NAME, factory);
+    registry.register_function_factory(op.name(), factory);
 }
 
-#[derive(Default, Clone)]
-struct DecimalEqualityStat<Op> {
-    _op: PhantomData<Op>,
+#[derive(Default, Clone, Copy)]
+struct DecimalEqualityStat {
+    not_eq: bool,
 }
 
-impl<Op: EqualityOp + Sync + Send> ScalarFunctionStat for DecimalEqualityStat<Op> {
+impl ScalarFunctionStat for DecimalEqualityStat {
     fn stat_eval(
         &self,
         _: &FunctionContext,
@@ -115,7 +159,7 @@ impl<Op: EqualityOp + Sync + Send> ScalarFunctionStat for DecimalEqualityStat<Op
             cardinality: args.cardinality,
             args: args.args.as_array().unwrap(),
         };
-        derive_decimal_equality_stat::<Op>(stat)
+        derive_decimal_equality_stat(stat, self.not_eq)
     }
 }
 
@@ -124,7 +168,7 @@ struct DecimalRangeStat<Op> {
     _op: PhantomData<Op>,
 }
 
-impl<Op: StatComparisonOp + CmpOp + Send + Sync> ScalarFunctionStat for DecimalRangeStat<Op> {
+impl<Op: StatComparisonOp + Send + Sync + 'static> ScalarFunctionStat for DecimalRangeStat<Op> {
     fn stat_eval(
         &self,
         _: &FunctionContext,
@@ -138,8 +182,9 @@ impl<Op: StatComparisonOp + CmpOp + Send + Sync> ScalarFunctionStat for DecimalR
     }
 }
 
-fn derive_decimal_equality_stat<Op: EqualityOp>(
+fn derive_decimal_equality_stat(
     stat: StatBinaryArg,
+    not_eq: bool,
 ) -> Result<Option<ReturnStat>, String> {
     if let Some(stat) = null_comparison_stat(&stat) {
         return Ok(Some(stat));
@@ -159,7 +204,7 @@ fn derive_decimal_equality_stat<Op: EqualityOp>(
                 input.constant.cmp_exact(&max)?,
             ))
         });
-    let true_count = input.equality_true_count(minmax_cmp, Op::NOT_EQ);
+    let true_count = input.equality_true_count(minmax_cmp, not_eq);
     Ok(true_count.map(|true_count| input.boolean_stat(true_count)))
 }
 
@@ -280,12 +325,12 @@ fn decimal_minmax(domain: &DecimalDomain) -> (DecimalStatValue, DecimalStatValue
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct DecimalComparisonDomain<Op> {
-    _op: PhantomData<fn(Op)>,
+#[derive(Clone, Copy)]
+struct DecimalComparisonDomain {
+    op: DecimalCmpOp,
 }
 
-impl<Op: CmpOp> ScalarFunctionDomain for DecimalComparisonDomain<Op> {
+impl ScalarFunctionDomain for DecimalComparisonDomain {
     fn domain_eval(&self, _: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
         let d1 = domains[0].as_decimal().unwrap();
         let d2 = domains[1].as_decimal().unwrap();
@@ -315,57 +360,445 @@ impl<Op: CmpOp> ScalarFunctionDomain for DecimalComparisonDomain<Op> {
             max: max2.checked_mul(i256::e(m2)).unwrap_or(i256::DECIMAL_MAX),
         };
 
-        let new_domain = Op::domain_op(&d1, &d2);
-        new_domain.map(Domain::Boolean)
+        self.op.domain_op(&d1, &d2).map(Domain::Boolean)
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct DecimalCmp<Op> {
-    _op: PhantomData<fn(Op)>,
+trait DecimalSliceExt: DecimalExt {
+    fn column_slice(col: &Column) -> Option<&[Self]>;
 }
 
-impl<Op: CmpOp> ScalarFunction for DecimalCmp<Op> {
-    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
+impl DecimalSliceExt for i64 {
+    #[inline(always)]
+    fn column_slice(col: &Column) -> Option<&[Self]> {
+        match col {
+            Column::Decimal(DecimalColumn::Decimal64(b, _)) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+impl DecimalSliceExt for i128 {
+    #[inline(always)]
+    fn column_slice(col: &Column) -> Option<&[Self]> {
+        match col {
+            Column::Decimal(DecimalColumn::Decimal128(b, _)) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+impl DecimalSliceExt for i256 {
+    #[inline(always)]
+    fn column_slice(col: &Column) -> Option<&[Self]> {
+        match col {
+            Column::Decimal(DecimalColumn::Decimal256(b, _)) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_same_scale_with<D: DecimalSliceExt, F: Fn(D, D) -> bool>(
+    lhs: &Value<AnyType>,
+    rhs: &Value<AnyType>,
+    f: F,
+) -> Value<AnyType> {
+    match (lhs, rhs) {
+        (Value::Scalar(a), Value::Scalar(b)) => {
+            let a = DecimalType::<D>::try_downcast_scalar(&a.as_ref()).unwrap();
+            let b = DecimalType::<D>::try_downcast_scalar(&b.as_ref()).unwrap();
+            Value::Scalar(Scalar::Boolean(f(a, b)))
+        }
+        (Value::Column(a), Value::Scalar(b)) => {
+            let a = D::column_slice(a).unwrap();
+            let b = DecimalType::<D>::try_downcast_scalar(&b.as_ref()).unwrap();
+            let out = Bitmap::collect_bool(a.len(), |i| {
+                // SAFETY: `Bitmap::collect_bool` passes `i in 0..a.len()`.
+                f(unsafe { *a.get_unchecked(i) }, b)
+            });
+            Value::Column(Column::Boolean(out))
+        }
+        (Value::Scalar(a), Value::Column(b)) => {
+            let a = DecimalType::<D>::try_downcast_scalar(&a.as_ref()).unwrap();
+            let b = D::column_slice(b).unwrap();
+            let out = Bitmap::collect_bool(b.len(), |i| {
+                // SAFETY: `Bitmap::collect_bool` passes `i in 0..b.len()`.
+                f(a, unsafe { *b.get_unchecked(i) })
+            });
+            Value::Column(Column::Boolean(out))
+        }
+        (Value::Column(a), Value::Column(b)) => {
+            let a = D::column_slice(a).unwrap();
+            let b = D::column_slice(b).unwrap();
+            assert_eq!(a.len(), b.len());
+            let out = Bitmap::collect_bool(a.len(), |i| {
+                // SAFETY: `a.len() == b.len()` and `i in 0..a.len()`.
+                f(unsafe { *a.get_unchecked(i) }, unsafe {
+                    *b.get_unchecked(i)
+                })
+            });
+            Value::Column(Column::Boolean(out))
+        }
+    }
+}
+
+/// Fast direct-slice comparison when both operands have the same decimal width
+/// and equal scales (the common hot path). Canonicalizes `Gt`/`Gte` by swapping
+/// operands into `Lt`/`Lte`.
+fn eval_same_scale<D: DecimalSliceExt>(
+    lhs: &Value<AnyType>,
+    rhs: &Value<AnyType>,
+    op: DecimalCmpOp,
+) -> Value<AnyType> {
+    let (lhs, rhs, op) = match op {
+        DecimalCmpOp::Gt => (rhs, lhs, DecimalCmpOp::Lt),
+        DecimalCmpOp::Gte => (rhs, lhs, DecimalCmpOp::Lte),
+        other => (lhs, rhs, other),
+    };
+    match op {
+        DecimalCmpOp::Eq => eval_same_scale_with::<D, _>(lhs, rhs, |a, b| a == b),
+        DecimalCmpOp::NotEq => eval_same_scale_with::<D, _>(lhs, rhs, |a, b| a != b),
+        DecimalCmpOp::Lt => eval_same_scale_with::<D, _>(lhs, rhs, |a, b| a < b),
+        DecimalCmpOp::Lte => eval_same_scale_with::<D, _>(lhs, rhs, |a, b| a <= b),
+        DecimalCmpOp::Gt | DecimalCmpOp::Gte => unreachable!(),
+    }
+}
+
+/// Scales `a` by `f_a` (`f_a > 1`, `f_b == 1`) and compares against `b`.
+#[inline(always)]
+fn cmp_scale_lhs<D: DecimalExt>(a: D, b: D, f_a: D) -> Ordering {
+    if unlikely(a.signum() != b.signum()) {
+        return a.cmp(&b);
+    }
+    match a.checked_mul(f_a) {
+        Some(scaled_a) => scaled_a.cmp(&b),
+        None => {
+            if a.signum() > D::zero() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+    }
+}
+
+/// Scales `b` by `f_b` (`f_b > 1`, `f_a == 1`) and compares `a` against scaled `b`.
+#[inline(always)]
+fn cmp_scale_rhs<D: DecimalExt>(a: D, b: D, f_b: D) -> Ordering {
+    if unlikely(a.signum() != b.signum()) {
+        return a.cmp(&b);
+    }
+    match b.checked_mul(f_b) {
+        Some(scaled_b) => a.cmp(&scaled_b),
+        None => {
+            if b.signum() > D::zero() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn cmp_general_ord<D: DecimalExt>(a: D, b: D, f_a: D, f_b: D) -> Ordering {
+    if f_a == f_b {
+        a.cmp(&b)
+    } else if f_b == D::one() {
+        cmp_scale_lhs(a, b, f_a)
+    } else {
+        cmp_scale_rhs(a, b, f_b)
+    }
+}
+
+#[inline]
+fn decimal_scalar_as<T: DecimalExt>(scalar: &Scalar) -> T {
+    let Scalar::Decimal(dec) = scalar else {
+        unreachable!("expected decimal scalar, got {scalar:?}")
+    };
+    match *dec {
+        DecimalScalar::Decimal64(v, _) => v.as_decimal::<T>(),
+        DecimalScalar::Decimal128(v, _) => v.as_decimal::<T>(),
+        DecimalScalar::Decimal256(v, _) => v.as_decimal::<T>(),
+    }
+}
+
+const DECIMAL_CHUNK_LEN: usize = 1024;
+
+#[inline]
+fn fill_decimal_chunk<'a, T: DecimalSliceExt>(
+    col: &'a Column,
+    same_slice: Option<&'a [T]>,
+    start: usize,
+    len: usize,
+    buf: &'a mut [T; DECIMAL_CHUNK_LEN],
+) -> &'a [T] {
+    let end = start + len;
+    if let Some(same) = same_slice {
+        return &same[start..end];
+    }
+    let Column::Decimal(dec) = col else {
+        unreachable!("expected decimal column, got {}", col.data_type())
+    };
+    match dec {
+        DecimalColumn::Decimal64(b, _) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s.as_decimal::<T>();
+            }
+        }
+        DecimalColumn::Decimal128(b, _) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s.as_decimal::<T>();
+            }
+        }
+        DecimalColumn::Decimal256(b, _) => {
+            for (d, &s) in buf[..len].iter_mut().zip(&b.as_slice()[start..end]) {
+                *d = s.as_decimal::<T>();
+            }
+        }
+    }
+    &buf[..len]
+}
+
+#[inline(always)]
+fn eval_general_slices<T: DecimalExt>(
+    sa: &[T],
+    sb: &[T],
+    f_a: T,
+    f_b: T,
+    op: DecimalCmpOp,
+) -> Bitmap {
+    let len = sa.len();
+    assert_eq!(len, sb.len());
+    macro_rules! run_op {
+        ($pred:expr) => {
+            if f_a == f_b {
+                Bitmap::collect_bool(len, |i| {
+                    let x = unsafe { *sa.get_unchecked(i) };
+                    let y = unsafe { *sb.get_unchecked(i) };
+                    ($pred)(x.cmp(&y))
+                })
+            } else if f_b == T::one() {
+                Bitmap::collect_bool(len, |i| {
+                    let x = unsafe { *sa.get_unchecked(i) };
+                    let y = unsafe { *sb.get_unchecked(i) };
+                    ($pred)(cmp_scale_lhs(x, y, f_a))
+                })
+            } else {
+                Bitmap::collect_bool(len, |i| {
+                    let x = unsafe { *sa.get_unchecked(i) };
+                    let y = unsafe { *sb.get_unchecked(i) };
+                    ($pred)(cmp_scale_rhs(x, y, f_b))
+                })
+            }
+        };
+    }
+    match op {
+        DecimalCmpOp::Eq => run_op!(Ordering::is_eq),
+        DecimalCmpOp::NotEq => run_op!(Ordering::is_ne),
+        DecimalCmpOp::Lt => run_op!(Ordering::is_lt),
+        DecimalCmpOp::Lte => run_op!(Ordering::is_le),
+        DecimalCmpOp::Gt | DecimalCmpOp::Gte => unreachable!(),
+    }
+}
+
+#[inline(always)]
+fn extend_general_chunk<T: DecimalExt>(
+    out: &mut MutableBitmap,
+    sa: &[T],
+    sb: &[T],
+    f_a: T,
+    f_b: T,
+    op: DecimalCmpOp,
+) {
+    macro_rules! run_chunk {
+        ($pred:expr) => {
+            if f_a == f_b {
+                out.extend_from_trusted_len_iter(
+                    sa.iter().zip(sb.iter()).map(|(&x, &y)| ($pred)(x.cmp(&y))),
+                );
+            } else if f_b == T::one() {
+                out.extend_from_trusted_len_iter(
+                    sa.iter()
+                        .zip(sb.iter())
+                        .map(|(&x, &y)| ($pred)(cmp_scale_lhs(x, y, f_a))),
+                );
+            } else {
+                out.extend_from_trusted_len_iter(
+                    sa.iter()
+                        .zip(sb.iter())
+                        .map(|(&x, &y)| ($pred)(cmp_scale_rhs(x, y, f_b))),
+                );
+            }
+        };
+    }
+    match op {
+        DecimalCmpOp::Eq => run_chunk!(Ordering::is_eq),
+        DecimalCmpOp::NotEq => run_chunk!(Ordering::is_ne),
+        DecimalCmpOp::Lt => run_chunk!(Ordering::is_lt),
+        DecimalCmpOp::Lte => run_chunk!(Ordering::is_le),
+        DecimalCmpOp::Gt | DecimalCmpOp::Gte => unreachable!(),
+    }
+}
+
+/// Fused comparison for mixed-width or differently-scaled decimals.
+/// Parameterized only by the 3 calculation widths `T in {i64, i128, i256}`
+/// (3 instantiations instead of 27 x 6 = 162), borrowing slices zero-copy when
+/// an operand's storage already matches `T` and converting mixed widths in
+/// L1-resident chunks.
+fn eval_general<T: DecimalSliceExt>(
+    lhs: &Value<AnyType>,
+    rhs: &Value<AnyType>,
+    f_a: T,
+    f_b: T,
+    op: DecimalCmpOp,
+) -> Value<AnyType> {
+    match (lhs, rhs) {
+        (Value::Scalar(a), Value::Scalar(b)) => {
+            let av = decimal_scalar_as::<T>(a);
+            let bv = decimal_scalar_as::<T>(b);
+            Value::Scalar(Scalar::Boolean(op.is(cmp_general_ord(av, bv, f_a, f_b))))
+        }
+        (Value::Column(a), Value::Scalar(b)) => {
+            let num_rows = a.len();
+            let same_a = T::column_slice(a);
+            let bv = decimal_scalar_as::<T>(b);
+            if let Some(sa) = same_a {
+                let out = if f_a == f_b {
+                    Bitmap::collect_bool(num_rows, |i| {
+                        op.is(unsafe { *sa.get_unchecked(i) }.cmp(&bv))
+                    })
+                } else if f_b == T::one() {
+                    Bitmap::collect_bool(num_rows, |i| {
+                        op.is(cmp_scale_lhs(unsafe { *sa.get_unchecked(i) }, bv, f_a))
+                    })
+                } else {
+                    Bitmap::collect_bool(num_rows, |i| {
+                        op.is(cmp_scale_rhs(unsafe { *sa.get_unchecked(i) }, bv, f_b))
+                    })
+                };
+                return Value::Column(Column::Boolean(out));
+            }
+            let mut out = MutableBitmap::with_capacity(num_rows);
+            let mut buf_a = [T::zero(); DECIMAL_CHUNK_LEN];
+            let mut start = 0;
+            while start < num_rows {
+                let len = (num_rows - start).min(DECIMAL_CHUNK_LEN);
+                let sa = fill_decimal_chunk::<T>(a, None, start, len, &mut buf_a);
+                out.extend_from_trusted_len_iter(
+                    sa.iter().map(|&x| op.is(cmp_general_ord(x, bv, f_a, f_b))),
+                );
+                start += len;
+            }
+            Value::Column(Column::Boolean(out.into()))
+        }
+        (Value::Scalar(a), Value::Column(b)) => {
+            let num_rows = b.len();
+            let same_b = T::column_slice(b);
+            let av = decimal_scalar_as::<T>(a);
+            if let Some(sb) = same_b {
+                let out = if f_a == f_b {
+                    Bitmap::collect_bool(num_rows, |i| {
+                        op.is(av.cmp(unsafe { sb.get_unchecked(i) }))
+                    })
+                } else if f_b == T::one() {
+                    Bitmap::collect_bool(num_rows, |i| {
+                        op.is(cmp_scale_lhs(av, unsafe { *sb.get_unchecked(i) }, f_a))
+                    })
+                } else {
+                    Bitmap::collect_bool(num_rows, |i| {
+                        op.is(cmp_scale_rhs(av, unsafe { *sb.get_unchecked(i) }, f_b))
+                    })
+                };
+                return Value::Column(Column::Boolean(out));
+            }
+            let mut out = MutableBitmap::with_capacity(num_rows);
+            let mut buf_b = [T::zero(); DECIMAL_CHUNK_LEN];
+            let mut start = 0;
+            while start < num_rows {
+                let len = (num_rows - start).min(DECIMAL_CHUNK_LEN);
+                let sb = fill_decimal_chunk::<T>(b, None, start, len, &mut buf_b);
+                out.extend_from_trusted_len_iter(
+                    sb.iter().map(|&y| op.is(cmp_general_ord(av, y, f_a, f_b))),
+                );
+                start += len;
+            }
+            Value::Column(Column::Boolean(out.into()))
+        }
+        (Value::Column(a), Value::Column(b)) => {
+            let num_rows = a.len();
+            let same_a = T::column_slice(a);
+            let same_b = T::column_slice(b);
+            if let (Some(sa), Some(sb)) = (same_a, same_b) {
+                return Value::Column(Column::Boolean(eval_general_slices(sa, sb, f_a, f_b, op)));
+            }
+            let mut out = MutableBitmap::with_capacity(num_rows);
+            let mut buf_a = [T::zero(); DECIMAL_CHUNK_LEN];
+            let mut buf_b = [T::zero(); DECIMAL_CHUNK_LEN];
+            let mut start = 0;
+            while start < num_rows {
+                let len = (num_rows - start).min(DECIMAL_CHUNK_LEN);
+                let sa = fill_decimal_chunk::<T>(a, same_a, start, len, &mut buf_a);
+                let sb = fill_decimal_chunk::<T>(b, same_b, start, len, &mut buf_b);
+                extend_general_chunk(&mut out, sa, sb, f_a, f_b, op);
+                start += len;
+            }
+            Value::Column(Column::Boolean(out.into()))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DecimalCmp {
+    op: DecimalCmpOp,
+}
+
+impl ScalarFunction for DecimalCmp {
+    fn eval(&self, args: &[Value<AnyType>], _ctx: &mut EvalContext) -> Value<AnyType> {
         let a = &args[0];
         let b = &args[1];
         let (a_type, _) = DecimalDataType::from_value(a).unwrap();
         let (b_type, _) = DecimalDataType::from_value(b).unwrap();
         let size_calc = calc_size(&a_type.size(), &b_type.size());
+        let calc_type = DecimalDataType::from(size_calc);
+        let scale_a = size_calc.scale() - a_type.scale();
+        let scale_b = size_calc.scale() - b_type.scale();
 
-        with_decimal_mapped_type!(|T| match DecimalDataType::from(size_calc) {
-            DecimalDataType::T(_) => {
-                with_decimal_mapped_type!(|A| match a_type {
-                    DecimalDataType::A(_) => {
-                        with_decimal_mapped_type!(|B| match b_type {
-                            DecimalDataType::B(_) => {
-                                let a = a
-                                    .try_downcast::<ComputeView<DecimalConvert<A, T>, _, _>>()
-                                    .unwrap();
-                                let b = b
-                                    .try_downcast::<ComputeView<DecimalConvert<B, T>, _, _>>()
-                                    .unwrap();
-                                let (f_a, f_b) = (
-                                    T::e(size_calc.scale() - a_type.scale()),
-                                    T::e(size_calc.scale() - b_type.scale()),
-                                );
-
-                                if (f_a == f_b) {
-                                    compare_decimal(a, b, |a, b, _| Op::is(a.cmp(&b)), ctx)
-                                } else {
-                                    compare_decimal(
-                                        a,
-                                        b,
-                                        |a, b, _| Op::compare(a, b, f_a, f_b),
-                                        ctx,
-                                    )
-                                }
-                            }
-                        })
-                    }
-                })
+        // Hot path: equal width and equal scale (including all Decimal64/128/256 self-comparisons).
+        if scale_a == scale_b {
+            match (a_type, b_type) {
+                (DecimalDataType::Decimal64(_), DecimalDataType::Decimal64(_)) => {
+                    return eval_same_scale::<i64>(a, b, self.op);
+                }
+                (DecimalDataType::Decimal128(_), DecimalDataType::Decimal128(_)) => {
+                    return eval_same_scale::<i128>(a, b, self.op);
+                }
+                (DecimalDataType::Decimal256(_), DecimalDataType::Decimal256(_)) => {
+                    return eval_same_scale::<i256>(a, b, self.op);
+                }
+                _ => {}
             }
-        })
+        }
+
+        // Canonicalize Gt/Gte by swapping operands into Lt/Lte.
+        let (a, b, scale_a, scale_b, op) = match self.op {
+            DecimalCmpOp::Gt => (b, a, scale_b, scale_a, DecimalCmpOp::Lt),
+            DecimalCmpOp::Gte => (b, a, scale_b, scale_a, DecimalCmpOp::Lte),
+            other => (a, b, scale_a, scale_b, other),
+        };
+
+        match calc_type {
+            DecimalDataType::Decimal64(_) => {
+                eval_general::<i64>(a, b, i64::e(scale_a), i64::e(scale_b), op)
+            }
+            DecimalDataType::Decimal128(_) => {
+                eval_general::<i128>(a, b, i128::e(scale_a), i128::e(scale_b), op)
+            }
+            DecimalDataType::Decimal256(_) => {
+                eval_general::<i256>(a, b, i256::e(scale_a), i256::e(scale_b), op)
+            }
+        }
     }
 }
 
@@ -384,117 +817,37 @@ fn calc_size(a: &DecimalSize, b: &DecimalSize) -> DecimalSize {
     DecimalSize::new(precision, scale).unwrap()
 }
 
-fn compare_decimal<A, B, F, T>(
-    a: Value<A>,
-    b: Value<B>,
-    f: F,
-    ctx: &mut EvalContext,
-) -> Value<AnyType>
-where
-    T: DecimalExt,
-    A: for<'a> AccessType<ScalarRef<'a> = T>,
-    B: for<'a> AccessType<ScalarRef<'a> = T>,
-    F: Fn(T, T, &mut EvalContext) -> bool + Copy + Send + Sync,
-{
-    let value = vectorize_cmp_2_arg::<A, B>(f)(a, b, ctx);
-    value.upcast()
-}
-
-trait CmpOp: 'static + Default + Send + Sync + Clone {
-    const NAME: &str;
-
-    fn is(o: Ordering) -> bool;
-    fn domain_op<T: SimpleDomainCmp>(a: &T, b: &T) -> FunctionDomain<BooleanType>;
-    fn compare<D>(a: D, b: D, f_a: D, f_b: D) -> bool
-    where D: DecimalExt {
-        if unlikely(a.signum() != b.signum()) {
-            return Self::is(a.cmp(&b));
-        }
-
-        let a = if f_a == D::one() {
-            a
-        } else if let Some(a) = a.checked_mul(f_a) {
-            a
-        } else {
-            return if a.signum() > D::zero() {
-                Self::is(Ordering::Greater)
-            } else {
-                Self::is(Ordering::Less)
-            };
-        };
-        let b = if f_b == D::one() {
-            b
-        } else if let Some(b) = b.checked_mul(f_b) {
-            b
-        } else {
-            return if b.signum() > D::zero() {
-                Self::is(Ordering::Less)
-            } else {
-                Self::is(Ordering::Greater)
-            };
-        };
-        Self::is(a.cmp(&b))
-    }
-}
-
-trait EqualityOp: CmpOp + Send + Sync + Clone {
-    const NOT_EQ: bool;
-}
-
-macro_rules! define_cmp_op {
-    ($name:ident, $func_name:expr, $is_fn:ident, $domain_op:ident, $not_eq:expr) => {
-        #[derive(Default, Clone, Copy)]
-        struct $name;
-
-        impl CmpOp for $name {
-            const NAME: &str = $func_name;
-
-            fn is(o: Ordering) -> bool {
-                o.$is_fn()
-            }
-
-            fn domain_op<T: SimpleDomainCmp>(a: &T, b: &T) -> FunctionDomain<BooleanType> {
-                a.$domain_op(b)
-            }
-        }
-
-        impl EqualityOp for $name {
-            const NOT_EQ: bool = $not_eq;
-        }
-    };
-}
-
-macro_rules! impl_range_cmp_op {
-    ($op:ty, $func_name:expr, $is_fn:ident, $domain_op:ident) => {
-        impl CmpOp for $op {
-            const NAME: &str = $func_name;
-
-            fn is(o: Ordering) -> bool {
-                o.$is_fn()
-            }
-
-            fn domain_op<T: SimpleDomainCmp>(a: &T, b: &T) -> FunctionDomain<BooleanType> {
-                a.$domain_op(b)
-            }
-        }
-    };
-}
-
-define_cmp_op!(Equal, "eq", is_eq, domain_eq, false);
-define_cmp_op!(NotEqual, "noteq", is_ne, domain_noteq, true);
-impl_range_cmp_op!(LtOp, "lt", is_lt, domain_lt);
-impl_range_cmp_op!(GtOp, "gt", is_gt, domain_gt);
-impl_range_cmp_op!(LteOp, "lte", is_le, domain_lte);
-impl_range_cmp_op!(GteOp, "gte", is_ge, domain_gte);
-
 pub fn register_decimal_compare(registry: &mut FunctionRegistry) {
-    register_decimal_compare_op::<Equal>(registry, DecimalEqualityStat::<Equal>::default());
-    register_decimal_compare_op::<NotEqual>(registry, DecimalEqualityStat::<NotEqual>::default());
-
-    register_decimal_compare_op::<LtOp>(registry, DecimalRangeStat::<LtOp>::default());
-    register_decimal_compare_op::<GtOp>(registry, DecimalRangeStat::<GtOp>::default());
-    register_decimal_compare_op::<LteOp>(registry, DecimalRangeStat::<LteOp>::default());
-    register_decimal_compare_op::<GteOp>(registry, DecimalRangeStat::<GteOp>::default());
+    register_decimal_compare_op(
+        registry,
+        DecimalCmpOp::Eq,
+        Arc::new(DecimalEqualityStat { not_eq: false }),
+    );
+    register_decimal_compare_op(
+        registry,
+        DecimalCmpOp::NotEq,
+        Arc::new(DecimalEqualityStat { not_eq: true }),
+    );
+    register_decimal_compare_op(
+        registry,
+        DecimalCmpOp::Lt,
+        Arc::new(DecimalRangeStat::<LtOp>::default()),
+    );
+    register_decimal_compare_op(
+        registry,
+        DecimalCmpOp::Gt,
+        Arc::new(DecimalRangeStat::<GtOp>::default()),
+    );
+    register_decimal_compare_op(
+        registry,
+        DecimalCmpOp::Lte,
+        Arc::new(DecimalRangeStat::<LteOp>::default()),
+    );
+    register_decimal_compare_op(
+        registry,
+        DecimalCmpOp::Gte,
+        Arc::new(DecimalRangeStat::<GteOp>::default()),
+    );
 }
 
 #[cfg(test)]

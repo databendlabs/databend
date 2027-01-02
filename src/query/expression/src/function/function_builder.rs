@@ -139,6 +139,71 @@ impl<'a> ScalarBuilder<'a> {
         ScalarFunctionArityBuilder { builder: self }
     }
 
+    /// Registers a non-nullable overload and its passthrough-nullable variant from type-erased
+    /// evaluators without instantiating typed builder wrappers per signature.
+    pub fn erased_passthrough_nullable(
+        self,
+        args_type: Vec<DataType>,
+        return_type: DataType,
+        calc_domain: Arc<dyn ScalarFunctionDomain>,
+        eval_primary: Box<dyn ScalarFunction>,
+        eval_nullable: Box<dyn ScalarFunction>,
+    ) -> Self {
+        self.erased_passthrough_nullable_with_stat(
+            args_type,
+            return_type,
+            calc_domain,
+            None,
+            eval_primary,
+            eval_nullable,
+        )
+    }
+
+    /// Registers a non-nullable overload and its passthrough-nullable variant from type-erased
+    /// evaluators with an optional type-erased stat derivation handler.
+    pub fn erased_passthrough_nullable_with_stat(
+        self,
+        args_type: Vec<DataType>,
+        return_type: DataType,
+        calc_domain: Arc<dyn ScalarFunctionDomain>,
+        derive_stat: Option<Arc<dyn ScalarFunctionStat>>,
+        eval_primary: Box<dyn ScalarFunction>,
+        eval_nullable: Box<dyn ScalarFunction>,
+    ) -> Self {
+        TypedFunctionSpec {
+            builder: self,
+            args_type,
+            return_type,
+            calc_domain: Some(calc_domain),
+            derive_stat: derive_stat.map(StatSpec::Erased),
+            nullable: None,
+        }
+        .passthrough_nullable()
+        .finish(Some(eval_primary), Some(eval_nullable))
+    }
+
+    /// Registers a non-nullable overload returning a nullable result and its
+    /// combine-nullable variant from type-erased evaluators.
+    pub fn erased_combine_nullable(
+        self,
+        args_type: Vec<DataType>,
+        return_type: DataType,
+        calc_domain: Arc<dyn ScalarFunctionDomain>,
+        eval_primary: Box<dyn ScalarFunction>,
+        eval_nullable: Box<dyn ScalarFunction>,
+    ) -> Self {
+        TypedFunctionSpec {
+            builder: self,
+            args_type,
+            return_type,
+            calc_domain: Some(calc_domain),
+            derive_stat: None,
+            nullable: None,
+        }
+        .combine_nullable()
+        .finish(Some(eval_primary), Some(eval_nullable))
+    }
+
     pub fn register(self) -> &'a mut FunctionRegistry {
         let FunctionBuilder {
             registry,
@@ -315,38 +380,47 @@ impl<B: ScalarFunctionCollect> ScalarFunctionArityBuilder<B> {
     /// A function of the arguments `A`, see [`TypedArgs`], that returns `O`.
     pub fn typed<A: TypedArgTypes, O: ArgType>(self) -> TypedFunctionBuilder<A, O, B> {
         TypedFunctionBuilder {
-            builder: self.builder,
-            args_type: A::data_types(),
-            return_type: O::data_type(),
-            calc_domain: None,
-            derive_stat: None,
-            nullable: None,
+            spec: TypedFunctionSpec {
+                builder: self.builder,
+                args_type: A::data_types(),
+                return_type: O::data_type(),
+                calc_domain: None,
+                derive_stat: None,
+                nullable: None,
+            },
+            _marker: PhantomData,
         }
     }
 }
 
-type DomainFn<A, O> =
-    Arc<dyn Fn(&FunctionContext, &<A as TypedArgs>::Domains) -> FunctionDomain<O> + Send + Sync>;
+enum StatSpec {
+    Derive(DeriveStat),
+    Erased(Arc<dyn ScalarFunctionStat>),
+}
 
-/// Builds a function of the typed arguments `A` that returns `O`, and its nullable variant if
-/// asked for. The methods that take the domain calculation and the kernel are those of the arity
-/// of `A`.
-pub struct TypedFunctionBuilder<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> {
+impl StatSpec {
+    fn to_boxed(&self) -> Box<dyn ScalarFunctionStat> {
+        match self {
+            StatSpec::Derive(stat) => Box::new(*stat),
+            StatSpec::Erased(stat) => Box::new(Arc::clone(stat)),
+        }
+    }
+}
+
+/// Type-erased builder state shared across all `(A, O, F)` typed scalar registrations so that
+/// signature assembly, nullable-variant wrapping, and registry insertion are compiled once per
+/// collector rather than once per signature.
+struct TypedFunctionSpec<B: ScalarFunctionCollect> {
     builder: B,
     args_type: Vec<DataType>,
     return_type: DataType,
-    /// The domain of a call is `MayThrow` without it. A function that never fails sets it, and
-    /// returns `Full` if it knows nothing more about its result.
-    calc_domain: Option<DomainFn<A, O>>,
-    derive_stat: Option<DeriveStat>,
-    /// The nullable variant to build, if any.
+    calc_domain: Option<Arc<dyn ScalarFunctionDomain>>,
+    derive_stat: Option<StatSpec>,
     nullable: Option<NullableVariant>,
 }
 
-impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<A, O, B> {
-    /// Also build the variant for the arguments nullable, which returns NULL where an argument
-    /// is NULL, see [`Function::passthrough_nullable`].
-    pub fn passthrough_nullable(self) -> Self {
+impl<B: ScalarFunctionCollect> TypedFunctionSpec<B> {
+    fn passthrough_nullable(self) -> Self {
         assert!(
             !self.return_type.is_nullable_or_null(),
             "function `{}` has nullable output, passthrough nullable requires non-nullable types",
@@ -355,9 +429,7 @@ impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder
         self.with_nullable_variant(NullableVariant::Passthrough)
     }
 
-    /// As `passthrough_nullable`, for a function that returns a nullable result: the variant
-    /// keeps the NULLs of the result.
-    pub fn combine_nullable(self) -> Self {
+    fn combine_nullable(self) -> Self {
         assert!(
             self.return_type.is_nullable(),
             "function `{}` has non-nullable output, combine nullable requires nullable output",
@@ -376,14 +448,17 @@ impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder
         self
     }
 
-    fn with_calc_domain(mut self, calc_domain: DomainFn<A, O>) -> Self {
+    fn with_calc_domain(mut self, calc_domain: Arc<dyn ScalarFunctionDomain>) -> Self {
         assert!(self.calc_domain.is_none(), "calc_domain already specified");
         self.calc_domain = Some(calc_domain);
         self
     }
 
-    fn finish_with<F>(self, eval: F) -> B
-    where F: Fn(A::Values, &mut EvalContext) -> Value<O> + Copy + Send + Sync + 'static {
+    fn finish(
+        self,
+        primary_eval: Option<Box<dyn ScalarFunction>>,
+        nullable_eval: Option<Box<dyn ScalarFunction>>,
+    ) -> B {
         let Self {
             mut builder,
             args_type,
@@ -396,44 +471,84 @@ impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder
         let signature = FunctionSignature {
             name: builder.name().to_string(),
             args_type,
-            return_type: return_type.clone(),
-        };
-        let calc_domain = TypedDomain::<A, O> {
-            calc_domain,
-            return_type: return_type.clone(),
-        };
-        let eval = TypedFunction::<A, O, F> {
-            eval,
             return_type,
-            _marker: PhantomData,
         };
-        let derive_stat = || -> Option<Box<dyn ScalarFunctionStat>> {
-            derive_stat.map(|stat| Box::new(stat) as _)
+        let make_domain = || -> Box<dyn ScalarFunctionDomain> {
+            match &calc_domain {
+                Some(domain) => Box::new(Arc::clone(domain)),
+                None => Box::new(FunctionDomain::<AnyType>::MayThrow),
+            }
+        };
+        let make_stat = || -> Option<Box<dyn ScalarFunctionStat>> {
+            derive_stat.as_ref().map(StatSpec::to_boxed)
         };
 
-        // A factory creates one function for the arguments it is asked for: the nullable
-        // variant alone if there is one.
-        if nullable.is_none() || !B::FOR_FACTORY {
+        if let Some(eval) = primary_eval {
             builder.collect(Function {
                 signature: signature.clone(),
                 eval: FunctionEval::Scalar {
-                    calc_domain: Box::new(calc_domain.clone()),
-                    eval: Box::new(eval.clone()),
-                    derive_stat: derive_stat(),
+                    calc_domain: make_domain(),
+                    eval,
+                    derive_stat: make_stat(),
                 },
             });
         }
-        if let Some(nullable) = nullable {
-            let variant = Function::with_passthrough_nullable(
+        if let (Some(nullable), Some(eval)) = (nullable, nullable_eval) {
+            let variant = Function::with_passthrough_nullable_boxed(
                 signature,
-                calc_domain,
+                make_domain(),
                 eval,
-                derive_stat(),
+                make_stat(),
                 true,
             );
             builder.collect_nullable_variant(variant, nullable);
         }
         builder
+    }
+}
+
+/// Builds a function of the typed arguments `A` that returns `O`, and its nullable variant if
+/// asked for. The methods that take the domain calculation and the kernel are those of the arity
+/// of `A`.
+pub struct TypedFunctionBuilder<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> {
+    spec: TypedFunctionSpec<B>,
+    _marker: PhantomData<fn(A) -> O>,
+}
+
+impl<A: TypedArgs, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<A, O, B> {
+    /// Also build the variant for the arguments nullable, which returns NULL where an argument
+    /// is NULL, see [`Function::passthrough_nullable`].
+    #[inline]
+    pub fn passthrough_nullable(self) -> Self {
+        Self {
+            spec: self.spec.passthrough_nullable(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// As `passthrough_nullable`, for a function that returns a nullable result: the variant
+    /// keeps the NULLs of the result.
+    #[inline]
+    pub fn combine_nullable(self) -> Self {
+        Self {
+            spec: self.spec.combine_nullable(),
+            _marker: PhantomData,
+        }
+    }
+
+    fn finish_with<F>(self, eval: F) -> B
+    where F: Fn(A::Values, &mut EvalContext) -> Value<O> + Copy + Send + Sync + 'static {
+        let return_type = self.spec.return_type.clone();
+        let make_eval = || -> Box<dyn ScalarFunction> {
+            Box::new(TypedFunction::<A, O, F> {
+                eval,
+                return_type: return_type.clone(),
+                _marker: PhantomData,
+            })
+        };
+        let primary_eval = (self.spec.nullable.is_none() || !B::FOR_FACTORY).then(make_eval);
+        let nullable_eval = self.spec.nullable.is_some().then(make_eval);
+        self.spec.finish(primary_eval, nullable_eval)
     }
 }
 
@@ -444,16 +559,22 @@ impl<O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilder<(), O, B> {
         self,
         calc_domain: impl Fn(&FunctionContext) -> FunctionDomain<O> + Send + Sync + 'static,
     ) -> Self {
-        self.with_calc_domain(Arc::new(move |ctx: &FunctionContext, (): &()| {
-            calc_domain(ctx)
-        }))
+        let domain = Arc::new(TypedDomain::<(), O, _> {
+            calc_domain: move |ctx: &FunctionContext, (): &()| calc_domain(ctx),
+            return_type: self.spec.return_type.clone(),
+            _marker: PhantomData,
+        });
+        Self {
+            spec: self.spec.with_calc_domain(domain),
+            _marker: PhantomData,
+        }
     }
 
     pub fn derive_stat(
         mut self,
         func: fn(StatCardinality, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
     ) -> Self {
-        self.derive_stat = Some(DeriveStat::Nullary(func));
+        self.spec.derive_stat = Some(StatSpec::Derive(DeriveStat::Nullary(func)));
         self
     }
 
@@ -468,7 +589,7 @@ impl<I: AccessType, O: ReturnType, B: ScalarFunctionCollect> TypedFunctionBuilde
         mut self,
         func: fn(StatUnaryArg, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
     ) -> Self {
-        self.derive_stat = Some(DeriveStat::Unary(func));
+        self.spec.derive_stat = Some(StatSpec::Derive(DeriveStat::Unary(func)));
         self
     }
 }
@@ -480,7 +601,7 @@ impl<I1: AccessType, I2: AccessType, O: ReturnType, B: ScalarFunctionCollect>
         mut self,
         func: fn(StatBinaryArg, ctx: &FunctionContext) -> Result<Option<ReturnStat>, String>,
     ) -> Self {
-        self.derive_stat = Some(DeriveStat::Binary(func));
+        self.spec.derive_stat = Some(StatSpec::Derive(DeriveStat::Binary(func)));
         self
     }
 }
@@ -506,11 +627,17 @@ macro_rules! impl_typed_function_builder {
                 + Sync
                 + 'static,
             ) -> Self {
-                self.with_calc_domain(Arc::new(
-                    move |ctx: &FunctionContext, ($($domain,)+): &($($I::Domain,)+)| {
+                let domain = Arc::new(TypedDomain::<($($I,)+), O, _> {
+                    calc_domain: move |ctx: &FunctionContext, ($($domain,)+): &($($I::Domain,)+)| {
                         calc_domain(ctx, $($domain),+)
                     },
-                ))
+                    return_type: self.spec.return_type.clone(),
+                    _marker: PhantomData,
+                });
+                Self {
+                    spec: self.spec.with_calc_domain(domain),
+                    _marker: PhantomData,
+                }
             }
 
             pub fn vectorized<F>(self, func: F) -> B
@@ -586,26 +713,20 @@ impl_typed_function_builder!(
 );
 
 /// The domain calculation of a typed function on the domains of [`AnyType`].
-struct TypedDomain<A: TypedArgs, O: ReturnType> {
-    calc_domain: Option<DomainFn<A, O>>,
+struct TypedDomain<A: TypedArgs, O: ReturnType, F> {
+    calc_domain: F,
     return_type: DataType,
+    _marker: PhantomData<fn(A) -> O>,
 }
 
-impl<A: TypedArgs, O: ReturnType> Clone for TypedDomain<A, O> {
-    fn clone(&self) -> Self {
-        Self {
-            calc_domain: self.calc_domain.clone(),
-            return_type: self.return_type.clone(),
-        }
-    }
-}
-
-impl<A: TypedArgs, O: ReturnType> ScalarFunctionDomain for TypedDomain<A, O> {
+impl<A, O, F> ScalarFunctionDomain for TypedDomain<A, O, F>
+where
+    A: TypedArgs,
+    O: ReturnType,
+    F: Fn(&FunctionContext, &A::Domains) -> FunctionDomain<O> + Send + Sync + 'static,
+{
     fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
-        let Some(calc_domain) = &self.calc_domain else {
-            return FunctionDomain::MayThrow;
-        };
-        calc_domain(ctx, &A::downcast_domains(domains))
+        (self.calc_domain)(ctx, &A::downcast_domains(domains))
             .map(|domain| O::upcast_domain_with_type(domain, &self.return_type))
     }
 }
@@ -615,16 +736,6 @@ struct TypedFunction<A, O, F> {
     eval: F,
     return_type: DataType,
     _marker: PhantomData<fn(A) -> O>,
-}
-
-impl<A, O, F: Copy> Clone for TypedFunction<A, O, F> {
-    fn clone(&self) -> Self {
-        Self {
-            eval: self.eval,
-            return_type: self.return_type.clone(),
-            _marker: PhantomData,
-        }
-    }
 }
 
 impl<A, O, F> ScalarFunction for TypedFunction<A, O, F>

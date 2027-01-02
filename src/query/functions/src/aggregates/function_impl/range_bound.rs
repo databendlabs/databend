@@ -331,7 +331,7 @@ where
 }
 
 impl RangeBoundBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let display_name = build.name().to_string();
         let function_info = Self::get_partitions(build.params(), &display_name, data_type.clone())?;
@@ -365,7 +365,7 @@ impl RangeBoundBuilder {
     }
 
     fn create_instance<T>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         return_type: DataType,
         function_info: RangeBoundData,
     ) -> Result<AggregateCallRef>

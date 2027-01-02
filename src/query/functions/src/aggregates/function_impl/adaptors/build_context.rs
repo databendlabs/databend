@@ -34,7 +34,7 @@ use super::MultiArgOrNullEval;
 use super::UnaryBuildContext;
 use super::UnaryEval;
 use super::UnaryEvalAdapter;
-use super::UnaryOrNull;
+use super::UnaryOrNullEval;
 use super::UnaryState;
 use super::UnaryStateEval;
 use super::input_rows::with_input_rows_flag;
@@ -61,14 +61,12 @@ fn build_signature(request: &RawAggregateCall<'_>, return_type: DataType) -> Agg
     }
 }
 
-impl<'a, C> UnaryBuildContext<'a, C>
-where C: Combinator
-{
+impl<'a> UnaryBuildContext<'a> {
     pub(super) fn new(
         request: RawAggregateCall<'a>,
         input_types: &'a [DataType],
         metadata: AggregateMetadata,
-        combinator: C,
+        combinator: Combinator,
     ) -> Result<Self> {
         let [arg_type] = input_types else {
             return Err(ErrorCode::BadArguments(format!(
@@ -104,6 +102,79 @@ where C: Combinator
         &self.input_type
     }
 
+    pub(crate) fn is_nullable_input(&self) -> bool {
+        self.call.args_type[0].is_nullable_or_null()
+    }
+
+    fn create_eval_boxed(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: Box<dyn AggregateEval>,
+    ) -> Result<AggregateCallRef> {
+        let state = with_selected_version(state, self.state_settings);
+        let input_rows_flag =
+            return_type.is_nullable() && self.state_settings.preserve_nullable_input_rows_flag;
+        let state = if input_rows_flag {
+            state.with_null_flag()
+        } else {
+            state
+        };
+        let combinator = if input_rows_flag {
+            self.combinator.with_native_null_input()
+        } else {
+            self.combinator
+        }
+        .with_state_settings(self.state_settings);
+        let signature = build_signature(&self.call, return_type);
+        combinator.create::<false>(
+            signature,
+            self.metadata,
+            state,
+            with_input_rows_flag(eval, input_rows_flag),
+        )
+    }
+
+    pub(crate) fn create_eval(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: impl AggregateEval,
+    ) -> Result<AggregateCallRef> {
+        self.create_eval_boxed(return_type, state, Box::new(eval))
+    }
+
+    fn create_eval_or_null_boxed(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: Box<dyn AggregateEval>,
+    ) -> Result<AggregateCallRef> {
+        let signature = build_signature(&self.call, return_type);
+        let nullable_input = self.call.args_type.iter().any(DataType::is_nullable);
+        let input_rows_flag =
+            nullable_input && self.state_settings.preserve_nullable_input_rows_flag;
+        let state = state.with_null_flag();
+        let state = if input_rows_flag {
+            state.with_null_flag()
+        } else {
+            state
+        };
+        let state = with_selected_version(state, self.state_settings);
+        let combinator = self.combinator.with_state_settings(self.state_settings);
+        let eval = with_input_rows_flag(Box::new(UnaryOrNullEval::new(eval)), input_rows_flag);
+        combinator.create::<false>(signature, self.metadata, state, eval)
+    }
+
+    pub(crate) fn create_eval_or_null(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: impl AggregateEval,
+    ) -> Result<AggregateCallRef> {
+        self.create_eval_or_null_boxed(return_type, state, Box::new(eval))
+    }
+
     pub(crate) fn create_unary<S, I, R>(
         self,
         return_type: DataType,
@@ -115,44 +186,12 @@ where C: Combinator
         I: AccessType,
         R: ValueType,
     {
-        let state = with_selected_version(state, self.state_settings);
-        // Native nullable results (stddev) still had v1's outer OrNull flag,
-        // even for non-nullable input. Keep the kernel's own empty-state logic.
-        let input_rows_flag =
-            return_type.is_nullable() && self.state_settings.preserve_nullable_input_rows_flag;
-        let state = if input_rows_flag {
-            state.with_null_flag()
-        } else {
-            state
-        };
-        // Native nullable kernels need to see all input rows before filtering
-        // NULLs themselves, including through _state and IF input adaptors.
-        let combinator = if input_rows_flag {
-            self.combinator.with_native_null_input()
-        } else {
-            self.combinator
-        }
-        .with_state_settings(self.state_settings);
-        let signature = build_signature(&self.call, return_type);
-        if signature.args_type[0].is_nullable_or_null() {
-            let eval =
-                UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, true>::new(function_info.into()));
-            combinator.create::<false>(
-                signature,
-                self.metadata,
-                state,
-                with_input_rows_flag(Box::new(eval), input_rows_flag),
-            )
-        } else {
-            let eval =
-                UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, false>::new(function_info.into()));
-            combinator.create::<false>(
-                signature,
-                self.metadata,
-                state,
-                with_input_rows_flag(Box::new(eval), input_rows_flag),
-            )
-        }
+        let maybe_null = self.call.args_type[0].is_nullable_or_null();
+        let eval = Box::new(UnaryEvalAdapter::new(UnaryStateEval::<S, I, R>::new(
+            function_info.into(),
+            maybe_null,
+        )));
+        self.create_eval_boxed(return_type, state, eval)
     }
 
     pub(crate) fn create_unary_or_null<S, I, R>(
@@ -166,22 +205,11 @@ where C: Combinator
         I: AccessType,
         R: ValueType,
     {
-        let signature = build_signature(&self.call, return_type);
-        let nested = UnaryStateEval::<S, I, R, false>::new(Arc::new(function_info));
-        let eval = UnaryEvalAdapter::new(UnaryOrNull::new(nested));
-        let nullable_input = self.call.args_type.iter().any(DataType::is_nullable);
-        let input_rows_flag =
-            nullable_input && self.state_settings.preserve_nullable_input_rows_flag;
-        let state = state.with_null_flag();
-        let state = if input_rows_flag {
-            state.with_null_flag()
-        } else {
-            state
-        };
-        let state = with_selected_version(state, self.state_settings);
-        let combinator = self.combinator.with_state_settings(self.state_settings);
-        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
-        combinator.create::<false>(signature, self.metadata, state, eval)
+        let nested = Box::new(UnaryEvalAdapter::new(UnaryStateEval::<S, I, R>::new(
+            Arc::new(function_info),
+            false,
+        )));
+        self.create_eval_or_null_boxed(return_type, state, nested)
     }
 
     pub(crate) fn create_unary_or_null_with_eval<I, R, U>(
@@ -195,21 +223,8 @@ where C: Combinator
         R: ValueType,
         U: UnaryEval<I, R>,
     {
-        let signature = build_signature(&self.call, return_type);
-        let eval = UnaryEvalAdapter::new(UnaryOrNull::new(eval));
-        let input_rows_flag = self.state_settings.preserve_nullable_input_rows_flag
-            && self.call.args_type.iter().any(DataType::is_nullable);
-        let state = state.with_null_flag();
-        let state = if input_rows_flag {
-            state.with_null_flag()
-        } else {
-            state
-        };
-        let state = with_selected_version(state, self.state_settings);
-        let eval = with_input_rows_flag(Box::new(eval), input_rows_flag);
-        self.combinator
-            .with_state_settings(self.state_settings)
-            .create::<false>(signature, self.metadata, state, eval)
+        let nested = Box::new(UnaryEvalAdapter::new(eval));
+        self.create_eval_or_null_boxed(return_type, state, nested)
     }
 
     pub(crate) fn create_unary_distinct_or_null<S, I, R>(
@@ -226,7 +241,7 @@ where C: Combinator
         let state = with_selected_version(state, self.state_settings);
         let signature = build_signature(&self.call, return_type);
         let distinct_args_type = vec![self.input_type.clone()];
-        super::create_unary_distinct_or_null_aggregate_function::<S, I, R, _>(
+        super::create_unary_distinct_or_null_aggregate_function::<S, I, R>(
             self.combinator,
             signature,
             self.metadata,
@@ -237,14 +252,12 @@ where C: Combinator
     }
 }
 
-impl<'a, C> MultiArgBuildContext<'a, C>
-where C: Combinator
-{
+impl<'a> MultiArgBuildContext<'a> {
     pub(super) fn new(
         request: RawAggregateCall<'a>,
         input_types: &'a [DataType],
         metadata: AggregateMetadata,
-        combinator: C,
+        combinator: Combinator,
         state_settings: AggregateStateSettings,
     ) -> Self {
         let input_types = input_types.iter().map(DataType::remove_nullable).collect();
@@ -269,15 +282,12 @@ where C: Combinator
         &self.input_types
     }
 
-    pub(crate) fn create_multi_arg_or_null<I>(
+    fn create_multi_arg_or_null_boxed(
         self,
         return_type: DataType,
         state: AggregateStateDescription,
-        eval: I,
-    ) -> Result<AggregateCallRef>
-    where
-        I: AggregateEval,
-    {
+        eval: Box<dyn AggregateEval>,
+    ) -> Result<AggregateCallRef> {
         let signature = build_signature(&self.call, return_type);
         debug_assert!(signature.order_by.is_empty());
         let input_rows_flag = self.state_settings.preserve_nullable_input_rows_flag
@@ -298,16 +308,26 @@ where C: Combinator
                 with_input_rows_flag(Box::new(MultiArgOrNullEval::new(eval)), input_rows_flag),
             )
     }
+
+    pub(crate) fn create_multi_arg_or_null<I>(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: I,
+    ) -> Result<AggregateCallRef>
+    where
+        I: AggregateEval,
+    {
+        self.create_multi_arg_or_null_boxed(return_type, state, Box::new(eval))
+    }
 }
 
-impl<'a, C> DirectBuildContext<'a, C>
-where C: Combinator
-{
+impl<'a> DirectBuildContext<'a> {
     pub(super) fn new(
         request: RawAggregateCall<'a>,
         input_types: &'a [DataType],
         metadata: AggregateMetadata,
-        combinator: C,
+        combinator: Combinator,
         state_settings: AggregateStateSettings,
     ) -> Self {
         Self {
@@ -331,6 +351,18 @@ where C: Combinator
         self.input_types
     }
 
+    fn create_boxed(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: Box<dyn AggregateEval>,
+    ) -> Result<AggregateCallRef> {
+        let state = with_selected_version(state, self.state_settings);
+        let signature = build_signature(&self.call, return_type);
+        self.combinator
+            .create::<false>(signature, self.metadata, state, eval)
+    }
+
     pub(crate) fn create<I>(
         self,
         return_type: DataType,
@@ -340,19 +372,14 @@ where C: Combinator
     where
         I: AggregateEval,
     {
-        let state = with_selected_version(state, self.state_settings);
-        let signature = build_signature(&self.call, return_type);
-        self.combinator
-            .create::<false>(signature, self.metadata, state, Box::new(eval))
+        self.create_boxed(return_type, state, Box::new(eval))
     }
 
-    /// Native nullable kernels keep v1's input-presence flag while retaining
-    /// ownership of nullable inputs and non-empty result semantics.
-    pub(crate) fn create_native_nullable<I: AggregateEval>(
+    fn create_native_nullable_boxed(
         self,
         return_type: DataType,
         state: AggregateStateDescription,
-        eval: I,
+        eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
         let state = with_selected_version(state, self.state_settings);
         debug_assert!(return_type.is_nullable());
@@ -370,19 +397,27 @@ where C: Combinator
             build_signature(&self.call, return_type),
             self.metadata,
             state,
-            with_input_rows_flag(Box::new(eval), enabled),
+            with_input_rows_flag(eval, enabled),
         )
     }
 
-    pub(crate) fn create_ordered<I>(
+    /// Native nullable kernels keep v1's input-presence flag while retaining
+    /// ownership of nullable inputs and non-empty result semantics.
+    pub(crate) fn create_native_nullable<I: AggregateEval>(
         self,
         return_type: DataType,
         state: AggregateStateDescription,
         eval: I,
-    ) -> Result<AggregateCallRef>
-    where
-        I: AggregateEval,
-    {
+    ) -> Result<AggregateCallRef> {
+        self.create_native_nullable_boxed(return_type, state, Box::new(eval))
+    }
+
+    fn create_ordered_boxed(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: Box<dyn AggregateEval>,
+    ) -> Result<AggregateCallRef> {
         let state = with_selected_version(state, self.state_settings);
         // string_agg owns its non-null flag but still needs v1's outer flag.
         // Inspect the original call: _state may already have stripped input NULLs.
@@ -401,8 +436,20 @@ where C: Combinator
                 signature,
                 self.metadata,
                 state,
-                with_input_rows_flag(Box::new(eval), input_rows_flag),
+                with_input_rows_flag(eval, input_rows_flag),
             )
+    }
+
+    pub(crate) fn create_ordered<I>(
+        self,
+        return_type: DataType,
+        state: AggregateStateDescription,
+        eval: I,
+    ) -> Result<AggregateCallRef>
+    where
+        I: AggregateEval,
+    {
+        self.create_ordered_boxed(return_type, state, Box::new(eval))
     }
 }
 
@@ -415,7 +462,7 @@ mod tests {
     use crate::aggregates::function_impl::adaptors::*;
     use crate::aggregates::function_impl::sum::AggregateSumUInt64State;
 
-    fn build_probe<C: Combinator>(build: UnaryBuildContext<'_, C>) -> Result<AggregateCallRef> {
+    fn build_probe(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         // The implementation sees one non-null input while the complete call
         // retains its nullable argument and, for IF, its condition argument.
         assert_eq!(build.arg_type(), &UInt64Type::data_type());

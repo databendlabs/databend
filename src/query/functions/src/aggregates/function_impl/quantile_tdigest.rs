@@ -19,26 +19,16 @@ use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
-use databend_common_expression::ColumnBuilder;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
-use databend_common_expression::types::AccessType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::ArrayType;
+use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::DecimalDataKind;
-use databend_common_expression::types::DecimalF64View;
 use databend_common_expression::types::Float64Type;
-use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::types::array::ArrayColumnBuilderMut;
-use databend_common_expression::types::compute_view::NumberConvertView;
-use databend_common_expression::types::i256;
-use databend_common_expression::types::number::F64;
-use databend_common_expression::with_decimal_mapped_type;
-use databend_common_expression::with_number_mapped_type;
 
 use super::super::common::get_levels;
 use super::AggregateRegistration;
@@ -84,7 +74,7 @@ inventory::submit! {
 }
 
 impl QuantileTDigestBuilder {
-    fn create_median(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_median(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         if !build.params().is_empty() {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects no parameters",
@@ -370,181 +360,113 @@ impl TDigestData {
     }
 }
 
-impl<I> UnaryState<I, ArrayType<Float64Type>> for QuantileTDigestState
-where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>
-{
-    type FunctionInfo = QuantileTDigestData;
-
-    fn init(_function_info: &Self::FunctionInfo) -> Self {
-        Self::new()
-    }
-
-    fn add(&mut self, value: I::ScalarRef<'_>, _function_info: &Self::FunctionInfo) -> Result<()> {
-        self.add_value(value.into());
-        Ok(())
-    }
-
-    fn merge(&mut self, rhs: &Self) -> Result<()> {
-        let mut rhs = rhs.clone_for_merge();
-        self.merge_state(&mut rhs)
-    }
-
-    fn merge_owned(&mut self, rhs: &mut Self) -> Result<()> {
-        self.merge_state(rhs)
-    }
-
-    fn merge_result(
-        &mut self,
-        mut builder: ArrayColumnBuilderMut<'_, Float64Type>,
-        function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        for level in &function_info.levels {
-            builder.put_item(self.quantile(*level).into());
-        }
-        builder.commit_row();
-        Ok(())
-    }
-
-    fn serialize(
-        &self,
-        builder: &mut ColumnBuilder,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let binary_builder = builder.as_binary_mut().unwrap();
-        BorshSerialize::serialize(self, &mut binary_builder.data)?;
-        binary_builder.commit_row();
-        Ok(())
-    }
-
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
-        let mut rhs = Self::deserialize_reader(&mut data)?;
-        self.merge_state(&mut rhs)
-    }
+struct QuantileTDigestEval {
+    input_kind: NumericF64Kind,
+    data: QuantileTDigestData,
+    is_array: bool,
 }
 
-impl<I> UnaryState<I, Float64Type> for QuantileTDigestState
-where for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>
-{
-    type FunctionInfo = QuantileTDigestData;
-
-    fn init(_function_info: &Self::FunctionInfo) -> Self {
-        Self::new()
+impl AggregateEval for QuantileTDigestEval {
+    fn init_state(&self, state: AggrState<'_>) {
+        state.write(QuantileTDigestState::new);
     }
 
-    fn add(&mut self, value: I::ScalarRef<'_>, _function_info: &Self::FunctionInfo) -> Result<()> {
-        self.add_value(value.into());
+    fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
+        let state = input.state.get::<QuantileTDigestState>();
+        for_each_numeric_f64(&input.columns[0], self.input_kind, input.validity, |val| {
+            state.add_value(val);
+        });
         Ok(())
     }
 
-    fn merge(&mut self, rhs: &Self) -> Result<()> {
-        let mut rhs = rhs.clone_for_merge();
-        self.merge_state(&mut rhs)
+    fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
+        for_each_numeric_f64_states::<QuantileTDigestState>(
+            input.states,
+            &input.columns[0],
+            self.input_kind,
+            input.validity,
+            |state, val| state.add_value(val),
+        )
     }
 
-    fn merge_owned(&mut self, rhs: &mut Self) -> Result<()> {
-        self.merge_state(rhs)
-    }
-
-    fn merge_result(
-        &mut self,
-        mut builder: <Float64Type as ValueType>::ColumnBuilderMut<'_>,
-        function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        builder.push_item(self.quantile(function_info.levels[0]).into());
+    fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
+        let val = read_numeric_f64_row(&input.columns[0], input.row);
+        input.state.get::<QuantileTDigestState>().add_value(val);
         Ok(())
     }
 
-    fn serialize(
-        &self,
-        builder: &mut ColumnBuilder,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let binary_builder = builder.as_binary_mut().unwrap();
-        BorshSerialize::serialize(self, &mut binary_builder.data)?;
-        binary_builder.commit_row();
+    fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
+        let binary_builder = input.builders[0].as_binary_mut().unwrap();
+        input
+            .states
+            .try_for_each_state::<QuantileTDigestState>(None, |state| {
+                BorshSerialize::serialize(state, &mut binary_builder.data)?;
+                binary_builder.commit_row();
+                Ok(())
+            })
+    }
+
+    fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        try_merge_serialized_field::<QuantileTDigestState, BinaryType>(input, |state, mut data| {
+            let mut rhs = QuantileTDigestState::deserialize_reader(&mut data)?;
+            state.merge_state(&mut rhs)
+        })
+    }
+
+    fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
+        let state = input.state.get::<QuantileTDigestState>();
+        let rhs = input.rhs.get::<QuantileTDigestState>();
+        state.merge_state(rhs)
+    }
+
+    fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
+        let state = input.state.get::<QuantileTDigestState>();
+        if self.is_array {
+            let mut builder = ArrayType::<Float64Type>::downcast_builder(input.builder);
+            for level in &self.data.levels {
+                builder.put_item(state.quantile(*level).into());
+            }
+            builder.commit_row();
+        } else {
+            let mut builder = Float64Type::downcast_builder(input.builder);
+            builder.push_item(state.quantile(self.data.levels[0]).into());
+        }
         Ok(())
     }
 
-    fn merge_serialized(
-        &mut self,
-        value: ScalarRef<'_>,
-        _function_info: &Self::FunctionInfo,
-    ) -> Result<()> {
-        let ScalarRef::Binary(mut data) = value else {
-            unreachable!()
-        };
-        let mut rhs = Self::deserialize_reader(&mut data)?;
-        self.merge_state(&mut rhs)
+    unsafe fn drop_state(&self, state: AggrState<'_>) {
+        let state = state.get::<QuantileTDigestState>();
+        unsafe { std::ptr::drop_in_place(state) };
     }
 }
 
 impl QuantileTDigestBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let display_name = build.name().to_string();
         let levels = get_levels(build.params())?;
 
-        with_number_mapped_type!(|NUM| match &data_type {
-            DataType::Number(NumberDataType::NUM) => {
-                type Input = NumberConvertView<NUM, F64>;
-                Self::create_typed::<Input>(build, levels)
-            }
-            DataType::Decimal(size) => {
-                with_decimal_mapped_type!(|DECIMAL| match size.data_kind() {
-                    DecimalDataKind::DECIMAL => {
-                        type Input = DecimalF64View<DECIMAL>;
-                        Self::create_typed::<Input>(build, levels)
-                    }
-                })
-            }
-            _ => Err(ErrorCode::BadDataValueType(format!(
+        let Some(input_kind) = NumericF64Kind::from_numeric_type(&data_type) else {
+            return Err(ErrorCode::BadDataValueType(format!(
                 "{} does not support type '{:?}'",
                 display_name, data_type
-            ))),
-        })
-    }
+            )));
+        };
 
-    fn create_typed<I>(
-        build: UnaryBuildContext<'_, impl Combinator>,
-        levels: Vec<f64>,
-    ) -> Result<AggregateCallRef>
-    where
-        for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>,
-    {
-        if levels.len() > 1 {
-            Self::create_result::<I, ArrayType<Float64Type>>(
-                build,
-                DataType::Array(Box::new(Float64Type::data_type())),
-                levels,
-            )
+        let is_array = levels.len() > 1;
+        let return_type = if is_array {
+            DataType::Array(Box::new(Float64Type::data_type()))
         } else {
-            Self::create_result::<I, Float64Type>(build, Float64Type::data_type(), levels)
-        }
-    }
-
-    fn create_result<I, R>(
-        build: UnaryBuildContext<'_, impl Combinator>,
-        return_type: DataType,
-        levels: Vec<f64>,
-    ) -> Result<AggregateCallRef>
-    where
-        for<'a> I: AccessType<Scalar = F64, ScalarRef<'a> = F64>,
-        R: ValueType,
-        QuantileTDigestState: UnaryState<I, R, FunctionInfo = QuantileTDigestData>,
-    {
-        let state = QuantileTDigestState::state_description();
-
-        build.create_unary_or_null::<QuantileTDigestState, I, R>(
+            Float64Type::data_type()
+        };
+        build.create_eval_or_null(
             return_type.wrap_nullable(),
-            state,
-            QuantileTDigestData { levels },
+            QuantileTDigestState::state_description(),
+            QuantileTDigestEval {
+                input_kind,
+                data: QuantileTDigestData { levels },
+                is_array,
+            },
         )
     }
 }

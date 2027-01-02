@@ -170,7 +170,7 @@ impl CountBuilder {
 }
 
 impl CountBuilder {
-    fn create_distinct(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create_distinct(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         if !build.params().is_empty() {
             return Err(ErrorCode::BadArguments(format!(
                 "{} expects no parameters",
@@ -181,7 +181,7 @@ impl CountBuilder {
         UniqBuilder::create(build)
     }
 
-    fn create(build: DirectBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: DirectBuildContext<'_>) -> Result<AggregateCallRef> {
         let has_argument = !build.args_type().is_empty();
 
         build.create(

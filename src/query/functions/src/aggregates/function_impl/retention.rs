@@ -229,7 +229,7 @@ impl AggregateEval for RetentionEval {
 }
 
 impl RetentionBuilder {
-    fn create(build: MultiArgBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: MultiArgBuildContext<'_>) -> Result<AggregateCallRef> {
         let events_size = build.args_type().len();
         build.create_multi_arg_or_null(
             DataType::Array(Box::new(UInt8Type::data_type())).wrap_nullable(),

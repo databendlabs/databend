@@ -27,9 +27,13 @@ use databend_common_column::bitmap::TrueIdxIter;
 use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
+use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnView;
+use databend_common_expression::Scalar;
+use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
-use databend_common_expression::types::AnyNumberType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::Bitmap;
@@ -45,6 +49,7 @@ use databend_common_expression::types::F32;
 use databend_common_expression::types::F64;
 use databend_common_expression::types::NullType;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
@@ -127,29 +132,81 @@ impl ArgMinMaxBuilder {
     };
 }
 
-pub(super) struct ArgMinMaxState<A, V, const CMP_TYPE: u8>
-where
-    A: ValueType,
-    V: ValueType,
-{
-    data: Option<(V::Scalar, A::Scalar)>,
+#[derive(Clone)]
+enum ArgSlot {
+    String(String),
+    Number(NumberScalar),
+    Boolean(bool),
+    Date(i32),
+    Timestamp(i64),
+    Boxed(Box<Scalar>),
 }
 
-impl<A, V, const CMP_TYPE: u8> Default for ArgMinMaxState<A, V, CMP_TYPE>
-where
-    A: ValueType,
-    V: ValueType,
+impl ArgSlot {
+    #[inline]
+    fn from_scalar_ref(scalar: ScalarRef<'_>) -> Self {
+        match scalar {
+            ScalarRef::String(v) => ArgSlot::String(v.to_owned()),
+            ScalarRef::Number(v) => ArgSlot::Number(v),
+            ScalarRef::Boolean(v) => ArgSlot::Boolean(v),
+            ScalarRef::Date(v) => ArgSlot::Date(v),
+            ScalarRef::Timestamp(v) => ArgSlot::Timestamp(v),
+            other => ArgSlot::Boxed(Box::new(other.to_owned())),
+        }
+    }
+
+    #[inline]
+    fn update_string(&mut self, value: &str) {
+        match self {
+            ArgSlot::String(buf) => {
+                buf.clear();
+                buf.push_str(value);
+            }
+            _ => *self = ArgSlot::String(value.to_owned()),
+        }
+    }
+
+    #[inline]
+    fn update_scalar_ref(&mut self, scalar: ScalarRef<'_>) {
+        match (self, scalar) {
+            (ArgSlot::String(buf), ScalarRef::String(v)) => {
+                buf.clear();
+                buf.push_str(v);
+            }
+            (slot, other) => *slot = Self::from_scalar_ref(other),
+        }
+    }
+
+    #[inline]
+    fn as_scalar_ref(&self) -> ScalarRef<'_> {
+        match self {
+            ArgSlot::String(v) => ScalarRef::String(v.as_str()),
+            ArgSlot::Number(v) => ScalarRef::Number(*v),
+            ArgSlot::Boolean(v) => ScalarRef::Boolean(*v),
+            ArgSlot::Date(v) => ScalarRef::Date(*v),
+            ArgSlot::Timestamp(v) => ScalarRef::Timestamp(*v),
+            ArgSlot::Boxed(v) => (**v).as_ref(),
+        }
+    }
+}
+
+pub(super) struct ArgMinMaxState<V, const CMP_TYPE: u8>
+where V: ValueType
+{
+    data: Option<(V::Scalar, ArgSlot)>,
+}
+
+impl<V, const CMP_TYPE: u8> Default for ArgMinMaxState<V, CMP_TYPE>
+where V: ValueType
 {
     fn default() -> Self {
         Self { data: None }
     }
 }
 
-impl<A, V, const CMP_TYPE: u8> ArgMinMaxState<A, V, CMP_TYPE>
+impl<V, const CMP_TYPE: u8> ArgMinMaxState<V, CMP_TYPE>
 where
-    A: ValueType,
     V: ExtremeValue,
-    A::Scalar: BorshSerialize + BorshDeserialize,
     V::Scalar: BorshSerialize + BorshDeserialize,
     for<'a, 'b> V::ScalarRef<'a>: PartialOrd<V::ScalarRef<'b>>,
 {
@@ -165,13 +222,36 @@ where
         .with_manual_drop(true)
     }
 
-    fn add(&mut self, value: V::ScalarRef<'_>, arg: A::ScalarRef<'_>) {
+    #[inline]
+    fn add(&mut self, value: V::ScalarRef<'_>, arg: ScalarRef<'_>) {
         if self.should_change(&value) {
-            self.data = Some((V::to_owned_scalar(value), A::to_owned_scalar(arg)));
+            self.set_scalar_ref(value, arg);
         }
     }
 
-    fn add_batch(&mut self, args: ColumnView<A>, values: ColumnView<V>, validity: Option<&Bitmap>) {
+    #[inline]
+    fn set_string(&mut self, value: V::ScalarRef<'_>, arg: &str) {
+        match &mut self.data {
+            Some((cur_val, cur_arg)) => {
+                *cur_val = V::to_owned_scalar(value);
+                cur_arg.update_string(arg);
+            }
+            None => self.data = Some((V::to_owned_scalar(value), ArgSlot::String(arg.to_owned()))),
+        }
+    }
+
+    #[inline]
+    fn set_scalar_ref(&mut self, value: V::ScalarRef<'_>, arg: ScalarRef<'_>) {
+        match &mut self.data {
+            Some((cur_val, cur_arg)) => {
+                *cur_val = V::to_owned_scalar(value);
+                cur_arg.update_scalar_ref(arg);
+            }
+            None => self.data = Some((V::to_owned_scalar(value), ArgSlot::from_scalar_ref(arg))),
+        }
+    }
+
+    fn add_batch(&mut self, args: &BlockEntry, values: ColumnView<V>, validity: Option<&Bitmap>) {
         let candidate = match (
             batch_extreme_row::<V, CMP_TYPE>(&values, validity),
             validity,
@@ -205,13 +285,11 @@ where
         if let Some((row, value)) = candidate
             && self.should_change(&value)
         {
-            self.data = Some((
-                V::to_owned_scalar(value),
-                A::to_owned_scalar(args.index(row).unwrap()),
-            ));
+            self.set_scalar_ref(value, args.index(row).unwrap());
         }
     }
 
+    #[inline]
     fn should_change(&self, value: &V::ScalarRef<'_>) -> bool {
         match &self.data {
             Some((current, _)) => should_change::<V, CMP_TYPE>(&V::to_scalar_ref(current), value),
@@ -223,13 +301,13 @@ where
         if let Some((value, arg)) = &rhs.data
             && self.should_change(&V::to_scalar_ref(value))
         {
-            self.data = Some((value.to_owned(), arg.to_owned()));
+            self.set_scalar_ref(V::to_scalar_ref(value), arg.as_scalar_ref());
         }
     }
 
-    fn merge_result(&self, mut builder: A::ColumnBuilderMut<'_>) {
+    fn merge_result(&self, builder: &mut ColumnBuilder) {
         match &self.data {
-            Some((_, arg)) => builder.push_item(A::to_scalar_ref(arg)),
+            Some((_, arg)) => builder.push(arg.as_scalar_ref()),
             None => builder.push_default(),
         }
     }
@@ -404,174 +482,148 @@ where for<'a> &'a [T]: ArgMinMax + ArgMinMaxMasked + NaNArgMinMax + NaNArgMinMax
 }
 
 impl ArgMinMaxBuilder {
-    fn create<const CMP_TYPE: u8>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
-    ) -> Result<AggregateCallRef> {
+    fn create<const CMP_TYPE: u8>(build: MultiArgBuildContext<'_>) -> Result<AggregateCallRef> {
         let arg_type = build.args_type()[0].clone();
         let value_type = build.args_type()[1].clone();
-        Self::create_for_arg::<CMP_TYPE>(build, arg_type, value_type)
-    }
-
-    fn create_for_arg<const CMP_TYPE: u8>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
-        arg_type: DataType,
-        value_type: DataType,
-    ) -> Result<AggregateCallRef> {
-        match &arg_type {
-            DataType::String => {
-                Self::create_for_value::<StringType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::Boolean => {
-                Self::create_for_value::<BooleanType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::Timestamp => {
-                Self::create_for_value::<TimestampType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::Date => {
-                Self::create_for_value::<DateType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::Null => {
-                Self::create_for_value::<NullType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::EmptyArray => {
-                Self::create_for_value::<EmptyArrayType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::EmptyMap => {
-                Self::create_for_value::<EmptyMapType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::Number(_) => {
-                Self::create_for_value::<AnyNumberType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            _ => Self::create_for_value::<AnyType, CMP_TYPE>(build, arg_type, value_type),
-        }
-    }
-
-    fn create_for_value<A, const CMP_TYPE: u8>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
-        arg_type: DataType,
-        value_type: DataType,
-    ) -> Result<AggregateCallRef>
-    where
-        A: ValueType,
-        A::Scalar: BorshSerialize + BorshDeserialize,
-    {
         match &value_type {
             DataType::String => {
-                Self::create_instance::<A, StringType, CMP_TYPE>(build, arg_type, value_type)
+                Self::create_instance::<StringType, CMP_TYPE>(build, arg_type, value_type)
             }
             DataType::Boolean => {
-                Self::create_instance::<A, BooleanType, CMP_TYPE>(build, arg_type, value_type)
+                Self::create_instance::<BooleanType, CMP_TYPE>(build, arg_type, value_type)
             }
             DataType::Timestamp => {
-                Self::create_instance::<A, TimestampType, CMP_TYPE>(build, arg_type, value_type)
+                Self::create_instance::<TimestampType, CMP_TYPE>(build, arg_type, value_type)
             }
             DataType::Date => {
-                Self::create_instance::<A, DateType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::Null => {
-                Self::create_instance::<A, NullType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::EmptyArray => {
-                Self::create_instance::<A, EmptyArrayType, CMP_TYPE>(build, arg_type, value_type)
-            }
-            DataType::EmptyMap => {
-                Self::create_instance::<A, EmptyMapType, CMP_TYPE>(build, arg_type, value_type)
+                Self::create_instance::<DateType, CMP_TYPE>(build, arg_type, value_type)
             }
             DataType::Number(_) => {
                 with_number_mapped_type!(|NUM| match &value_type {
                     DataType::Number(NumberDataType::NUM) => {
-                        Self::create_instance::<A, NumberType<NUM>, CMP_TYPE>(
+                        Self::create_instance::<NumberType<NUM>, CMP_TYPE>(
                             build, arg_type, value_type,
                         )
                     }
                     _ => unreachable!(),
                 })
             }
-            _ => Self::create_instance::<A, AnyType, CMP_TYPE>(build, arg_type, value_type),
+            _ => Self::create_instance::<AnyType, CMP_TYPE>(build, arg_type, value_type),
         }
     }
 
-    fn create_instance<A, V, const CMP_TYPE: u8>(
-        build: MultiArgBuildContext<'_, impl Combinator>,
+    fn create_instance<V, const CMP_TYPE: u8>(
+        build: MultiArgBuildContext<'_>,
         arg_type: DataType,
         value_type: DataType,
     ) -> Result<AggregateCallRef>
     where
-        A: ValueType,
-        A::Scalar: BorshSerialize + BorshDeserialize,
         V: ExtremeValue,
         V::Scalar: BorshSerialize + BorshDeserialize,
         for<'a, 'b> V::ScalarRef<'a>: PartialOrd<V::ScalarRef<'b>>,
     {
-        let state =
-            ArgMinMaxState::<A, V, CMP_TYPE>::state_description(arg_type.clone(), value_type);
-        let eval = ArgMinMaxEval::<A, V, CMP_TYPE>::new();
+        let state = ArgMinMaxState::<V, CMP_TYPE>::state_description(arg_type.clone(), value_type);
+        let eval = ArgMinMaxEval::<V, CMP_TYPE>::new();
         build.create_multi_arg_or_null(arg_type.wrap_nullable(), state, eval)
     }
 }
 
-struct ArgMinMaxEval<A, V, const CMP_TYPE: u8>
-where
-    A: ValueType,
-    V: ValueType,
+struct ArgMinMaxEval<V, const CMP_TYPE: u8>
+where V: ValueType
 {
-    _p: PhantomData<fn(A, V)>,
+    _p: PhantomData<fn(V)>,
 }
 
-impl<A, V, const CMP_TYPE: u8> ArgMinMaxEval<A, V, CMP_TYPE>
-where
-    A: ValueType,
-    V: ValueType,
+impl<V, const CMP_TYPE: u8> ArgMinMaxEval<V, CMP_TYPE>
+where V: ValueType
 {
     fn new() -> Self {
         Self { _p: PhantomData }
     }
 }
 
-impl<A, V, const CMP_TYPE: u8> AggregateEval for ArgMinMaxEval<A, V, CMP_TYPE>
+impl<V, const CMP_TYPE: u8> AggregateEval for ArgMinMaxEval<V, CMP_TYPE>
 where
-    A: ValueType,
-    A::Scalar: BorshSerialize + BorshDeserialize,
     V: ExtremeValue,
     V::Scalar: BorshSerialize + BorshDeserialize,
     for<'a, 'b> V::ScalarRef<'a>: PartialOrd<V::ScalarRef<'b>>,
 {
     fn init_state(&self, state: AggrState<'_>) {
-        state.write(ArgMinMaxState::<A, V, CMP_TYPE>::default);
+        state.write(ArgMinMaxState::<V, CMP_TYPE>::default);
     }
 
     fn accumulate(&self, input: AccumulateInput<'_>) -> Result<()> {
-        let args = input.columns[0].downcast::<A>().unwrap();
+        let args = &input.columns[0];
         let values = input.columns[1].downcast::<V>().unwrap();
         input
             .state
-            .get::<ArgMinMaxState<A, V, CMP_TYPE>>()
+            .get::<ArgMinMaxState<V, CMP_TYPE>>()
             .add_batch(args, values, input.validity);
         Ok(())
     }
 
     fn accumulate_keys(&self, input: AccumulateKeysInput<'_>) -> Result<()> {
-        let args = input.columns[0].downcast::<A>().unwrap();
+        let args = &input.columns[0];
         let values = input.columns[1].downcast::<V>().unwrap();
-        input
-            .states
-            .for_each_state_value::<ArgMinMaxState<A, V, CMP_TYPE>, _>(
-                args.iter().zip(values.iter()),
-                input.validity,
-                |state, (arg, value)| {
-                    state.add(value, arg);
-                },
-            )
+        match (args, &values) {
+            (BlockEntry::Column(Column::String(str_col)), ColumnView::Column(val_col)) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    V::iter_column(val_col).enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            // SAFETY: `row` comes from enumerating a column of equal length.
+                            let arg = unsafe { str_col.index_unchecked(row) };
+                            state.set_string(value, arg);
+                        }
+                    },
+                ),
+            (BlockEntry::Column(Column::String(str_col)), view) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    view.iter().enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            // SAFETY: `row` comes from enumerating a column of equal length.
+                            let arg = unsafe { str_col.index_unchecked(row) };
+                            state.set_string(value, arg);
+                        }
+                    },
+                ),
+            (_, ColumnView::Column(val_col)) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    V::iter_column(val_col).enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            state.set_scalar_ref(value, args.index(row).unwrap());
+                        }
+                    },
+                ),
+            (_, view) => input
+                .states
+                .for_each_state_value::<ArgMinMaxState<V, CMP_TYPE>, _>(
+                    view.iter().enumerate(),
+                    input.validity,
+                    |state, (row, value)| {
+                        if state.should_change(&value) {
+                            state.set_scalar_ref(value, args.index(row).unwrap());
+                        }
+                    },
+                ),
+        }
     }
 
     fn accumulate_row(&self, input: AccumulateRowInput<'_>) -> Result<()> {
-        let args = input.columns[0].downcast::<A>().unwrap();
+        let arg = input.columns[0].index(input.row).unwrap();
         let values = input.columns[1].downcast::<V>().unwrap();
-        let arg = args.index(input.row).unwrap();
         let value = values.index(input.row).unwrap();
         input
             .state
-            .get::<ArgMinMaxState<A, V, CMP_TYPE>>()
+            .get::<ArgMinMaxState<V, CMP_TYPE>>()
             .add(value, arg);
         Ok(())
     }
@@ -581,15 +633,15 @@ where
         let (value_builders, arg_builders) = builders.split_at_mut(1);
         let mut flag_builder = BooleanType::downcast_builder(&mut flag_builders[0]);
         let mut value_builder = V::downcast_builder(&mut value_builders[0]);
-        let mut arg_builder = A::downcast_builder(&mut arg_builders[0]);
+        let arg_builder = &mut arg_builders[0];
         input
             .states
-            .try_for_each_state::<ArgMinMaxState<A, V, CMP_TYPE>>(None, |state| {
+            .try_for_each_state::<ArgMinMaxState<V, CMP_TYPE>>(None, |state| {
                 match &state.data {
                     Some((value, arg)) => {
                         flag_builder.push_item(true);
                         value_builder.push_item(V::to_scalar_ref(value));
-                        arg_builder.push_item(A::to_scalar_ref(arg));
+                        arg_builder.push(arg.as_scalar_ref());
                     }
                     None => {
                         flag_builder.push_item(false);
@@ -603,7 +655,7 @@ where
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
         let flag_filter = combined_serialized_flag_filter(input.state, input.filter, 0);
-        try_merge_serialized_pair::<ArgMinMaxState<A, V, CMP_TYPE>, V, A>(
+        try_merge_serialized_pair::<ArgMinMaxState<V, CMP_TYPE>, V, AnyType>(
             input.states,
             input.state,
             flag_filter.as_ref(),
@@ -617,23 +669,22 @@ where
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
-        let state = input.state.get::<ArgMinMaxState<A, V, CMP_TYPE>>();
-        let rhs = input.rhs.get::<ArgMinMaxState<A, V, CMP_TYPE>>();
+        let state = input.state.get::<ArgMinMaxState<V, CMP_TYPE>>();
+        let rhs = input.rhs.get::<ArgMinMaxState<V, CMP_TYPE>>();
         state.merge(rhs);
         Ok(())
     }
 
     fn merge_result(&self, input: MergeResultInput<'_>) -> Result<()> {
-        let builder = A::downcast_builder(input.builder);
         input
             .state
-            .get::<ArgMinMaxState<A, V, CMP_TYPE>>()
-            .merge_result(builder);
+            .get::<ArgMinMaxState<V, CMP_TYPE>>()
+            .merge_result(input.builder);
         Ok(())
     }
 
     unsafe fn drop_state(&self, state: AggrState<'_>) {
-        let state = state.get::<ArgMinMaxState<A, V, CMP_TYPE>>();
+        let state = state.get::<ArgMinMaxState<V, CMP_TYPE>>();
         unsafe { std::ptr::drop_in_place(state) };
     }
 }
@@ -641,6 +692,7 @@ where
 #[cfg(test)]
 mod tests {
     use databend_common_column::buffer::Buffer;
+    use databend_common_expression::FromData;
     use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::Number;
     use databend_common_expression::types::ReturnType;
@@ -648,40 +700,46 @@ mod tests {
     use super::*;
 
     fn check_batch<const CMP: u8>(values: Vec<i64>) {
-        let mut state = ArgMinMaxState::<StringType, Int64Type, CMP>::default();
-        let args = StringType::column_from_iter(
+        let mut state = ArgMinMaxState::<Int64Type, CMP>::default();
+        let args: BlockEntry = StringType::upcast_column(StringType::column_from_iter(
             ["filtered", "first", "tie", "worse"]
                 .into_iter()
                 .map(str::to_owned),
             &[],
-        );
+        ))
+        .into();
         let validity: Bitmap = [false, true, true, true].into_iter().collect();
-        state.add_batch(
-            ColumnView::Column(args),
-            ColumnView::Column(values.into()),
-            Some(&validity),
+        state.add_batch(&args, ColumnView::Column(values.into()), Some(&validity));
+        assert_eq!(
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
         );
-        assert_eq!(state.data.as_ref().unwrap().1, "first");
         let winner = state.data.as_ref().unwrap().0;
-        state.add_batch(
-            ColumnView::Const("later tie".to_owned(), 2),
-            ColumnView::Const(winner, 2),
-            None,
+        let tie_args =
+            BlockEntry::Const(Scalar::String("later tie".to_owned()), DataType::String, 2);
+        state.add_batch(&tie_args, ColumnView::Const(winner, 2), None);
+        assert_eq!(
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
         );
-        assert_eq!(state.data.as_ref().unwrap().1, "first");
         let invalid: Bitmap = [false, false].into_iter().collect();
+        let invalid_args =
+            BlockEntry::Const(Scalar::String("invalid".to_owned()), DataType::String, 2);
         state.add_batch(
-            ColumnView::Const("invalid".to_owned(), 2),
+            &invalid_args,
             ColumnView::Const(if CMP == TYPE_MIN { i64::MIN } else { i64::MAX }, 2),
             Some(&invalid),
         );
-        assert_eq!(state.data.as_ref().unwrap().1, "first");
-        state.add_batch(
-            ColumnView::Const("empty".to_owned(), 0),
-            ColumnView::Const(0, 0),
-            None,
+        assert_eq!(
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
         );
-        assert_eq!(state.data.as_ref().unwrap().1, "first");
+        let empty_args = BlockEntry::Const(Scalar::String("empty".to_owned()), DataType::String, 0);
+        state.add_batch(&empty_args, ColumnView::Const(0, 0), None);
+        assert_eq!(
+            state.data.as_ref().unwrap().1.as_scalar_ref(),
+            ScalarRef::String("first")
+        );
     }
 
     #[test]
@@ -712,13 +770,18 @@ mod tests {
         T: Number + BorshSerialize + BorshDeserialize,
         for<'a> NumberType<T>: ExtremeValue<Column = Buffer<T>, Scalar = T, ScalarRef<'a> = T>,
     {
-        let expected = generic_extreme_row::<T, CMP>(values, validity).map(|row| row as i64);
-        let args = ColumnView::Column((0..values.len() as i64).collect::<Vec<_>>().into());
+        let expected = generic_extreme_row::<T, CMP>(values, validity).map(|row| {
+            Scalar::Number(databend_common_expression::types::NumberScalar::Int64(
+                row as i64,
+            ))
+        });
+        let args: BlockEntry =
+            Int64Type::from_data((0..values.len() as i64).collect::<Vec<_>>()).into();
         let view = ColumnView::<NumberType<T>>::Column(values.to_vec().into());
-        let mut state = ArgMinMaxState::<Int64Type, NumberType<T>, CMP>::default();
-        state.add_batch(args, view, validity);
+        let mut state = ArgMinMaxState::<NumberType<T>, CMP>::default();
+        state.add_batch(&args, view, validity);
         assert_eq!(
-            state.data.map(|(_, arg)| arg),
+            state.data.map(|(_, arg)| arg.as_scalar_ref().to_owned()),
             expected,
             "CMP {CMP} {values:?} {validity:?}",
         );

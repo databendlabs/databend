@@ -41,7 +41,6 @@ use super::AggregateStateDescription;
 use super::AggregateStateSet;
 use super::AggregateStateSettings;
 use super::ArgumentsPattern;
-use super::Combinator;
 use super::EXECUTION_ONLY_STATE_VERSION;
 use super::FunctionInputLayout;
 use super::MergeResultInput;
@@ -111,20 +110,21 @@ enum StateMigration {
     DropInputRowsFlag,
 }
 
-impl Combinator for MergeCombinator {
-    fn with_state_settings(mut self, settings: AggregateStateSettings) -> Self {
+impl MergeCombinator {
+    pub(super) fn with_state_settings(mut self, settings: AggregateStateSettings) -> Self {
         self.state_settings = settings;
         self
     }
 
-    fn create<const ORDERED: bool>(
+    pub(super) fn create_boxed(
         self,
+        ordered: bool,
         signature: AggregateSignature,
         _metadata: AggregateMetadata,
         state: AggregateStateDescription,
         eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
-        if ORDERED && !signature.order_by.is_empty() {
+        if ordered && !signature.order_by.is_empty() {
             let (input_types, order_by) = super::sort_combinator::sort_runtime_inputs(
                 &signature.args_type,
                 &signature.order_by,

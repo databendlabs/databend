@@ -135,7 +135,7 @@ pub(super) fn create_multi_arg_distinct(
     let state = AggregateStateDescription::new(fields, vec![RowUniqSet::serde_item()])
         .with_manual_drop(true)
         .with_state_version(state_version);
-    PlainCombinator.create::<false>(
+    Combinator::Plain.create::<false>(
         signature,
         metadata,
         state,

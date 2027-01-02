@@ -29,59 +29,35 @@ use super::AggregateSignature;
 use super::AggregateStateDescription;
 use super::AggregateStateSettings;
 use super::FunctionInputLayout;
+use super::MultiArgOrNullEval;
+use super::MultiArgSkipNullEval;
 use super::StateCombinatorPlan;
 use super::if_combinator;
+use super::merge_combinator::MergeCombinator;
 use super::sort_combinator;
 use super::state_combinator;
 
 /// Aggregate composition is part of each concrete function's build context.
 ///
 /// Name routes select a combinator and pass it into a `UnaryBuildContext`,
-/// `MultiArgBuildContext`, or `DirectBuildContext`. The function builder chooses
-/// its evaluator, result type, state layout, and NULL handling, then invokes the
-/// context's creation method to complete the composition. All combinations must
-/// be assembled within this construction path, before returning the final
-/// `AggregateCallRef`.
-///
-/// A universal wrapper around an already built `AggregateCall` loses this
-/// construction boundary. It must infer how to change NULL handling, input
-/// projection, ordering, and serialized state from an opaque inner call. Those
-/// policies are function-specific: array DISTINCT orders the unique values
-/// during replay, while MERGE consumes serialized states instead of raw inputs.
-/// Guessing these policies in an outer wrapper is error-prone and makes new
-/// combinations difficult to extend. Add the combination to the function's
-/// build context and update the evaluator and its state description together.
+/// `MultiArgBuildContext`, or `DirectBuildContext`. Using a concrete enum here
+/// keeps function builders compiled once rather than duplicated per combinator.
 ///
 /// The evaluator is erased when it enters the combinator. Combinators only
-/// rearrange inputs and states, so keeping its type would compile each of them
-/// once per evaluator, over a thousand times. They must forward the batch
-/// methods, `merge_states_keys` included, to keep one dynamic call per batch.
-pub(crate) trait Combinator {
-    /// The evaluator consumes nullable columns itself. Retain them through
-    /// input adaptors so input-presence and non-null presence stay distinct.
-    fn with_native_null_input(self) -> Self
-    where Self: Sized {
-        self
-    }
-
-    /// The caller selected explicit write-side settings. MERGE also uses
-    /// them when resolving declared older physical layouts.
-    fn with_state_settings(self, _settings: AggregateStateSettings) -> Self
-    where Self: Sized {
-        self
-    }
-
-    fn create<const ORDERED: bool>(
-        self,
-        signature: AggregateSignature,
-        metadata: AggregateMetadata,
-        state: AggregateStateDescription,
-        eval: Box<dyn AggregateEval>,
-    ) -> Result<AggregateCallRef>;
+/// rearrange inputs and states, and must forward batch methods (`merge_states_keys`
+/// included) to keep one dynamic call per batch.
+pub(crate) enum Combinator {
+    Plain,
+    If(IfCombinator),
+    State(StateCombinator),
+    Merge(MergeCombinator),
+    UnaryDistinct {
+        skip_nulls: bool,
+        arg_type: DataType,
+    },
+    MultiArgDistinct(MultiArgDistinctCombinator),
+    DistinctOrNull(Box<Combinator>),
 }
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct PlainCombinator;
 
 #[derive(Debug, Clone)]
 pub(crate) struct IfCombinator {
@@ -91,14 +67,14 @@ pub(crate) struct IfCombinator {
     pub(crate) strip_nullable_input: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct UnaryDistinctCombinator<const SKIP_NULLS: bool> {
-    pub(crate) arg_type: DataType,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StateCombinator {
     pub(crate) plan: StateCombinatorPlan,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MultiArgDistinctCombinator {
+    pub(crate) args_type: Vec<DataType>,
 }
 
 fn finish(
@@ -149,36 +125,114 @@ fn finish_with_order_by(
     finish(signature, call_metadata, state, eval)
 }
 
-impl Combinator for PlainCombinator {
-    fn create<const ORDERED: bool>(
+impl Combinator {
+    /// The evaluator consumes nullable columns itself. Retain them through
+    /// input adaptors so input-presence and non-null presence stay distinct.
+    pub(crate) fn with_native_null_input(self) -> Self {
+        match self {
+            Self::If(mut c) => {
+                c.strip_nullable_input = false;
+                Self::If(c)
+            }
+            Self::State(mut c) => {
+                c.plan.strip_nullable_input = false;
+                Self::State(c)
+            }
+            other => other,
+        }
+    }
+
+    /// The caller selected explicit write-side settings. MERGE also uses
+    /// them when resolving declared older physical layouts.
+    pub(crate) fn with_state_settings(self, settings: AggregateStateSettings) -> Self {
+        match self {
+            Self::Merge(c) => Self::Merge(c.with_state_settings(settings)),
+            other => other,
+        }
+    }
+
+    pub(crate) fn create<const ORDERED: bool>(
         self,
         signature: AggregateSignature,
         call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
         eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
-        if ORDERED {
-            Ok(finish_with_order_by(signature, call_metadata, state, eval))
-        } else {
-            Ok(finish(signature, call_metadata, state, eval))
+        self.create_boxed(ORDERED, signature, call_metadata, state, eval)
+    }
+
+    pub(crate) fn create_boxed(
+        self,
+        ordered: bool,
+        signature: AggregateSignature,
+        call_metadata: AggregateMetadata,
+        state: AggregateStateDescription,
+        eval: Box<dyn AggregateEval>,
+    ) -> Result<AggregateCallRef> {
+        match self {
+            Self::Plain => {
+                if ordered {
+                    Ok(finish_with_order_by(signature, call_metadata, state, eval))
+                } else {
+                    Ok(finish(signature, call_metadata, state, eval))
+                }
+            }
+            Self::If(combinator) => {
+                combinator.create_boxed(ordered, signature, call_metadata, state, eval)
+            }
+            Self::State(combinator) => {
+                combinator.create_boxed(ordered, signature, call_metadata, state, eval)
+            }
+            Self::Merge(combinator) => {
+                combinator.create_boxed(ordered, signature, call_metadata, state, eval)
+            }
+            Self::UnaryDistinct {
+                skip_nulls,
+                arg_type,
+            } => create_unary_distinct_combinator(
+                skip_nulls,
+                arg_type,
+                ordered,
+                signature,
+                call_metadata,
+                state,
+                eval,
+            ),
+            Self::MultiArgDistinct(combinator) => {
+                if !signature.order_by.is_empty() {
+                    return Err(ErrorCode::BadArguments(
+                        "multi-argument DISTINCT does not support ORDER BY",
+                    ));
+                }
+                super::multi_arg_distinct::create_multi_arg_distinct(
+                    signature,
+                    call_metadata,
+                    eval,
+                    state,
+                    combinator.args_type,
+                )
+            }
+            Self::DistinctOrNull(inner) => {
+                let state = state.with_null_flag();
+                let eval = MultiArgSkipNullEval::from_boxed(Box::new(
+                    MultiArgOrNullEval::from_boxed(eval),
+                ));
+                inner.create_boxed(ordered, signature, call_metadata, state, Box::new(eval))
+            }
         }
     }
 }
 
-impl Combinator for IfCombinator {
-    fn with_native_null_input(mut self) -> Self {
-        self.strip_nullable_input = false;
-        self
-    }
-
-    fn create<const ORDERED: bool>(
+impl IfCombinator {
+    fn create_boxed(
         self,
+        ordered: bool,
         signature: AggregateSignature,
         call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
         eval: Box<dyn AggregateEval>,
     ) -> Result<AggregateCallRef> {
-        if !ORDERED || signature.order_by.is_empty() {
+        if !ordered || signature.order_by.is_empty() {
             let eval = Box::new(if_combinator::IfEval::new(
                 eval,
                 self.condition_index,
@@ -268,89 +322,62 @@ impl Combinator for IfCombinator {
     }
 }
 
-impl<const SKIP_NULLS: bool> Combinator for UnaryDistinctCombinator<SKIP_NULLS> {
-    fn create<const ORDERED: bool>(
-        self,
-        signature: AggregateSignature,
-        call_metadata: AggregateMetadata,
-        state: AggregateStateDescription,
-        eval: Box<dyn AggregateEval>,
-    ) -> Result<AggregateCallRef> {
-        // No values can enter the distinct set for a statically NULL argument.
-        if SKIP_NULLS && self.arg_type.is_null() {
-            return PlainCombinator.create::<ORDERED>(signature, call_metadata, state, eval);
-        }
-        if ORDERED && !signature.order_by.is_empty() {
-            // DISTINCT retains only the argument; independent sort keys cannot
-            // be reconstructed when the unique values are replayed.
-            if signature.order_by.iter().any(|item| {
-                !matches!(item.source, AggregateBoundOrderBySource::Argument {
-                    index: 0
-                })
-            }) {
-                return Err(ErrorCode::BadArguments(
-                    "DISTINCT aggregate ORDER BY must reference its argument",
-                ));
-            }
-            let (input_types, order_by) = sort_combinator::sort_runtime_inputs(
-                std::slice::from_ref(&self.arg_type),
-                &signature.order_by,
-            );
-            let state = sort_combinator::sort_state_description(&state);
-            let eval = Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
-            return super::create_unary_distinct::<SKIP_NULLS, _>(
-                PlainCombinator,
-                signature,
-                call_metadata,
-                eval,
-                &state,
-                self.arg_type,
-            );
-        }
-        super::create_unary_distinct::<SKIP_NULLS, _>(
-            PlainCombinator,
-            signature,
-            call_metadata,
-            eval,
-            &state,
-            self.arg_type,
-        )
+fn create_unary_distinct_combinator(
+    skip_nulls: bool,
+    arg_type: DataType,
+    ordered: bool,
+    signature: AggregateSignature,
+    call_metadata: AggregateMetadata,
+    state: AggregateStateDescription,
+    eval: Box<dyn AggregateEval>,
+) -> Result<AggregateCallRef> {
+    // No values can enter the distinct set for a statically NULL argument.
+    if skip_nulls && arg_type.is_null() {
+        return Combinator::Plain.create_boxed(ordered, signature, call_metadata, state, eval);
     }
-}
-
-impl Combinator for StateCombinator {
-    fn with_native_null_input(mut self) -> Self {
-        self.plan.strip_nullable_input = false;
-        self
-    }
-
-    fn create<const ORDERED: bool>(
-        self,
-        signature: AggregateSignature,
-        call_metadata: AggregateMetadata,
-        state: AggregateStateDescription,
-        eval: Box<dyn AggregateEval>,
-    ) -> Result<AggregateCallRef> {
-        let (signature, state, eval) = self.wrap(signature, state, eval)?;
-        if ORDERED {
-            Ok(finish_with_order_by(signature, call_metadata, state, eval))
-        } else {
-            Ok(finish(signature, call_metadata, state, eval))
+    let (state, eval) = if ordered && !signature.order_by.is_empty() {
+        // DISTINCT retains only the argument; independent sort keys cannot
+        // be reconstructed when the unique values are replayed.
+        if signature.order_by.iter().any(|item| {
+            !matches!(item.source, AggregateBoundOrderBySource::Argument {
+                index: 0
+            })
+        }) {
+            return Err(ErrorCode::BadArguments(
+                "DISTINCT aggregate ORDER BY must reference its argument",
+            ));
         }
-    }
+        let (input_types, order_by) = sort_combinator::sort_runtime_inputs(
+            std::slice::from_ref(&arg_type),
+            &signature.order_by,
+        );
+        let state = sort_combinator::sort_state_description(&state);
+        let eval: Box<dyn AggregateEval> =
+            Box::new(sort_combinator::SortEval::new(eval, input_types, order_by));
+        (state, eval)
+    } else {
+        (state, eval)
+    };
+    super::create_unary_distinct(
+        Combinator::Plain,
+        signature,
+        call_metadata,
+        eval,
+        &state,
+        arg_type,
+        skip_nulls,
+    )
 }
 
 impl StateCombinator {
-    fn wrap(
+    fn create_boxed(
         self,
+        ordered: bool,
         signature: AggregateSignature,
+        call_metadata: AggregateMetadata,
         state: AggregateStateDescription,
         eval: Box<dyn AggregateEval>,
-    ) -> Result<(
-        AggregateSignature,
-        AggregateStateDescription,
-        Box<dyn AggregateEval>,
-    )> {
+    ) -> Result<AggregateCallRef> {
         let state = if self.plan.nullable_input_result_flag {
             state_combinator::nullable_input_state_description(&state)
         } else {
@@ -372,42 +399,15 @@ impl StateCombinator {
             return_type,
             ..signature
         };
-        Ok((
-            signature,
-            state,
-            Box::new(state_combinator::StateEval::new(
-                eval,
-                self.plan.strip_nullable_input,
-                self.plan.nullable_input_result_flag,
-            )),
-        ))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct MultiArgDistinctCombinator {
-    pub(crate) args_type: Vec<DataType>,
-}
-
-impl Combinator for MultiArgDistinctCombinator {
-    fn create<const ORDERED: bool>(
-        self,
-        signature: AggregateSignature,
-        metadata: AggregateMetadata,
-        state: AggregateStateDescription,
-        eval: Box<dyn AggregateEval>,
-    ) -> Result<AggregateCallRef> {
-        if !signature.order_by.is_empty() {
-            return Err(ErrorCode::BadArguments(
-                "multi-argument DISTINCT does not support ORDER BY",
-            ));
-        }
-        super::multi_arg_distinct::create_multi_arg_distinct(
-            signature,
-            metadata,
+        let eval = Box::new(state_combinator::StateEval::new(
             eval,
-            state,
-            self.args_type,
-        )
+            self.plan.strip_nullable_input,
+            self.plan.nullable_input_result_flag,
+        ));
+        if ordered {
+            Ok(finish_with_order_by(signature, call_metadata, state, eval))
+        } else {
+            Ok(finish(signature, call_metadata, state, eval))
+        }
     }
 }

@@ -26,7 +26,6 @@ use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::utils::column_merge_validity;
-use databend_common_expression::with_column_view_iter;
 
 use super::*;
 
@@ -47,9 +46,16 @@ where
         validity: Option<&Bitmap>,
         function_info: &Self::FunctionInfo,
     ) -> Result<()> {
-        with_column_view_iter!(I, &values, |values| {
-            try_for_each_selected(values, validity, |value| self.add(value, function_info))
-        })
+        match &values {
+            ColumnView::Column(column) => {
+                try_for_each_selected(I::iter_column(column), validity, |value| {
+                    self.add(value, function_info)
+                })
+            }
+            view => try_for_each_selected(view.iter(), validity, |value| {
+                self.add(value, function_info)
+            }),
+        }
     }
 
     fn add_keys(
@@ -61,11 +67,18 @@ where
     where
         Self: Sized,
     {
-        with_column_view_iter!(I, &values, |values| {
-            states.try_for_each_state_value::<Self, _>(values, validity, |state, value| {
-                state.add(value, function_info)
-            })
-        })
+        match &values {
+            ColumnView::Column(column) => states.try_for_each_state_value::<Self, _>(
+                I::iter_column(column),
+                validity,
+                |state, value| state.add(value, function_info),
+            ),
+            view => {
+                states.try_for_each_state_value::<Self, _>(view.iter(), validity, |state, value| {
+                    state.add(value, function_info)
+                })
+            }
+        }
     }
 
     fn merge(&mut self, rhs: &Self) -> Result<()>;
@@ -126,13 +139,14 @@ where
     }
 }
 
-pub(crate) struct UnaryStateEval<S, I, R, const MAYBE_NULL: bool>
+pub(crate) struct UnaryStateEval<S, I, R>
 where
     S: UnaryState<I, R>,
     I: AccessType,
     R: ValueType,
 {
     function_info: Arc<S::FunctionInfo>,
+    maybe_null: bool,
     _p: PhantomData<fn(S, I, R)>,
 }
 
@@ -206,22 +220,23 @@ where
     }
 }
 
-impl<S, I, R, const MAYBE_NULL: bool> UnaryStateEval<S, I, R, MAYBE_NULL>
+impl<S, I, R> UnaryStateEval<S, I, R>
 where
     S: UnaryState<I, R>,
     I: AccessType,
     R: ValueType,
 {
-    pub(crate) fn new(function_info: Arc<S::FunctionInfo>) -> Self {
+    pub(crate) fn new(function_info: Arc<S::FunctionInfo>, maybe_null: bool) -> Self {
         Self {
             function_info,
+            maybe_null,
             _p: PhantomData,
         }
     }
 }
 
-pub(crate) fn create_unary_distinct_or_null_aggregate_function<S, I, R, C>(
-    combinator: C,
+pub(crate) fn create_unary_distinct_or_null_aggregate_function<S, I, R>(
+    combinator: Combinator,
     signature: AggregateSignature,
     metadata: AggregateMetadata,
     state: AggregateStateDescription,
@@ -232,36 +247,21 @@ where
     S: UnaryState<I, R>,
     I: AccessType,
     R: ValueType,
-    C: Combinator,
 {
     debug_assert_eq!(distinct_args_type.len(), 1);
-    let nested = UnaryEvalAdapter::new(UnaryStateEval::<S, I, R, false>::new(Arc::new(
-        function_info,
+    let nested = Box::new(UnaryEvalAdapter::new(UnaryStateEval::<S, I, R>::new(
+        Arc::new(function_info),
+        false,
     )));
-    create_unary_distinct::<false, _>(
-        DistinctOrNullCombinator(combinator),
+    create_unary_distinct(
+        Combinator::DistinctOrNull(Box::new(combinator)),
         signature,
         metadata,
-        Box::new(nested),
+        nested,
         &state,
         distinct_args_type[0].clone(),
+        false,
     )
-}
-
-struct DistinctOrNullCombinator<C>(C);
-
-impl<C: Combinator> Combinator for DistinctOrNullCombinator<C> {
-    fn create<const ORDERED: bool>(
-        self,
-        signature: AggregateSignature,
-        metadata: AggregateMetadata,
-        state: AggregateStateDescription,
-        eval: Box<dyn AggregateEval>,
-    ) -> Result<AggregateCallRef> {
-        let state = state.with_null_flag();
-        let eval = Box::new(MultiArgSkipNullEval::new(MultiArgOrNullEval::new(eval)));
-        self.0.create::<ORDERED>(signature, metadata, state, eval)
-    }
 }
 
 impl<I, R, U> AggregateEval for UnaryEvalAdapter<I, R, U>
@@ -323,7 +323,7 @@ where
     }
 }
 
-impl<S, I, R, const MAYBE_NULL: bool> UnaryEval<I, R> for UnaryStateEval<S, I, R, MAYBE_NULL>
+impl<S, I, R> UnaryEval<I, R> for UnaryStateEval<S, I, R>
 where
     S: UnaryState<I, R>,
     I: AccessType,
@@ -335,12 +335,12 @@ where
 
     fn accumulate(&self, input: UnaryAccumulateInput<'_>) -> Result<()> {
         let entry = input.column;
-        let validity = if MAYBE_NULL {
+        let validity = if self.maybe_null {
             Bitmap::map_all_sets_to_none(column_merge_validity(entry, input.validity.cloned()))
         } else {
             input.validity.cloned()
         };
-        let values = if MAYBE_NULL {
+        let values = if self.maybe_null {
             entry.clone().remove_nullable()
         } else {
             entry.clone()
@@ -353,12 +353,12 @@ where
 
     fn accumulate_keys(&self, input: UnaryAccumulateKeysInput<'_>) -> Result<()> {
         let entry = input.column;
-        let validity = if MAYBE_NULL {
+        let validity = if self.maybe_null {
             Bitmap::map_all_sets_to_none(column_merge_validity(entry, input.validity.cloned()))
         } else {
             input.validity.cloned()
         };
-        let values = if MAYBE_NULL {
+        let values = if self.maybe_null {
             entry.clone().remove_nullable()
         } else {
             entry.clone()
@@ -371,7 +371,7 @@ where
 
     fn accumulate_row(&self, input: UnaryAccumulateRowInput<'_>) -> Result<()> {
         let entry = input.column;
-        if MAYBE_NULL {
+        if self.maybe_null {
             let validity = column_merge_validity(entry, None);
             if validity
                 .as_ref()
@@ -381,7 +381,7 @@ where
             }
         }
 
-        let values = if MAYBE_NULL {
+        let values = if self.maybe_null {
             entry.clone().remove_nullable()
         } else {
             entry.clone()

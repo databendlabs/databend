@@ -238,7 +238,7 @@ where
 }
 
 impl HistogramBuilder {
-    fn create(build: UnaryBuildContext<'_, impl Combinator>) -> Result<AggregateCallRef> {
+    fn create(build: UnaryBuildContext<'_>) -> Result<AggregateCallRef> {
         let data_type = build.arg_type().clone();
         let display_name = build.name().to_string();
         let max_num_buckets = Self::get_max_num_buckets(build.params(), &display_name)?;
@@ -272,7 +272,7 @@ impl HistogramBuilder {
     }
 
     fn create_instance<T>(
-        build: UnaryBuildContext<'_, impl Combinator>,
+        build: UnaryBuildContext<'_>,
         data_type: DataType,
         max_num_buckets: u64,
     ) -> Result<AggregateCallRef>
