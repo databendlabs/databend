@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use databend_common_exception::ErrorCode;
@@ -70,13 +69,8 @@ impl ProbeStream for SingleRowProbeStream<'_> {
                 }
             }
             MatchedFlags::Build(state) => {
-                for row_ptr in &res.matched_build {
-                    let flag = &mut state.scan_map.as_mut()[row_ptr.chunk_index as usize]
-                        [row_ptr.row_index as usize];
-                    // Safety: `from_ptr` requires no concurrent non-atomic access to this byte.
-                    // While a RIGHT SINGLE join probes, every access to `scan_map` is this swap.
-                    let flag = unsafe { AtomicU8::from_ptr(flag) };
-                    if flag.swap(1, Ordering::Relaxed) != 0 {
+                for &row_ptr in &res.matched_build {
+                    if state.scan_flag(row_ptr).swap(1, Ordering::Relaxed) != 0 {
                         return Err(more_than_one_row());
                     }
                 }

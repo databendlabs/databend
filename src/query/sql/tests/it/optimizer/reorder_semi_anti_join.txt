@@ -1,0 +1,255 @@
+=== tpch_q21_not_exists_before_exists ===
+description: Filtered NOT EXISTS (l3 with l_receiptdate > l_commitdate) moves ahead of unfiltered EXISTS (l2) so ~90% of rows are dropped before building the l2 hash table and runtime filter.
+sql: SELECT s.s_suppkey, COUNT(*) FROM supp s JOIN li l1 ON s.s_suppkey = l1.l_suppkey JOIN ord o ON o.o_orderkey = l1.l_orderkey WHERE s.s_nationkey = 1 AND o.o_status = 1 AND l1.l_receiptdate > l1.l_commitdate AND EXISTS (SELECT 1 FROM li l2 WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey) AND NOT EXISTS (SELECT 1 FROM li l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate) GROUP BY s.s_suppkey
+optimized_plan:
+Aggregate(Final)
+├── group items: [supp.s_suppkey (#0) AS (#0)]
+├── aggregate functions: [count() AS (#18)]
+└── Aggregate(Partial)
+    ├── group items: [supp.s_suppkey (#0) AS (#0)]
+    ├── aggregate functions: [count() AS (#18)]
+    └── EvalScalar
+        ├── scalars: [supp.s_suppkey (#0) AS (#0), li.l_suppkey (#3) AS (#19), li.l_orderkey (#2) AS (#20), ord.o_orderkey (#6) AS (#21), supp.s_nationkey (#1) AS (#22), ord.o_status (#7) AS (#23), li.l_receiptdate (#5) AS (#24), li.l_commitdate (#4) AS (#25)]
+        └── Join(RightSemi)
+            ├── build keys: [li.l_orderkey (#2)]
+            ├── probe keys: [li.l_orderkey (#8)]
+            ├── other filters: [noteq(li.l_suppkey (#9), li.l_suppkey (#3))]
+            ├── runtime filters: [#0: li.l_orderkey (#2) -> li.l_orderkey (#8)]
+            ├── Join(RightAnti)
+            │   ├── build keys: [li.l_orderkey (#2)]
+            │   ├── probe keys: [li.l_orderkey (#13)]
+            │   ├── other filters: [noteq(li.l_suppkey (#14), li.l_suppkey (#3))]
+            │   ├── runtime filters: [#1: li.l_orderkey (#2) -> li.l_orderkey (#13)]
+            │   ├── Join(Inner)
+            │   │   ├── build keys: [li.l_orderkey (#2)]
+            │   │   ├── probe keys: [ord.o_orderkey (#6)]
+            │   │   ├── other filters: []
+            │   │   ├── runtime filters: [#2: li.l_orderkey (#2) -> ord.o_orderkey (#6)]
+            │   │   ├── Join(Inner)
+            │   │   │   ├── build keys: [supp.s_suppkey (#0)]
+            │   │   │   ├── probe keys: [li.l_suppkey (#3)]
+            │   │   │   ├── other filters: []
+            │   │   │   ├── runtime filters: [#3: supp.s_suppkey (#0) -> li.l_suppkey (#3)]
+            │   │   │   ├── Scan
+            │   │   │   │   ├── table: default.supp (#0)
+            │   │   │   │   ├── filters: [eq(supp.s_nationkey (#1), 1)]
+            │   │   │   │   ├── order by: []
+            │   │   │   │   └── limit: NONE
+            │   │   │   └── Scan
+            │   │   │       ├── table: default.li (#1)
+            │   │   │       ├── filters: [gt(li.l_receiptdate (#5), li.l_commitdate (#4))]
+            │   │   │       ├── order by: []
+            │   │   │       ├── limit: NONE
+            │   │   │       └── runtime filters: [#3: li.l_suppkey (#3)]
+            │   │   └── Scan
+            │   │       ├── table: default.ord (#2)
+            │   │       ├── filters: [eq(ord.o_status (#7), 1)]
+            │   │       ├── order by: []
+            │   │       ├── limit: NONE
+            │   │       └── runtime filters: [#2: ord.o_orderkey (#6)]
+            │   └── EvalScalar
+            │       ├── scalars: [1 AS (#17)]
+            │       └── Scan
+            │           ├── table: default.li (#4)
+            │           ├── filters: [gt(li.l_receiptdate (#16), li.l_commitdate (#15))]
+            │           ├── order by: []
+            │           ├── limit: NONE
+            │           └── runtime filters: [#1: li.l_orderkey (#13)]
+            └── EvalScalar
+                ├── scalars: [1 AS (#12)]
+                └── Scan
+                    ├── table: default.li (#3)
+                    ├── filters: []
+                    ├── order by: []
+                    ├── limit: NONE
+                    └── runtime filters: [#0: li.l_orderkey (#8)]
+
+
+=== selective_exists_moves_ahead_of_wide_exists ===
+description: Between two EXISTS subqueries, the smaller and more selective subquery executes first.
+sql: SELECT p.k FROM big_probe p WHERE EXISTS (SELECT 1 FROM wide_sub w WHERE w.k = p.k) AND EXISTS (SELECT 1 FROM narrow_sub n WHERE n.k = p.k)
+optimized_plan:
+Join(RightSemi)
+├── build keys: [big_probe.k (#0)]
+├── probe keys: [wide_sub.k (#2)]
+├── other filters: []
+├── runtime filters: [#0: big_probe.k (#0) -> wide_sub.k (#2)]
+├── Join(LeftSemi)
+│   ├── build keys: [narrow_sub.k (#5)]
+│   ├── probe keys: [big_probe.k (#0)]
+│   ├── other filters: []
+│   ├── runtime filters: [#1: narrow_sub.k (#5) -> big_probe.k (#0)]
+│   ├── EvalScalar
+│   │   ├── scalars: [1 AS (#7)]
+│   │   └── Scan
+│   │       ├── table: default.narrow_sub (#2)
+│   │       ├── filters: []
+│   │       ├── order by: []
+│   │       └── limit: NONE
+│   └── Scan
+│       ├── table: default.big_probe (#0)
+│       ├── filters: []
+│       ├── order by: []
+│       ├── limit: NONE
+│       └── runtime filters: [#1: big_probe.k (#0)]
+└── EvalScalar
+    ├── scalars: [1 AS (#4)]
+    └── Scan
+        ├── table: default.wide_sub (#1)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: wide_sub.k (#2)]
+
+
+=== tie_preserves_written_order ===
+description: Equal-gain adjacent EXISTS subqueries keep their original written order (tie_sub_a before tie_sub_b).
+sql: SELECT p.k FROM big_probe p WHERE EXISTS (SELECT 1 FROM tie_sub_a a WHERE a.k = p.k) AND EXISTS (SELECT 1 FROM tie_sub_b b WHERE b.k = p.k)
+optimized_plan:
+Join(LeftSemi)
+├── build keys: [tie_sub_b.k (#4)]
+├── probe keys: [big_probe.k (#0)]
+├── other filters: []
+├── runtime filters: [#0: tie_sub_b.k (#4) -> big_probe.k (#0)]
+├── EvalScalar
+│   ├── scalars: [1 AS (#5)]
+│   └── Scan
+│       ├── table: default.tie_sub_b (#2)
+│       ├── filters: []
+│       ├── order by: []
+│       └── limit: NONE
+└── Join(LeftSemi)
+    ├── build keys: [tie_sub_a.k (#2)]
+    ├── probe keys: [big_probe.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#1: tie_sub_a.k (#2) -> big_probe.k (#0)]
+    ├── EvalScalar
+    │   ├── scalars: [1 AS (#3)]
+    │   └── Scan
+    │       ├── table: default.tie_sub_a (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       ├── limit: NONE
+    │       └── runtime filters: [#0: tie_sub_a.k (#2)]
+    └── Scan
+        ├── table: default.big_probe (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: big_probe.k (#0), #1: big_probe.k (#0)]
+
+
+=== fallible_predicate_not_reordered ===
+description: An EXISTS join with a cross-side fallible division predicate stays after an earlier EXISTS join.
+sql: SELECT p.k FROM big_probe p WHERE EXISTS (SELECT 1 FROM wide_sub w WHERE w.k = p.k) AND EXISTS (SELECT 1 FROM narrow_sub n WHERE n.k = p.k AND 100 / (p.v - n.tag) > 0)
+optimized_plan:
+Join(LeftSemi)
+├── build keys: [narrow_sub.k (#5)]
+├── probe keys: [big_probe.k (#0)]
+├── other filters: [gt(divide(100, minus(big_probe.v (#1), narrow_sub.tag (#6))), 0)]
+├── runtime filters: [#0: narrow_sub.k (#5) -> big_probe.k (#0)]
+├── EvalScalar
+│   ├── scalars: [1 AS (#7)]
+│   └── Scan
+│       ├── table: default.narrow_sub (#2)
+│       ├── filters: []
+│       ├── order by: []
+│       └── limit: NONE
+└── Join(LeftSemi)
+    ├── build keys: [wide_sub.k (#2)]
+    ├── probe keys: [big_probe.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#1: wide_sub.k (#2) -> big_probe.k (#0)]
+    ├── EvalScalar
+    │   ├── scalars: [1 AS (#4)]
+    │   └── Scan
+    │       ├── table: default.wide_sub (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       ├── limit: NONE
+    │       └── runtime filters: [#0: wide_sub.k (#2)]
+    └── Scan
+        ├── table: default.big_probe (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: big_probe.k (#0), #1: big_probe.k (#0)]
+
+
+=== nondeterministic_predicate_not_reordered ===
+description: An EXISTS join with a cross-side volatile rand() predicate is not reordered.
+sql: SELECT p.k FROM big_probe p WHERE EXISTS (SELECT 1 FROM wide_sub w WHERE w.k = p.k) AND EXISTS (SELECT 1 FROM narrow_sub n WHERE n.k = p.k AND p.v + rand() > n.tag)
+optimized_plan:
+Join(LeftSemi)
+├── build keys: [narrow_sub.k (#5)]
+├── probe keys: [big_probe.k (#0)]
+├── other filters: [gt(plus(big_probe.v (#1), rand()), narrow_sub.tag (#6))]
+├── runtime filters: [#0: narrow_sub.k (#5) -> big_probe.k (#0)]
+├── EvalScalar
+│   ├── scalars: [1 AS (#7)]
+│   └── Scan
+│       ├── table: default.narrow_sub (#2)
+│       ├── filters: []
+│       ├── order by: []
+│       └── limit: NONE
+└── Join(LeftSemi)
+    ├── build keys: [wide_sub.k (#2)]
+    ├── probe keys: [big_probe.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#1: wide_sub.k (#2) -> big_probe.k (#0)]
+    ├── EvalScalar
+    │   ├── scalars: [1 AS (#4)]
+    │   └── Scan
+    │       ├── table: default.wide_sub (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       ├── limit: NONE
+    │       └── runtime filters: [#0: wide_sub.k (#2)]
+    └── Scan
+        ├── table: default.big_probe (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: big_probe.k (#0), #1: big_probe.k (#0)]
+
+
+=== exists_stays_above_filter_on_mark_join ===
+description: An OR-ed EXISTS becomes a filter over a mark join. The filter ends the chain, so the selective EXISTS above it is not moved below.
+sql: SELECT p.k FROM big_probe p WHERE (EXISTS (SELECT 1 FROM wide_sub w WHERE w.k = p.k) OR p.v = 1) AND EXISTS (SELECT 1 FROM narrow_sub n WHERE n.k = p.k)
+optimized_plan:
+EvalScalar
+├── scalars: [big_probe.k (#0) AS (#0), marker (#8) AS (#9), big_probe.v (#1) AS (#10)]
+└── Join(LeftSemi)
+    ├── build keys: [narrow_sub.k (#5)]
+    ├── probe keys: [big_probe.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: narrow_sub.k (#5) -> big_probe.k (#0)]
+    ├── EvalScalar
+    │   ├── scalars: [1 AS (#7)]
+    │   └── Scan
+    │       ├── table: default.narrow_sub (#2)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Filter
+        ├── filters: [or_filters(is_true(marker (#8)), eq(big_probe.v (#1), 1))]
+        └── Join(RightMark)
+            ├── build keys: [wide_sub.k (#2)]
+            ├── probe keys: [big_probe.k (#0)]
+            ├── other filters: []
+            ├── EvalScalar
+            │   ├── scalars: [wide_sub.k (#2) AS (#2), 1 AS (#4)]
+            │   └── Scan
+            │       ├── table: default.wide_sub (#1)
+            │       ├── filters: []
+            │       ├── order by: []
+            │       ├── limit: NONE
+            │       └── runtime filters: [#0: wide_sub.k (#2)]
+            └── Scan
+                ├── table: default.big_probe (#0)
+                ├── filters: []
+                ├── order by: []
+                ├── limit: NONE
+                └── runtime filters: [#0: big_probe.k (#0)]
+
+

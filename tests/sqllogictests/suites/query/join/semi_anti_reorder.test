@@ -1,0 +1,194 @@
+# Semi, anti and mark joins skip the pairs of rows that are already decided, and
+# adjacent semi and anti joins are reordered. Neither changes results:
+# - a pair whose condition is NULL decides nothing, a later pair can still be true;
+# - a NULL key matches nothing, so NOT EXISTS keeps the row and EXISTS drops it.
+
+statement ok
+create or replace database semi_anti_reorder
+
+statement ok
+use semi_anti_reorder
+
+statement ok
+create or replace table mo(id int, k int null, x int null)
+
+statement ok
+insert into mo values (1, 1, 10), (2, 1, null), (3, 2, 10), (4, 3, 10), (5, 4, 10), (6, null, 10), (7, 1, 10)
+
+statement ok
+create or replace table ms(k int null, y int null)
+
+statement ok
+insert into ms values (1, null), (1, 20), (1, 5), (1, 5), (1, null), (2, null), (2, 20), (2, 20), (3, 20), (3, 30), (null, 5)
+
+statement ok
+create or replace table co(id int, k int null, v int null)
+
+statement ok
+insert into co values (1, 1, 10), (2, 1, 20), (3, 2, 10), (4, 3, 10), (5, 4, 10), (6, null, 10), (7, null, null), (8, 1, null), (9, 5, 10), (10, 5000, 10)
+
+statement ok
+create or replace table a(k int null)
+
+statement ok
+insert into a select number % 1000 + 1 from numbers(3000)
+
+statement ok
+insert into a values (null)
+
+statement ok
+create or replace table b(k int null, v int null)
+
+statement ok
+insert into b values (1, 10), (1, 10), (1, null), (2, 20), (2, 20), (3, 10), (3, null), (4, 99), (null, 1)
+
+statement ok
+create or replace table c(k int null, v int null)
+
+statement ok
+insert into c values (1, 15), (1, 15), (2, 5), (2, null), (4, 11), (null, 99)
+
+statement ok
+create or replace table d(v int null)
+
+statement ok
+insert into d values (10), (10), (null)
+
+statement ok
+set max_block_size = 2
+
+query IB
+select id, x > any (select y from ms where ms.k = mo.k) from mo order by id
+----
+1 1
+2 NULL
+3 NULL
+4 0
+5 0
+6 0
+7 1
+
+query I
+select id from mo where exists (select 1 from ms where ms.k = mo.k and mo.x > ms.y) or id = 5 order by id
+----
+1
+5
+7
+
+# More subquery rows than outer rows make the subquery the probe side, and its
+# duplicate keys span many blocks.
+statement ok
+insert into ms select number % 3 + 1, 20 from numbers(1500)
+
+query IB
+select id, x > any (select y from ms where ms.k = mo.k) from mo order by id
+----
+1 1
+2 NULL
+3 NULL
+4 0
+5 0
+6 0
+7 1
+
+query I
+select id from mo where exists (select 1 from ms where ms.k = mo.k and mo.x > ms.y) or id = 5 order by id
+----
+1
+5
+7
+
+query I
+select id from co
+where exists (select 1 from a where a.k = co.k)
+  and exists (select 1 from b where b.k = co.k and b.v <> co.v)
+  and not exists (select 1 from c where c.k = co.k and c.v > co.v)
+order by id
+----
+2
+3
+
+query I
+select id from co
+where not exists (select 1 from a where a.k = co.k)
+  and exists (select 1 from d where d.v = co.v)
+  and not exists (select 1 from c where c.k = co.k and c.v > co.v)
+order by id
+----
+6
+10
+
+query I
+select id from co
+where not exists (select 1 from b where b.k = co.k and b.v <> co.v)
+  and not exists (select 1 from c where c.k = co.k and c.v > co.v)
+  and exists (select 1 from d where d.v = co.v)
+order by id
+----
+4
+6
+9
+10
+
+# The same results in the written join order.
+statement ok
+set disable_join_reorder = 1
+
+query IB
+select id, x > any (select y from ms where ms.k = mo.k) from mo order by id
+----
+1 1
+2 NULL
+3 NULL
+4 0
+5 0
+6 0
+7 1
+
+query I
+select id from mo where exists (select 1 from ms where ms.k = mo.k and mo.x > ms.y) or id = 5 order by id
+----
+1
+5
+7
+
+query I
+select id from co
+where exists (select 1 from a where a.k = co.k)
+  and exists (select 1 from b where b.k = co.k and b.v <> co.v)
+  and not exists (select 1 from c where c.k = co.k and c.v > co.v)
+order by id
+----
+2
+3
+
+query I
+select id from co
+where not exists (select 1 from a where a.k = co.k)
+  and exists (select 1 from d where d.v = co.v)
+  and not exists (select 1 from c where c.k = co.k and c.v > co.v)
+order by id
+----
+6
+10
+
+query I
+select id from co
+where not exists (select 1 from b where b.k = co.k and b.v <> co.v)
+  and not exists (select 1 from c where c.k = co.k and c.v > co.v)
+  and exists (select 1 from d where d.v = co.v)
+order by id
+----
+4
+6
+9
+10
+
+statement ok
+unset disable_join_reorder
+
+statement ok
+unset max_block_size
+
+statement ok
+drop database semi_anti_reorder

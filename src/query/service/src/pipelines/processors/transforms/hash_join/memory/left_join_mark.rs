@@ -13,17 +13,19 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
-use super::basic::final_result_block;
+use super::basic_state::set_flag;
 use super::mark::MARK_FALSE;
 use super::mark::MARK_NULL;
 use super::mark::MARK_TRUE;
@@ -31,6 +33,8 @@ use super::mark::SubqueryFacts;
 use super::mark::eval_condition;
 use super::mark::marker_entry;
 use super::mark::non_null_keys;
+use super::peel::PairMarks;
+use super::peel::PairPeeler;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
@@ -47,8 +51,9 @@ const NULL_KEY: u8 = 2;
 
 /// The `mark_nulls` of a chunk when its build finishes: only the NULL keys are known.
 ///
-/// Probe threads mark the same build row concurrently with plain stores, so `scan_map` records the
-/// true pairs and `mark_nulls` the reasons for NULL: one byte for both could lose a true pair.
+/// Probe threads mark the same build row concurrently with relaxed atomic stores that skip a flag
+/// already set, so `scan_map` records the true pairs and `mark_nulls` the reasons for NULL: one
+/// byte for both could lose a true pair.
 ///
 /// `keys` are those of the chunk after `final_build` moved the rows with NULL keys that never
 /// match to its end, so the rows past the keys have NULL keys.
@@ -119,6 +124,7 @@ impl Join for LeftMarkHashJoin {
             probed_rows: prepared.probed_rows,
             batch_limit,
             function_ctx,
+            peeler: PairPeeler::default(),
         }))
     }
 
@@ -149,17 +155,40 @@ struct LeftMarkProbeStream<'a> {
     probed_rows: &'a mut ProbedRows,
     batch_limit: BatchRowLimit,
     function_ctx: FunctionContext,
+    peeler: PairPeeler,
 }
 
-impl LeftMarkProbeStream<'_> {
-    fn mark_true(&self, row_ptr: RowPtr) {
-        self.state.scan_map.as_mut()[row_ptr.chunk_index as usize][row_ptr.row_index as usize] =
-            MARK_TRUE;
+/// The marks of the build rows. Only a true pair decides a row: a row marked NULL so far becomes
+/// true when a later pair satisfies the condition.
+struct BuildMarks<'a> {
+    state: &'a BasicHashJoinState,
+    condition: &'a Expr,
+    function_ctx: &'a FunctionContext,
+}
+
+impl PairMarks for BuildMarks<'_> {
+    type Key = RowPtr;
+
+    #[inline]
+    fn key(_: u64, row_ptr: RowPtr) -> RowPtr {
+        row_ptr
     }
 
-    fn mark_null_condition(&self, row_ptr: RowPtr) {
-        self.state.mark_nulls.as_mut()[row_ptr.chunk_index as usize][row_ptr.row_index as usize] =
-            NULL_CONDITION;
+    #[inline]
+    fn is_decided(&self, _: u64, row_ptr: RowPtr) -> bool {
+        self.state.scan_flag(row_ptr).load(Ordering::Relaxed) == MARK_TRUE
+    }
+
+    fn mark(&mut self, rows: &ProbedRows, pairs: &DataBlock) -> Result<usize> {
+        let (truth, validity) = eval_condition(pairs, self.condition, self.function_ctx)?;
+        for (pair, &row_ptr) in rows.matched_build.iter().enumerate() {
+            if truth.get_bit(pair) {
+                set_flag(self.state.scan_flag(row_ptr), MARK_TRUE);
+            } else if validity.as_ref().is_some_and(|v| !v.get_bit(pair)) {
+                set_flag(self.state.mark_null_flag(row_ptr), NULL_CONDITION);
+            }
+        }
+        Ok(truth.true_count())
     }
 }
 
@@ -176,38 +205,29 @@ impl JoinStream for LeftMarkProbeStream<'_> {
                 return Ok(None);
             }
 
-            let matched_build = &self.probed_rows.matched_build;
-            if matched_build.is_empty() {
+            if self.probed_rows.matched_build.is_empty() {
                 continue;
             }
 
-            let Some(condition) = &self.desc.mark_condition else {
-                for row_ptr in matched_build {
-                    self.mark_true(*row_ptr);
+            let Some(condition) = self.desc.mark_condition.as_ref() else {
+                for &row_ptr in &self.probed_rows.matched_build {
+                    set_flag(self.state.scan_flag(row_ptr), MARK_TRUE);
                 }
                 continue;
             };
 
-            let probe_pairs = match self.probe_block.num_columns() {
-                0 => None,
-                _ => Some(DataBlock::take(
-                    &self.probe_block,
-                    self.probed_rows.matched_probe.as_slice(),
-                )?),
-            };
-            let build_pairs = self.state.take_build_block(matched_build.as_slice());
-            let pairs =
-                final_result_block(&self.desc, probe_pairs, build_pairs, matched_build.len());
-            self.batch_limit.observe(&pairs);
-
-            let (truth, validity) = eval_condition(&pairs, condition, &self.function_ctx)?;
-            for (pair, row_ptr) in matched_build.iter().enumerate() {
-                if truth.get_bit(pair) {
-                    self.mark_true(*row_ptr);
-                } else if validity.as_ref().is_some_and(|v| !v.get_bit(pair)) {
-                    self.mark_null_condition(*row_ptr);
-                }
-            }
+            self.peeler.eval_pairs(
+                &self.desc,
+                &self.state,
+                &self.probe_block,
+                self.probed_rows,
+                &mut self.batch_limit,
+                &mut BuildMarks {
+                    state: &self.state,
+                    condition,
+                    function_ctx: &self.function_ctx,
+                },
+            )?;
         }
     }
 }
@@ -279,5 +299,160 @@ impl JoinStream for LeftMarkFinalStream {
             result.add_entry(marker_entry(markers.into_iter()));
             return Ok(Some(result));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::Column;
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::DataField;
+    use databend_common_expression::DataSchema;
+    use databend_common_expression::FromData;
+    use databend_common_expression::Symbol;
+    use databend_common_expression::type_check::check_function;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+    use databend_common_meta_app::tenant::Tenant;
+    use databend_common_sql::plans::JoinType;
+
+    use super::*;
+    use crate::physical_plans::ConstantTableScan;
+    use crate::physical_plans::HashJoin;
+    use crate::physical_plans::PhysicalPlan;
+    use crate::physical_plans::PhysicalPlanMeta;
+
+    #[test]
+    fn test_left_mark_short_circuit_preserves_null_to_true_promotion() -> Result<()> {
+        let int64 = DataType::Number(NumberDataType::Int64);
+        let nullable_i64 = int64.wrap_nullable();
+        let schema = Arc::new(DataSchema::new(vec![
+            DataField::new("k", int64.clone()),
+            DataField::new("v", nullable_i64.clone()),
+        ]));
+        let scan = PhysicalPlan::new(ConstantTableScan {
+            meta: PhysicalPlanMeta::new("ConstantTableScan"),
+            values: vec![],
+            num_rows: 0,
+            output_schema: schema,
+        });
+        let key = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: int64.clone(),
+            display_name: "k".into(),
+        })
+        .as_remote_expr();
+        let p_v = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: nullable_i64.clone(),
+            display_name: "pv".into(),
+        });
+        let b_v = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 1,
+            data_type: nullable_i64.clone(),
+            display_name: "bv".into(),
+        });
+        let pred =
+            check_function(None, "gt", &[], vec![p_v, b_v], &BUILTIN_FUNCTIONS)?.as_remote_expr();
+
+        let hj = HashJoin {
+            meta: PhysicalPlanMeta::new("HashJoin"),
+            projections: [0, 1].into_iter().collect(),
+            probe_projections: [1].into_iter().collect(),
+            build_projections: [1].into_iter().collect(),
+            probe: scan.clone(),
+            build: scan,
+            probe_keys: vec![key.clone()],
+            build_keys: vec![key],
+            is_null_equal: vec![false],
+            non_equi_conditions: vec![pred],
+            join_type: JoinType::LeftMark,
+            marker_index: Some(Symbol::new(99)),
+            mark_nulls_from_key: false,
+            probe_to_build: vec![],
+            output_schema: Arc::new(DataSchema::empty()),
+            stat_info: None,
+            single_to_inner: None,
+            build_side_cache_info: None,
+            runtime_filter: Default::default(),
+            broadcast_id: None,
+            broadcast_right_sync_id: None,
+            broadcast_row_id_offset: None,
+        };
+        let desc = Arc::new(HashJoinDesc::create(&hj)?);
+        let method = DataBlock::choose_hash_method_with_types(&[int64])?;
+
+        // Build rows:
+        // - key 1 (val 10): probe yields NULL first, then TRUE (20 > 10), then FALSE -> must be TRUE!
+        // - key 2 (val 10): probe yields NULL, then FALSE -> must be NULL!
+        // - key 3 (val 10): probe yields TRUE (50 > 10), then NULL -> must stay TRUE!
+        // - key 4 (val 10): probe yields only FALSE -> must be FALSE!
+        let build = DataBlock::new_from_columns(vec![
+            Int64Type::from_data(vec![1, 2, 3, 4]),
+            Int64Type::from_opt_data(vec![Some(10), Some(10), Some(10), Some(10)]),
+        ]);
+        let probe = DataBlock::new_from_columns(vec![
+            Int64Type::from_data(vec![1, 1, 1, 2, 2, 3, 3, 4, 4]),
+            Int64Type::from_opt_data(vec![
+                None,
+                Some(20),
+                Some(5),
+                None,
+                Some(5),
+                Some(50),
+                None,
+                Some(1),
+                Some(2),
+            ]),
+        ]);
+
+        for max_block_size in [2, 64] {
+            let settings = Settings::create(Tenant::new_literal("test"));
+            settings.set_setting("max_block_size".into(), max_block_size.to_string())?;
+            settings.set_setting("max_block_bytes".into(), (1024 * 1024).to_string())?;
+            let state = Arc::new(BasicHashJoinState::create());
+            let facts = Arc::new(SubqueryFacts::default());
+            let mut join = LeftMarkHashJoin::create(
+                &settings,
+                FunctionContext::default(),
+                method.clone(),
+                desc.clone(),
+                state,
+                facts,
+            )?;
+            join.add_block(Some(build.clone()))?;
+            join.add_block(None)?;
+            while join.final_build()?.is_some() {}
+            {
+                let mut probe_stream = join.probe_block(probe.clone())?;
+                while probe_stream.next()?.is_some() {}
+            }
+
+            let mut marks = Vec::new();
+            if let Some(mut final_stream) = join.final_probe()? {
+                while let Some(block) = final_stream.next()? {
+                    let Column::Nullable(col) = block.get_by_offset(1).as_column().unwrap() else {
+                        panic!("expected nullable bool marker");
+                    };
+                    let Column::Boolean(vals) = col.column() else {
+                        panic!("expected bool marker");
+                    };
+                    for i in 0..block.num_rows() {
+                        marks.push(if !col.validity().get_bit(i) {
+                            None
+                        } else {
+                            Some(vals.get_bit(i))
+                        });
+                    }
+                }
+            }
+            assert_eq!(marks, vec![Some(true), None, Some(true), Some(false)]);
+        }
+        Ok(())
     }
 }
