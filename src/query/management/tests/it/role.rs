@@ -100,3 +100,75 @@ async fn new_role_api(
     );
     Ok((test_api, mgr))
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ownership_txn_retries_with_backoff() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use databend_common_meta_app::principal::OwnershipObject;
+
+    use crate::conflict_kv::ConflictTxnKv;
+
+    // 5 consecutive conflicts -> attempt 6 succeeds after cumulative backoff
+    // (51ms nominal, >= 40.8ms with -20% jitter).
+    let conflicts = 5;
+    let min_backoff = Duration::from_millis(35);
+
+    let grant_fut = async {
+        let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+        let kv = Arc::new(ConflictTxnKv::new(store));
+        let role_api = RoleMgr::create(kv.clone(), &Tenant::new_literal("admin"), false, None);
+        let obj = OwnershipObject::Stage {
+            name: "s1".to_string(),
+        };
+
+        kv.inject_conflicts(conflicts);
+        let start = Instant::now();
+        role_api.grant_ownership(&obj, "role_a").await?;
+        let elapsed = start.elapsed();
+
+        assert_eq!(kv.txn_calls(), conflicts + 1);
+        assert!(
+            elapsed >= min_backoff,
+            "grant_ownership backoff elapsed {:?} < {:?}",
+            elapsed,
+            min_backoff
+        );
+        assert_eq!(
+            role_api.get_ownership(&obj).await?.map(|o| o.role),
+            Some("role_a".to_string())
+        );
+        anyhow::Ok(())
+    };
+
+    let revoke_fut = async {
+        let store = Arc::new(MetaStore::new_local_testing::<DatabendRuntime>().await);
+        let kv = Arc::new(ConflictTxnKv::new(store));
+        let role_api = RoleMgr::create(kv.clone(), &Tenant::new_literal("admin"), false, None);
+        let obj = OwnershipObject::Stage {
+            name: "s2".to_string(),
+        };
+        role_api.grant_ownership(&obj, "role_b").await?;
+
+        kv.inject_conflicts(conflicts);
+        let start = Instant::now();
+        role_api.revoke_ownership(&obj).await?;
+        let elapsed = start.elapsed();
+
+        assert_eq!(kv.txn_calls(), conflicts + 1);
+        assert!(
+            elapsed >= min_backoff,
+            "revoke_ownership backoff elapsed {:?} < {:?}",
+            elapsed,
+            min_backoff
+        );
+        assert!(role_api.get_ownership(&obj).await?.is_none());
+        anyhow::Ok(())
+    };
+
+    let (r1, r2) = tokio::join!(grant_fut, revoke_fut);
+    r1?;
+    r2?;
+    Ok(())
+}
