@@ -368,36 +368,22 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
         "enable_distributed_copy_into = 0 must not schedule remote fragments on node2"
     );
 
-    // Execute the multi-lane coordinator-local append+commit pipeline (`max_threads = 4`)
-    // against `pk_table` with overlapping `(part, id)` keys across all 4 source lanes to verify
-    // deterministic single-lane-per-bucket ownership and single-snapshot commit.
-    cluster_ctx.get_settings().set_max_threads(4)?;
-    let mut build_res = databend_query::pipelines::PipelineBuildResult::create();
+    // Verify `PipelineBuilder::build_table_write_layout` constructs the 4-lane intra-node
+    // deterministic bucket-exchange topology (`TransformPaimonWriteRoute` -> `Exchange` ->
+    // `CompoundBlockOperator`) without executing or committing a snapshot here (end-to-end SQL
+    // `SET enable_distributed_copy_into = 0; COPY INTO ...` commit coverage lives in
+    // `tests/suites/3_stateful_paimon/02_cluster/02_0002_cluster_copy.sh`).
+    cluster_ctx.get_session_settings().set_max_threads(4)?;
+    assert_eq!(cluster_ctx.get_settings().get_max_threads()?, 4);
+    let mut local_pipeline = databend_common_pipeline::core::Pipeline::create();
     let pk_stored_schema = std::sync::Arc::new(databend_common_expression::DataSchema::from(
         &pk_table.schema().remove_virtual_computed_fields(),
     ));
-    let source_lanes: Vec<Vec<Vec<Scalar>>> = (0..4)
-        .map(|lane| {
-            (0..32)
-                .map(|i| {
-                    let id = i * 4 + lane;
-                    let part = id % 2;
-                    vec![
-                        Scalar::Number(NumberScalar::Int32(part)),
-                        Scalar::Number(NumberScalar::Int32(id)),
-                        Scalar::String(format!("lane{lane}_{i}")),
-                    ]
-                })
-                .collect()
-        })
-        .collect();
-    let lane_iter = std::sync::Mutex::new(source_lanes.into_iter());
     let scan_progress = cluster_ctx.get_scan_progress();
     let src_schema = pk_stored_schema.clone();
-    build_res.main_pipeline.add_source(
+    local_pipeline.add_source(
         |output| {
-            let rows = lane_iter.lock().unwrap().next().unwrap();
-            let inner = databend_query::pipelines::ValueSource::new(rows, src_schema.clone());
+            let inner = databend_query::pipelines::ValueSource::new(Vec::new(), src_schema.clone());
             databend_common_pipeline::sources::SyncSourcer::create(
                 scan_progress.clone(),
                 output,
@@ -406,31 +392,23 @@ async fn test_paimon_write_route_plan() -> databend_common_exception::Result<()>
         },
         4,
     )?;
-    databend_query::pipelines::PipelineBuilder::build_append2table_with_commit_pipeline(
-        cluster_ctx.clone(),
-        &mut build_res.main_pipeline,
+    databend_query::pipelines::PipelineBuilder::build_table_write_layout(
+        cluster_ctx,
+        &mut local_pipeline,
         pk_table.clone(),
-        pk_stored_schema,
-        None,
-        Vec::new(),
-        false,
-        TableMetaTimestamps::new(None, Duration::hours(1)),
     )?;
-    execute_pipeline(cluster_ctx, build_res).await?;
-    let refreshed_pk = filesystem_catalog(&warehouse.warehouse)
-        .get_table(&pk_id)
-        .await
-        .expect("reload committed pk table");
-    let snapshots = paimon::SnapshotManager::new(
-        refreshed_pk.file_io().clone(),
-        refreshed_pk.location().to_string(),
-    )
-    .list_all()
-    .await
-    .expect("list committed snapshots");
-    assert_eq!(snapshots.len(), 1);
-    assert_eq!(snapshots[0].id(), 1);
-    assert_eq!(snapshots[0].total_record_count(), Some(128));
+    assert_eq!(local_pipeline.output_len(), 4);
+    let count_proc = |name: &str| {
+        local_pipeline
+            .graph
+            .node_weights()
+            .filter(|node| (unsafe { node.proc.name() }) == name)
+            .count()
+    };
+    assert_eq!(count_proc("TransformPaimonWriteRoute"), 4);
+    assert_eq!(count_proc("ShufflePartition(PartitionKey)"), 4);
+    assert_eq!(count_proc("ShuffleMergePartition(PartitionKey)"), 4);
+    assert_eq!(count_proc("CompoundBlockOperator(Project)"), 4);
 
     let pk_copy_single = databend_query::interpreters::wrap_copy_into_table_write_route(
         make_paimon_copy(&pk_table),

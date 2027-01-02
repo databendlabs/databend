@@ -165,7 +165,7 @@ impl StageSinkTable {
 
 impl Table for StageSinkTable {
     fn as_any(&self) -> &dyn Any {
-        todo!()
+        self
     }
 
     fn get_table_info(&self) -> &TableInfo {
