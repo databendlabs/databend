@@ -19,6 +19,7 @@ use std::sync::Arc;
 use async_channel::Receiver;
 use bytes::Bytes;
 use databend_common_base::base::GlobalInstance;
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayload;
@@ -68,7 +69,9 @@ fn transfer_memory_limit(num_cpus: usize) -> usize {
 
 /// Stores bytes in objects and reads them back, for all queries. It knows nothing about blocks.
 pub struct SpillStore {
-    runtime: Arc<Runtime>,
+    upload_runtime: Arc<Runtime>,
+    /// The runtime of the operator. On another one, each chunk of a response would be a task.
+    read_runtime: Arc<Runtime>,
     operator: Operator,
     target: SpillTarget,
     upload_memory: Arc<UploadMemory>,
@@ -82,6 +85,7 @@ impl SpillStore {
             data_operator.spill_operator(),
             SpillTarget::from_storage_params(data_operator.spill_params()),
             workers,
+            GlobalIORuntime::instance(),
         )?);
         Ok(())
     }
@@ -93,12 +97,15 @@ impl SpillStore {
     pub(crate) fn create(
         operator: Operator,
         target: SpillTarget,
-        workers: usize,
+        upload_workers: usize,
+        read_runtime: Arc<Runtime>,
     ) -> Result<Arc<SpillStore>> {
         let memory_limit = transfer_memory_limit(num_cpus::get());
-        let runtime = Runtime::with_worker_threads(workers, Some("spill-worker".to_owned()))?;
+        let upload_runtime =
+            Runtime::with_worker_threads(upload_workers, Some("spill-worker".to_owned()))?;
         Ok(Arc::new(SpillStore {
-            runtime: Arc::new(runtime),
+            upload_runtime: Arc::new(upload_runtime),
+            read_runtime,
             operator,
             target,
             upload_memory: UploadMemory::create(memory_limit),
@@ -120,7 +127,7 @@ impl SpillStore {
     /// worker shared by all queries, and the task has to go on to free its memory. The query
     /// hits the limit on its own threads.
     fn spawn(
-        &self,
+        runtime: &Runtime,
         name: &'static str,
         task: impl Future<Output = ()> + Send + 'static,
     ) -> JoinHandle<()> {
@@ -131,11 +138,10 @@ impl SpillStore {
         });
         let task = async_backtrace::location!(String::from(name))
             .frame(task.in_span(Span::enter_with_local_parent(name)));
-        self.runtime
-            .spawn(ThreadTracker::tracking_future_with_payload(
-                UnlimitedFuture::create(task),
-                Some(payload),
-            ))
+        runtime.spawn(ThreadTracker::tracking_future_with_payload(
+            UnlimitedFuture::create(task),
+            Some(payload),
+        ))
     }
 
     /// Stores `data` without waiting for it, as `path` and, if it is too large for one object,
@@ -162,7 +168,7 @@ impl SpillStore {
                     data,
                     state: sender,
                 };
-                self.spawn("spill_upload", upload.run());
+                Self::spawn(&self.upload_runtime, "spill_upload", upload.run());
                 SpilledObject {
                     path,
                     size,
@@ -172,13 +178,29 @@ impl SpillStore {
             .collect()
     }
 
-    /// Reads a block in the background.
-    pub(crate) fn read(&self, read: BlockRead) -> (Receiver<Result<Vec<Bytes>>>, JoinHandle<()>) {
+    /// Reads blocks that are stored next to each other in the background, with one request for
+    /// each object they are in. The response is one message per block, or an error.
+    pub(crate) fn read(
+        &self,
+        blocks: Vec<BlockRead>,
+    ) -> (Receiver<Result<Vec<Buffer>>>, JoinHandle<()>) {
         let operator = self.operator.clone();
-        let (sender, receiver) = async_channel::bounded(1);
-        let task = self.spawn("spill_read", async move {
-            let bytes = read_ranges(&operator, &read.objects, &read.ranges).await;
-            let _ = sender.send(bytes).await;
+        let (sender, receiver) = async_channel::bounded(blocks.len());
+        let task = Self::spawn(&self.read_runtime, "spill_read", async move {
+            let ranges = blocks.iter().flat_map(|block| block.ranges.iter().cloned());
+            let ranges = ranges.collect::<Vec<_>>();
+            match read_ranges(&operator, &blocks[0].objects, &ranges).await {
+                Ok(data) => {
+                    let mut data = data.into_iter();
+                    for block in &blocks {
+                        let data = data.by_ref().take(block.ranges.len()).collect();
+                        let _ = sender.send(Ok(data)).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = sender.send(Err(err)).await;
+                }
+            }
         });
         (receiver, task)
     }
@@ -195,6 +217,12 @@ pub(crate) struct BlockRead {
 impl BlockRead {
     pub(crate) fn bytes(&self) -> usize {
         self.ranges.iter().map(|r| (r.end - r.start) as usize).sum()
+    }
+
+    /// Whether `next` is stored right behind this block.
+    pub(crate) fn is_followed_by(&self, next: &BlockRead) -> bool {
+        Arc::ptr_eq(&self.objects, &next.objects)
+            && self.ranges.last().map(|r| r.end) == next.ranges.first().map(|r| r.start)
     }
 }
 
@@ -241,7 +269,7 @@ async fn read_ranges(
     operator: &Operator,
     objects: &[SpilledObject],
     ranges: &[Range<u64>],
-) -> Result<Vec<Bytes>> {
+) -> Result<Vec<Buffer>> {
     let settings = ReadSettings::default();
     let settings = &settings;
     let mut end = 0;
@@ -265,17 +293,11 @@ async fn read_ranges(
             Ok::<_, ErrorCode>(ids.into_iter().zip(data).collect())
         }
     });
-    let mut parts = vec![vec![]; ranges.len()];
+    let mut parts: Vec<Vec<Bytes>> = vec![vec![]; ranges.len()];
     for (id, data) in try_join_all(reads).await?.into_iter().flatten() {
         parts[id].push(data);
     }
-    Ok(parts
-        .into_iter()
-        .map(|mut parts: Vec<Bytes>| match parts.len() {
-            1 => parts.remove(0),
-            _ => parts.concat().into(),
-        })
-        .collect())
+    Ok(parts.into_iter().map(Buffer::from).collect())
 }
 
 /// One object to upload.
@@ -379,7 +401,8 @@ mod tests {
         let operator = Operator::new(opendal::services::Memory::default())
             .unwrap()
             .finish();
-        let store = SpillStore::create(operator, SpillTarget::Remote, 1).unwrap();
+        let runtime = Arc::new(Runtime::with_worker_threads(1, None).unwrap());
+        let store = SpillStore::create(operator, SpillTarget::Remote, 1, runtime).unwrap();
         let size = 2 * OBJECT_SIZE + 1;
         let data = Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let objects = store.write("query/1", data.clone().into());
@@ -393,21 +416,21 @@ mod tests {
             object + 1..2 * object + 5,
             2 * object + 5..size,
         ];
-        let read = store
-            .read(BlockRead {
-                objects,
-                ranges: ranges
-                    .clone()
-                    .map(|r| r.start as u64..r.end as u64)
-                    .to_vec(),
-            })
-            .0
-            .recv()
-            .await
-            .unwrap()
-            .unwrap();
-        for (range, read) in ranges.into_iter().zip(read) {
-            assert_eq!(read, data.slice(range));
+        let blocks = ranges.chunks(2).map(|ranges| BlockRead {
+            objects: objects.clone(),
+            ranges: ranges
+                .iter()
+                .map(|r| r.start as u64..r.end as u64)
+                .collect(),
+        });
+        let (response, _) = store.read(blocks.collect());
+        for ranges in ranges.chunks(2) {
+            let block = response.recv().await.unwrap().unwrap();
+            assert_eq!(block.len(), ranges.len());
+            for (range, bytes) in ranges.iter().zip(block) {
+                assert_eq!(bytes.to_bytes(), data.slice(range.clone()));
+            }
         }
+        assert!(response.recv().await.is_err());
     }
 }

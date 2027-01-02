@@ -195,7 +195,7 @@ impl SpilledBlockReader {
         let start = Instant::now();
         let query = &self.query;
         // The bytes of each column.
-        let chunks = self
+        let (chunks, _reserved) = self
             .bytes
             .next(|| !query.is_memory_short())
             .ok_or_else(task_lost)??;

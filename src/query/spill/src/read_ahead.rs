@@ -13,22 +13,22 @@
 // limitations under the License.
 
 use std::collections::VecDeque;
-use std::iter::Peekable;
 use std::sync::Arc;
-use std::vec::IntoIter;
 
 use async_channel::Receiver;
 use bytes::Bytes;
 use databend_common_exception::Result;
+use opendal::Buffer;
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::store::BlockRead;
+use crate::store::OBJECT_SIZE;
 use crate::store::SpillStore;
 use crate::store::task_lost;
 
-/// The least a block read ahead is charged. A connection could transfer about this much while it
-/// waits for the response to one request, so small blocks need no more connections than large ones.
+/// The least a request sent ahead is charged. A connection could transfer about this much while it
+/// waits for the response to one request, so small requests use no more connections than large.
 const MIN_CHARGE: usize = 4 << 20;
 
 #[derive(Default)]
@@ -57,10 +57,9 @@ impl ReadAheadMemory {
         ActiveReader(self.clone())
     }
 
-    /// Reserves a block of `bytes` for a reader that already holds `held`. Each reader may hold
-    /// an equal share, or one block if that is larger.
+    /// Reserves `bytes` of a request for a reader whose other requests hold `held`. Each reader
+    /// may hold an equal share, or one request if that is larger.
     fn try_reserve(self: &Arc<Self>, bytes: usize, held: usize) -> Option<ReservedBytes> {
-        let bytes = bytes.max(MIN_CHARGE);
         let mut state = self.state.lock();
         let share = self.limit / state.readers.max(1);
         if state.used + bytes > self.limit || (held > 0 && held + bytes > share) {
@@ -82,7 +81,7 @@ impl Drop for ActiveReader {
     }
 }
 
-struct ReservedBytes {
+pub(crate) struct ReservedBytes {
     memory: Arc<ReadAheadMemory>,
     bytes: usize,
 }
@@ -94,9 +93,11 @@ impl Drop for ReservedBytes {
 }
 
 struct Request {
-    response: Receiver<Result<Vec<Bytes>>>,
+    response: Receiver<Result<Vec<Buffer>>>,
     task: JoinHandle<()>,
-    /// `None` if the block was not requested ahead.
+    /// Blocks left to take.
+    blocks: usize,
+    /// The memory of the blocks that were requested ahead.
     reserved: Option<ReservedBytes>,
 }
 
@@ -107,10 +108,11 @@ impl Drop for Request {
 }
 
 /// Reads the bytes of blocks in order. The next block is always requested, and more of them ahead
-/// as far as [`ReadAheadMemory`] allows.
+/// as far as [`ReadAheadMemory`] allows. Requests cost money: blocks that are stored next to each
+/// other share one.
 pub(crate) struct BlockBytesReader {
     store: Arc<SpillStore>,
-    unrequested: Peekable<IntoIter<BlockRead>>,
+    unrequested: VecDeque<BlockRead>,
     requested: VecDeque<Request>,
     /// `None` once all blocks are requested.
     active: Option<ActiveReader>,
@@ -125,56 +127,91 @@ impl BlockBytesReader {
         let mut reader = BlockBytesReader {
             active: Some(store.read_ahead_memory().add_reader()),
             store,
-            unrequested: reads.into_iter().peekable(),
+            unrequested: reads.into(),
             requested: VecDeque::new(),
         };
         reader.request(may_read_ahead);
         reader
     }
 
-    /// `None` after the last block.
+    /// `None` after the last block. The last block of a request comes with the memory reserved for
+    /// it, to be given back after the bytes, which keep the whole response alive.
     pub(crate) fn next(
         &mut self,
         may_read_ahead: impl FnOnce() -> bool,
-    ) -> Option<Result<Vec<Bytes>>> {
-        let request = self.requested.pop_front()?;
-        let bytes = request.response.recv_blocking();
-        drop(request);
+    ) -> Option<Result<(Vec<Bytes>, Option<ReservedBytes>)>> {
+        let request = self.requested.front_mut()?;
+        let block = request.response.recv_blocking();
+        request.blocks -= 1;
+        let reserved = (request.blocks == 0)
+            .then(|| self.requested.pop_front()?.reserved.take())
+            .flatten();
         self.request(may_read_ahead);
-        Some(bytes.unwrap_or_else(|_| Err(task_lost())))
+        let block = block.unwrap_or_else(|_| Err(task_lost()));
+        Some(block.map(|block| (block.iter().map(Buffer::to_bytes).collect(), reserved)))
     }
 
     fn request(&mut self, may_read_ahead: impl FnOnce() -> bool) {
-        if self.requested.is_empty()
-            && let Some(read) = self.unrequested.next()
-        {
-            self.request_block(read, None);
+        let Some(next) = self.unrequested.front().map(BlockRead::bytes) else {
+            return;
+        };
+        let may_read_ahead = may_read_ahead();
+        let memory = self.store.read_ahead_memory().clone();
+
+        if self.requested.is_empty() {
+            let (blocks, bytes) = self.next_request();
+            let reserved = match may_read_ahead {
+                true => memory.try_reserve(bytes - next, 0),
+                false => None,
+            };
+            let blocks = if reserved.is_some() { blocks } else { 1 };
+            self.send_request(blocks, reserved);
         }
-        if self.unrequested.peek().is_some() && may_read_ahead() {
-            let memory = self.store.read_ahead_memory().clone();
+        if may_read_ahead {
             let mut held = self
                 .requested
                 .iter()
                 .filter_map(|request| Some(request.reserved.as_ref()?.bytes))
                 .sum();
-            while let Some(read) = self.unrequested.peek()
-                && let Some(reserved) = memory.try_reserve(read.bytes(), held)
-            {
+            while !self.unrequested.is_empty() {
+                let (blocks, bytes) = self.next_request();
+                // Not a part of the blocks instead: that would cost another request later.
+                let Some(reserved) = memory.try_reserve(bytes.max(MIN_CHARGE), held) else {
+                    break;
+                };
                 held += reserved.bytes;
-                let read = self.unrequested.next().unwrap();
-                self.request_block(read, Some(reserved));
+                self.send_request(blocks, Some(reserved));
             }
         }
-        if self.unrequested.peek().is_none() {
+        if self.unrequested.is_empty() {
             self.active = None;
         }
     }
 
-    fn request_block(&mut self, read: BlockRead, reserved: Option<ReservedBytes>) {
-        let (response, task) = self.store.read(read);
+    /// The number of blocks, and their bytes, that are stored next to each other and fit in one
+    /// object, or the next block alone.
+    fn next_request(&self) -> (usize, usize) {
+        let mut blocks = 0;
+        let mut bytes = 0;
+        for block in &self.unrequested {
+            if blocks > 0
+                && (!self.unrequested[blocks - 1].is_followed_by(block)
+                    || bytes + block.bytes() > OBJECT_SIZE)
+            {
+                break;
+            }
+            blocks += 1;
+            bytes += block.bytes();
+        }
+        (blocks, bytes)
+    }
+
+    fn send_request(&mut self, blocks: usize, reserved: Option<ReservedBytes>) {
+        let (response, task) = self.store.read(self.unrequested.drain(..blocks).collect());
         self.requested.push_back(Request {
             response,
             task,
+            blocks,
             reserved,
         });
     }
@@ -182,17 +219,46 @@ impl BlockBytesReader {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_base::runtime::Runtime;
     use opendal::Operator;
 
     use super::*;
     use crate::SpillTarget;
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_dropped_reader_returns_memory() {
+    fn create_store() -> Arc<SpillStore> {
         let operator = Operator::new(opendal::services::Memory::default())
             .unwrap()
             .finish();
-        let store = SpillStore::create(operator, SpillTarget::Remote, 1).unwrap();
+        let runtime = Arc::new(Runtime::with_worker_threads(1, None).unwrap());
+        SpillStore::create(operator, SpillTarget::Remote, 1, runtime).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_adjacent_blocks_share_requests() {
+        let store = create_store();
+        let objects = store.write("query/1", Bytes::from_static(b"aabbccdd").into());
+        // The third block is not read.
+        let reads = [0, 1, 3].map(|i| BlockRead {
+            objects: objects.clone(),
+            ranges: vec![2 * i..2 * i + 1, 2 * i + 1..2 * i + 2],
+        });
+
+        for (may_read_ahead, requests) in [(true, [2, 2, 1, 0]), (false, [1, 1, 1, 0])] {
+            let mut reader =
+                BlockBytesReader::create(store.clone(), reads.to_vec(), || may_read_ahead);
+            for (requests, block) in requests.into_iter().zip([b"aa", b"bb", b"dd"]) {
+                assert_eq!(reader.requested.len(), requests);
+                let bytes = tokio::task::block_in_place(|| reader.next(|| may_read_ahead));
+                assert_eq!(bytes.unwrap().unwrap().0.concat(), block);
+            }
+            assert!(reader.next(|| may_read_ahead).is_none());
+            assert_eq!(store.read_ahead_memory().state.lock().used, 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_dropped_reader_returns_memory() {
+        let store = create_store();
         let blocks = store.read_ahead_memory().limit / MIN_CHARGE + 10;
         let reads = (0..blocks)
             .map(|i| BlockRead {
@@ -211,7 +277,7 @@ mod tests {
 
         drop(first);
         let bytes = tokio::task::block_in_place(|| second.next(|| true));
-        assert_eq!(bytes.unwrap().unwrap().concat(), b"block");
+        assert_eq!(bytes.unwrap().unwrap().0.concat(), b"block");
         assert_eq!(second.requested.len(), 1 + blocks - 10);
 
         drop(second);
