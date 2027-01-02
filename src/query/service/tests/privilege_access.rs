@@ -812,6 +812,10 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
     );
     api.create_role(&tenant, reader, &CreateOption::Create)
         .await?;
+    let mut inherited = RoleInfo::new("inherited_reader", None);
+    inherited.grants.grant_role("reader".into());
+    api.create_role(&tenant, inherited, &CreateOption::Create)
+        .await?;
     api.create_role(
         &tenant,
         RoleInfo::new("limited", None),
@@ -859,19 +863,36 @@ async fn test_select_grants_respect_auth_role_and_secondary_roles() -> anyhow::R
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::INVALID_ROLE);
 
-    // A restricted AUTH ROLE must not acquire grants from the user's other available roles.
-    let error = check_access(
-        user_context(&fixture, user.clone(), Some("limited".into())).await?,
+    // AUTH ROLE restricts a user's granted roles and grants access (direct or inherited)
+    // even when the user holds no roles directly.
+    let auth_role_only = UserInfo::new_no_auth("auth_role_only_user", "%");
+    for sql in [
         "SELECT * FROM select_access.t",
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED);
-    check_access(
-        user_context(&fixture, user, Some("reader".into())).await?,
-        "SELECT * FROM select_access.t",
-    )
-    .await?;
+        "USE select_access",
+        "SHOW TABLES IN select_access",
+        "SHOW VIEWS IN select_access",
+        "SHOW COLUMNS FROM select_access.t",
+    ] {
+        let error = check_access(
+            user_context(&fixture, user.clone(), Some("limited".into())).await?,
+            sql,
+        )
+        .await
+        .expect_err(sql);
+        assert_eq!(error.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {error}");
+        check_access(
+            user_context(&fixture, user.clone(), Some("reader".into())).await?,
+            sql,
+        )
+        .await?;
+        for role in ["reader", "inherited_reader"] {
+            check_access(
+                user_context(&fixture, auth_role_only.clone(), Some(role.into())).await?,
+                sql,
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 

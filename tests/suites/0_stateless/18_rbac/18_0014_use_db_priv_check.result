@@ -13,3 +13,23 @@ Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the r
 ida1	int	YES		NULL	NULL
 idb	int	YES		NULL	NULL
 Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for table 'b.t1'
+=== set role test_role2; set secondary roles none ===
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for database 'c'
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for database 'c'
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for database 'c'
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for table 'c.t'
+=== set role test_role_usage; set secondary roles none ===
+c
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for database 'c'
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for database 'c'
+Error: QueryFailed: [1063]Permission denied: User 'test'@'%' does not have the required privileges for table 'c.t'
+=== set role test_role_inherited; set secondary roles none ===
+c
+t
+v
+idc	int	YES		NULL	NULL
+=== set role test_role2; set secondary roles all ===
+c
+t
+v
+idc	int	YES		NULL	NULL

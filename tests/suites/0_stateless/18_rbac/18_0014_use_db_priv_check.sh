@@ -48,9 +48,45 @@ echo "show columns from t from b" | $USER_TEST_CONNECT
 echo "show columns from t1 from b" | $USER_TEST_CONNECT
 
 run_root_sql "
+create or replace table c.t(idc int);
+create or replace view c.v as select idc from c.t;
+drop role if exists test_role_reader;
+drop role if exists test_role_inherited;
+drop role if exists test_role_usage;
+create role test_role_reader;
+create role test_role_inherited;
+create role test_role_usage;
+grant usage on c.* to role test_role_usage;
+grant select on c.t to role test_role_reader;
+grant select on c.v to role test_role_reader;
+grant role test_role_reader to role test_role_inherited;
+grant role test_role_inherited to test;
+grant role test_role_usage to test;
+grant role test_role2 to test;
+"
+
+for mode in \
+	"test_role2; set secondary roles none" \
+	"test_role_usage; set secondary roles none" \
+	"test_role_inherited; set secondary roles none" \
+	"test_role2; set secondary roles all"; do
+	echo "=== set role ${mode} ==="
+	for sql in \
+		"use c; select current_database()" \
+		"show tables from c" \
+		"show views from c" \
+		"show columns from c.t"; do
+		echo "set role ${mode}; ${sql}" | $USER_TEST_CONNECT
+	done
+done
+
+run_root_sql "
 drop user if exists test;
 drop role if exists test_role1;
 drop role if exists test_role2;
+drop role if exists test_role_reader;
+drop role if exists test_role_inherited;
+drop role if exists test_role_usage;
 drop database a;
 drop database b;
 drop database c;

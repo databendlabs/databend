@@ -14,3 +14,8 @@ by_name	s2	ssv_r_tbl
 all	ssv_src	s	account_admin	true
 db	ssv_src	s
 owned_db	s
+-- show streams secondary roles
+[1063]Permission denied: User 'ssv_user'@'%' does not have the required privileges for database 'ssv_db'
+usage_ok
+s1	ssv_src.t1	append_only
+s2	ssv_src.t1	append_only

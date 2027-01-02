@@ -66,7 +66,6 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::MGET_OWNERSHIP_BATCH_SIZE;
-use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_STORAGE_PREFIX;
@@ -2300,14 +2299,14 @@ impl AccessChecker for PrivilegeAccess {
                     Some(RewriteKind::ShowTables(catalog, database)) => {
                         let ctl = self.ctx.get_catalog(catalog).await?;
                         let db_id = self.get_database_id(&tenant, &ctl, database).await?;
-                        if !has_priv(&tenant, database, None, db_id, None, grant_set, false).await? {
+                        if !self.has_priv(database, None, db_id, None, &grant_set, false).await? {
                             self.check_db_tb_ownership(&identity, catalog, database, db_id, true).await?;
                         }
                     }
                     Some(RewriteKind::ShowStreams(database)) => {
                         let ctl = self.ctx.get_catalog(&ctl_name).await?;
                         let db_id = self.get_database_id(&tenant, &ctl, database).await?;
-                        if !has_priv(&tenant, database, None, db_id, None, grant_set, true).await? {
+                        if !self.has_priv(database, None, db_id, None, &grant_set, true).await? {
                             self.check_db_tb_ownership(&identity, &ctl_name, database, db_id, true).await?;
                         }
                     }
@@ -2319,7 +2318,7 @@ impl AccessChecker for PrivilegeAccess {
                         {
                             let catalog = self.ctx.get_catalog(catalog_name).await?;
                             let (db_id, table_id) = self.resolve_table_ids(&tenant, &catalog, database, table, false).await?;
-                            if !has_priv(&tenant, database, Some(table), db_id, Some(table_id), grant_set, false).await? {
+                            if !self.has_priv(database, Some(table), db_id, Some(table_id), &grant_set, false).await? {
                                 return Err(ErrorCode::PermissionDenied(format!(
                                     "Permission denied: User {} does not have the required privileges for table '{}.{}'",
                                     identity, database, table
@@ -2542,7 +2541,7 @@ impl AccessChecker for PrivilegeAccess {
             Plan::UseDatabase(plan) => {
                 let ctl = self.ctx.get_catalog(&ctl_name).await?;
                 let db_id = self.get_database_id(&tenant, &ctl, &plan.database).await?;
-                if !has_priv(&tenant, &plan.database, None, db_id, None, grant_set, true).await? {
+                if !self.has_priv(&plan.database, None, db_id, None, &grant_set, true).await? {
                     self.check_db_tb_ownership(&identity, &ctl_name, &plan.database, db_id, false).await?;
                 }
             }
@@ -3439,92 +3438,108 @@ impl AccessChecker for PrivilegeAccess {
     }
 }
 
-// TODO(liyz): replace it with verify_access
-async fn has_priv(
-    tenant: &Tenant,
+impl PrivilegeAccess {
+    async fn has_priv(
+        &self,
+        db_name: &str,
+        table_name: Option<&str>,
+        db_id: u64,
+        table_id: Option<u64>,
+        user_grants: &UserGrantSet,
+        valid_usage_priv: bool,
+    ) -> Result<bool> {
+        if db_name.eq_ignore_ascii_case("information_schema") {
+            return Ok(true);
+        }
+        if db_name.eq_ignore_ascii_case("system")
+            && table_name.is_some_and(|name| SYSTEM_TABLES_ALLOW_LIST.contains(&name))
+        {
+            return Ok(true);
+        }
+
+        let effective_grants = self
+            .ctx
+            .get_all_effective_roles()
+            .await?
+            .into_iter()
+            .map(|role| role.grants)
+            .fold(user_grants.clone(), |a, b| a | b);
+
+        Ok(has_grant_set_priv(
+            &effective_grants,
+            db_name,
+            table_name,
+            db_id,
+            table_id,
+            valid_usage_priv,
+        ))
+    }
+}
+
+fn has_grant_set_priv(
+    grants: &UserGrantSet,
     db_name: &str,
     table_name: Option<&str>,
     db_id: u64,
     table_id: Option<u64>,
-    grant_set: UserGrantSet,
     valid_usage_priv: bool,
-) -> Result<bool> {
-    if db_name.to_lowercase() == "information_schema" {
-        return Ok(true);
-    }
-    if db_name.to_lowercase() == "system" {
-        if let Some(table_name) = table_name {
-            if SYSTEM_TABLES_ALLOW_LIST.contains(&table_name) {
-                return Ok(true);
-            }
-        }
-    }
-
-    let grant_set_roles: Vec<String> = grant_set.roles_vec();
-    Ok(RoleCacheManager::instance()
-        .find_related_roles(tenant, &grant_set_roles)
-        .await?
-        .into_iter()
-        .map(|role| role.grants)
-        .fold(grant_set, |a, b| a | b)
-        .entries()
-        .iter()
-        .any(|e| {
-            let object = e.object();
-            match object {
-                GrantObject::Global => {
-                    if db_name.to_lowercase() == "system" {
-                        return true;
-                    }
-                    if valid_usage_priv {
-                        e.privileges().iter().any(|privilege| {
+) -> bool {
+    grants.entries().iter().any(|e| {
+        let object = e.object();
+        match object {
+            GrantObject::Global => {
+                if db_name.eq_ignore_ascii_case("system") {
+                    return true;
+                }
+                if valid_usage_priv {
+                    e.privileges().iter().any(|privilege| {
+                        UserPrivilegeSet::available_privileges_on_database(false)
+                            .has_privilege(privilege)
+                    })
+                } else {
+                    !(e.privileges().len() == 1
+                        && e.privileges().contains(UserPrivilegeType::Usage))
+                        && e.privileges().iter().any(|privilege| {
                             UserPrivilegeSet::available_privileges_on_database(false)
                                 .has_privilege(privilege)
                         })
-                    } else {
-                        !(e.privileges().len() == 1
-                            && e.privileges().contains(UserPrivilegeType::Usage))
-                            && e.privileges().iter().any(|privilege| {
-                                UserPrivilegeSet::available_privileges_on_database(false)
-                                    .has_privilege(privilege)
-                            })
-                    }
                 }
-                GrantObject::Database(_, ldb) => {
-                    if valid_usage_priv {
-                        *ldb == db_name
-                    } else {
-                        !(e.privileges().len() == 1
-                            && e.privileges().contains(UserPrivilegeType::Usage))
-                            && *ldb == db_name
-                    }
-                }
-                GrantObject::DatabaseById(_, ldb) => {
-                    if valid_usage_priv {
-                        *ldb == db_id
-                    } else {
-                        !(e.privileges().len() == 1
-                            && e.privileges().contains(UserPrivilegeType::Usage))
-                            && *ldb == db_id
-                    }
-                }
-                GrantObject::Table(_, ldb, ltab) => {
-                    if let Some(table) = table_name {
-                        *ldb == db_name && *ltab == table
-                    } else {
-                        *ldb == db_name
-                    }
-                }
-                GrantObject::TableById(_, ldb, ltab) => {
-                    if let Some(table) = table_id {
-                        *ldb == db_id && *ltab == table
-                    } else {
-                        *ldb == db_id
-                    }
-                }
-                _ => false,
             }
-        }))
+            GrantObject::Database(_, ldb) => {
+                if valid_usage_priv {
+                    *ldb == db_name
+                } else {
+                    !(e.privileges().len() == 1
+                        && e.privileges().contains(UserPrivilegeType::Usage))
+                        && *ldb == db_name
+                }
+            }
+            GrantObject::DatabaseById(_, ldb) => {
+                if valid_usage_priv {
+                    *ldb == db_id
+                } else {
+                    !(e.privileges().len() == 1
+                        && e.privileges().contains(UserPrivilegeType::Usage))
+                        && *ldb == db_id
+                }
+            }
+            GrantObject::Table(_, ldb, ltab) => {
+                if let Some(table) = table_name {
+                    *ldb == db_name && *ltab == table
+                } else {
+                    *ldb == db_name
+                }
+            }
+            GrantObject::TableById(_, ldb, ltab) => {
+                if let Some(table) = table_id {
+                    *ldb == db_id && *ltab == table
+                } else {
+                    *ldb == db_id
+                }
+            }
+            _ => false,
+        }
+    })
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ drop user if exists ssv_user;
 drop role if exists ssv_r_db;
 drop role if exists ssv_r_tbl;
 drop role if exists ssv_r_own;
+drop role if exists ssv_r_usage;
 SQL
 }
 
@@ -30,14 +31,17 @@ insert into ssv_src.t1 values (1);
 create role ssv_r_db;
 create role ssv_r_tbl;
 create role ssv_r_own;
+create role ssv_r_usage;
 create user ssv_user identified by '123';
 grant role ssv_r_db to ssv_user;
 grant role ssv_r_tbl to ssv_user;
 grant role ssv_r_own to ssv_user;
+grant role ssv_r_usage to ssv_user;
 grant select on ssv_db.* to role ssv_r_db;
 grant select on ssv_db.s1 to role ssv_r_tbl;
 grant ownership on ssv_db.s2 to role ssv_r_tbl;
 grant ownership on ssv_src.* to role ssv_r_own;
+grant usage on ssv_db.* to role ssv_r_usage;
 SQL
 
 for role in ssv_r_db ssv_r_tbl ssv_r_own; do
@@ -51,3 +55,24 @@ select 'by_name', name, owner from system.streams where database = 'ssv_db' and 
 select 'owned_db', name from system.streams where database = 'ssv_src' and name = 's';
 SQL
 done
+
+echo "-- show streams secondary roles"
+if output=$(bendsql_connect_user ssv_user 123 --quote-style=never 2>&1 <<SQL
+set role ssv_r_own;
+set secondary roles none;
+show streams from ssv_db;
+SQL
+); then
+	echo "Unexpected success: show streams from ssv_db"
+	exit 1
+fi
+echo "$output" | grep -o '\[1063\].*'
+bendsql_connect_user ssv_user 123 --quote-style=never <<SQL
+set role ssv_r_usage;
+set secondary roles none;
+show streams from ssv_db;
+select 'usage_ok';
+set role ssv_r_own;
+set secondary roles all;
+show streams from ssv_db;
+SQL
