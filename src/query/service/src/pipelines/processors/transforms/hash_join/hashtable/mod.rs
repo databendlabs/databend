@@ -15,6 +15,7 @@
 mod fixed_keys;
 
 pub mod basic;
+mod probe_stream;
 mod serialize_keys;
 mod single_binary_key;
 mod table;
@@ -34,6 +35,7 @@ pub struct ProbeHashStatistics {
     probed_rows: usize,
     matched_rows: usize,
 
+    pub(crate) hashes: Vec<u64>,
     selection: Vec<u32>,
     unmatched_selection: Vec<u32>,
 }
@@ -43,14 +45,17 @@ impl ProbeHashStatistics {
         ProbeHashStatistics {
             probed_rows: 0,
             matched_rows: 0,
+            hashes: Vec::with_capacity(max_rows),
             selection: Vec::with_capacity(max_rows),
             unmatched_selection: Vec::with_capacity(max_rows),
         }
     }
 
     pub fn clear(&mut self, max_rows: usize) {
+        self.hashes.clear();
         self.selection.clear();
         self.unmatched_selection.clear();
+        self.hashes.reserve(max_rows);
         self.selection.reserve(max_rows);
         self.unmatched_selection.reserve(max_rows);
     }

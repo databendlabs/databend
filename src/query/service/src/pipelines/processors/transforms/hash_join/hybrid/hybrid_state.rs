@@ -71,11 +71,12 @@ impl HybridHashJoinState {
         level: usize,
         factory: Arc<HashJoinFactory>,
     ) -> Result<Arc<HybridHashJoinState>> {
-        // On SSE4.2, fast_hash (_mm_crc32_u64) only sets the low 32 bits.
+        // On SSE4.2, fast_hash (_mm_crc32_u64) only sets the low 32 bits. Each level partitions by
+        // 4 hash bits above the TAG_HASH_BITS of the early-filtering tag, see get_partition_id.
         #[cfg(target_feature = "sse4.2")]
-        const HASH_JOIN_SPILL_MAX_LEVEL: usize = 7;
+        const HASH_JOIN_SPILL_MAX_LEVEL: usize = 6;
         #[cfg(not(target_feature = "sse4.2"))]
-        const HASH_JOIN_SPILL_MAX_LEVEL: usize = 15;
+        const HASH_JOIN_SPILL_MAX_LEVEL: usize = 14;
 
         let settings = ctx.get_settings();
         let max_spill_level = settings.get_max_hash_join_spill_level()? as usize;

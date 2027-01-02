@@ -25,6 +25,7 @@ use databend_common_settings::Settings;
 
 use super::basic::BasicHashJoin;
 use super::basic::final_result_block;
+use super::basic::take_probe_block;
 use super::basic_state::BasicHashJoinState;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
@@ -134,7 +135,7 @@ impl<'a> JoinStream for InnerHashJoinStream<'a> {
 
             let probe_block = match self.probe_data_block.num_columns() {
                 0 => None,
-                _ => Some(DataBlock::take(
+                _ => Some(take_probe_block(
                     &self.probe_data_block,
                     self.probed_rows.matched_probe.as_slice(),
                 )?),
