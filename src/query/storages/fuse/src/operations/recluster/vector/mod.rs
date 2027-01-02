@@ -18,6 +18,7 @@
 
 pub mod pipeline;
 pub mod planner;
+mod regions;
 pub mod transform;
 
 pub use pipeline::build_vector_task_pipeline;
@@ -29,5 +30,6 @@ pub use planner::VectorReclusterPlanner;
 pub use planner::can_reuse_vector_stats;
 pub use planner::plan_vector_round;
 pub use planner::vector_final_plan;
+pub use regions::fits_vector_global;
 pub use transform::SharedVectorLayout;
 pub use transform::TransformVectorCluster;

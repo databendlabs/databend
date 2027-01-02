@@ -401,7 +401,7 @@ Exchange
     │                                                       │       │       │       ├── read size: 0
     │                                                       │       │       │       ├── partitions total: 0
     │                                                       │       │       │       ├── partitions scanned: 0
-    │                                                       │       │       │       ├── push downs: [filters: [item.i_current_price (#322) >= 24 and item.i_current_price (#322) <= 33 and contains(['blanched', 'medium', 'brown', 'chocolate', 'burlywood', 'drab'], item.i_color (#334))], limit: NONE]
+    │                                                       │       │       │       ├── push downs: [filters: [item.i_current_price (#322) >= 24.00 and item.i_current_price (#322) <= 33.00 and contains(['blanched', 'medium', 'brown', 'chocolate', 'burlywood', 'drab'], item.i_color (#334))], limit: NONE]
     │                                                       │       │       │       └── estimated rows: 1125.24
     │                                                       │       │       └── Filter(Probe)
     │                                                       │       │           ├── output columns: [catalog_sales.cs_item_sk (#58)]
@@ -430,13 +430,13 @@ Exchange
     │                                                       │       │                               ├── probe keys: [catalog_sales.cs_item_sk (#58), catalog_sales.cs_order_number (#60)]
     │                                                       │       │                               ├── keys is null equal: [false, false]
     │                                                       │       │                               ├── filters: []
-    │                                                       │       │                               ├── build join filters:
+    │                                                       │       │                               ├── build join filters(distributed):
     │                                                       │       │                               │   ├── filter id:0, build key:catalog_returns.cr_item_sk (#79), probe targets:[catalog_sales.cs_item_sk (#58)@scan2], filter type:bloom,inlist,min_max
     │                                                       │       │                               │   └── filter id:1, build key:catalog_returns.cr_order_number (#93), probe targets:[catalog_sales.cs_order_number (#60)@scan2], filter type:bloom,inlist,min_max
     │                                                       │       │                               ├── estimated rows: 143856507.94
     │                                                       │       │                               ├── Exchange(Build)
     │                                                       │       │                               │   ├── output columns: [catalog_returns.cr_item_sk (#79), catalog_returns.cr_order_number (#93), catalog_returns.cr_refunded_cash (#100), catalog_returns.cr_reversed_charge (#101), catalog_returns.cr_store_credit (#102)]
-    │                                                       │       │                               │   ├── exchange type: Broadcast
+    │                                                       │       │                               │   ├── exchange type: Hash(catalog_returns.cr_item_sk (#79), catalog_returns.cr_order_number (#93))
     │                                                       │       │                               │   └── TableScan
     │                                                       │       │                               │       ├── table: default.default.catalog_returns
     │                                                       │       │                               │       ├── scan id: 3
@@ -448,17 +448,20 @@ Exchange
     │                                                       │       │                               │       ├── push downs: [filters: [], limit: NONE]
     │                                                       │       │                               │       ├── apply join filters: [#2]
     │                                                       │       │                               │       └── estimated rows: 14404374.00
-    │                                                       │       │                               └── TableScan(Probe)
-    │                                                       │       │                                   ├── table: default.default.catalog_sales
-    │                                                       │       │                                   ├── scan id: 2
-    │                                                       │       │                                   ├── output columns: [cs_item_sk (#58), cs_order_number (#60), cs_ext_list_price (#68)]
-    │                                                       │       │                                   ├── read rows: 0
-    │                                                       │       │                                   ├── read size: 0
-    │                                                       │       │                                   ├── partitions total: 0
-    │                                                       │       │                                   ├── partitions scanned: 0
-    │                                                       │       │                                   ├── push downs: [filters: [], limit: NONE]
-    │                                                       │       │                                   ├── apply join filters: [#2, #0, #1]
-    │                                                       │       │                                   └── estimated rows: 143997065.00
+    │                                                       │       │                               └── Exchange(Probe)
+    │                                                       │       │                                   ├── output columns: [catalog_sales.cs_item_sk (#58), catalog_sales.cs_order_number (#60), catalog_sales.cs_ext_list_price (#68)]
+    │                                                       │       │                                   ├── exchange type: Hash(catalog_sales.cs_item_sk (#58), catalog_sales.cs_order_number (#60))
+    │                                                       │       │                                   └── TableScan
+    │                                                       │       │                                       ├── table: default.default.catalog_sales
+    │                                                       │       │                                       ├── scan id: 2
+    │                                                       │       │                                       ├── output columns: [cs_item_sk (#58), cs_order_number (#60), cs_ext_list_price (#68)]
+    │                                                       │       │                                       ├── read rows: 0
+    │                                                       │       │                                       ├── read size: 0
+    │                                                       │       │                                       ├── partitions total: 0
+    │                                                       │       │                                       ├── partitions scanned: 0
+    │                                                       │       │                                       ├── push downs: [filters: [], limit: NONE]
+    │                                                       │       │                                       ├── apply join filters: [#2, #0, #1]
+    │                                                       │       │                                       └── estimated rows: 143997065.00
     │                                                       │       └── TableScan(Probe)
     │                                                       │           ├── table: default.default.store_returns
     │                                                       │           ├── scan id: 1

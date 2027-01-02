@@ -24,3 +24,4 @@ pub use topk_only::TopkOnlyPolicyBuilder;
 pub(crate) use utils::evaluate_predicate;
 pub(crate) use utils::narrow_selection;
 pub use utils::read_all;
+pub(crate) use utils::selected_rows;

@@ -86,6 +86,7 @@ pub(crate) fn add_data_block_meta(
             matched_rows,
             matched_scores,
             vector_scores,
+            ..Default::default()
         };
         meta = Some(Box::new(internal_column_meta));
     }

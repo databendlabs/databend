@@ -55,6 +55,7 @@ use databend_common_sql::plans::ModifyColumnAction;
 use databend_common_sql::plans::ModifyTableColumnPlan;
 use databend_common_sql::validate_stored_ttl_expr;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
+use databend_common_storages_factory::StorageTable;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::CachedMetaWriter;
 use databend_common_storages_fuse::io::MetaWriter;
@@ -1023,7 +1024,7 @@ impl ModifyTableColumnInterpreter {
             )));
         };
 
-        if let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref())
+        if let StorageTable::Fuse(fuse_table) = StorageTable::from_table(table.as_ref())
             && let Some(snapshot) = fuse_table.read_table_snapshot().await?
         {
             if fuse_table.change_tracking_enabled() {
@@ -1086,11 +1087,26 @@ impl Interpreter for ModifyTableColumnInterpreter {
 
             let table_info = table.get_table_info();
             let engine = table.engine();
-            if matches!(engine, VIEW_ENGINE | STREAM_ENGINE) {
-                return Err(ErrorCode::TableEngineNotSupported(format!(
-                    "{}.{} engine is {} that doesn't support alter",
-                    db_name, tbl_name, engine
-                )));
+            match StorageTable::from_table(table.as_ref()) {
+                StorageTable::Iceberg(_) | StorageTable::Paimon(_) => {
+                    return Err(ErrorCode::TableEngineNotSupported(format!(
+                        "{}.{} engine is {} that doesn't support alter",
+                        db_name, tbl_name, engine
+                    )));
+                }
+                StorageTable::Other(_)
+                    if catalog.is_external()
+                        || matches!(
+                            engine.to_uppercase().as_str(),
+                            VIEW_ENGINE | STREAM_ENGINE
+                        ) =>
+                {
+                    return Err(ErrorCode::TableEngineNotSupported(format!(
+                        "{}.{} engine is {} that doesn't support alter",
+                        db_name, tbl_name, engine
+                    )));
+                }
+                StorageTable::Fuse(_) | StorageTable::Other(_) => {}
             }
             if table_info.db_type != DatabaseType::NormalDB {
                 return Err(ErrorCode::TableEngineNotSupported(format!(

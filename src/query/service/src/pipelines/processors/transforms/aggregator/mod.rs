@@ -20,6 +20,7 @@ mod aggregate_states_meta;
 mod aggregator_params;
 mod build_final_aggregates;
 mod dense_sum;
+mod ordered_segment_tracker;
 mod statistics;
 mod transform_aggregate_expand;
 mod transform_aggregate_final;

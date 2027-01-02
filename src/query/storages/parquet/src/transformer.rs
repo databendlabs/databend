@@ -23,13 +23,16 @@ use arrow_array::MapArray;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchOptions;
 use arrow_array::StructArray;
+use arrow_array::UInt32Array;
 use arrow_array::new_null_array;
 use arrow_cast::cast;
 use arrow_schema::DataType;
+use arrow_schema::Field;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
+use arrow_select::take::take;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -37,6 +40,9 @@ use databend_common_expression::arrow::nested_struct_field;
 
 use crate::parquet_reader::utils::parquet_field_name_matches_path_name;
 use crate::read_schema::parquet_field_id;
+use crate::variant::codec::is_databend_variant_field;
+use crate::variant::codec::is_parquet_variant_struct_field;
+use crate::variant::codec::parquet_variant_array_to_jsonb;
 
 /// The caller selects identity semantics explicitly. Missing IDs are valid in
 /// path matching; ID matching never falls back to names or table/file positions.
@@ -50,7 +56,14 @@ pub enum FieldMatching {
 struct ColumnSource {
     source_index: usize,
     nested_indices: Vec<usize>,
-    target_type: Option<DataType>,
+    target_field: Option<FieldRef>,
+}
+
+#[derive(Debug, Clone)]
+enum ColumnOperation {
+    Source(ColumnSource),
+    Default(ArrayRef),
+    Null(DataType),
 }
 
 type FieldIdMap = HashMap<i32, (FieldRef, usize, Vec<usize>)>;
@@ -60,65 +73,135 @@ type FieldIdMap = HashMap<i32, (FieldRef, usize, Vec<usize>)>;
 #[derive(Clone, Debug)]
 pub struct RecordBatchTransformer {
     target_schema: SchemaRef,
-    operations: Vec<ColumnSource>,
+    operations: Vec<ColumnOperation>,
     matching: FieldMatching,
+    default_values: Arc<HashMap<i32, ArrayRef>>,
 }
 
 impl RecordBatchTransformer {
+    #[cfg(test)]
     pub fn try_create(
         source: SchemaRef,
         target: SchemaRef,
         matching: FieldMatching,
     ) -> Result<Self> {
+        Self::try_create_with_defaults(source, target, matching, None)
+    }
+
+    pub fn try_create_with_defaults(
+        source: SchemaRef,
+        target: SchemaRef,
+        matching: FieldMatching,
+        default_values: Option<&HashMap<i32, ArrayRef>>,
+    ) -> Result<Self> {
+        let defaults = Arc::new(default_values.cloned().unwrap_or_default());
         let id_map = match matching {
-            FieldMatching::FieldId => Self::build_field_id_map(&source)?,
+            FieldMatching::FieldId => {
+                let map = Self::build_field_id_map(&source)?;
+                if !source.fields().is_empty() && map.is_empty() {
+                    return Err(ErrorCode::TableSchemaMismatch(
+                        "Source batch schema has no Parquet field IDs for FieldId matching",
+                    ));
+                }
+                map
+            }
             FieldMatching::Path => HashMap::new(),
         };
         let mut operations = Vec::with_capacity(target.fields().len());
         for field in target.fields() {
-            let entry = match matching {
+            match matching {
                 FieldMatching::FieldId => {
-                    parquet_field_id(field)?.and_then(|id| id_map.get(&id).cloned())
+                    let id = parquet_field_id(field)?.ok_or_else(|| {
+                        ErrorCode::TableSchemaMismatch(format!(
+                            "Target field {} is missing Parquet field ID for FieldId matching",
+                            field.name()
+                        ))
+                    })?;
+                    if let Some((source_field, source_index, nested_indices)) =
+                        id_map.get(&id).cloned()
+                    {
+                        let needs_align = source_field.data_type() != field.data_type()
+                            || is_parquet_variant_struct_field(source_field.as_ref())
+                            || is_databend_variant_field(field.as_ref());
+                        operations.push(ColumnOperation::Source(ColumnSource {
+                            source_index,
+                            nested_indices,
+                            target_field: needs_align.then(|| field.clone()),
+                        }));
+                    } else if let Some(default_one_row) = defaults.get(&id) {
+                        if default_one_row.len() != 1 {
+                            return Err(ErrorCode::Internal(format!(
+                                "Initial default array for field ID {id} must contain 1 row, got {}",
+                                default_one_row.len()
+                            )));
+                        }
+                        let aligned = align_field(
+                            default_one_row.clone(),
+                            field.as_ref(),
+                            matching,
+                            &defaults,
+                        )?;
+                        operations.push(ColumnOperation::Default(aligned));
+                    } else if field.is_nullable() {
+                        operations.push(ColumnOperation::Null(field.data_type().clone()));
+                    } else {
+                        return Err(ErrorCode::TableSchemaMismatch(format!(
+                            "Missing required field {} (field ID {id}) in the source batch schema",
+                            field.name()
+                        )));
+                    }
                 }
-                FieldMatching::Path => Self::find_field_by_path(&source, field.name()),
-            };
-            let Some((source_field, source_index, nested_indices)) = entry else {
-                return Err(ErrorCode::TableSchemaMismatch(format!(
-                    "Field {} cannot be resolved with {matching:?} matching in the source batch schema",
-                    field.name()
-                )));
-            };
-            let target_type =
-                (source_field.data_type() != field.data_type()).then(|| field.data_type().clone());
-            operations.push(ColumnSource {
-                source_index,
-                nested_indices,
-                target_type,
-            });
+                FieldMatching::Path => {
+                    let Some((source_field, source_index, nested_indices)) =
+                        Self::find_field_by_path(&source, field.name())
+                    else {
+                        return Err(ErrorCode::TableSchemaMismatch(format!(
+                            "Field {} cannot be resolved with {matching:?} matching in the source batch schema",
+                            field.name()
+                        )));
+                    };
+                    let needs_align = source_field.data_type() != field.data_type()
+                        || is_parquet_variant_struct_field(source_field.as_ref())
+                        || is_databend_variant_field(field.as_ref());
+                    operations.push(ColumnOperation::Source(ColumnSource {
+                        source_index,
+                        nested_indices,
+                        target_field: needs_align.then(|| field.clone()),
+                    }));
+                }
+            }
         }
         Ok(Self {
             target_schema: target,
             operations,
             matching,
+            default_values: defaults,
         })
     }
 
     pub fn transform_record_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let num_rows = batch.num_rows();
         let columns = self
             .operations
             .iter()
-            .map(|operation| {
-                let array = nested_struct_field(
-                    batch.column(operation.source_index),
-                    &operation.nested_indices,
-                    |parent, index| {
-                        (*index < parent.num_columns()).then(|| parent.column(*index).clone())
-                    },
-                )?;
-                match &operation.target_type {
-                    Some(target) => align_array(array, target, self.matching),
-                    None => Ok(array),
+            .map(|operation| match operation {
+                ColumnOperation::Source(operation) => {
+                    let array = nested_struct_field(
+                        batch.column(operation.source_index),
+                        &operation.nested_indices,
+                        |parent, index| {
+                            (*index < parent.num_columns()).then(|| parent.column(*index).clone())
+                        },
+                    )?;
+                    match &operation.target_field {
+                        Some(target) => {
+                            align_field(array, target.as_ref(), self.matching, &self.default_values)
+                        }
+                        None => Ok(array),
+                    }
                 }
+                ColumnOperation::Default(one_row) => repeat_single_row_array(one_row, num_rows),
+                ColumnOperation::Null(data_type) => Ok(new_null_array(data_type, num_rows)),
             })
             .collect::<Result<Vec<_>>>()?;
         // Field identities and child order were resolved by the plan. File-only
@@ -183,6 +266,9 @@ impl RecordBatchTransformer {
                 )));
             }
         }
+        if is_parquet_variant_struct_field(field.as_ref()) {
+            return Ok(());
+        }
         if let DataType::Struct(fields) = field.data_type() {
             for (child, field) in fields.iter().enumerate() {
                 path.push(child);
@@ -211,9 +297,39 @@ fn matching_field_index(fields: &Fields, name: &str) -> Option<usize> {
         })
 }
 
+fn repeat_single_row_array(one_row: &ArrayRef, num_rows: usize) -> Result<ArrayRef> {
+    let indices = UInt32Array::from_value(0, num_rows);
+    Ok(take(one_row.as_ref(), &indices, None)?)
+}
+
+#[cfg(test)]
+fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> Result<ArrayRef> {
+    align_field(
+        array,
+        &Field::new("", target.clone(), true),
+        matching,
+        &HashMap::new(),
+    )
+}
+
 /// Align named nested types without Arrow's positional fallback for an absent
 /// struct child. The engine has already resolved names when matching by ID.
-fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> Result<ArrayRef> {
+fn align_field(
+    array: ArrayRef,
+    target_field: &Field,
+    matching: FieldMatching,
+    default_values: &HashMap<i32, ArrayRef>,
+) -> Result<ArrayRef> {
+    let target = target_field.data_type();
+    if matches!(array.data_type(), DataType::Struct(_))
+        && (is_databend_variant_field(target_field) || target == &DataType::LargeBinary)
+    {
+        let jsonb = parquet_variant_array_to_jsonb(array.as_ref())?;
+        if jsonb.data_type() == target {
+            return Ok(jsonb);
+        }
+        return Ok(cast(jsonb.as_ref(), target)?);
+    }
     if array.data_type() == target {
         return Ok(array);
     }
@@ -226,6 +342,7 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
             let columns = fields
                 .iter()
                 .map(|field| {
+                    let mut child_id = None;
                     let column = match matching {
                         FieldMatching::FieldId => {
                             let id = parquet_field_id(field)?.ok_or_else(|| {
@@ -234,6 +351,7 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                                     field.name()
                                 ))
                             })?;
+                            child_id = Some(id);
                             let mut column = None;
                             for (index, child) in source.fields().iter().enumerate() {
                                 if parquet_field_id(child)? == Some(id) {
@@ -251,7 +369,17 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                             .map(|index| source.column(index)),
                     };
                     if let Some(column) = column {
-                        align_array(column.clone(), field.data_type(), matching)
+                        align_field(column.clone(), field.as_ref(), matching, default_values)
+                    } else if let Some(default_one_row) =
+                        child_id.and_then(|id| default_values.get(&id))
+                    {
+                        let aligned = align_field(
+                            default_one_row.clone(),
+                            field.as_ref(),
+                            matching,
+                            default_values,
+                        )?;
+                        repeat_single_row_array(&aligned, array.len())
                     } else if field.is_nullable() {
                         Ok(new_null_array(field.data_type(), array.len()))
                     } else {
@@ -277,7 +405,12 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
             };
             let array = cast(array.as_ref(), &source_type)?;
             let source = array.as_any().downcast_ref::<LargeListArray>().unwrap();
-            let values = align_array(source.values().clone(), element.data_type(), matching)?;
+            let values = align_field(
+                source.values().clone(),
+                element.as_ref(),
+                matching,
+                default_values,
+            )?;
             Ok(Arc::new(LargeListArray::try_new(
                 element.clone(),
                 source.offsets().clone(),
@@ -308,10 +441,11 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                         .iter()
                         .enumerate()
                         .map(|(index, field)| {
-                            align_array(
+                            align_field(
                                 source.entries().column(index).clone(),
-                                field.data_type(),
+                                field.as_ref(),
                                 matching,
+                                default_values,
                             )
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -322,10 +456,11 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                     )?
                 }
                 FieldMatching::FieldId => {
-                    let values = align_array(
+                    let values = align_field(
                         Arc::new(source.entries().clone()),
-                        entries.data_type(),
+                        entries.as_ref(),
                         matching,
+                        default_values,
                     )?;
                     values
                         .as_any()
@@ -342,8 +477,47 @@ fn align_array(array: ArrayRef, target: &DataType, matching: FieldMatching) -> R
                 *ordered,
             )?))
         }
+        _ if matches!(matching, FieldMatching::FieldId)
+            && target == &DataType::Int64
+            && matches!(array.data_type(), DataType::Timestamp(_, _)) =>
+        {
+            timestamp_array_to_nanos_i64(array.as_ref())
+        }
         _ => Ok(cast(array.as_ref(), target)?),
     }
+}
+
+/// Converts an Arrow `Timestamp(*, tz)` array into a zero-copy or scaled `Int64Array` of signed
+/// 64-bit epoch nanoseconds for lossless Iceberg v3 compaction rewrites and equality-delete keys.
+/// Fails closed on overflow (`safe: false`) rather than silently turning out-of-range values into
+/// `NULL`.
+pub(crate) fn timestamp_array_to_nanos_i64(array: &dyn arrow_array::Array) -> Result<ArrayRef> {
+    if let Some(ns) = array
+        .as_any()
+        .downcast_ref::<arrow_array::TimestampNanosecondArray>()
+    {
+        return Ok(Arc::new(arrow_array::Int64Array::new(
+            ns.values().clone(),
+            ns.nulls().cloned(),
+        )));
+    }
+    let strict_opts = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let as_ns = arrow_cast::cast_with_options(
+        array,
+        &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+        &strict_opts,
+    )?;
+    let ns = as_ns
+        .as_any()
+        .downcast_ref::<arrow_array::TimestampNanosecondArray>()
+        .ok_or_else(|| ErrorCode::Internal("Expected TimestampNanosecondArray after cast"))?;
+    Ok(Arc::new(arrow_array::Int64Array::new(
+        ns.values().clone(),
+        ns.nulls().cloned(),
+    )))
 }
 
 #[cfg(test)]
@@ -1046,5 +1220,211 @@ mod tests {
         .transform_record_batch(&batch)
         .unwrap();
         assert_eq!(int64(&output, 0, 0), 10);
+    }
+
+    #[test]
+    fn field_id_matching_fills_nulls_for_added_optional_columns_and_rejects_required() {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field("id", DataType::Int64, 1)])),
+            vec![Arc::new(Int64Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let added_struct = field(
+            "s",
+            DataType::Struct(vec![field("x", DataType::Int64, 4)].into()),
+            3,
+        );
+        let output = transformer(
+            &batch,
+            vec![
+                field("id", DataType::Int64, 1),
+                field("added", DataType::Utf8, 2),
+                added_struct,
+            ],
+            FieldMatching::FieldId,
+        )
+        .transform_record_batch(&batch)
+        .unwrap();
+        assert_eq!(int64(&output, 0, 1), 20);
+        assert_eq!(output.column(1).null_count(), 2);
+        assert_eq!(output.column(2).null_count(), 2);
+
+        // Projecting only added optional columns from an empty-column batch preserves row count.
+        let empty = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::default().with_row_count(Some(3)),
+        )
+        .unwrap();
+        let only_added = transformer(
+            &empty,
+            vec![field("added", DataType::Int64, 2)],
+            FieldMatching::FieldId,
+        )
+        .transform_record_batch(&empty)
+        .unwrap();
+        assert_eq!(only_added.num_rows(), 3);
+        assert_eq!(only_added.column(0).null_count(), 3);
+
+        // Missing required column must still fail.
+        let req_target = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, 1),
+            field("req", DataType::Int64, 9).with_nullable(false),
+        ]));
+        assert!(
+            RecordBatchTransformer::try_create(batch.schema(), req_target, FieldMatching::FieldId)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn field_id_matching_materializes_initial_defaults_and_converts_parquet_variant_to_jsonb() {
+        use arrow_array::LargeBinaryArray;
+        use arrow_array::StringArray;
+        use arrow_array::builder::LargeBinaryBuilder;
+
+        use crate::variant::codec::jsonb_array_to_parquet_variant;
+        use crate::variant::codec::parquet_variant_struct_field;
+
+        let mut jb_builder = LargeBinaryBuilder::new();
+        jb_builder.append_value(
+            jsonb::parse_owned_jsonb(br#"{"k":"v3","n":7}"#)
+                .unwrap()
+                .as_raw()
+                .as_ref(),
+        );
+        jb_builder.append_null();
+        let jsonb_in: ArrayRef = Arc::new(jb_builder.finish());
+        let variant_struct = jsonb_array_to_parquet_variant(jsonb_in.as_ref()).unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, 1).with_nullable(false),
+            parquet_variant_struct_field("payload", true, Some(2)),
+        ]));
+        let batch = RecordBatch::try_new(source_schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![10, 20])),
+            variant_struct,
+        ])
+        .unwrap();
+
+        let target_variant_field =
+            field("payload", DataType::LargeBinary, 2).with_metadata(HashMap::from([
+                (PARQUET_FIELD_ID_META_KEY.to_string(), "2".to_string()),
+                ("ARROW:extension:name".to_string(), "Variant".to_string()),
+            ]));
+        let target_schema = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, 1).with_nullable(false),
+            target_variant_field,
+            field("status", DataType::Utf8, 3).with_nullable(false),
+        ]));
+        let defaults = HashMap::from([(3, Arc::new(StringArray::from(vec!["ready"])) as ArrayRef)]);
+
+        let plan = RecordBatchTransformer::try_create_with_defaults(
+            source_schema,
+            target_schema,
+            FieldMatching::FieldId,
+            Some(&defaults),
+        )
+        .unwrap();
+        let output = plan.transform_record_batch(&batch).unwrap();
+        assert_eq!(int64(&output, 0, 0), 10);
+        assert_eq!(int64(&output, 0, 1), 20);
+
+        let out_variant = output
+            .column(1)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+        assert_eq!(
+            jsonb::from_slice(out_variant.value(0)).unwrap().to_string(),
+            r#"{"k":"v3","n":7}"#
+        );
+        assert!(out_variant.is_null(1));
+
+        let out_status = output
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(out_status.value(0), "ready");
+        assert_eq!(out_status.value(1), "ready");
+    }
+
+    #[test]
+    fn test_timestamp_to_int64_preserves_raw_units_in_path_mode_and_scales_nanos_in_field_id_mode()
+    {
+        use arrow_array::TimestampMicrosecondArray;
+        use arrow_array::TimestampMillisecondArray;
+        use arrow_array::TimestampNanosecondArray;
+        use arrow_schema::TimeUnit;
+
+        let s_children = Fields::from(vec![
+            field("ts_us", DataType::Timestamp(TimeUnit::Microsecond, None), 2),
+            field("ts_ms", DataType::Timestamp(TimeUnit::Millisecond, None), 3),
+            field("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, None), 4),
+        ]);
+        let s_arr = StructArray::try_new(
+            s_children.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456])),
+                Arc::new(TimestampMillisecondArray::from(vec![1_700_000_000_123])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_700_000_000_123_456_789,
+                ])),
+            ],
+            None,
+        )
+        .unwrap();
+        let src_schema = Arc::new(Schema::new(vec![field(
+            "s",
+            DataType::Struct(s_children),
+            1,
+        )]));
+        let batch = RecordBatch::try_new(src_schema, vec![Arc::new(s_arr)]).unwrap();
+
+        // Stage Parquet `USE_LOGIC_TYPE = FALSE` uses `FieldMatching::Path` and must return raw
+        // unscaled stored integer timestamps even on nested sub-column projections (`s:ts_*`).
+        let path_plan = transformer(
+            &batch,
+            vec![
+                Field::new("s:ts_us", DataType::Int64, true),
+                Field::new("s:ts_ms", DataType::Int64, true),
+            ],
+            FieldMatching::Path,
+        );
+        let path_out = path_plan.transform_record_batch(&batch).unwrap();
+        assert_eq!(int64(&path_out, 0, 0), 1_700_000_000_123_456);
+        assert_eq!(int64(&path_out, 1, 0), 1_700_000_000_123);
+
+        // Iceberg `FieldMatching::FieldId` lossless compaction reads convert timestamps to 64-bit
+        // epoch nanoseconds without losing sub-microsecond precision.
+        let id_plan = transformer(
+            &batch,
+            vec![
+                field("ts_us", DataType::Int64, 2),
+                field("ts_ns", DataType::Int64, 4),
+            ],
+            FieldMatching::FieldId,
+        );
+        let id_out = id_plan.transform_record_batch(&batch).unwrap();
+        assert_eq!(int64(&id_out, 0, 0), 1_700_000_000_123_456_000);
+        assert_eq!(int64(&id_out, 1, 0), 1_700_000_000_123_456_789);
+
+        // Representable nanosecond boundaries, genuine NULLs, and timezone-bearing microsecond
+        // arrays convert losslessly, while positive/negative i64 nanosecond overflow fails closed.
+        let max_us = i64::MAX / 1_000;
+        let min_us = i64::MIN / 1_000;
+        let tz_arr = TimestampMicrosecondArray::from(vec![Some(max_us), None, Some(min_us)])
+            .with_timezone("UTC");
+        let converted = timestamp_array_to_nanos_i64(&tz_arr).unwrap();
+        let converted_i64 = converted.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(converted_i64.value(0), max_us * 1_000);
+        assert!(converted_i64.is_null(1));
+        assert_eq!(converted_i64.value(2), min_us * 1_000);
+
+        let pos_overflow = TimestampMicrosecondArray::from(vec![Some(max_us + 1)]);
+        assert!(timestamp_array_to_nanos_i64(&pos_overflow).is_err());
+        let neg_overflow = TimestampMicrosecondArray::from(vec![Some(min_us - 1)]);
+        assert!(timestamp_array_to_nanos_i64(&neg_overflow).is_err());
     }
 }

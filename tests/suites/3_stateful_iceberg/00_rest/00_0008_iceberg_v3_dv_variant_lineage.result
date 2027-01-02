@@ -1,0 +1,16 @@
+3
+1
+1
+1
+2
+1	1
+glue_v3_lineage_preserved:true
+glue_v3_compact_idempotent:true
+25	US	55.75	Tablet B
+40	EU	89.00	Monitor C
+60	US	135.00	Laptop D Pro
+80	EU	210.00	Workstation E
+replace	0
+4	273.75
+4	489.75
+25	active

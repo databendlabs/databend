@@ -70,6 +70,7 @@ fn expected_data_block(
             matched_rows: None,
             matched_scores: None,
             vector_scores: None,
+            ..Default::default()
         };
         let block = DataBlock::empty_with_rows(num_rows);
         for internal_column in internal_columns {

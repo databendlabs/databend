@@ -256,6 +256,7 @@ fn same_segment_locations(left: &[SegmentLocation], right: &[SegmentLocation]) -
 struct VectorPruneSettings {
     refine_factor: f64,
     search_ef: u64,
+    enable_block_pruning: bool,
 }
 
 fn vector_prune_settings(
@@ -269,6 +270,7 @@ fn vector_prune_settings(
     Ok(Some(VectorPruneSettings {
         refine_factor: settings.get_vector_refine_factor()?,
         search_ef: settings.get_vector_search_ef()?,
+        enable_block_pruning: settings.get_enable_vector_block_pruning()?,
     }))
 }
 
@@ -313,7 +315,8 @@ fn deterministic_prune_cache_key(
         Some(VectorPruneSettings {
             refine_factor,
             search_ef,
-        }) => format!("{refine_factor:?}:{search_ef}"),
+            enable_block_pruning,
+        }) => format!("{refine_factor:?}:{search_ef}:{enable_block_pruning}"),
         None => String::new(),
     };
 

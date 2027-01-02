@@ -17,13 +17,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
 
-use databend_common_base::runtime::profile::Profile;
-use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
-use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
 use databend_common_catalog::runtime_filter_info::*;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_column::bitmap::compress;
@@ -33,8 +29,6 @@ use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
-use databend_common_expression::EvaluateOptions;
-use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::FilterExecutor;
@@ -45,6 +39,10 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
+pub use databend_storages_common_pruner::BloomRuntimeFilterRef;
+pub use databend_storages_common_pruner::RuntimeFilterPredicateRef;
+use databend_storages_common_pruner::eval_bloom_runtime_filters as eval_runtime_filters;
+pub(super) use databend_storages_common_pruner::project_runtime_filter_entry as project_rf;
 use opendal::Buffer;
 use roaring::RoaringTreemap;
 
@@ -57,7 +55,6 @@ use crate::io::DataItem;
 use crate::io::FieldLevelsCache;
 use crate::io::ParquetBatches;
 use crate::io::RowSelection;
-use crate::pruning::ExprBloomFilter;
 
 type BatchChunks = HashMap<ColumnId, Buffer>;
 
@@ -66,52 +63,6 @@ type BatchChunks = HashMap<ColumnId, Buffer>;
 /// data page holds about 1 MiB, so smaller batches would share their pages anyway, while each
 /// batch costs a reader call and one more block downstream.
 const BATCH_ROWS: usize = 8192;
-
-#[derive(Clone)]
-pub enum RuntimeFilterPredicateRef {
-    Bloom {
-        probe_expr: Expr<FieldIndex>,
-        filter: RuntimeBloomFilter,
-    },
-    Exact {
-        probe_exprs: Vec<Expr<FieldIndex>>,
-        filter: Arc<dyn ExactKeyFilter>,
-    },
-}
-
-#[derive(Clone)]
-pub struct BloomRuntimeFilterRef {
-    pub kind: RuntimeFilterPredicateRef,
-    pub stats: Arc<RuntimeFilterStats>,
-    pub sample_rows: u64,
-}
-
-pub(super) fn project_rf(
-    e: &RuntimeFilterEntry,
-    use_exact: bool,
-    sc: &DataSchema,
-) -> Option<BloomRuntimeFilterRef> {
-    let pj = |p: &Expr<String>| p.clone().project_column_ref(|n| sc.index_of(n)).ok();
-    let kind = if use_exact {
-        let x = e.exact.as_ref()?;
-        let probe_exprs = x.probe_exprs.iter().map(pj).collect::<Option<_>>()?;
-        RuntimeFilterPredicateRef::Exact {
-            probe_exprs,
-            filter: x.filter.clone(),
-        }
-    } else {
-        RuntimeFilterPredicateRef::Bloom {
-            probe_expr: pj(&e.probe_expr)?,
-            filter: e.bloom.as_ref()?.filter.clone(),
-        }
-    };
-    let sample_rows = RuntimeFilterStats::bloom_sample_rows(e.build_rows);
-    Some(BloomRuntimeFilterRef {
-        kind,
-        stats: e.stats.clone(),
-        sample_rows,
-    })
-}
 
 fn prewhere_executor(
     filter: &Expr,
@@ -2157,68 +2108,6 @@ impl FilterEvaluator<'_> {
         let selection = and_selection(filter_bitmap, runtime_filter_bitmap);
         Ok(and_selection(selection, index_selection))
     }
-}
-
-fn eval_runtime_filters(
-    runtime_filters: &[BloomRuntimeFilterRef],
-    func_ctx: &FunctionContext,
-    block: &DataBlock,
-    num_rows: usize,
-) -> Result<Option<MutableBitmap>> {
-    let bloom_start = Instant::now();
-
-    let mut bitmaps = vec![];
-    let evaluator = Evaluator::new(block, func_ctx, &BUILTIN_FUNCTIONS);
-    let eval_c = |e: &Expr<FieldIndex>, enc| -> Result<_> {
-        let v = evaluator
-            .partial_run(e, None, &mut EvaluateOptions::default(), enc)
-            .map_err(|err| Evaluator::map_err(err, e))?;
-        Ok(v.convert_to_full_column(e.data_type(), num_rows))
-    };
-    for runtime_filter in runtime_filters {
-        if runtime_filter.stats.bloom_disabled() {
-            continue;
-        }
-        let filter_start = Instant::now();
-        let bitmap = match &runtime_filter.kind {
-            RuntimeFilterPredicateRef::Bloom { probe_expr, filter } => {
-                ExprBloomFilter::new(filter).apply(eval_c(probe_expr, true)?)?
-            }
-            RuntimeFilterPredicateRef::Exact {
-                probe_exprs,
-                filter,
-            } => {
-                let cols = probe_exprs
-                    .iter()
-                    .map(|e| eval_c(e, false))
-                    .collect::<Result<Vec<_>>>()?;
-                filter
-                    .filter_columns(&cols, num_rows)?
-                    .into_mut()
-                    .right_or_else(Bitmap::make_mut)
-            }
-        };
-        runtime_filter.stats.record_bloom(
-            filter_start.elapsed().as_nanos() as u64,
-            bitmap.null_count() as u64,
-            bitmap.len() as u64,
-            runtime_filter.sample_rows,
-        );
-        bitmaps.push(bitmap);
-    }
-
-    let result_bitmap = bitmaps.into_iter().reduce(|acc, b| {
-        let rhs: Bitmap = b.into();
-        acc & &rhs
-    });
-
-    let bloom_duration = bloom_start.elapsed();
-    Profile::record_usize_profile(
-        ProfileStatisticsName::RuntimeFilterBloomTime,
-        bloom_duration.as_nanos() as usize,
-    );
-
-    Ok(result_bitmap)
 }
 
 fn project_and_filter(

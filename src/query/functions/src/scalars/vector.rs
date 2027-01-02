@@ -458,6 +458,8 @@ fn check_args_type(args_type: &[DataType]) -> Option<DataType> {
         return None;
     }
     match (args_type0, args_type1) {
+        // Without a vector operand, leave (NULL, NULL) to the array overloads.
+        (DataType::Null, DataType::Null) => return None,
         (
             DataType::Vector(VectorDataType::Int8(dim0)),
             DataType::Vector(VectorDataType::Int8(dim1)),

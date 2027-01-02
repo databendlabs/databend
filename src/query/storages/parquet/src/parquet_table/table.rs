@@ -51,7 +51,6 @@ use databend_common_storage::StageFileInfo;
 use databend_common_storage::StageFilesInfo;
 use databend_common_storage::init_stage_operator;
 use databend_common_storage::parquet::infer_schema_with_extension;
-use databend_common_storage::read_metadata_async;
 use databend_storages_common_table_meta::table::ChangeType;
 use log::info;
 use opendal::Operator;
@@ -59,6 +58,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescPtr;
 
 use crate::meta::read_metas_in_parallel;
+use crate::meta::read_parquet_footer_uncached;
 use crate::parquet_table::stats::create_stats_provider;
 use crate::schema::arrow_to_table_schema;
 
@@ -191,7 +191,7 @@ impl ParquetTable {
         let stat = operator.stat(path).await?;
         let size = stat.content_length();
         info!("infer schema from file {}, with stat {:?}", path, stat);
-        let first_meta = read_metadata_async(path, &operator, Some(size)).await?;
+        let first_meta = read_parquet_footer_uncached(&operator, path, Some(size)).await?;
         let arrow_schema = infer_schema_with_extension(first_meta.file_metadata())?;
         let compression_ratio = get_compression_ratio(&first_meta);
         let schema_descr = first_meta.file_metadata().schema_descr_ptr();

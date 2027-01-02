@@ -267,6 +267,12 @@ impl Settings {
         Ok(DefaultSettings::instance()?.settings.contains_key(key))
     }
 
+    /// Returns true if `key` was explicitly overridden at the session, global, or local config
+    /// level rather than left at its compiled `ScopeLevel::Default`.
+    pub fn is_explicitly_configured(&self, key: &str) -> bool {
+        self.changes.contains_key(key) || self.configs.contains_key(key)
+    }
+
     pub fn get_default_value(&self, key: &str) -> Result<Option<UserSettingValue>> {
         let val = DefaultSettings::instance()?
             .settings

@@ -82,6 +82,10 @@ harness = false
 name = "flight_scatter_hash"
 harness = false
 
+[[bench]]
+name = "function_resolution"
+harness = false
+
 [lints]
 workspace = true
 
